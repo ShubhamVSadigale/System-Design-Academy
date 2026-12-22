@@ -1,0 +1,332 @@
+<!-- Chapter: Storage Engine & InnoDB Internals -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Storage Engine &amp; InnoDB — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Pages &amp; Rows:</strong> Databases never read a single row from disk — they move fixed-size <strong>pages/blocks</strong> (InnoDB default: <strong>16 KB</strong>; PostgreSQL: 8 KB). Every record/row lives inside a page with a slot directory, row header, transaction ID, and roll pointer.</li>
+      <li><strong>Memory vs Disk Hierarchy:</strong> Random RAM access is ~100 ns vs NVMe SSD ~50–100 µs (500–1,000× slower) vs HDD ~10 ms (100,000× slower). The <strong>Buffer Pool</strong> caches hot data &amp; index pages in RAM using a modified midpoint-insertion LRU list.</li>
+      <li><strong>Tablespaces &amp; Files:</strong> Data &amp; B+Tree index files live in <strong>tablespaces</strong> — InnoDB defaults to <code>innodb_file_per_table=ON</code> (<code>.ibd</code> per table) alongside the shared system tablespace (<code>ibdata1</code>) and dedicated undo tablespaces.</li>
+      <li><strong>3 Critical Logs (MySQL InnoDB):</strong> <strong>Redo Log</strong> (physical/physiological WAL for crash durability), <strong>Undo Log</strong> (logical rollback + MVCC old row versions), <strong>Binary Log / binlog</strong> (server-layer logical/row changes for replication &amp; PITR).</li>
+      <li><strong>Write Amplifiers &amp; Safety Nets:</strong> <strong>Change Buffer</strong> batches random secondary-index writes in RAM. <strong>Doublewrite Buffer</strong> prevents torn/partial 16 KB page writes on power loss. <strong>Checkpoints</strong> flush dirty pages up to a safe LSN so crash recovery replays only recent redo log entries.</li>
+      <li><strong>WAL Principle (General RDBMS):</strong> Write sequential log records and <code>fsync()</code> <em>before</em> modifying random data pages on disk. Turns slow random I/O into fast sequential appends!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Trace a SQL <code>INSERT</code> or <code>SELECT</code> all the way from the SQL layer down to 16 KB pages, the Buffer Pool, and SSD blocks.</li>
+    <li>Explain why <strong>Write-Ahead Logging (WAL)</strong> converts random disk writes into sequential appends — and how crash recovery uses checkpoints and LSNs.</li>
+    <li>Distinguish <strong>MySQL InnoDB-specific structures</strong> (Redo/Undo/Binlog, Change Buffer, Doublewrite Buffer, <code>.ibd</code> files) from <strong>general RDBMS concepts</strong> (pages, buffer manager, WAL, MVCC).</li>
+    <li>Reason quantitatively about RAM vs SSD latency, dirty-page flushing, and storage-engine trade-offs (InnoDB vs MyISAM vs RocksDB).</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> How a Database Actually Stores Rows on Disk</h2>
+
+<div class="deep-dive-only">
+  <p>Developers tend to picture a database table as a clean spreadsheet sitting in a folder. In reality, operating systems and SSDs do not understand "rows" or "SQL" — they only read and write blocks of raw bytes. A <strong>storage engine</strong> is the pluggable software layer inside a database that translates logical rows, indexes, and transactions into physical bytes in memory and on disk.</p>
+
+  <p><strong>Pages (Blocks) — The Atom of Disk I/O:</strong> Even if you ask for a single 100-byte user row, the database reads an entire fixed-size <strong>page</strong> from disk into RAM. In <strong>MySQL InnoDB</strong>, the default page size is <strong>16 KB</strong> (configurable via <code>innodb_page_size</code> to 4 KB, 8 KB, 16 KB, 32 KB, or 64 KB); in PostgreSQL, the default is <strong>8 KB</strong>. Reading a 16 KB page brings neighboring rows along for free, exploiting spatial locality for future queries and range scans.</p>
+
+  <p><strong>Records (Rows) Inside a Page:</strong> Every InnoDB 16 KB page contains a file header, page header, <em>Infimum</em> and <em>Supremum</em> virtual boundary records, packed user records arranged as a linked list, free space, a <strong>Page Directory</strong> (slots enabling binary search inside the page in O(log n) CPU steps), and a file trailer holding a checksum to detect corruption.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">📚 Real-World Analogy — A Library Warehouse and Reading Desk</div>
+    <p>Think of disk (SSD) as a massive library warehouse and RAM (the <strong>Buffer Pool</strong>) as your personal reading desk. Walking to the warehouse takes 100 seconds (SSD I/O); glancing at a book already open on your desk takes 0.1 seconds (RAM). You never carry just <em>one sentence</em> (a row) from the warehouse — you carry the whole <em>chapter folder</em> (a 16 KB page). And if you scribble edits in the margin, you first jot down a quick bullet note in a tiny pocket journal (the <strong>Redo Log / WAL</strong>) so if the lights go out before you reshelve the heavy folder, you can reconstruct every edit immediately!</p>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Storage Tier</th>
+        <th>Typical Random Access Latency</th>
+        <th>Relative to RAM</th>
+        <th>Role in Database Engine</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>CPU L1 / L2 Cache</strong></td>
+        <td>~1–5 ns</td>
+        <td>0.05×</td>
+        <td>Hot B+Tree comparison loops &amp; page slot binary search</td>
+      </tr>
+      <tr>
+        <td><strong>RAM (Buffer Pool)</strong></td>
+        <td>~80–100 ns</td>
+        <td>1× (Baseline)</td>
+        <td>Cached 16 KB data/index pages, Change Buffer, Log Buffer</td>
+      </tr>
+      <tr>
+        <td><strong>NVMe SSD</strong></td>
+        <td>~50–100 µs</td>
+        <td>~500–1,000× slower</td>
+        <td>Persistent tablespaces, Redo Log, Binlog, Undo files</td>
+      </tr>
+      <tr>
+        <td><strong>SATA SSD</strong></td>
+        <td>~150–400 µs</td>
+        <td>~1,500–4,000× slower</td>
+        <td>Warm archival storage, cost-optimized read replicas</td>
+      </tr>
+      <tr>
+        <td><strong>Spinning HDD</strong></td>
+        <td>~5–10 ms</td>
+        <td>~50,000–100,000× slower</td>
+        <td>Cold backups, object storage snapshots, bulk analytics</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Pluggable Storage Engines, Data Files &amp; Tablespaces</h2>
+
+<div class="deep-dive-only">
+  <p><strong>General RDBMS vs MySQL's Pluggable Architecture:</strong> Most relational databases (PostgreSQL, Oracle, SQL Server) bundle a single, tightly integrated storage engine. <strong>MySQL</strong> uniquely separates the <em>Server Layer</em> (SQL parser, optimizer, connection pool, binary log) from pluggable <em>Storage Engines</em> that implement a common handler API:</p>
+  <ul>
+    <li><strong>InnoDB (Default since MySQL 5.5):</strong> ACID transactions, row-level locking, MVCC, crash recovery, clustered primary-key B+Tree index, foreign keys. Used for 99% of OLTP production workloads.</li>
+    <li><strong>MyISAM (Legacy):</strong> Table-level locking, no transactions, no crash recovery, no foreign keys. Fast for tiny read-only lookups once, now largely obsolete.</li>
+    <li><strong>MEMORY:</strong> Stores all rows in RAM using hash indexes; data vanishes on restart.</li>
+    <li><strong>MyRocks (RocksDB):</strong> LSM-Tree storage engine optimized for high write compression and SSD longevity on massive write-heavy workloads.</li>
+  </ul>
+
+  <p><strong>Data Files, Index Files &amp; Tablespaces:</strong> Logically, tables belong to a <strong>tablespace</strong>. In InnoDB:</p>
+  <ul>
+    <li><strong>File-Per-Table Tablespaces (<code>innodb_file_per_table=ON</code>, default):</strong> Each table gets its own <code>table_name.ibd</code> file holding both its <em>clustered data B+Tree</em> (leaf nodes contain full rows) and its <em>secondary index B+Trees</em> (leaf nodes contain primary key values). Dropping a table immediately reclaims OS disk space!</li>
+    <li><strong>System Tablespace (<code>ibdata1</code>):</strong> Holds the InnoDB Data Dictionary metadata (moved to serialized dictionary info in MySQL 8+), the Change Buffer, and historically the Doublewrite Buffer (split into dedicated <code>#ib_16384_0.dblwr</code> files in MySQL 8.0.20+).</li>
+    <li><strong>Undo Tablespaces (<code>undo_001</code>, <code>undo_002</code>):</strong> Store undo log segments separately so admins can truncate bloated undo space online.</li>
+  </ul>
+
+  <p><em>Compare with PostgreSQL (General RDBMS contrast):</em> Postgres stores table data in a <strong>heap file</strong> (unordered pages) and keeps B+Tree indexes in <strong>separate index files</strong> whose leaves store physical tuple pointers (CTID = block + offset). InnoDB's clustered index avoids an extra pointer hop on PK lookups, while Postgres avoids rewriting secondary indexes when a row moves during non-HOT updates.</p>
+</div>
+
+<h2 id="level-2-buffer-pool"><span class="level-tag level-2">Level 2 – Technical</span> InnoDB In-Memory Architecture &amp; The Buffer Pool</h2>
+
+<div class="deep-dive-only">
+  <p>The <strong>Buffer Pool</strong> is the single biggest performance knob in InnoDB — typically configured to <strong>60–80% of available RAM</strong> on a dedicated database server. Rather than hitting SSD on every query, InnoDB caches 16 KB data pages, index pages, lock structures, and the Adaptive Hash Index directly inside this memory pool.</p>
+
+  <p><strong>Smart Eviction (Modified Midpoint LRU):</strong> A naive LRU cache breaks whenever a single full-table scan (<code>SELECT * FROM audit_logs</code>) sweeps through and evicts hot user records. InnoDB prevents this <em>scan pollution</em> by splitting its LRU list into two sublists:</p>
+  <ul>
+    <li><strong>New (Young) Sublist (~63%):</strong> Pages accessed repeatedly — kept safe in RAM.</li>
+    <li><strong>Old Sublist (~37%):</strong> Newly read pages enter at the <em>midpoint</em>. Only if a page is accessed again after <code>innodb_old_blocks_time</code> (default 1,000 ms) is it promoted to the New sublist! One-off table scans churn harmlessly in the Old sublist.</li>
+  </ul>
+
+  <p><strong>Change Buffer (MySQL InnoDB-Specific Optimization):</strong> When an <code>INSERT</code> or <code>UPDATE</code> modifies a <em>non-unique secondary index</em> whose leaf page is <strong>not</strong> currently in the Buffer Pool, InnoDB does not stall for a random SSD read. Instead, it caches the index delta inside the <strong>Change Buffer</strong> (in RAM) and merges it lazily the next time that index page is naturally read into memory — cutting random write IOPS dramatically! (Note: Unique indexes cannot use the Change Buffer because uniqueness must be verified immediately.)</p>
+
+  <p><strong>Dirty Pages &amp; Checkpointing:</strong> When you modify a row in the Buffer Pool, the page becomes <strong>dirty</strong> (in-memory copy differs from disk). Background <em>Page Cleaner</em> threads periodically flush dirty pages to disk during <strong>checkpoints</strong>, advancing the checkpoint LSN (Log Sequence Number) so the Redo Log can be recycled safely as a circular buffer.</p>
+</div>
+
+<div data-widget="anim-db-buffer-pool"></div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> WAL, Redo / Undo / Binary Logs &amp; Crash Recovery</h2>
+
+<div class="deep-dive-only">
+  <p><strong>Write-Ahead Logging (WAL) — General RDBMS Foundation:</strong> Updating a random 16 KB B+Tree page on SSD for every single commit would trigger thousands of slow random seeks/writes and risk leaving the database half-written if power cuts out. Every modern ACID engine (InnoDB, PostgreSQL, SQL Server, Oracle) solves this with <strong>WAL</strong>: <em>append a tiny, sequential log record describing the change and <code>fsync()</code> it to disk BEFORE flushing the dirty data page</em>.</p>
+
+  <p><strong>InnoDB's Three Distinct Logs (Know Every Single One!):</strong> Interviews constantly trip candidates up by conflating MySQL's logs. Keep them razor-sharp:</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Log Name</th>
+        <th>Layer</th>
+        <th>Content Type</th>
+        <th>Primary Purpose</th>
+        <th>General RDBMS Equivalent</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Redo Log</strong> (<code>#innodb_redo/*</code>)</td>
+        <td>InnoDB Engine</td>
+        <td>Physical / Physiological ("Page 42, offset 108: set bytes to X")</td>
+        <td><strong>Durability (D) &amp; Crash Recovery</strong>; fixed-size circular files</td>
+        <td>PostgreSQL <strong>WAL</strong> (<code>pg_wal</code>); Oracle Redo Log</td>
+      </tr>
+      <tr>
+        <td><strong>Undo Log</strong> (<code>undo_001</code>)</td>
+        <td>InnoDB Engine</td>
+        <td>Logical inverse ("To undo INSERT id=7, DELETE id=7")</td>
+        <td><strong>Atomicity (A) ROLLBACK</strong> &amp; <strong>MVCC</strong> historical snapshots</td>
+        <td>Oracle Undo; Postgres keeps old tuples inline in heap (no separate undo log)</td>
+      </tr>
+      <tr>
+        <td><strong>Binary Log / Binlog</strong> (<code>mysql-bin.0001</code>)</td>
+        <td>MySQL Server Layer</td>
+        <td>Logical (<code>ROW</code>, <code>STATEMENT</code>, or <code>MIXED</code>)</td>
+        <td><strong>Replication</strong> to replicas &amp; <strong>Point-in-Time Recovery (PITR)</strong></td>
+        <td>Postgres logical decoding / WAL shipping combines replication &amp; recovery</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <p><strong>The Doublewrite Buffer (Preventing Torn Pages):</strong> Here is a subtle hardware trap: InnoDB pages are <strong>16 KB</strong>, but OS filesystems and storage controllers typically write atomically in <strong>4 KB</strong> sectors. If power fails halfway through flushing a dirty 16 KB page, disk ends up with 8 KB of new data and 8 KB of old data — a <strong>torn (partial) page</strong>. Redo log records cannot repair a corrupted base page! Before flushing dirty pages to their real <code>.ibd</code> location, InnoDB first writes them sequentially into the <strong>Doublewrite Buffer</strong> (<code>.dblwr</code>) and calls <code>fsync()</code>. On crash recovery, if any <code>.ibd</code> page fails its checksum, InnoDB restores the intact copy from the Doublewrite Buffer and then replays the Redo Log on top.</p>
+
+  <p><strong>MVCC Inside InnoDB (Quick Architecture Tie-In):</strong> Every InnoDB row carries three hidden metadata columns: <code>DB_TRX_ID</code> (6 bytes, last modifying transaction ID), <code>DB_ROLL_PTR</code> (7 bytes, pointer into the <strong>Undo Log</strong> forming a version chain), and <code>DB_ROW_ID</code> (6 bytes, auto-generated if no primary key exists). Readers construct a consistent point-in-time view by following the roll pointer backward until finding a version committed before their snapshot — zero read locks required! (We dissect MVCC isolation anomalies deeply in the Concurrency &amp; Isolation chapter.)</p>
+
+  <p><strong>How Crash Recovery Works Step by Step:</strong></p>
+  <ol>
+    <li><strong>Detect Unclean Shutdown:</strong> On restart, InnoDB compares the last checkpoint LSN stored in system metadata against the latest LSN in the Redo Log.</li>
+    <li><strong>Doublewrite Check:</strong> Any page in <code>.ibd</code> with a broken checksum is restored from the intact Doublewrite Buffer copy.</li>
+    <li><strong>Redo Phase (Roll Forward):</strong> Replay all Redo Log records after the checkpoint LSN in order — restoring both committed and uncommitted changes to their exact pre-crash memory state.</li>
+    <li><strong>Undo Phase (Roll Back):</strong> Scan Undo Logs for any transaction that was active (uncommitted) when power dropped, and roll it back cleanly using logical inverse records.</li>
+  </ol>
+</div>
+
+<div data-widget="anim-db-wal-recovery"></div>
+
+<div class="code-block" data-lang="sql">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">SQL</span><span>MySQL 8+ — Inspecting InnoDB Buffer Pool, WAL Durability &amp; Doublewrite Settings</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>-- Check core InnoDB durability &amp; memory knobs
+SHOW VARIABLES WHERE Variable_name IN (
+  'innodb_page_size',              -- 16384 bytes (16 KB default)
+  'innodb_buffer_pool_size',       -- Target 60-80% of dedicated DB RAM
+  'innodb_flush_log_at_trx_commit',-- 1 = full ACID fsync per commit (safest)
+  'sync_binlog',                   -- 1 = sync binlog per commit (prevents replica drift)
+  'innodb_file_per_table',         -- ON = dedicated .ibd file per table
+  'innodb_doublewrite',            -- ON = protects against 16KB torn pages
+  'innodb_change_buffering'        -- all = batch non-unique secondary index writes
+);
+
+-- Inspect real-time Buffer Pool hit ratio &amp; dirty page pressure
+SHOW GLOBAL STATUS WHERE Variable_name IN (
+  'Innodb_buffer_pool_read_requests', -- Logical reads served from RAM
+  'Innodb_buffer_pool_reads',         -- Physical misses requiring SSD read
+  'Innodb_buffer_pool_pages_dirty',   -- Modified pages awaiting checkpoint flush
+  'Innodb_log_waits'                  -- &gt; 0 means Redo Log is too small!
+);
+
+-- Dynamic Redo Log capacity in MySQL 8.0.30+ (replaces legacy innodb_log_file_size)
+SET GLOBAL innodb_redo_log_capacity = 4294967296; -- 4 GB circular WAL</code></pre>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Tuning Durability vs Throughput &amp; Common Pitfalls</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Production Traps That Burn Engineers</div>
+  <ul>
+    <li><strong>Setting <code>innodb_flush_log_at_trx_commit = 0</code> or <code>2</code> for "free speed":</strong> Mode <code>1</code> flushes &amp; <code>fsync()</code>s the Redo Log on every commit (true Durability). Mode <code>2</code> writes to OS page cache and flushes once per second (can lose ~1s of committed transactions on OS crash). Mode <code>0</code> loses ~1s even on a MySQL process crash. Never relax this for financial ledgers!</li>
+    <li><strong>Forgetting Two-Phase Commit (2PC) between Redo Log and Binlog:</strong> In MySQL, InnoDB and the Server Layer maintain separate logs. During commit, MySQL runs internal <strong>XA 2PC</strong> (<code>Redo PREPARE</code> → <code>Binlog WRITE &amp; fsync</code> → <code>Redo COMMIT</code>) so a crash never leaves a transaction committed locally but missing from replicas!</li>
+    <li><strong>Missing Primary Key on Large Tables:</strong> Without an explicit PK, InnoDB picks the first <code>NOT NULL UNIQUE</code> index or silently generates a hidden 6-byte global <code>DB_ROW_ID</code> protected by a single mutex — creating severe insert contention under concurrency!</li>
+    <li><strong>Random UUIDv4 as Clustered Primary Key:</strong> UUIDv4 inserts scatter across random B+Tree leaf pages, blowing up Buffer Pool cache misses, causing 50% page splits, and triggering massive write amplification. Prefer auto-increment <code>BIGINT</code> or time-ordered <strong>UUIDv7</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does InnoDB need BOTH a Redo Log and a Binary Log (binlog) in MySQL?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>They operate at different layers for different jobs. The <strong>Redo Log</strong> lives inside the InnoDB storage engine, records <em>physical page deltas</em>, and runs as a fixed-size circular buffer solely for <strong>crash recovery</strong> (once dirty pages are checkpointed, old redo records are overwritten). The <strong>Binary Log</strong> lives in the MySQL Server layer (works across all storage engines), records <em>logical changes</em> (row/statement), and appends indefinitely for <strong>replication and Point-in-Time Recovery (PITR)</strong>. Internal Two-Phase Commit (2PC) keeps them synchronized during crashes.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why doesn't the Redo Log alone protect against torn pages? How does the Doublewrite Buffer solve it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Redo log entries are <em>physiological deltas</em> ("at offset 120 of page 99, add 50"). Applying a delta requires the underlying 16 KB base page to be structurally intact. Because OS/SSD atomic writes are typically 4 KB, a power cut mid-flush can leave a 16 KB page half-new and half-old (a torn page). The <strong>Doublewrite Buffer</strong> writes full 16 KB dirty pages sequentially and calls <code>fsync()</code> before touching the real <code>.ibd</code> data file. On recovery, InnoDB detects bad checksums, copies the intact page back from the doublewrite area, and then safely replays the Redo Log.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does InnoDB's Buffer Pool handle a huge sequential table scan without thrashing hot OLTP data?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Instead of a single naive LRU list, InnoDB uses a <strong>midpoint-insertion LRU</strong> split into a <strong>New (Young) sublist (~63%)</strong> and an <strong>Old sublist (~37%)</strong>. Newly read pages from disk enter at the midpoint (head of the Old sublist), not the top. A page is only promoted to the Young sublist if it is accessed again after <code>innodb_old_blocks_time</code> (default 1 second). Thus, a one-time full-table scan cycles purely through the Old sublist while hot indexes stay pinned in RAM.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the key architectural difference between how MySQL InnoDB and PostgreSQL store table rows and undo history?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>InnoDB</strong> uses a <strong>clustered primary-key B+Tree</strong> (leaf nodes store full rows) and keeps historical MVCC versions out-of-line in dedicated <strong>Undo Logs</strong> linked by <code>DB_ROLL_PTR</code> — so updates happen <em>in place</em> and tables stay naturally ordered by PK. <strong>PostgreSQL</strong> uses an unordered <strong>heap file</strong> with separate index files, and stores MVCC old row versions <em>inline inside the heap</em> (creating dead tuples that background <code>VACUUM</code> must reclaim).</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="db-storage-engine-innodb">
+  <script type="application/json">
+    {
+      "title": "Storage Engine & InnoDB Internals Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why does InnoDB use Write-Ahead Logging (WAL) via the Redo Log instead of flushing dirty 16 KB B+Tree pages on every COMMIT?",
+          "options": [
+            "To compress SQL queries into JSON before storing them",
+            "To turn slow random disk writes into fast sequential appends while guaranteeing crash durability",
+            "Because RAM cannot hold more than one row at a time",
+            "To bypass the operating system filesystem completely"
+          ],
+          "answer": 1,
+          "explanation": "Sequential appends with fsync() to the Redo Log are orders of magnitude faster than random 16 KB page writes scattered across B+Tree files, while still guaranteeing full crash durability."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Power fails halfway through writing a 16 KB dirty page to disk, leaving 8 KB of new bytes and 8 KB of old bytes. Which InnoDB mechanism repairs this torn page on restart?",
+          "options": [
+            "Change Buffer",
+            "Adaptive Hash Index",
+            "Doublewrite Buffer",
+            "Binary Log"
+          ],
+          "answer": 2,
+          "explanation": "The Doublewrite Buffer saves intact sequential copies of dirty 16 KB pages before they overwrite the .ibd file, allowing recovery to restore torn pages before replaying the Redo Log."
+        },
+        {
+          "type": "True / False",
+          "question": "InnoDB's Change Buffer can delay disk reads for BOTH unique and non-unique secondary indexes.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Unique secondary indexes must verify immediately that no duplicate key exists on disk, so they cannot be buffered blindly in the Change Buffer."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which InnoDB log is responsible for BOTH rolling back uncommitted transactions (Atomicity) AND serving older row versions for MVCC readers?",
+          "options": [
+            "Binary Log (binlog)",
+            "Slow Query Log",
+            "Undo Log",
+            "Error Log"
+          ],
+          "answer": 2,
+          "explanation": "Undo Logs store logical inverse records for rollbacks and form the version chain (via DB_ROLL_PTR) that MVCC readers traverse to inspect consistent snapshots."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li>Databases move data in fixed-size <strong>pages</strong> (16 KB in InnoDB, 8 KB in Postgres), caching hot pages inside the RAM <strong>Buffer Pool</strong> to hide ~500–1,000× SSD latency.</li>
+    <li><strong>WAL (Redo Log)</strong> guarantees durability via sequential appends; <strong>Undo Logs</strong> enable rollback + MVCC; <strong>Binary Log</strong> drives replication &amp; PITR; <strong>Doublewrite Buffer</strong> eliminates torn pages.</li>
+    <li>Never confuse MySQL's pluggable InnoDB internals (Change Buffer, clustered PK index, Undo tablespaces) with general RDBMS patterns (PostgreSQL's heap + inline MVCC + VACUUM).</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/transactions-acid">Transactions &amp; ACID Guarantees →</a></li>
+  </ul>
+</div>

@@ -1,0 +1,431 @@
+<!-- OOP Chapter: Composition vs Inheritance -->
+
+<!-- Quick Revision Summary (shown prominently in Revision Mode) -->
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Composition vs Inheritance — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Rule (Effective Java Item 18):</strong> <strong>"Favor composition over inheritance"</strong> when reusing code across classes. Use inheritance <em>only</em> for genuine behavioral <strong>IS-A</strong> relationships designed for extension.</li>
+      <li><strong>Fragile Base Class Bug:</strong> In Joshua Bloch's classic <code>InstrumentedHashSet</code> example, <code>HashSet.addAll()</code> internally calls <code>this.add()</code>—so overriding both double-counts every inserted element!</li>
+      <li><strong>Subclass Explosion Math:</strong> Combining 3 orthogonal axes (3 discounts × 3 shipping × 3 notifiers) creates <strong>3 × 3 × 3 = 27 rigid subclasses</strong> with inheritance vs <strong>3 + 3 + 3 = 9 small pluggable classes</strong> with composition!</li>
+      <li><strong>Runtime Flexibility:</strong> Inheritance is frozen at <em>compile time</em>; composition lets you swap behaviors at <em>runtime</em> and mock collaborators effortlessly in JUnit.</li>
+      <li><strong>When Inheritance IS Valid:</strong> True strict IS-A passing <a href="#/chapter/solid/lsp">LSP</a>, inside the same package/module with author control, explicit extension points (like <code>AbstractList</code>), or Java 17/21 <code>sealed</code> domain hierarchies.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- Learning Objectives -->
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Explain why <em>Effective Java</em> warns against implementation inheritance across package boundaries and trace the <strong><code>InstrumentedHashSet</code> double-counting bug</strong>.</li>
+    <li>Calculate and visualize <strong>subclass explosion (3 × 3 × 3 = 27 vs 3 + 3 + 3 = 9)</strong> across orthogonal feature dimensions.</li>
+    <li>Refactor a brittle inheritance tree into a clean, runtime-swappable <strong>Composition + Strategy</strong> design in Java 21.</li>
+    <li>Know exactly <strong>when inheritance IS the right tool</strong> (true IS-A, LSP, skeletal base classes, and Java <code>sealed</code> types).</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: LEVEL 1 — BEGINNER -->
+<!-- ====================================================================== -->
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why Beginners Overuse Inheritance</h2>
+
+<div class="deep-dive-only">
+  <p>Early in our OOP journeys, inheritance feels magical: write <code>class DiscountedExpressEmailOrder extends Order</code> and boom—free code reuse! Unfortunately, using inheritance simply to borrow helper code is one of the fastest ways to turn a clean Java codebase into a brittle tangle.</p>
+
+  <p><strong>Inheritance (IS-A)</strong> is white-box reuse: the subclass sees and depends on the parent's internal execution quirks, locked forever at compile time. <strong>Composition (HAS-A)</strong> is black-box reuse: the outer class holds references to focused collaborators behind clean interfaces, delegating work to them and staying free to swap them out at any moment.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🚗 Real-World Analogy — Car Models vs Modular Parts</div>
+    <p>Suppose a factory sells 3 engines (Petrol, Hybrid, EV), 3 transmissions (Manual, Auto, CVT), and 3 trims (Base, Sport, Luxury). Building a totally welded, single-piece chassis mold for every combination requires <strong>27 separate factory molds (3 × 3 × 3)</strong>! Adding a 4th engine jumps that to <strong>36 molds</strong>.</p>
+    <p>Real car factories use <strong>composition</strong>: they manufacture <strong>3 engines + 3 transmissions + 3 trims = 9 modular assemblies</strong> and bolt whichever combination a customer picks onto the frame. Upgrading one engine improves all cars immediately without redesigning 27 molds.</p>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: LEVEL 2 — TECHNICAL -->
+<!-- ====================================================================== -->
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> The Fragile Base Class &amp; Subclass Explosion Math</h2>
+
+<div class="deep-dive-only">
+  <h3>1. The Famous Effective Java Fragile Base Class Bug</h3>
+  <p>In <em>Effective Java</em> (Item 18), Joshua Bloch demonstrates how extending a concrete JDK class (<code>HashSet</code>) silently breaks encapsulation:</p>
+  <ul>
+    <li>You write <code>InstrumentedHashSet&lt;E&gt; extends HashSet&lt;E&gt;</code> with an <code>addCount</code> field to count inserted elements.</li>
+    <li>You override <code>add(E e)</code> to increment <code>addCount++</code> and call <code>super.add(e)</code>.</li>
+    <li>You override <code>addAll(Collection&lt;E&gt; c)</code> to do <code>addCount += c.size()</code> and call <code>super.addAll(c)</code>.</li>
+    <li><strong>The Hidden Bug:</strong> Inside the JDK, <code>AbstractCollection.addAll()</code> loops through <code>c</code> and calls <code>this.add(element)</code>—which dynamically dispatches back into your overridden <code>InstrumentedHashSet.add()</code>! Inserting 3 elements reports <strong><code>addCount == 6</code></strong> instead of <code>3</code>!</li>
+    <li>Worse: even if you stop overriding <code>addAll()</code> today, a future JDK release could rewrite <code>addAll()</code> internally and break your subclass with zero compiler warning. And if the parent later adds a new method (like <code>addIfValid()</code>), callers can bypass your counting wrapper entirely!</li>
+  </ul>
+
+  <h3>2. Subclass Explosion Math: Multiplicative vs Additive Growth</h3>
+  <p>Whenever a domain has <em>independent axes of variation</em>—say Pricing Discount (3 options), Shipping Speed (3 options), and Notification Channel (3 options)—compare how class counts scale as you add features:</p>
+  <ul>
+    <li><strong>Inheritance (Multiplicative):</strong> <code>N₁ × N₂ × N₃ = 3 × 3 × 3 = 27</code> concrete subclasses! Add just 1 new option to each axis (4 × 4 × 4) and it explodes to <strong>64 subclasses</strong>.</li>
+    <li><strong>Composition (Additive):</strong> <code>N₁ + N₂ + N₃ = 3 + 3 + 3 = 9</code> tiny, testable strategy classes (+ 1 thin coordinator). Add 1 new option to each axis (4 + 4 + 4) and you write only <strong>12 classes total</strong>!</li>
+  </ul>
+</div>
+
+<!-- Inline SVG Diagram: 3x3x3 = 27 vs 3+3+3 = 9 -->
+<div class="card" style="margin:20px 0;">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+    <strong style="font-size:0.92rem;">Visual Math — Subclass Explosion (3×3×3 = 27) vs Composable Strategies (3+3+3 = 9)</strong>
+    <span class="pill pill-purple">Offline Inline SVG</span>
+  </div>
+  <svg viewBox="0 0 760 230" style="width:100%; height:auto; display:block;" role="img" aria-label="Comparison showing inheritance multiplying 3x3x3 into 27 rigid subclasses versus composition adding 3+3+3 into 9 pluggable components">
+    <!-- LEFT: Inheritance Explosion -->
+    <rect x="14" y="14" width="354" height="202" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+    <text x="191" y="36" text-anchor="middle" fill="var(--accent-rose)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">INHERITANCE: 3 × 3 × 3 = 27 Subclasses!</text>
+
+    <!-- Root -->
+    <rect x="131" y="48" width="120" height="26" rx="5" fill="var(--bg-elevated)" stroke="var(--border-strong)"/>
+    <text x="191" y="65" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">Order</text>
+    <!-- Tier 1: 3 Discounts -->
+    <line x1="165" y1="74" x2="78" y2="96" stroke="var(--accent-rose)" stroke-width="1.2"/>
+    <line x1="191" y1="74" x2="191" y2="96" stroke="var(--accent-rose)" stroke-width="1.2"/>
+    <line x1="217" y1="74" x2="304" y2="96" stroke="var(--accent-rose)" stroke-width="1.2"/>
+    <rect x="30" y="96" width="96" height="24" rx="4" fill="var(--bg-elevated)" stroke="var(--accent-rose)" stroke-width="1"/>
+    <text x="78" y="112" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-family="var(--font-mono)">NoDiscount</text>
+    <rect x="143" y="96" width="96" height="24" rx="4" fill="var(--bg-elevated)" stroke="var(--accent-rose)" stroke-width="1"/>
+    <text x="191" y="112" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-family="var(--font-mono)">PercentOff</text>
+    <rect x="256" y="96" width="96" height="24" rx="4" fill="var(--bg-elevated)" stroke="var(--accent-rose)" stroke-width="1"/>
+    <text x="304" y="112" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-family="var(--font-mono)">VipDiscount</text>
+
+    <!-- Tier 2 fanned hints (9 boxes) -->
+    <text x="191" y="138" text-anchor="middle" fill="var(--text-muted)" font-size="9.5" font-family="var(--font-mono)">× 3 Shipping modes = 9 middle classes</text>
+    <g fill="var(--bg-elevated)" stroke="var(--accent-rose)" stroke-width="0.9">
+      <rect x="28" y="145" width="32" height="14" rx="2"/><rect x="64" y="145" width="32" height="14" rx="2"/><rect x="100" y="145" width="32" height="14" rx="2"/>
+      <rect x="141" y="145" width="32" height="14" rx="2"/><rect x="177" y="145" width="32" height="14" rx="2"/><rect x="213" y="145" width="32" height="14" rx="2"/>
+      <rect x="254" y="145" width="32" height="14" rx="2"/><rect x="290" y="145" width="32" height="14" rx="2"/><rect x="326" y="145" width="32" height="14" rx="2"/>
+    </g>
+
+    <!-- Tier 3 (27 tiny boxes representing explosion) -->
+    <text x="191" y="176" text-anchor="middle" fill="var(--text-muted)" font-size="9.5" font-family="var(--font-mono)">× 3 Notifiers = 27 leaf subclasses (unmaintainable!)</text>
+    <g fill="var(--accent-rose)" opacity="0.65">
+      <rect x="28" y="184" width="9" height="14" rx="1"/><rect x="40" y="184" width="9" height="14" rx="1"/><rect x="52" y="184" width="9" height="14" rx="1"/>
+      <rect x="64" y="184" width="9" height="14" rx="1"/><rect x="76" y="184" width="9" height="14" rx="1"/><rect x="88" y="184" width="9" height="14" rx="1"/>
+      <rect x="100" y="184" width="9" height="14" rx="1"/><rect x="112" y="184" width="9" height="14" rx="1"/><rect x="124" y="184" width="9" height="14" rx="1"/>
+      <rect x="140" y="184" width="9" height="14" rx="1"/><rect x="152" y="184" width="9" height="14" rx="1"/><rect x="164" y="184" width="9" height="14" rx="1"/>
+      <rect x="176" y="184" width="9" height="14" rx="1"/><rect x="188" y="184" width="9" height="14" rx="1"/><rect x="200" y="184" width="9" height="14" rx="1"/>
+      <rect x="212" y="184" width="9" height="14" rx="1"/><rect x="224" y="184" width="9" height="14" rx="1"/><rect x="236" y="184" width="9" height="14" rx="1"/>
+      <rect x="252" y="184" width="9" height="14" rx="1"/><rect x="264" y="184" width="9" height="14" rx="1"/><rect x="276" y="184" width="9" height="14" rx="1"/>
+      <rect x="288" y="184" width="9" height="14" rx="1"/><rect x="300" y="184" width="9" height="14" rx="1"/><rect x="312" y="184" width="9" height="14" rx="1"/>
+      <rect x="324" y="184" width="9" height="14" rx="1"/><rect x="336" y="184" width="9" height="14" rx="1"/><rect x="348" y="184" width="9" height="14" rx="1"/>
+    </g>
+
+    <!-- RIGHT: Composition -->
+    <rect x="392" y="14" width="354" height="202" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+    <text x="569" y="36" text-anchor="middle" fill="var(--accent-emerald)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">COMPOSITION: 3 + 3 + 3 = 9 Strategies!</text>
+
+    <rect x="410" y="92" width="128" height="66" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="474" y="119" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-sans)">OrderProcessor</text>
+    <text x="474" y="137" text-anchor="middle" fill="var(--accent-emerald)" font-size="9.5" font-family="var(--font-mono)">Composes 3 Slots</text>
+
+    <line x1="538" y1="108" x2="574" y2="74" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <line x1="538" y1="125" x2="574" y2="125" stroke="var(--accent-purple)" stroke-width="1.6"/>
+    <line x1="538" y1="142" x2="574" y2="176" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+
+    <rect x="574" y="54" width="154" height="40" rx="6" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.4"/>
+    <text x="651" y="71" text-anchor="middle" fill="var(--accent-cyan)" font-size="9.5" font-family="var(--font-mono)">DiscountPolicy (3)</text>
+    <text x="651" y="85" text-anchor="middle" fill="var(--text-muted)" font-size="9" font-family="var(--font-mono)">None | % Off | VIP</text>
+
+    <rect x="574" y="105" width="154" height="40" rx="6" fill="var(--bg-elevated)" stroke="var(--accent-purple)" stroke-width="1.4"/>
+    <text x="651" y="122" text-anchor="middle" fill="var(--accent-purple)" font-size="9.5" font-family="var(--font-mono)">ShippingRule (3)</text>
+    <text x="651" y="136" text-anchor="middle" fill="var(--text-muted)" font-size="9" font-family="var(--font-mono)">Std | Express | Pickup</text>
+
+    <rect x="574" y="156" width="154" height="40" rx="6" fill="var(--bg-elevated)" stroke="var(--accent-emerald)" stroke-width="1.4"/>
+    <text x="651" y="173" text-anchor="middle" fill="var(--accent-emerald)" font-size="9.5" font-family="var(--font-mono)">Notifier (3)</text>
+    <text x="651" y="187" text-anchor="middle" fill="var(--text-muted)" font-size="9" font-family="var(--font-mono)">Email | SMS | Push</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: LEVEL 3 — BEFORE/AFTER JAVA CODE -->
+<!-- ====================================================================== -->
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Before &amp; After: Fixing Both Bugs in Java</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>CompositionVsInheritanceDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.util.*;
+
+// 1. EFFECTIVE JAVA CLASSIC: Fragile Base Class vs Forwarding Wrapper
+class BrokenCountingSet&lt;E&gt; extends HashSet&lt;E&gt; {
+    private int count = 0;
+
+    @Override public boolean add(E e) {
+        count++;
+        return super.add(e);
+    }
+
+    @Override public boolean addAll(Collection&lt;? extends E&gt; c) {
+        count += c.size(); // BUG: super.addAll() internally calls this.add()!
+        return super.addAll(c);
+    }
+
+    public int getCount() { return count; }
+}
+
+// Composition wrapper delegates to ANY Set&lt;E&gt; — immune to HashSet internals!
+class SafeCountingSet&lt;E&gt; {
+    private final Set&lt;E&gt; delegate;
+    private int count = 0;
+
+    SafeCountingSet(Set&lt;E&gt; delegate) {
+        this.delegate = Objects.requireNonNull(delegate);
+    }
+
+    public boolean add(E e) {
+        count++;
+        return delegate.add(e);
+    }
+
+    public boolean addAll(Collection&lt;? extends E&gt; c) {
+        count += c.size();
+        return delegate.addAll(c); // calls delegate directly — NEVER loops back to us!
+    }
+
+    public int getCount() { return count; }
+}
+
+// 2. REPLACING 27 SUBCLASSES WITH 3 COMPOSABLE INTERFACES (3 + 3 + 3 = 9!)
+@FunctionalInterface interface DiscountPolicy { long apply(long subtotalCents); }
+@FunctionalInterface interface ShippingRule { long feeCents(long orderCents); }
+@FunctionalInterface interface OrderNotifier { void notify(String msg); }
+
+final class OrderProcessor {
+    private final DiscountPolicy discount;
+    private final ShippingRule shipping;
+    private final OrderNotifier notifier;
+
+    OrderProcessor(DiscountPolicy discount, ShippingRule shipping, OrderNotifier notifier) {
+        this.discount = discount;
+        this.shipping = shipping;
+        this.notifier = notifier;
+    }
+
+    public long process(long subtotalCents) {
+        long discounted = discount.apply(subtotalCents);
+        long total = discounted + shipping.feeCents(discounted);
+        notifier.notify("Order processed: " + total + " cents");
+        return total;
+    }
+}
+
+public class CompositionVsInheritanceDemo {
+    public static void main(String[] args) {
+        var broken = new BrokenCountingSet&lt;String&gt;();
+        broken.addAll(List.of("A", "B", "C"));
+        System.out.println("BrokenCountingSet (expected 3): " + broken.getCount());
+
+        var safe = new SafeCountingSet&lt;&gt;(new HashSet&lt;String&gt;());
+        safe.addAll(List.of("A", "B", "C"));
+        System.out.println("SafeCountingSet   (expected 3): " + safe.getCount());
+
+        // Mix-and-match ANY of the 27 combinations at runtime with zero new subclasses!
+        var vipExpressSms = new OrderProcessor(
+            cents -&gt; (long) (cents * 0.85),   // 15% VIP discount
+            cents -&gt; 500,                     // Express shipping
+            msg -&gt; System.out.println("  [SMS] " + msg)
+        );
+        System.out.println("Final charged cents: " + vipExpressSms.process(10000));
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>BrokenCountingSet (expected 3): 6
+SafeCountingSet   (expected 3): 3
+  [SMS] Order processed: 9000 cents
+Final charged cents: 9000</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: SIDE-BY-SIDE COMPARISON & WHEN INHERITANCE IS VALID -->
+<!-- ====================================================================== -->
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Comparison Table &amp; When Inheritance IS Valid</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Criterion</th>
+        <th>Inheritance (<code>extends</code>)</th>
+        <th>Composition (Delegation / HAS-A)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Relationship</strong></td>
+        <td>Strict behavioral <strong>IS-A</strong></td>
+        <td>Flexible <strong>HAS-A</strong> / USES-A</td>
+      </tr>
+      <tr>
+        <td><strong>Encapsulation</strong></td>
+        <td>Weak (white-box; sensitive to parent self-calls)</td>
+        <td>Strong (black-box; depends only on public contract)</td>
+      </tr>
+      <tr>
+        <td><strong>Binding Time</strong></td>
+        <td>Fixed permanently at compile time</td>
+        <td>Swappable dynamically at runtime</td>
+      </tr>
+      <tr>
+        <td><strong>Multi-Axis Scaling</strong></td>
+        <td>Multiplicative explosion (<code>3×3×3 = 27</code>)</td>
+        <td>Additive growth (<code>3+3+3 = 9</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>Unit Testing</strong></td>
+        <td>Must instantiate full parent chain</td>
+        <td>Inject tiny mocks/lambdas in 1 line</td>
+      </tr>
+      <tr>
+        <td><strong>Java Single-Parent Limit</strong></td>
+        <td>Consumes the only <code>extends</code> slot</td>
+        <td>Compose as many collaborators as needed</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-tip">
+  <div class="callout-title">✅ When Inheritance IS Valid in Production Java</div>
+  <p>Composition is the default—not a blind ban on <code>extends</code>. Inheritance is genuinely the right choice when <strong>all</strong> of the following hold:</p>
+  <ul>
+    <li><strong>True, Permanent IS-A + LSP Compliance:</strong> A <code>SavingsAccount</code> really <em>is</em> a <code>BankAccount</code> everywhere—never a <code>Stack extends Vector</code> (a classic JDK mistake allowing random index deletion!).</li>
+    <li><strong>Designed &amp; Documented for Extension:</strong> Skeletal abstract classes (<code>AbstractList</code>, <code>OncePerRequestFilter</code>) inside the <em>same package</em> or with explicit Javadoc self-use rules and <code>final</code> invariants.</li>
+    <li><strong>Closed Algebraic Hierarchies (Java 17/21):</strong> <code>sealed interface/abstract class Result permits Success, Failure</code> enables exhaustive pattern-matching <code>switch</code> expressions without letting arbitrary external classes subclass it.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ One Subtle Composition Caveat: The SELF Problem</div>
+  <p>When using a forwarding wrapper like <code>SafeCountingSet</code>, never pass <code>delegate</code> into callback registries that expect to call back into the <em>wrapper</em> (known as the <em>SELF problem</em>)—because callbacks holding <code>delegate</code> will invoke unwrapped methods directly.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: INTERVIEW Q&A -->
+<!-- ====================================================================== -->
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Walk through the InstrumentedHashSet bug from Effective Java—why did it print 6 instead of 3?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>BrokenCountingSet.addAll()</code> adds <code>c.size()</code> (3) to <code>count</code> and then calls <code>super.addAll(c)</code>. Inside the JDK's <code>AbstractCollection.addAll()</code>, it loops over every element and invokes <code>this.add(e)</code>. Dynamic dispatch routes that call back to the subclass override, adding 1 three more times → total 6! Wrapping a private <code>Set</code> delegate eliminates this self-invocation bug permanently.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you explain subclass explosion mathematically to justify the Strategy / Decorator pattern?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Across <em>k</em> independent feature axes with <em>n</em> options each, inheritance forces <strong>∏ nᵢ</strong> subclasses (e.g., 3×3×3 = 27, or 4×4×4 = 64). Composition extracts each axis into a focused interface, needing only <strong>∑ nᵢ</strong> concrete classes (3+3+3 = 9, or 4+4+4 = 12) plus one thin coordinator that mixes them at runtime.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why does Java's own java.util.Stack extending Vector count as a textbook bad inheritance?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A stack guarantees strict LIFO (Last-In, First-Out) access. Because <code>Stack</code> extends <code>Vector</code>, callers inherit <code>get(index)</code>, <code>insertElementAt()</code>, and <code>remove(index)</code>—allowing them to mutate the middle of the stack and destroy its core invariant! Modern Java recommends <code>Deque&lt;T&gt; stack = new ArrayDeque&lt;&gt;()</code>.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. In what situation would you STILL pick inheritance over composition?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When there is a true, permanent behavioral IS-A hierarchy obeying LSP, controlled within the same codebase or deliberately documented as a skeletal base class (<code>AbstractMap</code>, <code>OncePerRequestFilter</code>), or modeled as a Java 17/21 <code>sealed</code> hierarchy for exhaustive pattern matching.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="oop-composition-vs-inheritance">
+  <script type="application/json">
+    {
+      "title": "Composition vs Inheritance Mastery Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A notification system supports 4 channels (Email, SMS, Push, Slack), 4 retry policies, and 4 message formatters. How many leaf subclasses does naive inheritance require versus composable strategy classes?",
+          "options": [
+            "12 subclasses vs 64 strategy classes",
+            "64 subclasses (4x4x4) vs 12 strategy classes (4+4+4)",
+            "16 subclasses vs 16 strategy classes",
+            "4 subclasses vs 64 strategy classes"
+          ],
+          "answer": 1,
+          "explanation": "Orthogonal dimensions multiply under inheritance (4 × 4 × 4 = 64 subclasses) and add under composition (4 + 4 + 4 = 12 pluggable classes)."
+        },
+        {
+          "type": "True / False",
+          "question": "Effective Java advises favoring composition over inheritance primarily because Java's runtime executes composed method calls 10x faster than inherited calls.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! The recommendation is about encapsulation, fragility to base-class internal changes, avoiding subclass explosion, and runtime flexibility—not raw dispatch speed."
+        },
+        {
+          "type": "Scenario",
+          "question": "You extend java.util.HashSet to log every added element by overriding both add() and addAll(). When you call addAll(List.of(\"x\", \"y\")), your log prints 4 additions instead of 2. Why?",
+          "options": [
+            "HashSet stores every string twice internally",
+            "HashSet's inherited addAll() internally calls this.add(), triggering your overridden add() counter a second time",
+            "List.of() duplicates elements during iteration",
+            "The JVM executes overridden methods twice in debug mode"
+          ],
+          "answer": 1,
+          "explanation": "That is the classic Fragile Base Class / self-use bug. Wrapping a private Set delegate via Composition avoids invoking your overrides during super.addAll()."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which scenario is a GENUINELY valid use of inheritance in modern Java 21?",
+          "options": [
+            "Making Stack extend ArrayList to reuse size() and clear()",
+            "Defining a sealed abstract class PaymentEvent permits CardCharged, RefundIssued within your own domain module",
+            "Making every service extend a 900-line BaseUtilClass for JSON and date helpers",
+            "Modeling 3 shipping types x 3 discount rules as 9 concrete Order subclasses"
+          ],
+          "answer": 1,
+          "explanation": "A closed sealed hierarchy inside one module explicitly controls all subtypes, honors true IS-A semantics, and enables safe exhaustive switch expressions."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 7: SUMMARY & NEXT LESSON -->
+<!-- ====================================================================== -->
+<h2 id="summary">Summary &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li>Default to <strong>Composition + Delegation</strong> to avoid fragile base class bugs, preserve encapsulation, and replace <code>3×3×3 = 27</code> inheritance trees with <code>3+3+3 = 9</code> composable blocks.</li>
+    <li>Save <strong>Inheritance</strong> for true, LSP-compliant <em>IS-A</em> families, skeletal framework bases, and Java 17/21 <code>sealed</code> hierarchies.</li>
+    <li>Congratulations—you have completed the entire <strong>Phase 2 OOP Module</strong>! Next up is Phase 3: putting these exact foundations to work through all five <strong>SOLID Principles</strong>.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/composition">Composition</a> · <a href="#/chapter/oop/inheritance">Inheritance</a> · <a href="#/chapter/solid/lsp">Liskov Substitution (LSP)</a> · <a href="#/chapter/design-patterns/strategy">Strategy Pattern</a> · <a href="#/chapter/design-patterns/decorator">Decorator Pattern</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/solid/srp">Single Responsibility Principle (SOLID Phase 3)</a></li>
+  </ul>
+</div>

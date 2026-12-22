@@ -1,0 +1,369 @@
+<!-- Phase 2 OOP Chapter: Encapsulation -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Encapsulation — 2-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Definition:</strong> Bundling data (fields) and the methods that govern it into one class while <strong>hiding internal state</strong> (<code>private</code>) behind a controlled public API.</li>
+      <li><strong>Rule of Thumb:</strong> <em>Private ≠ Encapsulation by itself!</em> Blindly generating public setters for every private field breaks invariants just like public fields — expose <strong>intent-revealing behavior</strong> (<code>withdraw(amount)</code>, not <code>setBalance(newBalance)</code>).</li>
+      <li><strong>Defensive Copying:</strong> Always copy mutable inputs (<code>new ArrayList&lt;&gt;(items)</code>) and return unmodifiable views/copies (<code>List.copyOf(items)</code>) so callers cannot bypass your guards via shared heap references.</li>
+      <li><strong>Access Modifiers (Narrowest &rarr; Widest):</strong> <code>private</code> &lt; package-private (default) &lt; <code>protected</code> &lt; <code>public</code>.</li>
+      <li><strong>"Tell, Don't Ask":</strong> Instead of pulling fields out with getters to compute business logic in another service, tell the owning object to perform the transition itself.</li>
+      <li><strong>Encapsulation vs Abstraction:</strong> Encapsulation = <em>data hiding &amp; invariant protection (HOW state is guarded)</em>. Abstraction = <em>complexity hiding via contracts (WHAT a component does)</em>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives</div>
+  <ul>
+    <li>Explain why <code>private</code> fields paired with blind getters/setters is <strong>fake encapsulation</strong> and how to write invariant-enforcing behavior instead.</li>
+    <li>Protect mutable collections and objects from reference leaks using <strong>defensive copies</strong> and immutable views.</li>
+    <li>Choose the narrowest Java access modifier (<code>private</code>, package-private, <code>protected</code>, <code>public</code>) to minimize coupling.</li>
+    <li>Apply "Tell, Don't Ask" in Spring Boot rich domain models and avoid leaking JPA entities directly over REST APIs.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Guarding State Behind Behavior</h2>
+
+<div class="deep-dive-only">
+  <p>Imagine every class in your banking app had <code>public BigDecimal balance;</code>. Any developer working on a coupon service, a cron job, or a buggy controller could accidentally write <code>account.balance = new BigDecimal("-9999");</code> — bypassing overdraft limits, currency checks, and audit logs. Finding who corrupted that row across 200,000 lines of code becomes a nightmare.</p>
+
+  <p><strong>Encapsulation</strong> is the practice of wrapping data and the rules that protect it inside one boundary (a class), hiding raw internal representation with <code>private</code>, and requiring outsiders to interact strictly through validated public methods. If the balance is wrong, only <em>one</em> class in the entire codebase could have changed it.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">&#127974; Real-World Analogy — The Bank Vault Teller</div>
+    <p>You never walk directly into a bank's steel vault to grab stacks of cash or erase numbers in the master ledger. You stand at the counter (the <strong>public API</strong>) and ask the teller to <code>deposit()</code> or <code>withdraw()</code>. The teller checks your ID, verifies you have sufficient funds, logs the transaction, and only then updates the private vault balance. Even if the bank moves cash from paper ledgers to cloud servers tomorrow, your experience at the counter stays unchanged.</p>
+  </div>
+</div>
+
+<div data-widget="anim-encapsulation"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Real Encapsulation, Access Control &amp; Defensive Copies</h2>
+
+<div class="deep-dive-only">
+  <h3>Java Access Modifiers Matrix</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Modifier</th>
+          <th>Same Class</th>
+          <th>Same Package</th>
+          <th>Subclass (Other Pkg)</th>
+          <th>Everywhere</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>private</code></td><td>Yes</td><td>No</td><td>No</td><td>No</td></tr>
+        <tr><td><em>package-private</em> (default)</td><td>Yes</td><td>Yes</td><td>No</td><td>No</td></tr>
+        <tr><td><code>protected</code></td><td>Yes</td><td>Yes</td><td>Yes</td><td>No</td></tr>
+        <tr><td><code>public</code></td><td>Yes</td><td>Yes</td><td>Yes</td><td>Yes</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>The Hidden Leak: Returning Mutable References</h3>
+  <p>Even with <code>private final List&lt;String&gt; auditLog;</code>, writing <code>public List&lt;String&gt; getAuditLog() { return auditLog; }</code> completely shatters encapsulation! A caller gets a direct heap reference to the private <code>ArrayList</code> and can run <code>account.getAuditLog().clear()</code>, silently wiping every audit record without going through any method on <code>BankAccount</code>.</p>
+  <p><strong>Fix — Defensive Copies:</strong> Copy mutable parameters on the way <em>in</em> (<code>new ArrayList&lt;&gt;(input)</code>) and return an unmodifiable snapshot on the way <em>out</em> (<code>List.copyOf(auditLog)</code> or <code>Collections.unmodifiableList(...)</code>). Prefer immutable value types like <code>String</code>, <code>BigDecimal</code>, <code>Instant</code>, and Java <code>record</code>s whenever possible — immutable objects never need defensive copies!</p>
+
+  <h3>"Tell, Don't Ask" vs Anemic Getters/Setters</h3>
+  <p>Compare these two snippets:</p>
+  <ul>
+    <li><strong>Ask (Weak Encapsulation):</strong> <code>if (account.getBalance().compareTo(amt) &gt;= 0) { account.setBalance(account.getBalance().subtract(amt)); }</code> — spreads the withdrawal rule across callers and invites race conditions.</li>
+    <li><strong>Tell (Strong Encapsulation):</strong> <code>account.withdraw(amt);</code> — the rule, invariant check, balance mutation, and audit entry live together in one atomic home.</li>
+  </ul>
+</div>
+
+<figure style="margin:24px 0;">
+  <div class="lab-canvas">
+    <svg viewBox="0 0 740 245" role="img" aria-label="UML Class Diagram illustrating Encapsulation boundary around BankAccount private state">
+      <defs>
+        <marker id="enc-block" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-rose)"/>
+        </marker>
+        <marker id="enc-allow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)"/>
+        </marker>
+      </defs>
+      <!-- Caller -->
+      <rect x="20" y="78" width="166" height="86" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+      <text x="103" y="102" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">TransferService</text>
+      <line x1="20" y1="112" x2="186" y2="112" stroke="var(--border-subtle)"/>
+      <text x="32" y="132" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.5">acc.withdraw(amt)</text>
+      <text x="32" y="150" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9.2">acc.balance = -50</text>
+
+      <!-- Encapsulation Capsule -->
+      <rect x="250" y="22" width="468" height="202" rx="14" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2" stroke-dasharray="6 3"/>
+      <text x="484" y="42" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="10" font-weight="700">ENCAPSULATION BOUNDARY (BankAccount)</text>
+
+      <!-- UML Box -->
+      <rect x="274" y="56" width="248" height="148" rx="7" fill="var(--bg-canvas)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+      <text x="398" y="76" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">BankAccount</text>
+      <line x1="274" y1="84" x2="522" y2="84" stroke="var(--border-strong)"/>
+      <text x="286" y="101" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9.5">- balance : BigDecimal</text>
+      <text x="286" y="116" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9.5">- ledger : List&lt;String&gt;</text>
+      <text x="286" y="131" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9.5">- dailyLimit : BigDecimal</text>
+      <line x1="274" y1="140" x2="522" y2="140" stroke="var(--border-strong)"/>
+      <text x="286" y="157" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.5">+ deposit(BigDecimal)</text>
+      <text x="286" y="172" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.5">+ withdraw(BigDecimal)</text>
+      <text x="286" y="187" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.5">+ getLedgerSnapshot()</text>
+
+      <!-- Guard Box -->
+      <rect x="546" y="76" width="152" height="106" rx="7" fill="var(--bg-canvas)" stroke="var(--accent-emerald)" stroke-width="1.3"/>
+      <text x="622" y="96" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-sans)" font-size="10.8" font-weight="700">Invariants</text>
+      <line x1="546" y1="104" x2="698" y2="104" stroke="var(--border-subtle)"/>
+      <text x="556" y="122" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">amt &gt; 0</text>
+      <text x="556" y="138" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">amt &lt;= balance</text>
+      <text x="556" y="154" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">amt &lt;= dailyLimit</text>
+      <text x="556" y="170" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">List.copyOf(ledger)</text>
+
+      <line x1="186" y1="108" x2="270" y2="164" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#enc-allow)"/>
+      <text x="220" y="118" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="8.8">Allowed</text>
+
+      <path d="M 186 150 Q 222 206 270 112" fill="none" stroke="var(--accent-rose)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#enc-block)"/>
+      <text x="222" y="196" text-anchor="middle" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="8.6">Compile Error</text>
+      <line x1="522" y1="128" x2="544" y2="128" stroke="var(--accent-emerald)" stroke-width="1.5" marker-end="url(#enc-allow)"/>
+    </svg>
+  </div>
+  <figcaption style="text-align:center; font-size:0.8rem; color:var(--text-muted); margin-top:8px;">UML visibility markers: <code>-</code> (private) locks state inside the boundary; <code>+</code> (public) exposes validated behavior and immutable snapshots.</figcaption>
+</figure>
+
+<h2 id="java-example"><span class="level-tag level-3">Level 3 – Practical</span> Complete Java Example &amp; Output</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>EncapsulationDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+public class EncapsulationDemo {
+
+    static final class Wallet {
+        private final String owner;
+        private final BigDecimal dailyLimit;
+        private BigDecimal balance;
+        private final List&lt;String&gt; ledger = new ArrayList&lt;&gt;();
+
+        Wallet(String owner, BigDecimal initialBalance, BigDecimal dailyLimit) {
+            this.owner = Objects.requireNonNull(owner);
+            this.dailyLimit = requirePositive(dailyLimit, "dailyLimit");
+            if (initialBalance == null || initialBalance.signum() &lt; 0) {
+                throw new IllegalArgumentException("Initial balance cannot be negative");
+            }
+            this.balance = initialBalance;
+            this.ledger.add("OPEN:" + initialBalance);
+        }
+
+        // Intent-revealing methods (NO blind setBalance()!)
+        public synchronized void deposit(BigDecimal amount) {
+            requirePositive(amount, "deposit amount");
+            balance = balance.add(amount);
+            ledger.add("DEPOSIT:+" + amount);
+        }
+
+        public synchronized void withdraw(BigDecimal amount) {
+            requirePositive(amount, "withdraw amount");
+            if (amount.compareTo(dailyLimit) &gt; 0) {
+                throw new IllegalArgumentException("Exceeds daily limit of " + dailyLimit);
+            }
+            if (amount.compareTo(balance) &gt; 0) {
+                throw new IllegalStateException("Insufficient funds: " + balance);
+            }
+            balance = balance.subtract(amount);
+            ledger.add("WITHDRAW:-" + amount);
+        }
+
+        public synchronized BigDecimal getBalance() { return balance; }
+
+        // Defensive immutable snapshot prevents external ledger.clear()!
+        public synchronized List&lt;String&gt; getLedgerSnapshot() {
+            return List.copyOf(ledger);
+        }
+
+        private static BigDecimal requirePositive(BigDecimal val, String label) {
+            if (val == null || val.signum() &lt;= 0) {
+                throw new IllegalArgumentException(label + " must be &gt; 0");
+            }
+            return val;
+        }
+    }
+
+    public static void main(String[] args) {
+        Wallet wallet = new Wallet("Asha", new BigDecimal("1000.00"), new BigDecimal("500.00"));
+        wallet.deposit(new BigDecimal("250.00"));
+        wallet.withdraw(new BigDecimal("400.00"));
+
+        try {
+            wallet.withdraw(new BigDecimal("700.00"));
+        } catch (IllegalArgumentException ex) {
+            System.out.println("Blocked: " + ex.getMessage());
+        }
+
+        List&lt;String&gt; snapshot = wallet.getLedgerSnapshot();
+        try {
+            snapshot.clear(); // Fails safely because List.copyOf is unmodifiable!
+        } catch (UnsupportedOperationException ex) {
+            System.out.println("External list tampering blocked!");
+        }
+
+        System.out.println("Final balance: " + wallet.getBalance());
+        System.out.println("Audit ledger : " + wallet.getLedgerSnapshot());
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Output</span><span>Console</span></div></div>
+<pre><code>Blocked: Exceeds daily limit of 500.00
+External list tampering blocked!
+Final balance: 850.00
+Audit ledger : [OPEN:1000.00, DEPOSIT:+250.00, WITHDRAW:-400.00]</code></pre>
+</div>
+
+<h2 id="backend-use-cases"><span class="level-tag level-3">Level 3 – Backend</span> Spring Boot &amp; Backend Use Cases</h2>
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>DTOs vs JPA Entities:</strong> Never return a raw <code>@Entity User</code> directly from a <code>@RestController</code>. Doing so exposes internal fields like <code>passwordHash</code>, <code>internalFlags</code>, and lazy-loaded Hibernate proxies over JSON! Map into immutable response <code>record</code> DTOs to encapsulate persistence internals behind a stable API contract.</li>
+    <li><strong>Rich Domain Entities:</strong> Instead of exposing <code>order.setStatus("SHIPPED")</code> so any service can ship an unpaid order, expose <code>order.ship(trackingId)</code> that checks <code>status == PAID</code> before changing state.</li>
+    <li><strong>Thread-Safe Mutable State:</strong> Synchronizing access inside a class's private lock lets you swap the underlying data structure (e.g., from <code>HashMap</code> to <code>ConcurrentHashMap</code>) without modifying a single caller.</li>
+    <li><strong>Package-Private Modularity:</strong> In modular monoliths (Spring Modulith), keep implementation classes package-private and expose only the public module API facade so other teams cannot accidentally import internal repositories.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#9888;&#65039; Common Mistakes</div>
+  <ul>
+    <li><strong>"Lombok <code>@Data</code> on every class":</strong> Blindly slapping <code>@Setter</code> / <code>@Data</code> onto domain entities exposes every private field for arbitrary mutation — turning encapsulation into ceremony.</li>
+    <li><strong>Returning live mutable fields:</strong> Returning <code>this.items</code>, <code>this.date</code>, or an internal <code>int[]</code> array lets callers mutate private state behind your back.</li>
+    <li><strong>Leaky getter logic:</strong> Asking for 5 internal fields, computing a rule in a service, and calling 3 setters creates duplicated business logic across the codebase.</li>
+  </ul>
+</div>
+
+<h3>Advantages &amp; Trade-offs</h3>
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Advantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Guarantees domain invariants remain valid across all callers.</li>
+      <li>Localizes bugs and security checks (e.g., audit logging, locking) to one class.</li>
+      <li>Lets internal representation evolve (e.g., <code>double</code> &rarr; <code>BigDecimal</code>) without breaking clients.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">Trade-offs / Disadvantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Defensive copying adds minor CPU/allocation cost on very hot loops with large lists.</li>
+      <li>Writing intentional domain methods takes slightly more design thought than auto-generating setters.</li>
+      <li>Reflection-based frameworks (Jackson/JPA) occasionally need explicit configuration to honor private invariants.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-qa"><span class="level-tag level-5">Interview Q&amp;A</span> Top Questions</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. If all fields are private and have public getters and setters, is the class well-encapsulated?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Technically it hides direct field access (allowing future validation hooks), yet practically it provides <strong>weak encapsulation</strong> because callers can still put the object into illegal states (like negative balances or shipped unpaid orders). Strong encapsulation replaces raw setters with domain-meaningful methods that enforce invariants.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you make a class genuinely immutable in Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Five rules: (1) declare the class <code>final</code> (or use a <code>record</code>) so subclasses cannot override behavior to look mutable; (2) make all fields <code>private final</code>; (3) provide no mutator methods; (4) defensively copy mutable inputs inside the constructor; (5) return immutable copies/views from getters.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Difference between Collections.unmodifiableList(list) and List.copyOf(list)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>Collections.unmodifiableList(list)</code> returns a read-only <em>wrapper view</em> backed by the original list — if the owning object mutates <code>list</code> later, callers see changes (and risk <code>ConcurrentModificationException</code>). <code>List.copyOf(list)</code> (Java 10+) takes a true immutable snapshot (and rejects <code>null</code> elements).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How does encapsulation differ from abstraction?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Encapsulation</strong> is an implementation-level mechanism that wraps and restricts access to internal state (<code>private</code> fields, guards, defensive copies) to maintain invariants. <strong>Abstraction</strong> is a design-level concept that exposes only essential behavior (interfaces, abstract classes) while hiding unnecessary workflow complexity.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="oop-encapsulation">
+  <script type="application/json">
+    {
+      "title": "Encapsulation — Quick Check",
+      "questions": [
+        {
+          "type": "Scenario",
+          "question": "A class declares 'private final List<String> roles;' and returns it directly from getRoles(). Caller code executes user.getRoles().add(\"ADMIN\"). What happened?",
+          "options": [
+            "Java throws IllegalAccessException because the field is private.",
+            "The final keyword stops items from being added to the list.",
+            "Encapsulation was breached: returning the mutable heap reference allowed bypassing validation.",
+            "Only a copy of the list was modified."
+          ],
+          "answer": 2,
+          "explanation": "'final' only prevents reassigning the reference variable — the ArrayList itself stays mutable. Returning List.copyOf(roles) closes the leak."
+        },
+        {
+          "type": "True / False",
+          "question": "Adding @Data (generating public getters and setters for every field) automatically guarantees strong OOP encapsulation.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Unrestricted setters expose state transitions directly to callers, scattering validation rules and enabling invalid states."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which access modifier makes a helper class visible to sibling classes in the same module package while hiding it from external packages and subclasses?",
+          "options": [
+            "public",
+            "protected",
+            "package-private (no modifier)",
+            "private"
+          ],
+          "answer": 2,
+          "explanation": "Package-private (default visibility) restricts access strictly to classes inside the same package — ideal for keeping Spring module internals hidden."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your Spring Boot REST controller currently returns JPA @Entity objects straight to clients. What is the cleanest encapsulation fix?",
+          "options": [
+            "Mark all entity fields public so Jackson serializes faster.",
+            "Project entities into immutable response record DTOs so persistence schema and sensitive fields remain hidden.",
+            "Disable lazy loading globally.",
+            "Use static fields inside the controller."
+          ],
+          "answer": 1,
+          "explanation": "DTOs decouple the external JSON API contract from database internals and prevent accidentally exposing sensitive columns like password hashes."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li>Strong encapsulation hides state (<code>private</code>), exposes <em>intent-revealing behavior</em> rather than raw setters, and defensively copies mutable collections.</li>
+    <li>Keep access modifiers as narrow as possible, tell objects what to do instead of asking for their internals, and separate JPA entities from REST DTOs.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/constructors">Constructors</a> · <a href="#/chapter/oop/abstraction">Abstraction</a> · <a href="#/chapter/oop/cohesion">Cohesion</a> · <a href="#/chapter/solid/srp">Single Responsibility Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/oop/abstraction">Abstraction &rarr;</a> — modeling essential contracts while hiding messy mechanics (plus Abstraction vs Encapsulation).</li>
+  </ul>
+</div>

@@ -1,0 +1,500 @@
+<!-- Phase 4 Design Patterns: Mediator -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Mediator — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Define an object that encapsulates how a set of objects interact. Mediator promotes loose coupling by keeping objects from referring to each other explicitly.</li>
+      <li><strong>Core Math:</strong> Cuts direct mesh links from <code>N × (N − 1)</code> down to <code>N</code> hub-and-spoke connections.</li>
+      <li><strong>Key Roles:</strong> <strong>Mediator</strong> (interface), <strong>ConcreteMediator</strong> (central coordinator, e.g. <code>ChatRoomMediator</code>), and <strong>Colleagues</strong> (participants holding only a mediator reference).</li>
+      <li><strong>Mediator vs. Observer:</strong> <em>Observer</em> is one-to-many event broadcast with generic subscribers; <em>Mediator</em> centralizes <strong>many-to-many</strong> bidirectional coordination and routing rules (who talks to whom, muting, validation).</li>
+      <li><strong>Big Risk:</strong> The mediator can silently morph into a bloated <strong>"God Object"</strong> if every domain rule gets dumped inside it.</li>
+      <li><strong>Real-World Examples:</strong> Air traffic control tower, chat rooms, UI form dialogs coordinating interdependent fields, Spring <code>DispatcherServlet</code> / message brokers (orchestration hubs).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Untangle N-to-N "spiderweb" dependencies by routing communication through a central <strong>Mediator</strong> hub.</li>
+    <li>Implement a clean Java 17 <code>ChatRoomMediator</code> with user registration, broadcast routing, and centralized moderation rules.</li>
+    <li>Explain the crisp architectural distinction between <strong>Mediator</strong> and <strong>Observer</strong> (and <strong>Facade</strong>).</li>
+    <li>Prevent your mediator from turning into an unmaintainable God Object.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Replacing Spaghetti Meshes with a Hub</h2>
+
+<div class="deep-dive-only">
+  <p>When a system starts with two objects talking to each other, direct references feel simple. By the time you have six or eight collaborating components—users in a chat room, interdependent fields in a checkout dialog, or subsystems in an aircraft cockpit—every object holds references to almost every other object. Changing one rule forces cascading edits across the entire mesh.</p>
+
+  <p>The <strong>Mediator Pattern</strong> breaks that N-to-N spiderweb by placing a single coordinator object in the center. Instead of talking directly to peers, every colleague holds <em>one</em> reference to the mediator and notifies it when something happens. The mediator alone decides how to route messages, enforce cross-participant rules, and coordinate responses.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🗼 Real-World Analogy — Airport Air Traffic Control (ATC)</div>
+    <p>When 20 planes approach an airport, pilots do <em>not</em> radio every other pilot individually to negotiate landing order. That would be chaotic and error-prone. Instead, every pilot communicates solely with the <strong>Air Traffic Control Tower</strong> (the <em>Mediator</em>). The tower sees the full picture, enforces spacing and runway rules, and directs each aircraft safely.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You are building a team chat room where users can send broadcast messages, direct messages (DMs), and respect moderation rules (such as muted users or blocked words). If every <code>User</code> object manages its own list of peers, adding a new user, muting someone, or logging chat transcripts requires updating every participant.</p>
+</div>
+
+<h2 id="before-naive">3. Before — N-to-N Peer Mesh</h2>
+
+<div class="deep-dive-only">
+  <p>In the naive design, every user tracks references to all other users and duplicates routing/filtering logic:</p>
+  <pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+
+public class NaiveChatUser {
+    private final String name;
+    private final List&lt;NaiveChatUser&gt; peers = new ArrayList&lt;&gt;();
+
+    public NaiveChatUser(String name) { this.name = name; }
+
+    public void addPeer(NaiveChatUser other) {
+        peers.add(other); // Every pair must wire itself up manually!
+    }
+
+    public void sendToAll(String message) {
+        for (NaiveChatUser peer : peers) {
+            peer.receive(name, message); // No central moderation, muting, or audit log
+        }
+    }
+
+    public void receive(String from, String message) {
+        System.out.println(name + " received from " + from + ": " + message);
+    }
+}</code></pre>
+  <p>With <code>N = 50</code> users, you have <code>50 × 49 = 2,450</code> direct object references! One user leaving requires removing them from 49 other lists.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern</h2>
+
+<div class="deep-dive-only">
+  <p>Mediator introduces a hub-and-spoke topology:</p>
+  <ul>
+    <li>Each <strong>Colleague</strong> (<code>User</code>) only knows about the <code>ChatMediator</code> interface — <em>zero</em> references to other <code>User</code> instances.</li>
+    <li>When Alice calls <code>alice.send("Hi!")</code>, she delegates directly to <code>mediator.broadcast("Hi!", this)</code>.</li>
+    <li>The <strong>ConcreteMediator</strong> (<code>ChatRoomMediator</code>) enforces centralized policies (skipping the sender, checking mute lists, filtering banned words, or routing a DM) and forwards to eligible recipients.</li>
+  </ul>
+  <p>The colleagues become dramatically simpler and independently reusable, while cross-cutting interaction rules live in <strong>one</strong> cohesive place.</p>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Mediator</strong></td>
+        <td><code>ChatMediator</code></td>
+        <td>Declares the hub interface for registering users and routing broadcast/direct messages.</td>
+      </tr>
+      <tr>
+        <td><strong>ConcreteMediator</strong></td>
+        <td><code>ChatRoomMediator</code></td>
+        <td>Maintains the member registry and enforces routing, muting, and sender-skip rules.</td>
+      </tr>
+      <tr>
+        <td><strong>Colleague</strong></td>
+        <td><code>User</code></td>
+        <td>Holds only a reference to <code>ChatMediator</code>; sends and receives messages without referencing peers.</td>
+      </tr>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td><code>MediatorDemo</code></td>
+        <td>Creates the chat room, registers users, and triggers sample conversations.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Mediator Pattern — Chat Room Hub",
+      "subtitle": "Click any class to inspect how N-to-N links collapse into a central hub",
+      "classes": [
+        {
+          "id": "med",
+          "name": "ChatMediator",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+register(user: User): void", "+send(msg: String, sender: User): void", "+sendDirect(msg: String, from: User, toName: String): void"],
+          "responsibility": "Defines the communication hub contract used by all colleagues."
+        },
+        {
+          "id": "room",
+          "name": "ChatRoomMediator",
+          "layer": "service",
+          "attributes": ["-members: Map&lt;String, User&gt;", "-muted: Set&lt;String&gt;"],
+          "methods": ["+register(user: User): void", "+mute(username: String): void", "+send(msg: String, sender: User): void", "+sendDirect(msg: String, from: User, toName: String): void"],
+          "responsibility": "Coordinates fan-out delivery, skips sender, and enforces centralized moderation."
+        },
+        {
+          "id": "user",
+          "name": "User",
+          "layer": "entity",
+          "attributes": ["-name: String", "-mediator: ChatMediator"],
+          "methods": ["+send(msg: String): void", "+sendTo(target: String, msg: String): void", "+receive(from: String, msg: String): void"],
+          "responsibility": "Colleague holding zero references to other User objects."
+        }
+      ],
+      "relations": [
+        { "from": "room", "to": "med", "type": "implements" },
+        { "from": "room", "to": "user", "type": "aggregation", "label": "routes to" },
+        { "from": "user", "to": "med", "type": "association", "label": "delegates to" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Chat Room Hub</h2>
+
+<p>Step through the interactive animation below to watch Alice send a message through <code>ChatRoomMediator</code> to Bob and Carol without holding any direct references to them.</p>
+
+<div data-widget="anim-dp-mediator"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
+
+public class MediatorDemo {
+
+    // Mediator contract
+    interface ChatMediator {
+        void register(User user);
+        void send(String message, User sender);
+        void sendDirect(String message, User sender, String recipientName);
+    }
+
+    // Colleague: knows ONLY the mediator, never other User instances
+    static class User {
+        private final String name;
+        private final ChatMediator mediator;
+
+        User(String name, ChatMediator mediator) {
+            this.name = name;
+            this.mediator = mediator;
+        }
+
+        String name() {
+            return name;
+        }
+
+        void send(String message) {
+            System.out.println(name + " -&gt; [Room]: " + message);
+            mediator.send(message, this);
+        }
+
+        void sendTo(String recipient, String message) {
+            System.out.println(name + " -&gt; [" + recipient + "]: " + message);
+            mediator.sendDirect(message, this, recipient);
+        }
+
+        void receive(String from, String message) {
+            System.out.println("  [" + name + " inbox] " + from + ": " + message);
+        }
+    }
+
+    // Concrete Mediator: central routing, moderation &amp; muting rules
+    static class ChatRoomMediator implements ChatMediator {
+        private final Map&lt;String, User&gt; members = new LinkedHashMap&lt;&gt;();
+        private final Set&lt;String&gt; mutedUsers = new HashSet&lt;&gt;();
+
+        @Override
+        public void register(User user) {
+            members.put(user.name(), user);
+        }
+
+        public void mute(String userName) {
+            mutedUsers.add(userName);
+        }
+
+        @Override
+        public void send(String message, User sender) {
+            if (mutedUsers.contains(sender.name())) {
+                System.out.println("  [Room] Blocked message: " + sender.name() + " is muted.");
+                return;
+            }
+            for (User member : members.values()) {
+                if (!member.name().equals(sender.name())) {
+                    member.receive(sender.name(), message);
+                }
+            }
+        }
+
+        @Override
+        public void sendDirect(String message, User sender, String recipientName) {
+            if (mutedUsers.contains(sender.name())) {
+                System.out.println("  [Room] Blocked DM: " + sender.name() + " is muted.");
+                return;
+            }
+            User target = members.get(recipientName);
+            if (target == null) {
+                System.out.println("  [Room] User not found: " + recipientName);
+                return;
+            }
+            target.receive(sender.name() + " (DM)", message);
+        }
+    }
+
+    public static void main(String[] args) {
+        ChatRoomMediator room = new ChatRoomMediator();
+
+        User alice = new User("Alice", room);
+        User bob = new User("Bob", room);
+        User carol = new User("Carol", room);
+
+        room.register(alice);
+        room.register(bob);
+        room.register(carol);
+
+        alice.send("Hi!");
+        bob.sendTo("Carol", "Did you review the PR?");
+
+        room.mute("Carol");
+        carol.send("Testing mute rule!");
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">Alice -&gt; [Room]: Hi!
+  [Bob inbox] Alice: Hi!
+  [Carol inbox] Alice: Hi!
+Bob -&gt; [Carol]: Did you review the PR?
+  [Carol inbox] Bob (DM): Did you review the PR?
+Carol -&gt; [Room]: Testing mute rule!
+  [Room] Blocked message: Carol is muted.</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Zero peer references:</strong> Look at <code>User</code>—it has only two fields: <code>name</code> and <code>mediator</code>. You can drop Alice into a completely different chat room implementation without changing <code>User.java</code>.</li>
+    <li><strong>Single place for policy:</strong> Adding mute rules, rate limiting, profanity filtering, or message persistence touches only <code>ChatRoomMediator</code>, never the colleague classes.</li>
+    <li><strong>Deterministic fan-out:</strong> Using <code>LinkedHashMap</code> preserves registration order when broadcasting messages, making behavior and tests predictable.</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Direct Peer Mesh)</th>
+        <th>After (Mediator Hub)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Object links (N users)</strong></td>
+        <td><code>N × (N − 1)</code> direct references</td>
+        <td><code>N</code> links to the single mediator</td>
+      </tr>
+      <tr>
+        <td><strong>Moderation / muting</strong></td>
+        <td>Duplicated across every user class</td>
+        <td>Centralized in <code>ChatRoomMediator</code></td>
+      </tr>
+      <tr>
+        <td><strong>Reusing <code>User</code></strong></td>
+        <td>Impossible without dragging peer list</td>
+        <td>Trivial — plug in any <code>ChatMediator</code></td>
+      </tr>
+      <tr>
+        <td><strong>Adding/removing a user</strong></td>
+        <td>Update all <code>N − 1</code> peer lists</td>
+        <td>Single <code>register()</code> / map removal</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Single Responsibility (SRP):</strong> <code>User</code> represents a participant; <code>ChatRoomMediator</code> owns coordination, routing, and moderation policy.</li>
+  <li><strong>Dependency Inversion (DIP):</strong> <code>User</code> depends on the <code>ChatMediator</code> abstraction rather than the concrete room class.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Chat &amp; Messaging Hubs:</strong> Slack channels, Discord guilds, and WebSocket room managers routing messages across connected sessions.</li>
+  <li><strong>UI Form / Dialog Coordinators:</strong> A checkout dialog mediator enabling the "Pay Now" button only when address, shipping method, and card fields are all valid.</li>
+  <li><strong>Spring MVC <code>DispatcherServlet</code>:</strong> Acts as a front-controller mediator orchestrating <code>HandlerMapping</code>, <code>HandlerAdapter</code>, interceptors, and view resolvers so those components never reference one another directly.</li>
+  <li><strong>In-Process CQRS Mediators:</strong> Libraries inspired by MediatR route command/query objects to their matching handler cleanly.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Collapses N-to-N dependencies into simple N-to-1 links.</li>
+      <li>Makes colleague classes simpler, focused, and easier to reuse.</li>
+      <li>Centralizes interaction policies in one easy-to-audit location.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li><strong>God Object risk:</strong> Over time, too much domain logic can pile up inside the mediator.</li>
+      <li>Creates a single point of complexity if coordination rules are not decomposed cleanly.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Mediator when:</strong> many objects communicate in complex bidirectional ways and changing one interaction rule forces edits across multiple classes.</li>
+  <li><strong>Avoid Mediator when:</strong> only 2 objects interact directly, or the flow is simple one-way event broadcast (where <a href="#/chapter/design-patterns/observer">Observer</a> is lighter and cleaner).</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/observer">Observer</a>: Mediator is often implemented using Observer under the hood, but Observer handles decoupled one-to-many broadcasts whereas Mediator orchestrates bidirectional many-to-many workflows.</li>
+  <li><a href="#/chapter/design-patterns/facade">Facade</a>: Facade simplifies a subsystem with a one-way wrapper interface; Mediator coordinates peer objects that communicate <em>through</em> it bidirectionally.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Letting the Mediator become a God Object:</strong> Keep business calculations inside colleagues or dedicated services — the mediator should only <em>coordinate</em> interactions.</li>
+    <li><strong>Re-introducing direct peer references:</strong> If Alice secretly stores a reference to Bob to "bypass the room just once," the coupling benefit collapses.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Mediator vs. Observer — how do you explain the difference clearly in an interview?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Observer</strong> is a <em>one-to-many broadcast</em>: the subject emits an event and neither knows nor cares who subscribes or what they do. <strong>Mediator</strong> is a <em>centralized coordinator</em> for complex <em>many-to-many</em> rules — colleagues send requests to the hub, and the hub decides which peers should be notified, in what order, and under what rules (e.g., skipping muted users).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does Mediator differ from Facade?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A <strong>Facade</strong> provides a simplified <em>one-way</em> entry point to a subsystem whose internal classes do not know the Facade exists. A <strong>Mediator</strong> enables <em>bidirectional</em> collaboration among colleagues that explicitly know and communicate through the Mediator instead of each other.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you stop a Mediator from evolving into a God Object?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Keep the mediator strictly focused on <strong>routing and coordination</strong>. Extract heavy validation, persistence, or filtering policies into small helper strategies/handlers, and split one giant mediator by bounded context (e.g., separate mediators per workflow or screen) when it grows too large.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-mediator">
+  <script type="application/json">
+    {
+      "title": "Mediator Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "If 10 chat users communicate directly with each other in a full mesh versus through a Mediator hub, how do the connection counts compare?",
+          "options": [
+            "10 links vs. 90 links",
+            "90 directed links vs. 10 links to the hub",
+            "100 links vs. 100 links",
+            "45 links vs. 45 links"
+          ],
+          "answer": 1,
+          "explanation": "A full mesh has N × (N − 1) = 90 directed links, whereas a hub-and-spoke Mediator reduces that to N = 10 links."
+        },
+        {
+          "type": "True / False",
+          "question": "In the Mediator pattern, colleagues should hold direct references to both the Mediator and every other colleague.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Colleagues communicate solely through the Mediator so they remain completely decoupled from each other."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your UI dialog has a Country dropdown, State dropdown, Tax label, and Pay button that all affect each other's enabled/disabled state. Which pattern cleanly centralizes those cross-widget rules?",
+          "options": [
+            "Singleton",
+            "Mediator",
+            "Prototype",
+            "Flyweight"
+          ],
+          "answer": 1,
+          "explanation": "A dialog Mediator listens to changes from each widget and updates the others from one cohesive place."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "What is the biggest long-term architectural risk of using the Mediator pattern carelessly?",
+          "options": [
+            "Colleagues cannot implement interfaces.",
+            "The Mediator can accumulate too much unrelated logic and become a God Object.",
+            "Memory usage grows quadratically with N.",
+            "It forbids unit testing."
+          ],
+          "answer": 1,
+          "explanation": "Centralizing interaction rules makes it tempting to dump business logic into the mediator; mitigate this by delegating policy work to cohesive helpers."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Extend <code>ChatRoomMediator</code> with a <strong>banned-word filter</strong> and a <strong>message history log</strong>:</p>
+  <ol>
+    <li>Accept a <code>Set&lt;String&gt; bannedWords</code> in <code>ChatRoomMediator</code> and replace matched words with <code>"***"</code> before delivery.</li>
+    <li>Keep an immutable audit log of delivered messages inside the mediator without changing <code>User</code> by a single line.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Mediator</strong> replaces N-to-N spiderweb dependencies with a clean hub-and-spoke topology.</li>
+    <li>Colleagues know only the mediator interface, keeping them simple and reusable while routing/moderation rules live in one place.</li>
+    <li>Guard against the <strong>God Object</strong> anti-pattern by keeping domain logic out of the mediator.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/observer">Observer</a> · <a href="#/chapter/design-patterns/facade">Facade</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/memento">Behavioral: Memento →</a></li>
+  </ul>
+</div>

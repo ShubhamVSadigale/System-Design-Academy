@@ -1,0 +1,200 @@
+<!-- Phase 6 HLD Chapter: Search Architecture -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Search Architecture — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why DB <code>LIKE '%shoe%'</code> Dies:</strong> Leading wildcards cannot use B-Tree indexes — forcing a full table scan with zero typo tolerance, zero stemming, and zero relevance ranking.</li>
+      <li><strong>Inverted Index:</strong> Maps every normalized <em>token/term</em> → sorted <em>posting list</em> of document IDs (plus term frequency &amp; positions). Lookup is instant even across 100M docs.</li>
+      <li><strong>Text Analysis Pipeline:</strong> Character filters (strip HTML) → Tokenizer (split words) → Token filters (lowercase, stop words, stemming, synonyms) — identical pipeline at index time and query time!</li>
+      <li><strong>BM25 Relevance Ranking:</strong> Scores matches using <em>Term Frequency (TF)</em> with saturation, <em>Inverse Document Frequency (IDF)</em> for rare words, and <em>Document Length Normalization</em>.</li>
+      <li><strong>E-Commerce Filters &amp; Facets:</strong> Use <code>filter</code> context (cached roaring bitsets, zero scoring cost) for exact fields (price, brand, stock); compute <em>aggregations/facets</em> (Brand counts, Color counts) simultaneously.</li>
+      <li><strong>Eventual Consistency Sync:</strong> Source of truth stays in PostgreSQL/MySQL. Stream mutations via <strong>Transactional Outbox + Debezium CDC + Kafka</strong> into Elasticsearch/OpenSearch (near real-time ~1s refresh).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain why relational databases fail at full-text search and when a dedicated engine (<strong>Elasticsearch / OpenSearch</strong>) earns its operational cost.</li>
+    <li>Trace the <strong>inverted index</strong>, <strong>tokenization/analyzer pipeline</strong>, and <strong>BM25 relevance scoring</strong> step by step.</li>
+    <li>Design <strong>filtering, faceted aggregations, fuzzy typo tolerance, and fast autocomplete</strong> (prefix, Edge N-gram, Trie/FST).</li>
+    <li>Build a reliable <strong>indexing pipeline</strong> using CDC + Kafka handling updates, deletes, and eventual consistency without dual-write bugs.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why Databases Fail at Search</h2>
+
+<div class="deep-dive-only">
+  <p>Imagine an e-commerce store with 10 million products. A shopper types <code>"runing shose black"</code> (with typos!). If you run <code>SELECT * FROM products WHERE title LIKE '%runing shose black%'</code> in PostgreSQL or MySQL, four things go terribly wrong:</p>
+  <ol>
+    <li><strong>Full Table Scan:</strong> A leading <code>%</code> wildcard disables standard B-Tree indexes — the DB reads every single row off disk, pinning CPU at 100%.</li>
+    <li><strong>Zero Typo Tolerance:</strong> <code>runing</code> misses <code>Running</code>; <code>shose</code> misses <code>Shoes</code>.</li>
+    <li><strong>No Language Awareness:</strong> Searching <code>run</code> misses <code>running</code>; searching <code>sneakers</code> misses <code>athletic shoes</code>.</li>
+    <li><strong>No Relevance Ranking:</strong> SQL returns matching rows in arbitrary order instead of putting a <em>"Nike Black Running Shoe"</em> above a <em>"Shoe Lace Cleaner for Running Bags"</em>.</li>
+  </ol>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">📚 Real-World Analogy — The Index at the Back of a Textbook</div>
+    <p>Searching with SQL <code>LIKE '%term%'</code> is like flipping through all 800 pages of a textbook line by line. A <strong>Search Engine</strong> maintains an <strong>alphabetical index at the back of the book</strong>: look up <code>"raft"</code> and it immediately hands you <code>pages [42, 118, 205, 419]</code>. That back-of-the-book index is an <strong>Inverted Index</strong>.</p>
+  </div>
+</div>
+
+<!-- Interactive Search Indexing Pipeline Animation -->
+<div data-widget="anim-hld-search-index"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Inverted Index, Analyzers &amp; BM25 Ranking</h2>
+
+<div class="deep-dive-only">
+  <h3>1. The Inverted Index</h3>
+  <p>Instead of mapping <code>docId → words</code> (forward index), an inverted index flips the map to <code>term → [docIds + frequency + word positions]</code>:</p>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Normalized Term</th>
+          <th>Posting List (Doc IDs)</th>
+          <th>Doc Freq</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><code>black</code></td><td><code>[101, 204, 309]</code></td><td>3</td></tr>
+        <tr><td><code>run</code> (stemmed from <em>running</em>)</td><td><code>[101, 204]</code></td><td>2</td></tr>
+        <tr><td><code>shoe</code> (stemmed from <em>shoes</em>)</td><td><code>[101, 309, 412]</code></td><td>3</td></tr>
+        <tr><td><code>sock</code></td><td><code>[204]</code></td><td>1</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>When a user searches <code>"black running shoes"</code>, the engine intersects posting lists <code>[101, 204, 309] ∩ [101, 204] ∩ [101, 309, 412]</code> using compressed bitmaps/skip-lists — returning <code>Doc 101</code> in single-digit milliseconds!</p>
+
+  <h3>2. Tokenization &amp; Analyzer Pipeline</h3>
+  <p>Raw text must be normalized before entering the inverted index (<strong>Index-Time Analysis</strong>) and the exact same way when users type queries (<strong>Query-Time Analysis</strong>):</p>
+  <ol>
+    <li><strong>Character Filter:</strong> Strip HTML tags (<code>&lt;b&gt;</code>), normalize unicode accents (<code>café → cafe</code>).</li>
+    <li><strong>Tokenizer:</strong> Split sentences on whitespace/punctuation (<code>"Men's Running-Shoes!" → ["Men's", "Running", "Shoes"]</code>).</li>
+    <li><strong>Token Filters:</strong>
+      <ul>
+        <li><em>Lowercase:</em> <code>"Running" → "running"</code></li>
+        <li><em>Stop Words:</em> optionally drop ultra-common glue words (<code>the, of, a</code>)</li>
+        <li><em>Stemming / Lemmatization:</em> <code>"running" → "run"</code>, <code>"shoes" → "shoe"</code></li>
+        <li><em>Synonyms:</em> map <code>"sneaker" ↔ "shoe"</code> or <code>"laptop" ↔ "notebook"</code></li>
+      </ul>
+    </li>
+  </ol>
+
+  <h3>3. Relevance Ranking (BM25)</h3>
+  <p>Matching documents must be ranked. Modern engines (Lucene / Elasticsearch / OpenSearch) use <strong>Okapi BM25</strong>, combining three signals:</p>
+  <ul>
+    <li><strong>Term Frequency (TF) with saturation:</strong> A product mentioning <em>"shoe"</em> 3 times beats 1 time — but repeating it 50 times (keyword stuffing) barely adds extra score.</li>
+    <li><strong>Inverse Document Frequency (IDF):</strong> Rare terms carry far more weight than common ones. Matching <code>"goretex"</code> is much more specific than matching <code>"black"</code>.</li>
+    <li><strong>Field Length Normalization:</strong> Matching <em>"running shoe"</em> in a 5-word <code>title</code> scores much higher than buried inside a 500-word <code>description</code>.</li>
+  </ul>
+  <p>In real e-commerce, combine BM25 text score with <strong>business signals</strong> (field boosts: <code>title^3</code>, <code>brand^2</code>, popularity, conversion rate, rating, and in-stock status).</p>
+
+  <h3>4. Exact Filtering, Facets &amp; Fuzzy Search</h3>
+  <ul>
+    <li><strong>Query vs Filter Context:</strong> Use <code>must</code> (query context) for full-text keywords that need BM25 scoring. Use <code>filter</code> context for structured criteria (<code>price: 50..150</code>, <code>in_stock: true</code>, <code>brand: "Nike"</code>) — filters skip scoring completely and are cached as ultra-fast bitsets!</li>
+    <li><strong>Facets (Aggregations):</strong> Return grouped bucket counts alongside hits in one round-trip: <em>Brand: Nike (42), Adidas (28), Puma (19) · Size: 9 (31), 10 (25)</em>.</li>
+    <li><strong>Fuzzy Matching:</strong> Uses Levenshtein edit distance (1–2 character edits) via finite state transducers to catch <code>"runing" → "running"</code> automatically.</li>
+  </ul>
+
+  <h3>5. Fast Autocomplete (Typeahead)</h3>
+  <p>Autocomplete runs on every keystroke (&lt;50 ms budget!). Two dominant approaches:</p>
+  <ul>
+    <li><strong>Edge N-grams (Index-Time):</strong> Break <code>"iphone"</code> into tokens <code>["i", "ip", "iph", "ipho", "iphon", "iphone"]</code>. Query lookup is an instant exact match — trades extra disk space for blazing read speed.</li>
+    <li><strong>In-Memory Trie / FST (Completion Suggester):</strong> Compresses popular query strings into a prefix graph in RAM, ranked by historical search frequency — ideal for Google/Amazon-style global search suggestions.</li>
+  </ul>
+</div>
+
+<h2 id="level-3-architecture"><span class="level-tag level-3">Level 3 – Scale &amp; Consistency</span> Elasticsearch / OpenSearch Architecture &amp; CDC Sync</h2>
+
+<div class="deep-dive-only">
+  <h3>Cluster Architecture</h3>
+  <p>Elasticsearch / OpenSearch is a distributed layer built on top of <strong>Apache Lucene</strong>:</p>
+  <ul>
+    <li><strong>Index → Primary &amp; Replica Shards:</strong> A large index (e.g., 100M products) is split into <em>Primary Shards</em> spread across nodes to scale writes/storage. Each primary has 1+ <em>Replica Shards</em> on different nodes to survive node loss and double read throughput.</li>
+    <li><strong>Immutable Segments:</strong> Under the hood, Lucene writes immutable inverted-index segments. <strong>Updates</strong> are actually <em>mark old doc deleted (tombstone) + write new doc</em>. Background <em>segment merges</em> compact tombstones periodically.</li>
+    <li><strong>Scatter-Gather Reads:</strong> A coordinating node broadcasts a query to one copy of every shard, collects the top-<em>K</em> local hits from each shard, merges and sorts them globally, and fetches the full JSON document (<code>_source</code>) only for the winning page.</li>
+  </ul>
+
+  <h3>Indexing, Updates &amp; Eventual Consistency</h3>
+  <p><strong>Never make Elasticsearch your primary source of truth</strong> — it lacks full ACID multi-document transactions. Keep orders/products authoritative in PostgreSQL/MySQL and sync asynchronously:</p>
+  <pre><code>PostgreSQL (Write + Outbox) ──&gt; Debezium CDC ──&gt; Kafka ──&gt; Search Indexer Worker ──&gt; Elasticsearch (_bulk API)</code></pre>
+  <ul>
+    <li><strong>Why Bulk API:</strong> Batch 500–2,000 docs per <code>_bulk</code> request rather than 1 HTTP call per product change — 10–20× higher throughput.</li>
+    <li><strong>Refresh Interval (Near Real-Time):</strong> New docs aren't searchable until Lucene refreshes segments (default <code>1s</code>). This introduces <strong>eventual consistency</strong> — if a seller updates a price, the product detail page reads fresh truth from PostgreSQL, while search results catch up ~1 second later.</li>
+    <li><strong>Zero-Downtime Reindexing:</strong> When you change an analyzer or mapping, create a new index (<code>products_v2</code>), backfill asynchronously, double-write live CDC events, verify, and atomically flip an <strong>Index Alias</strong> (<code>products → products_v2</code>).</li>
+  </ul>
+
+  <div class="callout callout-warn">
+    <div class="callout-title">⚠️ Classic Pitfall — Deep Pagination &amp; Shard Explosion</div>
+    <p><strong>Deep Pagination:</strong> Asking for <code>from=10000, size=20</code> across 10 shards forces every shard to sort 10,020 hits and return 100,200 docs to the coordinator! Use <code>search_after</code> (cursor pagination) or cap browsing at page 50.<br>
+    <strong>Over-Sharding:</strong> Creating 100 tiny shards for a 1 GB index wastes heap memory and slows scatter-gather. Aim for <strong>10–50 GB per shard</strong>.</p>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-search-architecture">
+  <script type="application/json">
+    {
+      "title": "Search Architecture & Elasticsearch Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why does an inverted index answer full-text keyword queries so much faster than SQL LIKE '%keyword%'?",
+          "options": [
+            "It stores the entire database inside CPU L1 cache.",
+            "It maps each normalized term directly to a sorted posting list of document IDs, avoiding full table scans.",
+            "It converts all strings into MD5 hashes.",
+            "It disables network encryption between services."
+          ],
+          "answer": 1,
+          "explanation": "An inverted index turns text search into instant dictionary lookup + posting-list intersection instead of scanning every document row."
+        },
+        {
+          "type": "MCQ",
+          "question": "In Elasticsearch/OpenSearch, why should structured e-commerce conditions like price range or in_stock=true go inside a 'filter' context instead of 'must'?",
+          "options": [
+            "Filter context skips BM25 relevance scoring and caches fast bitsets for reuse.",
+            "Must context cannot evaluate numeric ranges.",
+            "Filter context bypasses all shard replicas.",
+            "Must context ignores all analyzers."
+          ],
+          "answer": 0,
+          "explanation": "Filter clauses are binary (yes/no) — skipping relevance math and leveraging cached bitsets makes them dramatically faster."
+        },
+        {
+          "type": "Scenario",
+          "question": "You need to change an analyzer mapping on a 500 GB production 'products' index with zero search downtime. What is the standard pattern?",
+          "options": [
+            "Drop the live index and rebuild it over the weekend.",
+            "Create products_v2 with the new mapping, backfill + dual-write updates, then atomically swap the 'products' Index Alias.",
+            "Restart every Elasticsearch node simultaneously.",
+            "Run ALTER TABLE directly inside Elasticsearch."
+          ],
+          "answer": 1,
+          "explanation": "Index mappings cannot be altered destructively in place. Blue-green reindexing with an atomic alias swap guarantees zero downtime."
+        },
+        {
+          "type": "True / False",
+          "question": "Because Elasticsearch refreshes segments near real-time (e.g., every 1 second), you should treat it as your primary transactional source of truth for checkout inventory.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Keep transactional truth (inventory, pricing, orders) in PostgreSQL/MySQL and sync to Elasticsearch asynchronously via CDC/Kafka."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li>Use <strong>SQL</strong> for transactional truth and exact lookups; add <strong>Elasticsearch/OpenSearch</strong> when you need inverted-index full-text search, BM25 ranking, fuzziness, facets, and fast autocomplete.</li>
+    <li>Sync via <strong>CDC + Kafka + <code>_bulk</code> API</strong>, separate <code>filter</code> from scoring queries, and swap mappings via <strong>index aliases</strong>.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/hld/realtime-communication">Real-Time Communication &amp; WebSockets →</a></li>
+  </ul>
+</div>

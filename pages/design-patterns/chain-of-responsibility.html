@@ -1,0 +1,574 @@
+<!-- Phase 4 Design Patterns: Chain of Responsibility -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Chain of Responsibility — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Avoid coupling the sender of a request to its receiver by giving more than one object a chance to handle the request. Chain the receiving objects and pass the request along the chain until an object handles it (or short-circuits it).</li>
+      <li><strong>Two Common Variants:</strong> <em>Classic GoF</em> (first matching handler consumes the request and stops) vs. <em>Pipeline / Interceptor</em> (every handler inspects/enriches/validates and calls <code>next.handle(req)</code> unless it rejects early).</li>
+      <li><strong>Core Benefit:</strong> Replaces a rigid, deeply nested <code>if/else</code> validation monster with composable, single-purpose handlers that can be reordered, toggled, or added without modifying existing code (OCP).</li>
+      <li><strong>Real-World Examples:</strong> Jakarta Servlet <code>FilterChain</code>, Spring Security <code>SecurityFilterChain</code>, Netty <code>ChannelPipeline</code>, OkHttp <code>Interceptor</code>, and Java logging handler chains.</li>
+      <li><strong>Key Pitfall:</strong> Forgetting to invoke <code>next.handle(...)</code> (silent request drop), creating a cycle in the linked handlers, or ignoring the end-of-chain case (request falls off unhandled).</li>
+      <li><strong>Pairings:</strong> Often built with <strong>Composite</strong> (parent as successor), configured with a <strong>Fluent Builder</strong>, and contrasted with <strong>Decorator</strong> (Decorator wraps/augments an operation; CoR decides whether to handle or forward/abort).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain when to replace nested conditional pipelines with a linked <strong>Chain of Responsibility</strong>.</li>
+    <li>Distinguish between <em>classic single-handler</em> dispatch and <em>middleware/interceptor</em> pipelines with early short-circuiting.</li>
+    <li>Implement a clean, type-safe Java 17 auth and validation pipeline using records, sealed results, and fluent chaining.</li>
+    <li>Map Chain of Responsibility accurately to Jakarta Servlet Filters, Spring Security, Netty, and OkHttp.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Passing the Request Down the Line</h2>
+
+<div class="deep-dive-only">
+  <p>Every backend HTTP endpoint, payment gateway, and message consumer faces the same reality: before the core business logic can safely run, an incoming request must survive a gauntlet of checks. Has the caller exceeded their rate limit? Is the Bearer JWT present, unexpired, and properly signed? Does the user hold the required role? Is the payload valid? If you jam all of those checks into a single method, every new policy forces you to open and edit the same brittle function.</p>
+
+  <p><strong>Chain of Responsibility (CoR)</strong> is a behavioral design pattern that turns each check or processing step into a standalone handler object. Handlers are linked in sequence so the request flows from one handler to the next. Each handler decides independently whether to <strong>short-circuit</strong> (reject or immediately return a response) or <strong>delegate</strong> forward to the next link in the chain. The caller submits the request to the head of the chain and never needs to know how many handlers exist or in what order they run.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🏢 Real-World Analogy — Airport Security Checkpoints</div>
+    <p>When you catch an international flight, you do not hand your passport, boarding pass, luggage, and visa to one omniscient airport employee. Instead, you walk through a sequence of focused checkpoints: <strong>Ticket Desk</strong> → <strong>Security Scanner</strong> → <strong>Passport Control</strong> → <strong>Boarding Gate</strong>. Each officer checks one narrow rule. If your boarding pass is invalid at Security, you are stopped immediately (<em>short-circuit</em>) — Passport Control never wastes time checking you. If the airline adds a new customs pre-check tomorrow, they place another desk in the line without retraining every other officer.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>Consider an admin API gateway endpoint that accepts HTTP requests carrying a client IP, an <code>Authorization</code> header, a user role, and a target path. Product and Security teams frequently change the rules: tighten rate limits during traffic spikes, add API-key fallback auth for internal services, introduce audit logging, or skip role checks for health-check routes. Putting all rules in a single monolithic controller method causes three immediate problems:</p>
+  <ul>
+    <li><strong>Tight coupling &amp; OCP violation:</strong> Every new security check requires editing the central validation method and re-testing every existing branch.</li>
+    <li><strong>Fixed ordering:</strong> You cannot easily reorder checks per endpoint (e.g., running caching before auth on public routes, or strict rate limiting before JWT signature verification to blunt DoS attacks).</li>
+    <li><strong>Poor testability:</strong> Unit-testing role authorization forces you to construct fake inputs that also survive rate limiting and JWT parsing.</li>
+  </ul>
+</div>
+
+<h2 id="before-naive">3. Before — The Naive Monolithic Validation Method</h2>
+
+<div class="deep-dive-only">
+  <p>Here is the familiar naive implementation. It works for three rules, then collapses into an unmaintainable wall of nested conditionals once a real platform grows to 10 or 15 checks:</p>
+  <pre><code class="language-java">public class NaiveRequestProcessor {
+
+    public String handle(String clientIp, String authHeader, String role, int requestsThisMinute) {
+        if (requestsThisMinute &gt; 60) {
+            return "429 Too Many Requests";
+        }
+        if (authHeader == null || !authHeader.startsWith("Bearer jwt-")) {
+            return "401 Unauthorized";
+        }
+        if (authHeader.contains("expired")) {
+            return "401 Token Expired";
+        }
+        if (!"ADMIN".equals(role)) {
+            return "403 Forbidden";
+        }
+        // Imagine 8 more checks for CORS, IP blocklist, CSRF, fraud score, schema...
+        return "200 OK - Controller Executed";
+    }
+}</code></pre>
+  <p>Every change axis—throttling, authentication, authorization, and telemetry—lives inside one method. Reusing just the JWT check on a read-only public endpoint means duplicating code or scattering boolean flags like <code>skipRoleCheck</code> everywhere.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern</h2>
+
+<div class="deep-dive-only">
+  <p>Chain of Responsibility extracts each rule into its own class implementing a common <code>Handler</code> contract. Each handler holds a reference to a single successor (<code>next</code>). When a request arrives at the head handler:</p>
+  <ol>
+    <li>The handler runs its focused logic (e.g., checking the client's request quota).</li>
+    <li>If the request violates the rule, the handler returns an error immediately — <strong>short-circuiting</strong> the rest of the chain so downstream handlers never execute.</li>
+    <li>If the request passes, the handler calls <code>next.handle(request)</code> to pass control onward.</li>
+    <li>If there is no <code>next</code> handler (end of the chain), a default terminal behavior runs (or a safe fallback response is returned).</li>
+  </ol>
+  <p>Note the two classic styles you will encounter in interviews and frameworks: in the <strong>classic GoF style</strong>, each handler decides <em>"can I handle this?"</em> and the first one that matches finishes the request (like a support escalation tier: Tier 1 → Tier 2 → Tier 3). In the <strong>pipeline/filter style</strong> shown here, every handler performs a check or transformation and forwards along until one rejects or the request reaches the controller.</p>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Handler</strong></td>
+        <td><code>RequestHandler</code></td>
+        <td>Declares the common <code>handle(HttpRequest)</code> contract and optional <code>setNext(...)</code> chaining method.</td>
+      </tr>
+      <tr>
+        <td><strong>Base Handler</strong></td>
+        <td><code>AbstractRequestHandler</code></td>
+        <td>Stores the <code>next</code> reference and provides shared forwarding logic (<code>passToNext</code>) so concrete handlers stay concise.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Handlers</strong></td>
+        <td><code>RateLimitHandler</code>, <code>AuthHandler</code>, <code>RoleHandler</code></td>
+        <td>Implement one isolated check each, returning an early rejection or delegating to the successor.</td>
+      </tr>
+      <tr>
+        <td><strong>Request / Context</strong></td>
+        <td><code>HttpRequest</code></td>
+        <td>Immutable Java 17 <code>record</code> carrying request metadata through the pipeline.</td>
+      </tr>
+      <tr>
+        <td><strong>Terminal / Client</strong></td>
+        <td><code>ControllerHandler</code> &amp; <code>ChainDemo</code></td>
+        <td>Assembles the chain order and sends requests solely to the first handler.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Chain of Responsibility — Auth & Validation Pipeline",
+      "subtitle": "Click any class to inspect its attributes, methods, and relationships",
+      "classes": [
+        {
+          "id": "handler",
+          "name": "RequestHandler",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+setNext(next: RequestHandler): RequestHandler", "+handle(req: HttpRequest): HttpResponse"],
+          "responsibility": "Defines the uniform contract for every link in the processing chain."
+        },
+        {
+          "id": "base",
+          "name": "AbstractRequestHandler",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": ["-next: RequestHandler"],
+          "methods": ["+setNext(next: RequestHandler): RequestHandler", "#passToNext(req: HttpRequest): HttpResponse"],
+          "responsibility": "Eliminates boilerplate by storing the successor pointer and safely handling the end of the chain."
+        },
+        {
+          "id": "rate",
+          "name": "RateLimitHandler",
+          "layer": "service",
+          "attributes": ["-maxPerMinute: int"],
+          "methods": ["+handle(req: HttpRequest): HttpResponse"],
+          "responsibility": "Rejects abusive clients with 429 before expensive JWT parsing runs."
+        },
+        {
+          "id": "auth",
+          "name": "AuthHandler",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+handle(req: HttpRequest): HttpResponse"],
+          "responsibility": "Validates Bearer JWT presence and expiration; short-circuits with 401 on failure."
+        },
+        {
+          "id": "role",
+          "name": "RoleHandler",
+          "layer": "service",
+          "attributes": ["-requiredRole: String"],
+          "methods": ["+handle(req: HttpRequest): HttpResponse"],
+          "responsibility": "Verifies RBAC role claim and short-circuits with 403 if insufficient."
+        },
+        {
+          "id": "ctrl",
+          "name": "ControllerHandler",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+handle(req: HttpRequest): HttpResponse"],
+          "responsibility": "Terminal handler that executes core endpoint logic and returns 200 OK."
+        },
+        {
+          "id": "req",
+          "name": "HttpRequest",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+clientIp: String", "+authHeader: String", "+role: String", "+requestsPerMin: int"],
+          "methods": [],
+          "responsibility": "Immutable value object passed down the handler chain."
+        }
+      ],
+      "relations": [
+        { "from": "base", "to": "handler", "type": "implements" },
+        { "from": "base", "to": "handler", "type": "aggregation", "label": "next" },
+        { "from": "rate", "to": "base", "type": "extends" },
+        { "from": "auth", "to": "base", "type": "extends" },
+        { "from": "role", "to": "base", "type": "extends" },
+        { "from": "ctrl", "to": "base", "type": "extends" },
+        { "from": "handler", "to": "req", "type": "dependency", "label": "inspects" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Auth &amp; Validation Pipeline</h2>
+
+<p>Step through the live animation below to watch an incoming HTTP request with a Bearer JWT traverse <code>RateLimitHandler → AuthHandler → RoleHandler → Controller</code>, and see where an invalid token would short-circuit immediately.</p>
+
+<div data-widget="anim-dp-cor"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.Objects;
+
+public class ChainOfResponsibilityDemo {
+
+    // Immutable request &amp; response models using Java 17 records
+    record HttpRequest(String clientIp, String authHeader, String role, int requestsPerMin) {}
+    record HttpResponse(int status, String body) {}
+
+    // Handler contract
+    interface RequestHandler {
+        RequestHandler setNext(RequestHandler next);
+        HttpResponse handle(HttpRequest request);
+    }
+
+    // Base handler managing successor linkage &amp; default termination
+    abstract static class AbstractRequestHandler implements RequestHandler {
+        private RequestHandler next;
+
+        @Override
+        public RequestHandler setNext(RequestHandler next) {
+            this.next = Objects.requireNonNull(next, "next handler must not be null");
+            return next; // Enables fluent linking: a.setNext(b).setNext(c)
+        }
+
+        protected HttpResponse passToNext(HttpRequest request) {
+            if (next == null) {
+                return new HttpResponse(404, "No terminal handler configured");
+            }
+            return next.handle(request);
+        }
+    }
+
+    // Concrete Handler 1: Rate Limiting (runs first to protect CPU)
+    static class RateLimitHandler extends AbstractRequestHandler {
+        private final int maxPerMinute;
+
+        RateLimitHandler(int maxPerMinute) {
+            this.maxPerMinute = maxPerMinute;
+        }
+
+        @Override
+        public HttpResponse handle(HttpRequest req) {
+            if (req.requestsPerMin() &gt; maxPerMinute) {
+                return new HttpResponse(429, "Too Many Requests from " + req.clientIp());
+            }
+            System.out.println("  [RateLimit] PASS (" + req.requestsPerMin() + "/" + maxPerMinute + ")");
+            return passToNext(req);
+        }
+    }
+
+    // Concrete Handler 2: JWT Authentication
+    static class AuthHandler extends AbstractRequestHandler {
+        @Override
+        public HttpResponse handle(HttpRequest req) {
+            String header = req.authHeader();
+            if (header == null || !header.startsWith("Bearer jwt-")) {
+                return new HttpResponse(401, "Unauthorized: missing or invalid Bearer JWT");
+            }
+            if (header.contains("expired")) {
+                return new HttpResponse(401, "Unauthorized: JWT expired");
+            }
+            System.out.println("  [Auth] PASS (JWT verified)");
+            return passToNext(req);
+        }
+    }
+
+    // Concrete Handler 3: Role-Based Authorization
+    static class RoleHandler extends AbstractRequestHandler {
+        private final String requiredRole;
+
+        RoleHandler(String requiredRole) {
+            this.requiredRole = requiredRole;
+        }
+
+        @Override
+        public HttpResponse handle(HttpRequest req) {
+            if (!requiredRole.equals(req.role())) {
+                return new HttpResponse(403, "Forbidden: requires role " + requiredRole);
+            }
+            System.out.println("  [Role] PASS (" + req.role() + ")");
+            return passToNext(req);
+        }
+    }
+
+    // Terminal Handler: Core Endpoint Controller
+    static class ControllerHandler extends AbstractRequestHandler {
+        @Override
+        public HttpResponse handle(HttpRequest req) {
+            System.out.println("  [Controller] Executing admin action");
+            return new HttpResponse(200, "OK - Admin report generated");
+        }
+    }
+
+    public static void main(String[] args) {
+        RequestHandler pipeline = new RateLimitHandler(60);
+        pipeline
+            .setNext(new AuthHandler())
+            .setNext(new RoleHandler("ADMIN"))
+            .setNext(new ControllerHandler());
+
+        HttpRequest[] requests = {
+            new HttpRequest("10.0.0.1", "Bearer jwt-valid", "ADMIN", 12),
+            new HttpRequest("10.0.0.2", "Bearer jwt-expired", "ADMIN", 5),
+            new HttpRequest("10.0.0.3", "Bearer jwt-valid", "USER", 8),
+            new HttpRequest("10.0.0.4", "Bearer jwt-valid", "ADMIN", 95)
+        };
+
+        for (HttpRequest req : requests) {
+            System.out.println("Request from " + req.clientIp() + ":");
+            HttpResponse res = pipeline.handle(req);
+            System.out.println("  -&gt; " + res.status() + " " + res.body());
+        }
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">Request from 10.0.0.1:
+  [RateLimit] PASS (12/60)
+  [Auth] PASS (JWT verified)
+  [Role] PASS (ADMIN)
+  [Controller] Executing admin action
+  -&gt; 200 OK - Admin report generated
+Request from 10.0.0.2:
+  [RateLimit] PASS (5/60)
+  -&gt; 401 Unauthorized: JWT expired
+Request from 10.0.0.3:
+  [RateLimit] PASS (8/60)
+  [Auth] PASS (JWT verified)
+  -&gt; 403 Forbidden: requires role ADMIN
+Request from 10.0.0.4:
+  -&gt; 429 Too Many Requests from 10.0.0.4</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Fluent chaining trick:</strong> Notice <code>setNext(RequestHandler next)</code> returns <code>next</code> (not <code>this</code>). That allows clean left-to-right assembly: <code>rate.setNext(auth).setNext(role).setNext(controller)</code>. Keep a reference to the <em>head</em> (<code>pipeline</code>) so you invoke the start of the chain!</li>
+    <li><strong>Cheap checks first:</strong> <code>RateLimitHandler</code> runs before <code>AuthHandler</code> so traffic spikes get rejected with a simple integer comparison before cryptographic JWT signature verification consumes CPU.</li>
+    <li><strong>Safe short-circuiting:</strong> Request <code>10.0.0.2</code> stops at <code>AuthHandler</code>; <code>RoleHandler</code> and <code>ControllerHandler</code> are never invoked.</li>
+    <li><strong>Modern Java alternative:</strong> For stateless checks, you can also store handlers in a <code>List&lt;RequestHandler&gt;</code> and iterate with an index pointer (just like Jakarta Servlet's <code>FilterChain</code>), which avoids deep call stacks when chains grow long and prevents accidental cycles.</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Monolithic <code>if/else</code>)</th>
+        <th>After (Chain of Responsibility)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Adding a new check</strong></td>
+        <td>Edit the central method and risk breaking unrelated checks</td>
+        <td>Write a new <code>AbstractRequestHandler</code> subclass and insert it</td>
+      </tr>
+      <tr>
+        <td><strong>Reordering checks</strong></td>
+        <td>Cut and paste conditional blocks carefully</td>
+        <td>Reorder <code>.setNext(...)</code> calls at startup / config time</td>
+      </tr>
+      <tr>
+        <td><strong>Unit testing</strong></td>
+        <td>Must satisfy all earlier checks to reach later logic</td>
+        <td>Test each handler in isolation with a tiny stub next handler</td>
+      </tr>
+      <tr>
+        <td><strong>Reusability</strong></td>
+        <td>Copy-paste or add boolean bypass flags</td>
+        <td>Compose different chains per endpoint from shared handlers</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Single Responsibility (SRP):</strong> Each handler owns one policy — rate limiting, authentication, or RBAC.</li>
+  <li><strong>Open/Closed (OCP):</strong> New checks (audit logging, IP blocklisting, CSRF) are added as new classes without editing existing handlers.</li>
+  <li><strong>Dependency Inversion (DIP):</strong> Both the client and each link depend only on the <code>RequestHandler</code> abstraction, never on concrete successor classes.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Jakarta Servlet <code>FilterChain</code>:</strong> Each <code>Filter.doFilter(req, res, chain)</code> either short-circuits the HTTP response or calls <code>chain.doFilter(req, res)</code> to proceed.</li>
+  <li><strong>Spring Security <code>SecurityFilterChain</code>:</strong> Ordered security filters handle CORS, CSRF, bearer token auth, exception translation, and authorization before reaching your <code>@RestController</code>.</li>
+  <li><strong>Netty <code>ChannelPipeline</code>:</strong> Processes inbound/outbound network buffers through composable decoders, TLS handlers, and business handlers.</li>
+  <li><strong>OkHttp <code>Interceptor</code> Chain:</strong> Wraps outgoing HTTP calls with retries, auth headers, logging, and gzip compression.</li>
+  <li><strong>Approval Workflows:</strong> Expense approvals escalating from Manager → Director → VP based on dollar threshold.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Decouples request senders from the concrete steps handling them.</li>
+      <li>Cleanly supports dynamic composition and reordering of handlers.</li>
+      <li>Enables early short-circuiting to save downstream CPU and I/O.</li>
+      <li>Simplifies unit testing of individual cross-cutting policies.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li>Runtime execution path is harder to trace in a debugger than a flat method.</li>
+      <li>Unconfigured end-of-chain can silently drop requests without a terminal handler.</li>
+      <li>Very long chains increase call-stack depth (mitigated by list-indexed chains).</li>
+      <li>Overkill for 2 simple, fixed conditional checks.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use CoR when:</strong> multiple independent handlers may process, reject, or enrich a request; the exact set or order of handlers changes by route, tenant, or configuration; or you want middleware-style short-circuiting.</li>
+  <li><strong>Avoid CoR when:</strong> there is a single fixed receiver, only two trivial <code>if</code> statements that never change, or every step has complex cross-step branching that reads better as an explicit orchestrator method.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/command">Command</a>: Often passed <em>through</em> a Chain of Responsibility to be validated, authorized, and logged before execution.</li>
+  <li><a href="#/chapter/design-patterns/decorator">Decorator</a>: Similar recursive structure, but Decorators always wrap and enhance the core target rather than choosing whether to forward or abort.</li>
+  <li><a href="#/chapter/design-patterns/composite">Composite</a>: Tree nodes often delegate unhandled operations upward to their parent via CoR.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Forgetting <code>return passToNext(req);</code>:</strong> A handler silently swallows valid requests and never reaches the controller.</li>
+    <li><strong>Returning <code>this</code> vs. <code>next</code> inconsistently:</strong> Calling <code>pipeline.setNext(a); pipeline.setNext(b);</code> overwrites <code>a</code> with <code>b</code> when <code>setNext</code> mutates a single field!</li>
+    <li><strong>Creating a cycle:</strong> Linking <code>c.setNext(a)</code> causes a <code>StackOverflowError</code>. In production frameworks, prefer an immutable <code>List&lt;Handler&gt;</code> with an explicit index cursor.</li>
+    <li><strong>Putting heavy work before cheap checks:</strong> Always run fast rejections (rate limits, basic schema checks) ahead of DB lookups or crypto verification.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How does Chain of Responsibility differ from Decorator if both hold a reference to the same interface?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The difference is <strong>intent and control flow</strong>. A <strong>Decorator</strong> wraps an existing component to augment its behavior (adding caching, compression, or logging) and normally invokes the wrapped object. A <strong>Chain of Responsibility</strong> link decides whether to <em>handle/short-circuit</em> the request or <em>forward</em> it along an ordered pipeline of peers — a request might stop at link 1 without ever reaching the rest of the chain.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you guarantee a request is never silently dropped at the end of a chain?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Attach an explicit <strong>terminal handler</strong> (such as <code>ControllerHandler</code> or a <code>FallbackRejectHandler</code>) at the tail, and have the base handler return a clear default error (e.g., <code>404</code> or throw <code>IllegalStateException</code>) if <code>next == null</code>. You can also validate chain configuration at startup during application wiring.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why do Servlet Filters and Spring Security use a FilterChain object instead of a linked list inside each handler?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Storing filters in an ordered <code>List</code> managed by a <code>FilterChain</code> keeps individual filters <strong>stateless and thread-safe</strong> — the same filter instance can safely serve thousands of concurrent HTTP requests without mutable <code>next</code> pointers, accidental cycles, or shared request state leaking across threads.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-chain-of-responsibility">
+  <script type="application/json">
+    {
+      "title": "Chain of Responsibility Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In an auth pipeline implemented with Chain of Responsibility, what happens when AuthHandler detects an expired JWT?",
+          "options": [
+            "It logs a warning and forwards the request to ControllerHandler.",
+            "It short-circuits the chain and immediately returns 401 Unauthorized without calling downstream handlers.",
+            "It rebuilds the handler chain in reverse order.",
+            "It delegates the error back to RateLimitHandler."
+          ],
+          "answer": 1,
+          "explanation": "Short-circuiting allows a handler to immediately reject an invalid request so downstream handlers (like RoleHandler and ControllerHandler) never run."
+        },
+        {
+          "type": "True / False",
+          "question": "In a pure GoF Chain of Responsibility, the client must hold a direct reference to every handler in the chain.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. The client submits the request only to the head handler and stays decoupled from how many handlers exist or their internal order."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your API is experiencing a DoS flood of unauthenticated requests that overload the CPU during RSA JWT verification. Which CoR adjustment helps immediately?",
+          "options": [
+            "Place RoleHandler before AuthHandler.",
+            "Place RateLimitHandler before AuthHandler so abusive traffic is rejected cheaply before signature verification.",
+            "Merge RateLimitHandler and ControllerHandler into one class.",
+            "Remove the terminal handler."
+          ],
+          "answer": 1,
+          "explanation": "Because CoR handlers are decoupled and order-independent, putting cheap rate limiting first stops floods before expensive cryptographic checks run."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why is an indexed List-based FilterChain often preferred over mutable handler.setNext() pointers in Spring/Jakarta web apps?",
+          "options": [
+            "It prevents short-circuiting so all filters always execute.",
+            "It keeps singleton filter instances stateless, thread-safe, and free from accidental cycles.",
+            "Java 17 forbids abstract classes from holding interface fields.",
+            "It eliminates the need for a common handler interface."
+          ],
+          "answer": 1,
+          "explanation": "A central chain object tracking the list and current position lets filters stay reusable singletons without mutable successor state."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Extend the Java 17 implementation above with a new <code>AuditLogHandler</code> and an <code>IpBlocklistHandler</code>:</p>
+  <ol>
+    <li><code>IpBlocklistHandler</code> should check a <code>Set&lt;String&gt;</code> of blocked IPs and short-circuit with <code>403 Forbidden</code> if matched.</li>
+    <li><code>AuditLogHandler</code> should measure latency using <code>System.nanoTime()</code> <em>before and after</em> calling <code>passToNext(req)</code>, printing the final HTTP status code and duration in microseconds.</li>
+    <li>Place <code>AuditLogHandler</code> at the very front of the chain and verify that even short-circuited <code>401</code> and <code>429</code> responses are audited.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Chain of Responsibility</strong> turns monolithic conditional pipelines into composable, single-responsibility handlers that can forward or short-circuit.</li>
+    <li>Put <strong>cheap rejections first</strong> (rate limits, blocklists) and always include a <strong>terminal handler</strong> so requests are never silently dropped.</li>
+    <li>In multi-threaded Java servers, favor stateless handlers orchestrated by a <code>List</code>-backed chain (like Jakarta Servlet <code>FilterChain</code>).</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/decorator">Decorator</a> · <a href="#/chapter/design-patterns/composite">Composite</a> · <a href="#/chapter/solid/ocp">Open/Closed Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/command">Behavioral: Command →</a></li>
+  </ul>
+</div>

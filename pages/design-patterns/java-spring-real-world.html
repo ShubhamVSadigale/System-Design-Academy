@@ -1,0 +1,281 @@
+<!-- Phase 4 Synthesis Chapter 2: Patterns in Java JDK, Spring Boot & Enterprise Apps -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Java JDK &amp; Spring Boot Patterns — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Spring Core:</strong> <code>ApplicationContext</code> / DI = container-managed singleton scope (<em>not</em> GoF static Singleton); <code>BeanFactory</code> / <code>FactoryBean</code> = Factory; <code>Resource</code> &amp; <code>HandlerMapping</code> = Strategy; <code>JdbcTemplate</code> / <code>RestTemplate</code> = Template Method (+ callbacks); <code>ApplicationEvent</code> / <code>@EventListener</code> = Observer (in-process).</li>
+      <li><strong>Spring AOP Proxy Pitfall:</strong> Uses <strong>JDK Dynamic Proxy</strong> (interface-based) or <strong>CGLIB</strong> (subclass-based). Calling <code>this.myTransactionalMethod()</code> bypasses the proxy completely!</li>
+      <li><strong>JDK Classics:</strong> <code>Runtime.getRuntime()</code> (Singleton), <code>Integer.valueOf()</code> (Flyweight cache + Static Factory), <code>Iterator</code> (Iterator), <code>Collections.unmodifiableList()</code> (unmodifiable Proxy/Decorator view — <em>not</em> deep immutability), <code>Comparator</code> (Strategy), <code>InputStream</code>/<code>BufferedInputStream</code> (Decorator), <code>Executor</code>/<code>Runnable</code>/<code>Callable</code> (Command).</li>
+      <li><strong>Interview Edge:</strong> Always call out <em>where the GoF analogy ends</em> (e.g., Spring singleton bean ≠ GoF classloader Singleton, <code>ApplicationEvent</code> ≠ Kafka Pub/Sub).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Map real classes in <strong>Spring Framework / Spring Boot</strong> and the <strong>Java Standard Library (JDK)</strong> directly to their underlying GoF patterns.</li>
+    <li>Explain how <strong>Spring AOP Proxies (JDK vs CGLIB)</strong> actually work at runtime — and diagnose the classic <strong>self-invocation bug</strong> with <code>@Transactional</code> / <code>@Cacheable</code>.</li>
+    <li>Spot where textbook GoF analogies break down in modern production frameworks.</li>
+    <li>Recognize which pattern combinations power 8 real-world enterprise subsystems.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Perspective</span> 1. Patterns Hide in Plain Sight</h2>
+<p>You rarely write GoF patterns from scratch in Java enterprise code — <strong>you configure and consume them inside the JDK and Spring every day</strong>. In senior interviews, connecting a pattern to real framework internals (and accurately stating its limits!) proves you have built production systems rather than just memorized textbook definitions.</p>
+
+<h2 id="spring-framework"><span class="level-tag level-2">Level 2 – Spring</span> 2. Design Patterns in Spring Framework &amp; Spring Boot</h2>
+
+<h3>2.1 DI &amp; IoC (<code>ApplicationContext</code>) — Container-Managed Scope vs GoF Singleton</h3>
+<p>Spring's default bean scope is named <code>singleton</code>, but it is <strong>not</strong> the classic Gang of Four Singleton pattern.</p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Dimension</th><th>GoF Singleton</th><th>Spring <code>singleton</code> Bean</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Uniqueness boundary</td><td>One instance per <strong>classloader</strong></td><td>One instance per <strong><code>ApplicationContext</code></strong></td></tr>
+      <tr><td>Constructor</td><td><code>private</code> (blocks callers &amp; tests)</td><td>Normal <code>public</code> constructor (easy to instantiate in JUnit)</td></tr>
+      <tr><td>Access mechanism</td><td>Hidden static <code>getInstance()</code> call</td><td>Explicit constructor/field injection (IoC)</td></tr>
+    </tbody>
+  </table>
+</div>
+<div class="callout callout-analogy">
+  <div class="callout-title">⚠️ Analogy Limit</div>
+  <p>Spring beans are typically <strong>stateless</strong> singletons shared across concurrent HTTP worker threads. Putting mutable per-request fields (like <code>private User currentUser;</code>) on a <code>@Service</code> causes thread-safety data leaks across users!</p>
+</div>
+
+<h3>2.2 Factory Pattern (<code>BeanFactory</code> &amp; <code>FactoryBean&lt;T&gt;</code>)</h3>
+<p><code>BeanFactory</code> is a centralized factory container that resolves, instantiates, and wires beans by name or type. For complex custom construction logic (e.g., building a dynamic client or proxy), Spring exposes <code>FactoryBean&lt;T&gt;</code>:</p>
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17 / Spring</span><span>FactoryBean Example</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>@Component
+public class S3ClientFactoryBean implements FactoryBean&lt;S3Client&gt; {
+    @Override
+    public S3Client getObject() {
+        return S3Client.builder().region(Region.AP_SOUTH_1).build();
+    }
+    @Override
+    public Class&lt;?&gt; getObjectType() { return S3Client.class; }
+}
+// Injecting S3Client gives the product of getObject();
+// requesting "&amp;s3ClientFactoryBean" returns the factory itself.</code></pre>
+</div>
+
+<h3>2.3 AOP Proxy (JDK Dynamic Proxy vs CGLIB) — Including the Self-Invocation Pitfall!</h3>
+<p>Cross-cutting annotations like <code>@Transactional</code>, <code>@Async</code>, <code>@Cacheable</code>, and <code>@Retryable</code> are implemented with the <strong>Proxy pattern</strong>. Spring wraps your target bean in a generated proxy object that intercepts incoming calls:</p>
+<ul>
+  <li><strong>JDK Dynamic Proxy:</strong> Creates a runtime class implementing the bean's <em>interface(s)</em> via <code>java.lang.reflect.Proxy</code>. Cannot proxy concrete methods absent from interfaces.</li>
+  <li><strong>CGLIB Proxy (Spring Boot default):</strong> Generates a runtime <em>subclass</em> of your bean via bytecode manipulation. Cannot intercept <code>private</code> or <code>final</code> methods (nor <code>final</code> classes).</li>
+</ul>
+
+<div class="diagram-wrap" style="margin:18px 0; text-align:center;">
+  <svg viewBox="0 0 760 210" style="max-width:100%; height:auto; background:var(--bg-surface-2); border:1px solid var(--border-subtle); border-radius:12px;" role="img" aria-label="Spring AOP Proxy vs self-invocation bypass diagram">
+    <defs>
+      <marker id="aop-ok" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399"></path>
+      </marker>
+      <marker id="aop-bad" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="#f87171"></path>
+      </marker>
+    </defs>
+    <!-- Caller -->
+    <rect x="24" y="54" width="140" height="60" rx="10" fill="var(--bg-surface-1)" stroke="#22d3ee" stroke-width="1.8"></rect>
+    <text x="94" y="81" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:12px; font-weight:700;">Controller</text>
+    <text x="94" y="99" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">external caller</text>
+
+    <!-- Proxy -->
+    <rect x="250" y="34" width="210" height="100" rx="10" fill="rgba(52,211,153,0.12)" stroke="#34d399" stroke-width="2"></rect>
+    <text x="355" y="60" text-anchor="middle" style="fill:#34d399; font-family:var(--font-sans); font-size:12px; font-weight:700;">Spring AOP Proxy</text>
+    <text x="355" y="80" text-anchor="middle" style="fill:var(--text-secondary); font-family:var(--font-mono); font-size:9.5px;">CGLIB / JDK Dynamic Proxy</text>
+    <text x="355" y="100" text-anchor="middle" style="fill:var(--text-secondary); font-family:var(--font-sans); font-size:10px;">Begins TX / checks cache /</text>
+    <text x="355" y="115" text-anchor="middle" style="fill:var(--text-secondary); font-family:var(--font-sans); font-size:10px;">commits or rolls back</text>
+
+    <!-- Target -->
+    <rect x="546" y="34" width="190" height="100" rx="10" fill="var(--bg-surface-1)" stroke="#a78bfa" stroke-width="1.8"></rect>
+    <text x="641" y="60" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:12px; font-weight:700;">OrderService (Target)</text>
+    <text x="641" y="84" text-anchor="middle" style="fill:var(--text-secondary); font-family:var(--font-mono); font-size:10px;">placeOrder()</text>
+    <text x="641" y="108" text-anchor="middle" style="fill:#f59e0b; font-family:var(--font-mono); font-size:10px;">@Transactional save()</text>
+
+    <!-- Normal path -->
+    <line x1="164" y1="84" x2="246" y2="84" stroke="#34d399" stroke-width="2" marker-end="url(#aop-ok)"></line>
+    <text x="205" y="74" text-anchor="middle" style="fill:#34d399; font-family:var(--font-mono); font-size:9px;">intercepted</text>
+    <line x1="460" y1="84" x2="542" y2="84" stroke="#34d399" stroke-width="2" marker-end="url(#aop-ok)"></line>
+    <text x="501" y="74" text-anchor="middle" style="fill:#34d399; font-family:var(--font-mono); font-size:9px;">delegates</text>
+
+    <!-- Self invocation bypass -->
+    <path d="M 641 134 C 641 182, 560 182, 560 140" fill="none" stroke="#f87171" stroke-width="2.2" stroke-dasharray="5 4" marker-end="url(#aop-bad)"></path>
+    <text x="600" y="194" text-anchor="middle" style="fill:#f87171; font-family:var(--font-sans); font-size:10px; font-weight:700;">this.save() bypasses proxy — NO transaction!</text>
+  </svg>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17 / Spring</span><span>Self-Invocation Pitfall</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>@Service
+public class OrderService {
+    public void placeOrder(Order o) {
+        // BUG: "this" is the raw target, NOT the Spring proxy!
+        // @Transactional on saveAndPublish() is silently IGNORED.
+        this.saveAndPublish(o);
+    }
+
+    @Transactional
+    public void saveAndPublish(Order o) { /* DB write */ }
+}
+// FIX: Extract saveAndPublish() into a separate @Service bean (OrderTxService)
+// so calls go through the injected Spring proxy.</code></pre>
+</div>
+
+<h3>2.4 Template Method + Callback (<code>JdbcTemplate</code>, <code>RestTemplate</code>)</h3>
+<p><code>JdbcTemplate</code> locks down the invariant resource-handling skeleton (acquire connection → prepare statement → execute → translate checked <code>SQLException</code> into Spring's unchecked <code>DataAccessException</code> → close resources safely). Instead of forcing you to subclass, it pairs Template Method with a <strong>Strategy/Callback</strong> parameter (<code>RowMapper&lt;T&gt;</code>) so you only supply the row-mapping lambda:</p>
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17 / Spring</span><span>JdbcTemplate (Template + Strategy)</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>List&lt;Order&gt; orders = jdbcTemplate.query(
+    "SELECT id, total_cents FROM orders WHERE status = ?",
+    (rs, rowNum) -&gt; new Order(rs.getLong("id"), rs.getLong("total_cents")), // Callback Strategy
+    "PAID"
+);</code></pre>
+</div>
+<p><code>RestTemplate</code> (and modern fluent <code>RestClient</code>) follow the same principle for HTTP connection setup, message conversion, and error handling.</p>
+
+<h3>2.5 Strategy (<code>Resource</code>, <code>HandlerMapping</code>)</h3>
+<p>Spring's <code>Resource</code> interface abstracts loading bytes identically regardless of backend: <code>ClassPathResource</code>, <code>FileSystemResource</code>, <code>UrlResource</code>, or <code>ByteArrayResource</code>. Similarly, Spring MVC's <code>DispatcherServlet</code> delegates route lookup to interchangeable <code>HandlerMapping</code> strategies (e.g., <code>RequestMappingHandlerMapping</code> for <code>@RequestMapping</code> annotations).</p>
+
+<h3>2.6 Observer (<code>ApplicationEvent</code> &amp; <code>@EventListener</code>)</h3>
+<p>Spring's <code>ApplicationEventPublisher</code> implements an <strong>in-process Observer</strong>: publishing an event notifies all matching <code>@EventListener</code> beans. <strong>Analogy limit:</strong> by default, <code>@EventListener</code> runs <em>synchronously on the caller's thread</em> and participates in the same transaction — it is <strong>not</strong> a durable distributed Pub/Sub broker like Kafka! For DB-safe side effects, use <code>@TransactionalEventListener(phase = AFTER_COMMIT)</code>.</p>
+
+<h2 id="java-jdk"><span class="level-tag level-2">Level 2 – JDK</span> 3. Design Patterns in the Java Standard Library (JDK)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>JDK API</th>
+        <th>Pattern(s)</th>
+        <th>How It Works &amp; Analogy Limit</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>Runtime.getRuntime()</code></td>
+        <td><strong>Singleton</strong></td>
+        <td>Eager JVM-wide singleton representing the current runtime environment; private constructor blocks callers.</td>
+      </tr>
+      <tr>
+        <td><code>Calendar.getInstance()</code></td>
+        <td><strong>Static Factory</strong></td>
+        <td>Returns locale/timezone-appropriate subclass (e.g., <code>GregorianCalendar</code>). Often mislabeled as Singleton — it creates a <em>new</em> instance per call!</td>
+      </tr>
+      <tr>
+        <td><code>Integer.valueOf(int)</code></td>
+        <td><strong>Flyweight + Static Factory</strong></td>
+        <td>Caches boxed instances from <code>-128</code> to <code>127</code> (configurable upper bound via <code>AutoBoxCacheMax</code>), reusing immutable objects instead of allocating.</td>
+      </tr>
+      <tr>
+        <td><code>Iterator&lt;E&gt;</code> / enhanced <code>for</code></td>
+        <td><strong>Iterator</strong></td>
+        <td>Uniform traversal over <code>ArrayList</code>, <code>HashSet</code>, <code>TreeMap</code> without exposing internal array/node layouts.</td>
+      </tr>
+      <tr>
+        <td><code>Collections.unmodifiableList()</code></td>
+        <td><strong>Decorator / Protection Proxy</strong></td>
+        <td>Wraps a list to throw <code>UnsupportedOperationException</code> on mutators. <strong>Limit:</strong> it is a <em>view</em>, not a deep immutable copy — mutating the backing list still mutates the view!</td>
+      </tr>
+      <tr>
+        <td><code>Comparator&lt;T&gt;</code></td>
+        <td><strong>Strategy</strong></td>
+        <td>Passed to <code>List.sort()</code> / <code>TreeSet</code> to swap ordering logic at runtime without modifying domain objects.</td>
+      </tr>
+      <tr>
+        <td><code>BufferedInputStream</code>, <code>GZIPInputStream</code></td>
+        <td><strong>Decorator</strong></td>
+        <td>Wraps another <code>InputStream</code> to layer buffering, decompression, or checksum calculation dynamically without subclass explosion.</td>
+      </tr>
+      <tr>
+        <td><code>Executor</code> / <code>Runnable</code> / <code>Callable</code></td>
+        <td><strong>Command</strong></td>
+        <td>Encapsulates executable work as an object that can be queued, scheduled, retried, or dispatched across thread pools.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Classic Java Interview Trap: <code>==</code> with <code>Integer.valueOf()</code></div>
+  <p>Because of Flyweight caching, <code>Integer.valueOf(100) == Integer.valueOf(100)</code> evaluates to <code>true</code>, whereas <code>Integer.valueOf(200) == Integer.valueOf(200)</code> evaluates to <code>false</code>! Always compare boxed numbers with <code>.equals()</code>.</p>
+</div>
+
+<h2 id="enterprise-apps"><span class="level-tag level-3">Level 3 – Enterprise</span> 4. How Patterns Cooperate in Enterprise Applications</h2>
+<p>Real production features never use just one pattern — they compose several small, focused patterns along clear boundaries:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Enterprise Subsystem</th>
+        <th>Primary Patterns Used</th>
+        <th>Concrete Responsibility Breakdown</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Payment Processing</strong></td>
+        <td>Strategy, Factory, Adapter, Decorator, State, Observer</td>
+        <td><em>Strategy</em> per method (Card/UPI/Wallet); <em>Adapter</em> wraps Stripe/Razorpay SDKs; <em>Decorator</em> adds idempotency/retry/metrics; <em>State</em> tracks PENDING → AUTHORIZED → CAPTURED → REFUNDED; <em>Observer</em> triggers receipts.</td>
+      </tr>
+      <tr>
+        <td><strong>Notifications</strong></td>
+        <td>Strategy, Factory, Adapter, Observer, Decorator, CoR</td>
+        <td><em>Observer</em> listens to domain events; <em>Strategy</em> + <em>Adapter</em> for Email/SMS/Push vendors; <em>Decorator</em> adds templating &amp; rate-limit guards; <em>CoR</em> handles fallback (Push → SMS → Email).</td>
+      </tr>
+      <tr>
+        <td><strong>Authentication Pipelines</strong></td>
+        <td>Chain of Responsibility, Proxy, Strategy</td>
+        <td>Spring Security <code>FilterChain</code> = <em>CoR</em>; JWT/OAuth2/API-key authenticators = <em>Strategy</em>; method-level <code>@PreAuthorize</code> = <em>Proxy</em>.</td>
+      </tr>
+      <tr>
+        <td><strong>Logging &amp; Observability</strong></td>
+        <td>Facade, Decorator, Singleton (per context), Chain of Responsibility</td>
+        <td>SLF4J = <em>Facade</em> over Logback/Log4j2; MDC/structured wrappers = <em>Decorator</em>; log appender pipelines/filters = <em>CoR</em>.</td>
+      </tr>
+      <tr>
+        <td><strong>File Storage</strong></td>
+        <td>Strategy, Adapter, Proxy, Composite</td>
+        <td><code>StoragePort</code> interface with Local/S3/GCS = <em>Strategy</em> + <em>Adapter</em>; signed-URL/CDN caching wrapper = <em>Proxy</em>; folder/object trees = <em>Composite</em>.</td>
+      </tr>
+      <tr>
+        <td><strong>Report Generation</strong></td>
+        <td>Template Method, Builder, Strategy, Bridge</td>
+        <td>Standard report lifecycle = <em>Template Method</em>; filter/query spec = <em>Builder</em>; PDF/CSV/XLSX renderers = <em>Strategy</em> / <em>Bridge</em>.</td>
+      </tr>
+      <tr>
+        <td><strong>Order Management</strong></td>
+        <td>State, Command, Facade, Observer / Pub/Sub</td>
+        <td>Strict order lifecycle transitions = <em>State</em>; checkout orchestration = <em>Facade</em>; async fulfillment tasks = <em>Command</em>; downstream alerts = <em>Pub/Sub</em> (Outbox + Kafka).</td>
+      </tr>
+      <tr>
+        <td><strong>API Integration</strong></td>
+        <td>Adapter, Facade, Decorator, Proxy</td>
+        <td>External vendor DTO translation = <em>Adapter</em>; resilience wrappers (timeout, circuit breaker, retry, logging) = <em>Decorator</em> / Resilience4j <em>Proxy</em>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="summary">5. Key Takeaways &amp; Next Step</h2>
+<div class="card">
+  <ul>
+    <li>Know <strong>Spring AOP's proxy mechanics</strong> (JDK vs CGLIB) and why <code>this.method()</code> silently skips <code>@Transactional</code> and <code>@Cacheable</code>.</li>
+    <li>Be precise about <strong>where textbook analogies stop</strong>: Spring singleton scope ≠ GoF Singleton, <code>Calendar.getInstance()</code> ≠ Singleton, <code>Collections.unmodifiableList()</code> ≠ deep immutability, <code>ApplicationEvent</code> ≠ Kafka Pub/Sub.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/interview-exercises">Question Bank &amp; Refactoring Exercises →</a></li>
+  </ul>
+</div>

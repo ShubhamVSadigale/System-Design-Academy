@@ -1,0 +1,311 @@
+<!-- LLD Fundamentals Chapter 2: LLD vs HLD (Design Lens) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ LLD vs HLD (Design Lens) — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Different Grading Rubrics:</strong> HLD grades <em>scale, availability, data flow, and trade-offs across machines</em>; LLD grades <em>modularity, invariants, extensibility, and thread safety inside one service</em>.</li>
+      <li><strong>Two-Way Feedback Loop:</strong> HLD defines the service contract and latency budget; LLD can break HLD if a coarse lock, N+1 query, or unbounded map stalls every pod.</li>
+      <li><strong>Artifacts:</strong> HLD produces context diagrams, capacity math, replication/sharding, and SLOs. LLD produces class/state/sequence diagrams, schemas/constraints, locking rules, and modular Java code.</li>
+      <li><strong>Classic Interview Mistake:</strong> Drawing Kafka clusters for 15 minutes during "Design a Vending Machine," or writing Java getters during "Design Uber at 10M DAU."</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Separate exact interview expectations for a 45-minute HLD round versus an LLD or machine-coding round.</li>
+    <li>Identify the concrete seam where distributed architecture decisions translate into Java classes and SQL constraints.</li>
+    <li>Recognize when an LLD flaw secretly destroys an HLD scalability promise under load.</li>
+    <li>Practice zooming in and out smoothly when a Senior/Staff interviewer pivots mid-session.</li>
+  </ul>
+</div>
+
+<h2 id="lens-intro"><span class="level-tag level-1">Level 1 – Beginner</span> Same Problem, Two Completely Different Lenses</h2>
+<div class="deep-dive-only">
+  <p>Earlier in <a href="#/chapter/fundamentals/lld-vs-hld">Fundamentals: LLD vs HLD</a>, you saw the macro-versus-micro analogy of city highways versus room wiring. Now let us apply the <strong>interview and architecture-review lens</strong>: why do strong backend engineers still fail rounds when they know the product deeply?</p>
+  <p>Most often, they answer the <em>wrong zoom level</em>. In a <a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking</a> interview, an HLD panel expects CDN caching for show posters, read replicas for browsing theaters, and queue-based async ticket emails. An LLD panel expects <code>Show</code>, <code>ShowSeat</code>, a TTL <code>SeatLock</code>, a booking state machine preventing illegal transitions, and clean handling when two threads request Seat F7 in the same millisecond.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">✈️ Real-World Analogy — Air Traffic Control vs. Cockpit Checklist</div>
+    <p><strong>HLD</strong> resembles Air Traffic Control: spacing flights across continents, rerouting around storms, sizing runway capacity, and handling airport closures without cascading delays. <strong>LLD</strong> resembles the cockpit checklist and flight-control computer: preventing contradictory actuator commands, enforcing stall limits, and keeping hydraulic sensors fail-safe. You never ask ATC to wire the rudder, and a pilot mid-landing does not redesign regional airspace.</p>
+  </div>
+</div>
+
+<h2 id="seam-mechanics"><span class="level-tag level-2">Level 2 – Technical</span> How LLD Decisions Secretly Govern HLD Scale</h2>
+<div class="deep-dive-only">
+  <p>In production reviews, treating HLD and LLD as unrelated silos causes nasty outages. Four specific LLD choices routinely make or break HLD guarantees:</p>
+  <ul>
+    <li><strong>Lock Granularity vs. Pod Throughput:</strong> HLD provisions 12 pods for 6,000 RPS. If LLD puts <code>synchronized</code> on <code>BookingService.book()</code> across a remote payment call, each pod serializes down to ~2 RPS, blowing the latency SLO.</li>
+    <li><strong>State Placement vs. Horizontal Scaling:</strong> HLD assumes stateless pods behind a load balancer. If LLD keeps active carts or seat locks in a static <code>HashMap</code> without external coordination, round-robin routing silently loses locks across replicas (see <a href="#/chapter/fundamentals/stateless-vs-stateful">Stateless vs Stateful</a>).</li>
+    <li><strong>Memory Growth vs. OOM Cascades:</strong> HLD plans 4 GB heap per pod. If LLD appends every processed event to an unbounded <code>ArrayList</code> or cache without TTL/eviction, GC pauses spike P99 latency before crashing pods in lockstep.</li>
+    <li><strong>Idempotency &amp; Boundaries vs. Retries:</strong> HLD enables automatic client/gateway retries on HTTP 504. If LLD's <code>charge()</code> method lacks an idempotency key guard, every network hiccup double-charges the customer.</li>
+  </ul>
+  <p><strong>When to Pivot Lenses in Interviews:</strong> Stay at the HLD altitude while bounding throughput, storage, and failure domains. Drop to LLD only for the 1–2 hardest correctness invariants—such as atomic seat reservation or token-bucket refill math—or whenever the interviewer explicitly says, "Show me the classes and code for this."</p>
+</div>
+
+<h2 id="seam-diagram">Visual Bridge: Where HLD Promises Meet LLD Invariants</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 265" width="100%" role="img" aria-label="Bidirectional feedback loop diagram showing HLD promises on the left connecting via contract seam to LLD enforcement on the right" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <defs>
+          <marker id="dl-arr-c" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+          </marker>
+          <marker id="dl-arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-rose)"/>
+          </marker>
+        </defs>
+        <rect x="16" y="16" width="248" height="232" rx="12" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.7"/>
+        <text x="140" y="42" text-anchor="middle" fill="var(--accent-cyan)" font-size="11.5" font-weight="700">HLD PROMISE (MACRO)</text>
+        <rect x="34" y="60" width="212" height="36" rx="7" fill="rgba(6,182,212,0.12)" stroke="var(--border-strong)"/>
+        <text x="140" y="82" text-anchor="middle" fill="var(--text-primary)" font-size="10.5">6,000 RPS stateless API fleet</text>
+        <rect x="34" y="108" width="212" height="36" rx="7" fill="rgba(6,182,212,0.12)" stroke="var(--border-strong)"/>
+        <text x="140" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="10.5">Zero double-booked seats</text>
+        <rect x="34" y="156" width="212" height="36" rx="7" fill="rgba(6,182,212,0.12)" stroke="var(--border-strong)"/>
+        <text x="140" y="178" text-anchor="middle" fill="var(--text-primary)" font-size="10.5">Safe retries on 504 timeout</text>
+        <rect x="34" y="204" width="212" height="28" rx="7" fill="rgba(6,182,212,0.08)" stroke="var(--border-strong)"/>
+        <text x="140" y="222" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">P99 &lt; 120 ms · 4 GB pod limit</text>
+
+        <rect x="308" y="48" width="204" height="168" rx="12" fill="rgba(245,158,11,0.12)" stroke="var(--accent-amber)" stroke-width="1.8" stroke-dasharray="6 4"/>
+        <text x="410" y="76" text-anchor="middle" fill="var(--accent-amber)" font-size="11" font-weight="700">THE CONTRACT SEAM</text>
+        <text x="410" y="104" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="600">API Request/Response</text>
+        <text x="410" y="128" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="600">Consistency &amp; Lock Model</text>
+        <text x="410" y="152" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="600">Idempotency Semantics</text>
+        <text x="410" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="600">Memory &amp; Timeout Budgets</text>
+
+        <rect x="556" y="16" width="248" height="232" rx="12" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.7"/>
+        <text x="680" y="42" text-anchor="middle" fill="var(--accent-emerald)" font-size="11.5" font-weight="700">LLD REALITY (MICRO)</text>
+        <rect x="574" y="60" width="212" height="36" rx="7" fill="rgba(16,185,129,0.12)" stroke="var(--border-strong)"/>
+        <text x="680" y="82" text-anchor="middle" fill="var(--text-primary)" font-size="10.5">Fine-grained / lock-free code</text>
+        <rect x="574" y="108" width="212" height="36" rx="7" fill="rgba(16,185,129,0.12)" stroke="var(--border-strong)"/>
+        <text x="680" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="10.5">Atomic seat lock + UNIQUE key</text>
+        <rect x="574" y="156" width="212" height="36" rx="7" fill="rgba(16,185,129,0.12)" stroke="var(--border-strong)"/>
+        <text x="680" y="178" text-anchor="middle" fill="var(--text-primary)" font-size="10.5">IdempotencyLedger check</text>
+        <rect x="574" y="204" width="212" height="28" rx="7" fill="rgba(16,185,129,0.08)" stroke="var(--border-strong)"/>
+        <text x="680" y="222" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Bounded LRU / TTL eviction</text>
+
+        <line x1="264" y1="98" x2="304" y2="98" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#dl-arr-c)"/>
+        <line x1="512" y1="98" x2="552" y2="98" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#dl-arr-c)"/>
+        <line x1="556" y1="168" x2="516" y2="168" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#dl-arr-r)"/>
+        <line x1="308" y1="168" x2="268" y2="168" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#dl-arr-r)"/>
+        <text x="410" y="242" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Top arrow: HLD constrains LLD design  |  Bottom arrow: LLD bottlenecks feed back into HLD failure</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="java-example"><span class="level-tag level-3">Level 3 – Practical</span> Java 17 Example: Fine-Grained Lock &amp; Idempotency Seam</h2>
+<div class="deep-dive-only">
+  <p>Consider how a single-process seat reservation component honors HLD concurrency and retry guarantees cleanly without synchronizing the whole service or holding a lock across remote payment I/O:</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java 17</span><span>SeatHoldCoordinator.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+
+public record SeatHold(String showSeatId, String userId, String idempotencyKey, Instant expiresAt) {
+    public boolean isExpired(Instant now) {
+        return !now.isBefore(expiresAt);
+    }
+}
+
+public final class SeatHoldCoordinator {
+    private final ConcurrentHashMap&lt;String, SeatHold&gt; holdsBySeat = new ConcurrentHashMap&lt;&gt;();
+    private final ConcurrentHashMap&lt;String, SeatHold&gt; holdsByIdemKey = new ConcurrentHashMap&lt;&gt;();
+    private final Clock clock;
+    private final Duration holdTtl;
+
+    public SeatHoldCoordinator(Clock clock, Duration holdTtl) {
+        this.clock = Objects.requireNonNull(clock);
+        this.holdTtl = Objects.requireNonNull(holdTtl);
+    }
+
+    // Lock-free per-key atomicity via ConcurrentHashMap.compute (no global monitor!)
+    public SeatHold tryHold(String showSeatId, String userId, String idempotencyKey) {
+        SeatHold existingForKey = holdsByIdemKey.get(idempotencyKey);
+        if (existingForKey != null) {
+            return existingForKey; // Safe retry returns identical hold
+        }
+        Instant now = Instant.now(clock);
+        SeatHold result = holdsBySeat.compute(showSeatId, (key, current) -&gt; {
+            if (current != null &amp;&amp; !current.isExpired(now) &amp;&amp; !current.userId().equals(userId)) {
+                throw new IllegalStateException("Seat " + key + " is currently held");
+            }
+            return new SeatHold(key, userId, idempotencyKey, now.plus(holdTtl));
+        });
+        holdsByIdemKey.putIfAbsent(idempotencyKey, result);
+        return result;
+    }
+}</code></pre>
+  </div>
+  <p>This illustrates both sides of the seam in one glance: <code>compute</code> locks only the hash bucket for one <code>showSeatId</code> so different seats execute in parallel, while in a multi-pod HLD deployment you would note honestly that the same invariant shifts to Redis Lua or a PostgreSQL <code>UNIQUE</code> constraint + version column (and bound/expire <code>holdsByIdemKey</code> so memory cannot grow forever!).</p>
+</div>
+
+<h2 id="comparison-table">Interview Calibration Matrix: What to Spend Time On</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Interview Aspect</th>
+        <th>HLD Round (45–60 min)</th>
+        <th>LLD / OOD Round (45–60 min)</th>
+        <th>Machine Coding (90–120 min)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Scope &amp; Requirements</strong></td>
+        <td>DAU, read/write ratio, SLOs, geo</td>
+        <td>Use cases, rules, edge cases, extensions</td>
+        <td>Exact MVP spec + CLI/test driver</td>
+      </tr>
+      <tr>
+        <td><strong>Core Deliverable</strong></td>
+        <td>Distributed component topology</td>
+        <td>Class diagram, interfaces, key flows</td>
+        <td>Compilable, runnable, tested repo</td>
+      </tr>
+      <tr>
+        <td><strong>Data Modeling</strong></td>
+        <td>SQL vs NoSQL, sharding key, cache</td>
+        <td>Entities, value objects, relationships</td>
+        <td>Clean in-memory repositories + DTOs</td>
+      </tr>
+      <tr>
+        <td><strong>Concurrency Focus</strong></td>
+        <td>Replication lag, Saga, 2PC, CAP</td>
+        <td>Locks, atomics, state guards, TTL</td>
+        <td>Thread-safe demo proving no races</td>
+      </tr>
+      <tr>
+        <td><strong>Fatal Time Sink</strong></td>
+        <td>Coding helper parsers/DTOs</td>
+        <td>Debating AWS VPC or Kafka partitions</td>
+        <td>Over-designing abstractions with zero running code</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="common-mistakes"><span class="level-tag level-4">Level 4 – Trade-offs</span> Lens-Mixing Traps</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes Across Design Rounds</div>
+  <ul>
+    <li><strong>HLD buzzword drift in LLD:</strong> Dropping "Redis Sentinel" and "Kafka" into a single-JVM <a href="#/chapter/lld-cases/tic-tac-toe">Tic-Tac-Toe</a> or <a href="#/chapter/lld-cases/cache-implementation">LRU/LFU Cache</a> question instead of writing clean interfaces.</li>
+    <li><strong>Ignoring multi-node reality in caveats:</strong> Saying "<code>ConcurrentHashMap</code> solves booking across 10 servers" shows you missed the boundary between JVM-local LLD and distributed HLD.</li>
+    <li><strong>Premature decomposition:</strong> Turning one domain class into three microservices in an HLD diagram because you wanted separation of concerns that belongs inside Java packages.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. An interviewer asks "Design a Rate Limiter." Is that HLD or LLD?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>It can be either! Always clarify within the first 60 seconds: "Would you like us to focus on the distributed architecture across API gateways and Redis, or the in-process Java class design with pluggable Token Bucket / Sliding Window algorithms?" Asking first avoids losing 20 minutes at the wrong altitude.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How should you mention distributed constraints inside an LLD interview?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Model the interface cleanly first (e.g., <code>SeatLockStore</code>), implement a thread-safe in-memory adapter for the round, and add one crisp sentence: "To scale horizontally across pods, we swap this adapter for a Redis Lua or DB-backed conditional update without touching booking logic."</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Name one LLD decision that causes tail-latency spikes even when average CPU is low.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Holding a shared lock (<code>synchronized</code> or single-stripe <code>ReentrantLock</code>) while calling a downstream HTTP service or slow DB query. Average CPU stays low because threads are simply parked waiting for the monitor, while P99 latency explodes linearly with concurrency.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. In a Staff-level design doc, how do you prevent HLD and LLD sections from fighting each other?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Write explicit contract invariants between them—for instance, "Order Service owns order state; writes must be idempotent under key <code>requestId</code>; lock duration &lt; 10 ms; no remote I/O inside DB transactions." Teams review HLD topology against those invariants, then verify LLD code enforces them.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="lld-lld-vs-hld">
+  <script type="application/json">
+    {
+      "title": "LLD vs HLD (Design Lens) — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "You get the ambiguous prompt: 'Design a Notification Service.' What is the strongest first move?",
+          "options": [
+            "Immediately draw five Kafka topics and a multi-region failover chart.",
+            "Clarify whether the interviewer wants HLD (throughput, queues, DLQs) or LLD (channel interfaces, templates, retry strategy classes).",
+            "Begin typing getters and setters for Notification.java.",
+            "Propose migrating the company to microservices."
+          ],
+          "answer": 1,
+          "explanation": "Ambiguous prompts like Rate Limiter or Notification Service appear in both HLD and LLD interviews. Confirming the zoom level in the first minute aligns expectations."
+        },
+        {
+          "type": "True / False",
+          "question": "Using a JVM-local ConcurrentHashMap guarantees zero double bookings when 6 identical stateless pods sit behind a round-robin load balancer.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Each JVM owns a separate heap; two pods can simultaneously reserve the same seat in their local maps. Multi-pod correctness requires shared atomic storage (e.g., DB constraint or Redis Lua)."
+        },
+        {
+          "type": "Scenario",
+          "question": "In SeatHoldCoordinator above, holdsByIdemKey never removes expired keys. Which HLD SLO is eventually violated even though unit tests pass?",
+          "options": [
+            "DNS resolution TTL.",
+            "Pod memory stability and P99 latency (eventual OOM crash after heavy GC pressure).",
+            "TLS certificate expiration.",
+            "HTTP/2 header compression ratio."
+          ],
+          "answer": 1,
+          "explanation": "An unbounded map retained in memory leaks heap linearly with traffic, causing escalating garbage collection pauses and eventually OutOfMemoryError restarts."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which LLD pattern keeps a single-process interview solution cleanly ready to evolve to distributed storage later?",
+          "options": [
+            "Exposing HashMap fields publicly so controllers can swap them later.",
+            "Abstracting storage behind a small port interface (e.g., SeatLockStore) with an in-memory implementation today.",
+            "Adding static global variables shared across all service classes.",
+            "Duplicating the entire service per deployment environment."
+          ],
+          "answer": 1,
+          "explanation": "A narrow port interface decouples domain orchestration from storage mechanics, allowing a Redis or SQL adapter to drop in cleanly without rewriting business rules."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Match your answer's <strong>zoom level</strong> to the round: HLD = cross-node topology and scale; LLD = cohesive internals, invariants, and concurrency.</li>
+    <li>HLD promises fail fast when LLD ignores lock scope, bounded memory, statelessness, or idempotency.</li>
+    <li>Bridge both worlds cleanly using narrow port interfaces with honest notes on multi-pod trade-offs.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Chapters:</strong> <a href="#/chapter/fundamentals/lld-vs-hld">Fundamentals: LLD vs HLD</a> · <a href="#/chapter/fundamentals/stateless-vs-stateful">Stateless vs Stateful</a> · <a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking</a> · <a href="#/chapter/lld-cases/cache-implementation">LRU/LFU Cache</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/lld/when-lld-required">When is LLD Required?</a> to balance real extensibility against over-engineering and YAGNI.</p>

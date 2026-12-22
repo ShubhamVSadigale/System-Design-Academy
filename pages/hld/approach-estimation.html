@@ -1,0 +1,345 @@
+<!-- Phase 6 HLD Core Chapter: 18-Step Approach & Back-of-the-Envelope Estimation -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Approach &amp; Estimation — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Golden Constants:</strong> 1 day = <code>86,400 s ≈ 10⁵ s</code> (exact 100K makes mental math trivial). 1 year = <code>365 days ≈ 3.15 × 10⁷ s</code>.</li>
+      <li><strong>Average → Peak Rule:</strong> <code>Avg RPS = Daily Requests / 86,400</code>. Multiply by <strong>2×–5×</strong> for normal daily peaks, or <strong>10×+</strong> for flash sales/live events.</li>
+      <li><strong>Storage Formula:</strong> <code>Writes/day × Avg Payload Size × 365 × Retention Years × Replication Factor</code> (usually 3× for HA).</li>
+      <li><strong>Bandwidth Formula:</strong> <code>RPS × Avg Payload Bytes × 8 bits/byte</code> → convert to <code>Mbps</code> or <code>Gbps</code>.</li>
+      <li><strong>Power-of-10 Quick Map:</strong> <code>1 KB = 10³ B</code> · <code>1 MB = 10⁶ B</code> · <code>1 GB = 10⁹ B</code> · <code>1 TB = 10¹² B</code> · <code>1 PB = 10¹⁵ B</code>.</li>
+      <li><strong>Worked Anchor (1M DAU, 20 reqs/day):</strong> 20M req/day → <code>~231 avg RPS</code>, <code>~694–1,157 peak RPS</code> (3×–5×).</li>
+      <li><strong>Never waste 15 minutes estimating!</strong> Spend <strong>3–5 minutes</strong> on numbers that actually change the design (DB type, sharding, cache size, bandwidth).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Execute a repeatable <strong>18-step system design framework</strong> that covers every dimension expected in Staff-level interviews.</li>
+    <li>Perform fast, accurate <strong>back-of-the-envelope calculations</strong> for DAU, MAU, RPS, peak traffic, storage, bandwidth, and replication overhead.</li>
+    <li>Convert confidently between binary/decimal data units (<code>KB/MB/GB/TB</code>), network rates (<code>Mbps/Gbps</code>), and latency scales (<code>µs/ms/s</code>).</li>
+    <li>Work end-to-end through a real <strong>10M registered / 1M DAU / 100K peak concurrent / 20 reqs/day</strong> sizing example.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: INTERACTIVE ESTIMATOR WIDGET -->
+<!-- ====================================================================== -->
+<h2 id="interactive-estimator"><span class="level-tag level-1">Interactive Lab</span> Live Back-of-the-Envelope Capacity Estimator</h2>
+<p>Adjust DAU, requests per user, read/write ratio, payload size, peak multiplier, and replication factor below to watch RPS, storage, bandwidth, and cache budgets update instantly.</p>
+
+<div data-widget="hld-estimator"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: THE 18-STEP SYSTEM DESIGN APPROACH -->
+<!-- ====================================================================== -->
+<h2 id="18-step-approach"><span class="level-tag level-2">Level 2 – Structured</span> The 18-Step System Design Approach</h2>
+
+<div class="deep-dive-only">
+  <p>In both real RFC reviews and 45-minute interviews, a structured playbook prevents blind spots. You do <em>not</em> recite all 18 headings robotically — instead, you treat them as a mental checklist that adapts smoothly to the problem at hand.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🩺 Real-World Analogy — Pilot Pre-Flight Checklist</div>
+    <p>An experienced airline pilot doesn't guess from memory whether the flaps, fuel, and hydraulics are ready. A crisp checklist prevents skipping an obvious failure mode under time pressure — freeing your brain to focus on the hard engineering trade-offs.</p>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Phase</th>
+        <th>Steps (1–18)</th>
+        <th>What You Deliver</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Phase A:<br>Scope &amp; Requirements</strong><br>(~5 min)</td>
+        <td>
+          <strong>1.</strong> Clarify the problem &amp; user personas<br>
+          <strong>2.</strong> Define Functional Requirements (FRs)<br>
+          <strong>3.</strong> Define Non-Functional Requirements (NFRs: SLA, latency, consistency)<br>
+          <strong>4.</strong> Explicitly state Out-of-Scope items
+        </td>
+        <td>Shared contract with stakeholders; prevents building the wrong system.</td>
+      </tr>
+      <tr>
+        <td><strong>Phase B:<br>Scale &amp; Contracts</strong><br>(~5 min)</td>
+        <td>
+          <strong>5.</strong> Back-of-the-envelope capacity estimation<br>
+          <strong>6.</strong> Define read/write ratios &amp; traffic shape (spiky vs steady)<br>
+          <strong>7.</strong> Design core API contracts (REST/gRPC/WebSocket, pagination, idempotency)<br>
+          <strong>8.</strong> Sketch initial data model / entity relationships
+        </td>
+        <td>Exact order-of-magnitude numbers that justify caching, queues, or sharding.</td>
+      </tr>
+      <tr>
+        <td><strong>Phase C:<br>High-Level Architecture</strong><br>(~12 min)</td>
+        <td>
+          <strong>9.</strong> Draw end-to-end HLD (Client → CDN/Edge → Gateway → Services → DB)<br>
+          <strong>10.</strong> Choose storage engines (SQL vs NoSQL, blob, search, time-series)<br>
+          <strong>11.</strong> Define sync vs async flows (queues/streams/events)<br>
+          <strong>12.</strong> Place caching layers (client, CDN, Redis, DB buffer) &amp; eviction policy
+        </td>
+        <td>Clean baseline diagram showing happy-path read &amp; write flows.</td>
+      </tr>
+      <tr>
+        <td><strong>Phase D:<br>Deep Dives &amp; Scale</strong><br>(~15 min)</td>
+        <td>
+          <strong>13.</strong> Partitioning / sharding strategy &amp; hot-key mitigation<br>
+          <strong>14.</strong> Concurrency, consistency, transactions &amp; idempotency<br>
+          <strong>15.</strong> Fault tolerance (SPOF removal, retries, circuit breakers, DLQ)<br>
+          <strong>16.</strong> Security &amp; compliance (TLS, AuthN/Z, rate limiting, PII encryption)
+        </td>
+        <td>Staff-level depth on the 2–3 hardest bottlenecks of this specific system.</td>
+      </tr>
+      <tr>
+        <td><strong>Phase E:<br>Operate &amp; Summarize</strong><br>(~5 min)</td>
+        <td>
+          <strong>17.</strong> Observability &amp; deployment (metrics, traces, alerts, canary rollouts, DR)<br>
+          <strong>18.</strong> Trade-offs summary, bottlenecks remaining &amp; evolution path
+        </td>
+        <td>Mature engineering close: shows you can <em>run</em> what you draw.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: UNITS & REFERENCE NUMBERS -->
+<!-- ====================================================================== -->
+<h2 id="units-and-numbers"><span class="level-tag level-2">Level 2 – Technical</span> Essential Units &amp; Latency Numbers Every Architect Knows</h2>
+
+<div class="deep-dive-only">
+  <p>Estimation errors almost always come from mixing <strong>bytes (B)</strong> with <strong>bits (b)</strong>, or confusing <strong>milliseconds (ms)</strong> with <strong>microseconds (µs)</strong>. Lock these tables in memory:</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0;">Storage &amp; Bandwidth Units</h4>
+    <table class="data-table" style="font-size:0.86rem;">
+      <thead><tr><th>Unit</th><th>Approx. Value</th><th>Mental Shortcut</th></tr></thead>
+      <tbody>
+        <tr><td><code>1 Byte (B)</code></td><td>8 bits (b)</td><td>Always ×8 for network bps</td></tr>
+        <tr><td><code>1 KB</code></td><td>1,000 B (10³)</td><td>Short JSON / tweet row</td></tr>
+        <tr><td><code>1 MB</code></td><td>1,000 KB (10⁶ B)</td><td>High-res thumbnail / photo</td></tr>
+        <tr><td><code>1 GB</code></td><td>1,000 MB (10⁹ B)</td><td>1 hour compressed 720p video</td></tr>
+        <tr><td><code>1 TB</code></td><td>1,000 GB (10¹² B)</td><td>Small SaaS database</td></tr>
+        <tr><td><code>1 PB</code></td><td>1,000 TB (10¹⁵ B)</td><td>Large media/log warehouse</td></tr>
+        <tr><td><code>1 Gbps</code></td><td>1,000 Mbps</td><td><strong>~125 MB/s</strong> usable payload</td></tr>
+      </tbody>
+    </table>
+    <p style="font-size:0.8rem; opacity:0.8; margin-bottom:0;"><em>Note: Disk vendors &amp; networks use decimal (10³); OS memory uses binary KiB/MiB/GiB (1024). Rounding to 10³ is accurate enough (~2–7% diff) for HLD math.</em></p>
+  </div>
+
+  <div class="card">
+    <h4 style="margin-top:0;">Order-of-Magnitude Latency Ladder</h4>
+    <table class="data-table" style="font-size:0.86rem;">
+      <thead><tr><th>Operation</th><th>Latency</th><th>Relative Scale</th></tr></thead>
+      <tbody>
+        <tr><td>L1 CPU cache ref</td><td>~1 ns</td><td>1×</td></tr>
+        <tr><td>Main RAM read</td><td>~100 ns</td><td>100×</td></tr>
+        <tr><td>Redis / Memcached (same AZ)</td><td>~0.5–1 ms</td><td>~10,000×</td></tr>
+        <tr><td>NVMe SSD random read</td><td>~0.1 ms</td><td>1,000×</td></tr>
+        <tr><td>Intra-datacenter round trip</td><td>~0.5 ms</td><td>5,000×</td></tr>
+        <tr><td>Indexed PostgreSQL query</td><td>~2–10 ms</td><td>~50,000×</td></tr>
+        <tr><td>Cross-region TLS round trip</td><td>~60–150 ms</td><td>~1,000,000×</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: WORKED EXAMPLE (10M REGISTERED / 1M DAU / 100K PEAK / 20 REQ/DAY) -->
+<!-- ====================================================================== -->
+<h2 id="worked-example"><span class="level-tag level-3">Level 3 – Worked Example</span> Full Sizing: 10M Users / 1M DAU / 100K Peak Concurrent</h2>
+
+<div class="deep-dive-only">
+  <p>Suppose we are designing a mid-to-large social/content platform with the following product assumptions:</p>
+  <ul>
+    <li><strong>Registered users:</strong> 10,000,000 (10M)</li>
+    <li><strong>MAU (Monthly Active Users):</strong> 5,000,000 (5M — 50% of registered)</li>
+    <li><strong>DAU (Daily Active Users):</strong> 1,000,000 (1M — 20% DAU/MAU stickiness)</li>
+    <li><strong>Peak concurrent users:</strong> 100,000 (10% of DAU online in the same window)</li>
+    <li><strong>Avg requests per DAU per day:</strong> 20 requests/day</li>
+    <li><strong>Read : Write ratio:</strong> 9 : 1 (90% reads, 10% writes)</li>
+    <li><strong>Avg payload size:</strong> 2 KB per write JSON record (plus 20% metadata/index overhead)</li>
+    <li><strong>Replication factor:</strong> 3× (1 primary + 2 replicas / multi-AZ)</li>
+    <li><strong>Retention:</strong> 5 years</li>
+  </ul>
+
+  <h3>Step 1 — Daily Requests &amp; RPS (Average vs Peak)</h3>
+  <pre><code class="language-text">Total requests / day = 1,000,000 DAU × 20 req/day = 20,000,000 req/day (20M/day)
+
+Average RPS          = 20,000,000 / 86,400 s
+                     ≈ 231.5 RPS  (quick shortcut: 20M / 100,000 ≈ 200 RPS)
+
+Read  RPS (avg, 90%) = 231.5 × 0.90 ≈ 208 RPS
+Write RPS (avg, 10%) = 231.5 × 0.10 ≈  23 RPS
+
+Peak RPS (3× factor) = 231.5 × 3    ≈ 695 RPS   (Reads ≈ 625, Writes ≈ 70)
+Peak RPS (5× burst)  = 231.5 × 5    ≈ 1,157 RPS (size autoscaling ceiling here!)</code></pre>
+
+  <div class="callout callout-warn">
+    <div class="callout-title">⚠️ Common Mistake — Confusing Concurrent Users with RPS</div>
+    <p><strong>100,000 peak concurrent users</strong> does <em>not</em> mean 100,000 RPS! A user actively browsing might send 1 request every 10–30 seconds (think time), so 100K concurrent users could generate ~3,300 RPS on an active burst — whereas idle WebSocket connections only consume RAM (~10–30 KB/socket → ~1–3 GB RAM across the gateway fleet) and almost zero CPU.</p>
+  </div>
+
+  <h3>Step 2 — Storage Estimation (/day, /year, 5-year, with Replication)</h3>
+  <pre><code class="language-text">Writes / day         = 20,000,000 × 10% = 2,000,000 writes/day (2M/day)
+Raw payload / write  = 2 KB (2,000 B)
+With 20% index/meta  = 2 KB × 1.2 = 2.4 KB / write
+
+Raw storage / day    = 2,000,000 × 2.4 KB  = 4.8 GB / day
+Raw storage / year   = 4.8 GB × 365 days   = 1,752 GB ≈ 1.75 TB / year
+5-year raw storage   = 1.75 TB × 5         = 8.76 TB
+
+With 3× Replication  = 8.76 TB × 3         ≈ 26.3 TB total disk across replicas!</code></pre>
+  <p><strong>Architectural insight:</strong> 26 TB over 5 years fits comfortably in a modern managed PostgreSQL/MySQL cluster (or partitioned by year/month). You do <em>not</em> need exotic Day-1 sharding for the core text data — though if users also uploaded 500 KB images on every write, storage would jump 250× to <strong>~1 TB/day</strong>, forcing Object Storage (S3) + CDN immediately!</p>
+
+  <h3>Step 3 — Bandwidth Estimation (Ingress &amp; Egress)</h3>
+  <pre><code class="language-text">Average Ingress (writes) = 23 write RPS × 2 KB = 46 KB/s ≈ 0.37 Mbps
+Average Egress  (reads)  = 208 read RPS × 2 KB = 416 KB/s ≈ 3.3 Mbps
+
+Peak Egress (5× burst)   = 3.3 Mbps × 5 ≈ 16.6 Mbps
+  (Note: if each read returns a 20 KB feed page instead of 2 KB row:
+   1,040 read RPS × 20 KB = 20.8 MB/s ≈ 166 Mbps peak egress!)</code></pre>
+
+  <h3>Step 4 — Cache Sizing (80/20 Pareto Rule)</h3>
+  <p>In most web apps, <strong>20% of hot daily data serves 80% of reads</strong>:</p>
+  <pre><code class="language-text">Hot read working set = 20% of 1 day's newly created + accessed data
+                     = 20% × 4.8 GB ≈ 1 GB/day
+7-day hot cache      ≈ 7 GB–16 GB RAM (easily fits on a single replicated Redis node!)</code></pre>
+
+  <h3>Step 5 — Quick Java Verification Helper</h3>
+  <pre><code class="language-java">// Tiny sanity-check utility for engineering design docs (RFCs)
+public record CapacityEstimate(
+    double avgRps,
+    double peakRps,
+    double storageGbPerDay,
+    double replicated5YrTb,
+    double peakEgressMbps
+) {
+    public static CapacityEstimate calculate(
+            long dau, int reqPerDay, double writeRatio,
+            long avgPayloadBytes, int peakMultiplier, int replicationFactor) {
+
+        double totalReqPerDay = (double) dau * reqPerDay;
+        double avgRps = totalReqPerDay / 86_400.0;
+        double peakRps = avgRps * peakMultiplier;
+
+        double writesPerDay = totalReqPerDay * writeRatio;
+        double storageGbPerDay = (writesPerDay * avgPayloadBytes * 1.2) / 1e9;
+        double replicated5YrTb = (storageGbPerDay * 365 * 5 * replicationFactor) / 1e3;
+
+        double peakReadRps = peakRps * (1.0 - writeRatio);
+        double peakEgressMbps = (peakReadRps * avgPayloadBytes * 8.0) / 1e6;
+
+        return new CapacityEstimate(avgRps, peakRps, storageGbPerDay, replicated5YrTb, peakEgressMbps);
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: INTERVIEW Q&A ACCORDION -->
+<!-- ====================================================================== -->
+<h2 id="interview-qa">Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why do we always divide by 86,400 (or ~10⁵) instead of assuming flat traffic across 24 hours?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Dividing by 86,400 gives the <strong>mean RPS</strong>, which is only the starting anchor. Real traffic follows diurnal curves (quiet at 3 AM, spiked at lunch and evening) plus event bursts. Sizing exclusively for average RPS guarantees outages during peak hours — so we explicitly apply a <strong>2×–5× normal peak multiplier</strong> (or 10×+ for flash sales/sports/alerts) and confirm autoscaling headroom.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does a 100 KB vs 10 MB payload change your architecture even if RPS stays identical?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>At 1,000 RPS: <code>100 KB</code> payloads consume <code>100 MB/s (800 Mbps)</code> — manageable with one 10 Gbps NIC and API server caching. <code>10 MB</code> payloads consume <code>10 GB/s (80 Gbps)</code> — instantly saturating your application servers and blowing up cloud egress bills. At that size, you move bytes completely off the app servers into <strong>Object Storage (S3) + Pre-Signed URLs + CDN</strong>.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is the 18-step approach only a guide and not a rigid script?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Different systems stress different steps. A URL shortener spends most depth on key generation, read caching, and 301 vs 302 redirects. A payment ledger spends deep time on double-entry consistency, idempotency, and reconciliation. Cover Phases A–C crisply so the baseline is complete, then zoom straight into the 2–3 hardest problems.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: KNOWLEDGE CHECK QUIZ (4 QUESTIONS) -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-approach-estimation">
+  <script type="application/json">
+    {
+      "title": "Approach & Back-of-the-Envelope Estimation",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A platform has 1M DAU making 20 requests/day each. What is the approximate average RPS?",
+          "options": ["~23 RPS", "~231 RPS", "~2,315 RPS", "~20,000 RPS"],
+          "answer": 1,
+          "explanation": "20,000,000 requests/day ÷ 86,400 seconds/day ≈ 231.5 RPS (shortcut: 20M ÷ 100K ≈ 200 RPS)."
+        },
+        {
+          "type": "MCQ",
+          "question": "If a service sustains 500 read RPS and each response payload is 50 KB, roughly how much outbound network bandwidth (in Mbps) does it require?",
+          "options": ["25 Mbps", "50 Mbps", "200 Mbps", "2,000 Mbps"],
+          "answer": 2,
+          "explanation": "500 × 50 KB = 25,000 KB/s = 25 MB/s. Multiply by 8 bits/byte → 200 Mbps."
+        },
+        {
+          "type": "True / False",
+          "question": "Forgetting to multiply raw database storage by the replication factor (e.g., 3×) and index overhead can underestimate real disk provisioning by 3×–4×.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Raw JSON/row size excludes B-tree/LSM indexes, write-ahead logs, backups, and multi-AZ replicas."
+        },
+        {
+          "type": "Scenario",
+          "question": "During a 45-minute interview, you finish estimating capacity in 4 minutes and realize writes are 5 TB/day. What should you do next?",
+          "options": [
+            "Spend 15 more minutes refining the estimate to 3 decimal places.",
+            "Move straight to architecture and explicitly use 5 TB/day to justify sharding, object storage, or time-based retention.",
+            "Ignore the number and propose a single small PostgreSQL instance.",
+            "Switch to writing unit tests for helper classes."
+          ],
+          "answer": 1,
+          "explanation": "The sole purpose of estimation is to drive architectural decisions. Once you know the order of magnitude, let it steer your storage and scaling choices."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 7: SUMMARY & NAVIGATION -->
+<!-- ====================================================================== -->
+<h2 id="summary">Key Takeaways &amp; Next Chapter</h2>
+<div class="card">
+  <ul>
+    <li>Follow the <strong>5-phase, 18-step blueprint</strong>: Scope → Scale &amp; Contracts → Baseline HLD → Deep Dives → Operate &amp; Trade-offs.</li>
+    <li>Keep <code>86,400 s/day ≈ 10⁵</code> and <code>×8 for B → b</code> automatic. Always state your peak multiplier and replication factor explicitly.</li>
+    <li>Use estimation to <em>justify</em> architecture (DB choice, cache size, S3 offload, sharding) — never as arithmetic for its own sake.</li>
+    <li><strong>Previous Lesson:</strong> <a href="#/chapter/hld/hld-intro">← High-Level Design Introduction</a></li>
+    <li><strong>Next Lesson →</strong> Continue to <a href="#/chapter/hld/client-server-communication">Client-Server &amp; Service Communication (REST, gRPC, GraphQL, SSE, WebSockets)</a>.</li>
+  </ul>
+</div>

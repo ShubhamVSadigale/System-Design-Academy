@@ -1,0 +1,626 @@
+<!-- Flagship HLD Case Study: Instagram-like Photo & Video Social Platform -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Instagram-like Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Workload:</strong> Extremely <strong>read-heavy</strong> (~100:1 read-to-write ratio) with viral celebrity skew (celebrity has 50M followers; ordinary user has 200).</li>
+      <li><strong>Media Pipeline:</strong> Upload directly to <strong>S3 via presigned URL</strong> → async Kafka event → worker generates multi-resolution JPEG/WebP/MP4 variants → served globally via <strong>CDN</strong>.</li>
+      <li><strong>Feed Generation (The Classic Question):</strong>
+        <ul>
+          <li><em>Fanout-on-Write (Push):</em> Pre-compute home timeline in Redis on post publish. O(1) fast reads, awful for celebrities (50M writes per post!).</li>
+          <li><em>Fanout-on-Read (Pull):</em> Merge followees’ latest posts at read time. Zero celebrity write amplification, slower tail latency.</li>
+          <li><em>Hybrid (Production Standard):</em> Push for normal users (&lt;10K–100K followers); pull &amp; merge celebrity posts at read time from a hot celebrity post cache!</li>
+        </ul>
+      </li>
+      <li><strong>Data Model:</strong> Social Graph + Users (sharded SQL or TAO-like graph cache), Posts metadata (sharded SQL / DynamoDB), Precomputed Home Timelines (Redis sorted sets storing <code>post_id</code> only — not full blobs!), Engagement counters (sharded Redis / write-behind).</li>
+      <li><strong>Ranking Stage:</strong> Candidate generation (recent hybrid posts + Explore) → Lightweight filter → ML ranking score (recency, affinity, watch time) → Hydrate top 20 posts from Post Cache.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this flagship case study, you will be able to:</p>
+  <ul>
+    <li>Design a read-heavy social media platform supporting <strong>hundreds of millions of daily users</strong>, photo/video uploads, follows, likes, comments, and ranked home feeds.</li>
+    <li>Master the <strong>Fanout-on-Write vs Fanout-on-Read vs Hybrid Fanout</strong> trade-off and eliminate the classic celebrity hot-key problem.</li>
+    <li>Separate <strong>media storage (S3 + CDN)</strong> from lightweight <strong>timeline pointer caches (Redis ZSETs)</strong> and asynchronous thumbnail/video transcoding pipelines.</li>
+    <li>Prevent hot-row database locks on viral posts using <strong>sharded engagement counters</strong> and write-behind batch flushing.</li>
+    <li>Design a <strong>keyset-paginated feed API</strong> with cursor stability and multi-stage ML ranking hydration.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📰 Real-World Analogy — Personalized Newspapers vs Newsstand Picks</div>
+  <p>For ordinary friends, the postal carrier prints each friend’s photo and slips a copy directly into every follower’s mailbox before breakfast (<strong>Fanout-on-Write / Push</strong>) — opening your feed is instant! But if a megastar with 50 million followers posts a selfie, printing 50 million copies clogs every truck in the country. Instead, megastar posts are pinned on a giant billboard at the neighborhood newsstand (<strong>Celebrity Cache</strong>). When you open your morning app, you grab your pre-packed mailbox bundle and glance at the billboard for the few megastars you follow (<strong>Hybrid Fanout</strong>).</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION A: PROBLEM UNDERSTANDING -->
+<!-- ====================================================================== -->
+<h2 id="section-a-problem">A. Problem Understanding</h2>
+<p>An Instagram-like social platform combines <strong>massive read amplification</strong>, <strong>rich visual media delivery</strong>, and <strong>highly skewed social graphs</strong>. Most users follow a few hundred accounts and scroll their feed dozens of times a day, while a tiny fraction of creators (celebrities, sports leagues, brands) possess tens of millions of followers whose likes and comments burst instantaneously when a new post drops.</p>
+<p>The core architectural challenge is balancing <strong>feed read latency (&lt; 200 ms)</strong>, <strong>write amplification on celebrity posts</strong>, <strong>media bandwidth cost</strong>, and <strong>freshness of engagement counters</strong> without overloading relational databases.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION B: REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="section-b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Profiles &amp; Follow Graph:</strong> Create/edit profile, follow/unfollow public or private accounts (with follow requests).</li>
+      <li><strong>Post Creation:</strong> Upload single/carousel images or short videos with captions, hashtags, and location tags.</li>
+      <li><strong>Home Feed:</strong> Paginated, ranked + chronological feed showing posts from followed accounts.</li>
+      <li><strong>User Profile Grid:</strong> View any authorized user’s posts sorted newest-first.</li>
+      <li><strong>Engagement:</strong> Like/unlike posts, add/list comments (with replies), and view approximate/accurate counts.</li>
+      <li><strong>Search &amp; Discovery (Basic):</strong> Search users/hashtags and fetch trending posts.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Low Feed Latency:</strong> P99 home feed API response &lt; 200 ms (excluding client media downloads from CDN).</li>
+      <li><strong>High Availability:</strong> 99.99% availability for reads; feed must still load cleanly even if ranking or counter services degrade.</li>
+      <li><strong>Read-Heavy Ratio:</strong> ~100:1 reads to writes for feed/posts; eventual consistency (1–5s) is totally acceptable for follower feeds and like counts.</li>
+      <li><strong>Strong Durability:</strong> Once a post is published, media blobs and metadata must never be lost.</li>
+      <li><strong>Celebrity Resilience:</strong> A post by a 50M-follower creator must not stall the feed pipeline for normal users.</li>
+      <li><strong>Privacy &amp; Safety:</strong> Private account ACL checks enforced on both feed reads and signed CDN/media access.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Explicit Scope &amp; Assumptions</h3>
+<ul>
+  <li><strong>In Scope:</strong> Profiles, follow graph, post creation (images + short video), S3+CDN media pipeline, hybrid home feed generation, ranking architecture, likes/comments, caching.</li>
+  <li><strong>Out of Scope:</strong> Direct Messages (see <a href="#/chapter/case-studies/whatsapp">WhatsApp Case Study</a>), live video streaming broadcasts, ad auction bidding engine, full Reels recommendation model internals.</li>
+  <li><strong>Key Assumption:</strong> Most users see posts from the last 1–2 weeks in their home feed; infinite scroll uses cursor-based pagination.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION C: CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="section-c-capacity">C. Capacity Estimation (Hypothetical Educational Estimates)</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Hypothetical Educational Estimates</div>
+  <p>These numbers are <strong>hypothetical, rounded educational estimates</strong> used strictly to illustrate system sizing and trade-offs.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Formula &amp; Assumptions</th>
+        <th>Estimated Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Total Users / DAU</strong></td>
+        <td>1B registered accounts, 50% active daily</td>
+        <td><strong>500M DAU</strong></td>
+      </tr>
+      <tr>
+        <td><strong>New Posts / Day</strong></td>
+        <td>Assume 10% of DAU post once every 2 days (50M posts/day) — wait, easier: 100M posts/day (~1 in 5 DAU posts)</td>
+        <td><strong>100M posts / day</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Post Write QPS</strong></td>
+        <td>100M ÷ 86,400 sec (peak 3×)</td>
+        <td><strong>~1,150 avg · ~3,500 peak writes/s</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Feed Read QPS</strong></td>
+        <td>500M DAU × 10 feed loads/day = 5B/day ÷ 86,400 (peak 3×)</td>
+        <td><strong>~58K avg · ~175K peak feed reads/s</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Likes &amp; Comments</strong></td>
+        <td>Assume 500M DAU × 10 likes/day = 5B likes/day (peak 3×)</td>
+        <td><strong>~58K avg · ~175K peak like writes/s</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Media Storage / Day</strong></td>
+        <td>100M posts × 2 MB avg (multiple resized WebP/JPEG/short MP4 variants)</td>
+        <td><strong>~200 TB / day</strong> (~73 PB / year)</td>
+      </tr>
+      <tr>
+        <td><strong>Post Metadata / Year</strong></td>
+        <td>100M/day × 365 × 1 KB JSON metadata</td>
+        <td><strong>~36.5 TB / year</strong> (tiny vs media!)</td>
+      </tr>
+      <tr>
+        <td><strong>Timeline Cache RAM</strong></td>
+        <td>500M DAU × 500 cached <code>post_id</code> pointers × 16 bytes (ID + score)</td>
+        <td><strong>~4 TB distributed Redis RAM</strong> (cache active users only: ~800 GB–1.6 TB!)</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Design Takeaway:</strong> Post metadata is tiny (~36.5 TB/yr), whereas media storage explodes (~73 PB/yr) and feed reads dominate QPS (~175K/s peak). Storing full post objects inside every follower’s Redis timeline would blow RAM by 50× — always cache <strong>lightweight <code>(post_id, timestamp/score)</code> tuples</strong> and hydrate full post details from a shared Post Cache!</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION D: API DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="section-d-api">D. API Design (REST + Cursor Pagination)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Method &amp; Endpoint</th>
+        <th>Purpose &amp; Payload</th>
+        <th>Auth &amp; Idempotency</th>
+        <th>Errors</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>POST /v1/media/presign</code></td>
+        <td>Request presigned S3 PUT URLs for photos/video before publishing post</td>
+        <td>Bearer JWT, MIME &amp; size cap</td>
+        <td><code>413</code> too large, <code>415</code> unsupported</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/posts</code></td>
+        <td>Create post linking uploaded <code>media_ids[]</code>, caption, hashtags, location</td>
+        <td>Bearer JWT + <code>Idempotency-Key</code></td>
+        <td><code>201</code>, <code>400</code> invalid media state</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/feed/home?cursor=&amp;limit=20</code></td>
+        <td>Return hydrated ranked posts + <code>next_cursor</code> (opaque base64)</td>
+        <td>Bearer JWT (cached short-lived page)</td>
+        <td><code>200</code>, <code>429</code> rate limited</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/users/{id}/follow</code></td>
+        <td>Follow user (or create pending request if private account)</td>
+        <td>Bearer JWT (idempotent state)</td>
+        <td><code>200</code>, <code>403</code> blocked</td>
+      </tr>
+      <tr>
+        <td><code>PUT /v1/posts/{id}/like</code></td>
+        <td>Idempotently like a post (<code>DELETE</code> unlikes)</td>
+        <td>Bearer JWT (naturally idempotent)</td>
+        <td><code>204</code>, <code>404</code> deleted post</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/posts/{id}/comments</code></td>
+        <td>Append comment or reply (<code>parent_comment_id</code>)</td>
+        <td>Bearer JWT + <code>Idempotency-Key</code></td>
+        <td><code>201</code>, <code>403</code> comments disabled</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre><code>// GET /v1/feed/home?limit=20 Response (Excerpt)
+{
+  "items": [
+    {
+      "post_id": "904812736451290",
+      "author": { "user_id": "u_42", "handle": "maya.designs", "avatar_cdn": "https://cdn.example.com/a/42.webp" },
+      "media": [{ "type": "IMAGE", "cdn_url": "https://cdn.example.com/p/9048_1080.webp", "w": 1080, "h": 1350 }],
+      "caption": "Morning light over Kyoto #architecture",
+      "like_count": 14820,
+      "comment_count": 312,
+      "viewer_liked": false,
+      "created_at": "2026-12-22T06:15:00Z"
+    }
+  ],
+  "next_cursor": "eyJ0cyI6MTczNDg0ODEwMCwicGlkIjoiOTA0ODEyNzM2NDUxMjkwIn0="
+}</code></pre>
+
+<!-- ====================================================================== -->
+<!-- SECTION E: DATA MODEL -->
+<!-- ====================================================================== -->
+<h2 id="section-e-data-model">E. Data Model &amp; Storage Choices</h2>
+<pre><code>-- PostgreSQL / Sharded SQL: Users &amp; Social Graph
+CREATE TABLE users (
+  user_id       BIGINT PRIMARY KEY,
+  handle        VARCHAR(32) UNIQUE NOT NULL,
+  is_private    BOOLEAN DEFAULT FALSE,
+  is_celebrity  BOOLEAN DEFAULT FALSE, -- true if followers &gt;= threshold (e.g., 50K)
+  follower_cnt  BIGINT DEFAULT 0,
+  following_cnt BIGINT DEFAULT 0,
+  created_at    TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Follow Graph stored twice (or dual-indexed) for O(1) lookup both ways:
+CREATE TABLE follows_by_follower (
+  follower_id   BIGINT NOT NULL,
+  followee_id   BIGINT NOT NULL,
+  created_at    TIMESTAMPTZ DEFAULT NOW(),
+  PRIMARY KEY (follower_id, followee_id)
+);
+
+CREATE TABLE follows_by_followee (
+  followee_id   BIGINT NOT NULL,
+  follower_id   BIGINT NOT NULL,
+  created_at    TIMESTAMPTZ DEFAULT NOW(),
+  PRIMARY KEY (followee_id, follower_id)
+);
+
+-- Posts Metadata (sharded by user_id or post_id Snowflake)
+CREATE TABLE posts (
+  post_id       BIGINT PRIMARY KEY,
+  author_id     BIGINT NOT NULL,
+  caption       TEXT,
+  media_json    JSONB NOT NULL,      -- array of CDN keys, dimensions, blurhash
+  visibility    VARCHAR(16) NOT NULL DEFAULT 'PUBLIC',
+  status        VARCHAR(16) NOT NULL DEFAULT 'READY', -- PROCESSING | READY | DELETED
+  created_at    TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX idx_posts_author_time ON posts(author_id, post_id DESC);
+
+-- Comments (sharded by post_id)
+CREATE TABLE comments (
+  comment_id    BIGINT PRIMARY KEY,
+  post_id       BIGINT NOT NULL,
+  author_id     BIGINT NOT NULL,
+  parent_id     BIGINT NULL,
+  body          VARCHAR(1000) NOT NULL,
+  created_at    TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX idx_comments_post_time ON comments(post_id, comment_id DESC);
+
+-- Likes (uniqueness enforced for idempotency)
+CREATE TABLE post_likes (
+  post_id       BIGINT NOT NULL,
+  user_id       BIGINT NOT NULL,
+  created_at    TIMESTAMPTZ DEFAULT NOW(),
+  PRIMARY KEY (post_id, user_id)
+);
+
+-- Redis Structures (Hot Path)
+-- 1. User Home Timeline (precomputed push inbox, capped at 500 entries)
+--    ZSET  timeline:{user_id}      score=created_ts_ms   member=post_id
+-- 2. Celebrity Recent Posts (pulled &amp; merged at read time)
+--    ZSET  celeb_posts:{author_id} score=created_ts_ms   member=post_id
+-- 3. Post Hydration Cache (TTL 24h)
+--    HASH  post:{post_id}          {author_id, caption, media_json, ...}
+-- 4. Sharded Like Counter (16 shards to kill hot-key contention)
+--    INT   likes:{post_id}:{0..15} -&gt; SUM on read or flush async to DB</code></pre>
+
+<!-- ====================================================================== -->
+<!-- SECTION F: HIGH-LEVEL ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="section-f-architecture">F. High-Level Architecture</h2>
+<div class="diagram-container" style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 980 480" role="img" aria-label="Instagram-like High-Level Architecture Diagram" style="width:100%; max-width:980px; height:auto; display:block; margin:0 auto; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:12px;">
+    <defs>
+      <marker id="ig-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+      <marker id="ig-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"></path>
+      </marker>
+    </defs>
+    <text x="20" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">CLIENTS &amp; EDGE</text>
+    <text x="290" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">API &amp; SERVICES</text>
+    <text x="560" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">ASYNC PIPELINE &amp; RANK</text>
+    <text x="770" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">STORAGE &amp; CACHE</text>
+
+    <rect x="20" y="75" width="120" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="80" y="100" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Mobile / Web</text>
+    <text x="80" y="118" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Feed &amp; Upload</text>
+
+    <rect x="20" y="245" width="120" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+    <text x="80" y="271" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">DNS + CDN PoP</text>
+    <text x="80" y="289" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">WebP / MP4 Cache</text>
+
+    <rect x="170" y="75" width="90" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="215" y="100" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">LB + API</text>
+    <text x="215" y="118" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Gateway</text>
+
+    <rect x="290" y="55" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="395" y="78" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Post &amp; Media Service</text>
+    <text x="395" y="95" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Presigned URLs, CRUD</text>
+
+    <rect x="290" y="122" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="395" y="145" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Feed Read Service</text>
+    <text x="395" y="162" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Hybrid Merge + Hydrate</text>
+
+    <rect x="290" y="189" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="395" y="212" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Social Graph Service</text>
+    <text x="395" y="229" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Follows, ACL, Celebrity Flag</text>
+
+    <rect x="290" y="256" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="395" y="279" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Engagement Service</text>
+    <text x="395" y="296" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Likes, Comments, Counters</text>
+
+    <rect x="545" y="65" width="185" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="637" y="90" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Kafka (Events)</text>
+    <text x="637" y="108" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">PostCreated / Media / Like</text>
+
+    <rect x="545" y="142" width="185" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="637" y="167" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Fanout Workers</text>
+    <text x="637" y="185" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Normal Push / Skip Celeb</text>
+
+    <rect x="545" y="219" width="185" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="637" y="244" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Ranking Service (ML)</text>
+    <text x="637" y="262" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Score &amp; Diversity Re-order</text>
+
+    <rect x="545" y="296" width="185" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="637" y="321" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Media Workers</text>
+    <text x="637" y="339" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Resize WebP / Transcode</text>
+
+    <rect x="770" y="65" width="190" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+    <text x="865" y="91" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Redis Cluster</text>
+    <text x="865" y="109" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Timelines, Celeb, Post Cache</text>
+
+    <rect x="770" y="152" width="190" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="865" y="178" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Sharded SQL DB</text>
+    <text x="865" y="196" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Users, Graph, Posts, Likes</text>
+
+    <rect x="770" y="239" width="190" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="865" y="265" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Object Storage (S3)</text>
+    <text x="865" y="283" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Origin Images &amp; Videos</text>
+
+    <rect x="770" y="330" width="190" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="865" y="355" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">OpenSearch / Elastic</text>
+    <text x="865" y="373" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Handles &amp; Hashtags</text>
+
+    <rect x="770" y="408" width="190" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.4" stroke-dasharray="5 3"/>
+    <text x="865" y="438" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:10.5px; font-weight:700;">External: APNs/FCM + Moderation</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="104" x2="170" y2="104" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#ig-cyan)"/>
+    <line x1="80" y1="133" x2="80" y2="245" stroke="var(--accent-purple)" stroke-width="1.6" marker-end="url(#ig-arrow)"/>
+    <line x1="140" y1="276" x2="770" y2="276" stroke="var(--accent-purple)" stroke-width="1.3" stroke-dasharray="5 3" marker-end="url(#ig-arrow)"/>
+    <text x="415" y="268" text-anchor="middle" style="fill:var(--accent-purple); font-family:var(--font-mono); font-size:8.8px;">Media origin pull (CDN miss)</text>
+    <line x1="260" y1="95" x2="290" y2="82" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#ig-arrow)"/>
+    <line x1="260" y1="112" x2="290" y2="146" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#ig-cyan)"/>
+    <line x1="500" y1="81" x2="545" y2="90" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#ig-arrow)"/>
+    <line x1="637" y1="121" x2="637" y2="142" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#ig-arrow)"/>
+    <line x1="730" y1="162" x2="770" y2="102" stroke="var(--accent-rose)" stroke-width="1.5" marker-end="url(#ig-arrow)"/>
+    <line x1="500" y1="150" x2="545" y2="242" stroke="var(--accent-purple)" stroke-width="1.4" marker-end="url(#ig-arrow)"/>
+    <line x1="500" y1="140" x2="770" y2="95" stroke="var(--accent-cyan)" stroke-width="1.5" stroke-dasharray="4 2" marker-end="url(#ig-cyan)"/>
+    <line x1="500" y1="215" x2="770" y2="180" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#ig-arrow)"/>
+    <line x1="500" y1="282" x2="770" y2="195" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#ig-arrow)"/>
+    <line x1="730" y1="320" x2="770" y2="275" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#ig-arrow)"/>
+    <line x1="637" y1="121" x2="770" y2="355" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ig-arrow)"/>
+  </svg>
+</div>
+
+<h3>Interactive Flow: Fanout-on-Write vs Fanout-on-Read vs Hybrid</h3>
+<div data-widget="anim-hld-fanout"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION G: REQUEST & DATA FLOW -->
+<!-- ====================================================================== -->
+<h2 id="section-g-flow">G. Request &amp; Data Flow (Post Creation &amp; Feed Read)</h2>
+<ol>
+  <li><strong>Media Upload (Direct-to-S3):</strong> App calls <code>POST /v1/media/presign</code>, uploads compressed image/video directly to S3 raw bucket, bypassing API servers completely.</li>
+  <li><strong>Publish Post:</strong> App calls <code>POST /v1/posts</code>. Post Service persists metadata row (status <code>PROCESSING</code> or <code>READY</code>) in SQL, warms <code>post:{post_id}</code> in Redis, and emits <code>PostCreated</code> onto Kafka.</li>
+  <li><strong>Async Media Processing:</strong> Media Workers resize into 320w, 640w, 1080w WebP/JPEG variants and generate H.264/AAC MP4 clips, writing outputs to the CDN-backed S3 bucket and flipping status to <code>READY</code>.</li>
+  <li><strong>Hybrid Fanout:</strong> Fanout Workers inspect <code>author.is_celebrity</code>:
+    <ul>
+      <li><em>Normal user (&lt;50K followers):</em> Fetch follower IDs in pages, pipeline <code>ZADD timeline:{follower_id}</code> in Redis, and trim to newest 500 entries (<code>ZREMRANGEBYRANK</code>).</li>
+      <li><em>Celebrity (≥50K followers):</em> Skip fan-out completely! Only append <code>post_id</code> to <code>celeb_posts:{author_id}</code>.</li>
+    </ul>
+  </li>
+  <li><strong>Home Feed Read:</strong> Feed Service reads top 200 candidate <code>post_id</code>s from viewer’s Redis timeline + merges latest posts from the subset of celebrities the viewer follows.</li>
+  <li><strong>Rank &amp; Hydrate:</strong> Candidates pass to the ML Ranking Service (or chronological fallback if slow). Top 20 IDs are batch-hydrated via Redis <code>MGET</code> (DB fallback on miss) alongside sharded like counts and CDN URLs. Client fetches images directly from nearest CDN PoP.</li>
+</ol>
+
+<!-- ====================================================================== -->
+<!-- SECTION H: DEEP DIVES -->
+<!-- ====================================================================== -->
+<h2 id="section-h-deep-dives">H. Engineering Deep Dives</h2>
+
+<h3>1. Fanout Comparison Matrix</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Write Cost (per Post)</th>
+        <th>Read Cost (per Feed)</th>
+        <th>Best For</th>
+        <th>Main Failure Mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Fanout-on-Write (Push)</strong></td>
+        <td>O(F) followers — brutal for 50M-follower celeb</td>
+        <td>O(1) single Redis ZRANGE</td>
+        <td>Normal users (&lt;50K followers)</td>
+        <td>Celebrity hot-key &amp; wasted writes to inactive users</td>
+      </tr>
+      <tr>
+        <td><strong>Fanout-on-Read (Pull)</strong></td>
+        <td>O(1) single DB insert</td>
+        <td>O(K) accounts followed — expensive join/merge</td>
+        <td>Celebrities &amp; cold/inactive accounts</td>
+        <td>Slow feed tail latency if user follows 3,000 people</td>
+      </tr>
+      <tr>
+        <td><strong>Hybrid (Industry Standard)</strong></td>
+        <td>Bounded! Only push for normal accounts</td>
+        <td>Fast Redis read + small celeb merge</td>
+        <td>Real social networks with skewed graphs</td>
+        <td>Slightly higher merge logic complexity</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>2. Killing Hot-Row Locks on Viral Likes &amp; Comments</h3>
+<p>If 50,000 people like a single World Cup photo in one second, running <code>UPDATE posts SET like_count = like_count + 1 WHERE post_id = ?</code> serializes 50,000 row locks inside InnoDB and crashes the primary DB shard. Fix it in two layers:</p>
+<ul>
+  <li><strong>Idempotency First:</strong> Insert <code>(post_id, user_id)</code> into <code>post_likes</code> (or Redis Set for hyper-hot posts) to ensure double-tapping never double-counts.</li>
+  <li><strong>Sharded Write-Behind Counters:</strong> Increment one of 16–64 counter shards in Redis (<code>INCR likes:{post_id}:{hash(user_id) % 16}</code>). A background worker sums and flushes deltas to SQL every few seconds. Reads sum cached shards (~sub-millisecond).</li>
+</ul>
+
+<h3>3. Two-Stage Feed Ranking &amp; Graceful Degradation</h3>
+<p>Running a heavy deep-learning model over 10,000 candidate posts would blow our 200 ms latency budget. Instead: (1) <strong>Candidate Generation</strong> narrows to ~300–500 posts in &lt; 20 ms via hybrid timeline + Explore, (2) <strong>Lightweight Scoring</strong> predicts engagement probability (<code>P(like)</code>, <code>P(comment)</code>, <code>P(dwell)</code>) plus recency decay and author diversity (don’t show 5 posts from one person in a row), and (3) if the ML service times out (&gt; 80 ms), <strong>degrade gracefully</strong> to pure chronological order rather than returning HTTP 500.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION I: SCALABILITY -->
+<!-- ====================================================================== -->
+<h2 id="section-i-scalability">I. Scalability Strategy</h2>
+<ul>
+  <li><strong>Inactive User Optimization:</strong> Never fan out posts to users who haven’t opened the app in 30 days. If they return later, compute their feed once on-demand via Fanout-on-Read and warm their Redis timeline!</li>
+  <li><strong>Multi-Tier Caching:</strong> L1 in-process cache (Caffeine) for hot celebrity profiles/posts → L2 Redis Cluster for timelines &amp; post metadata → L3 Sharded SQL read replicas.</li>
+  <li><strong>CDN Offloading:</strong> 95%+ of total bytes (photos/videos) never touch origin S3 or application servers; aggressive immutable <code>Cache-Control: max-age=31536000</code> works because new edits create new URLs.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION J: RELIABILITY -->
+<!-- ====================================================================== -->
+<h2 id="section-j-reliability">J. Reliability, Failure Modes &amp; Recovery</h2>
+<ul>
+  <li><strong>Redis Timeline Eviction / Loss:</strong> Timelines are a <em>derived cache</em>, not the source of truth! On a cache miss, Feed Service falls back seamlessly to Fanout-on-Read against SQL read replicas and repopulates Redis asynchronously.</li>
+  <li><strong>Fanout Worker Lag:</strong> If Kafka consumer lag spikes during a major event, normal users simply wait a few seconds longer for new posts to appear — reads stay 100% fast and healthy.</li>
+  <li><strong>Media Processing Retry &amp; DLQ:</strong> Corrupt uploads fail gracefully to a Dead-Letter Queue without blocking healthy workers; client sees a retry prompt while metadata stays isolated.</li>
+  <li><strong>Thundering Herd on Celebrity Post:</strong> Use request coalescing (singleflight) or soft-TTL refresh so 100K simultaneous cache misses on one viral post only issue <em>one</em> DB query.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION K: SECURITY -->
+<!-- ====================================================================== -->
+<h2 id="section-k-security">K. Security &amp; Privacy</h2>
+<ul>
+  <li><strong>Private Account Enforcement:</strong> Feed hydration and media URLs check follow status (or use short-lived <strong>signed CloudFront/CDN URLs</strong>) so guessing a URL never exposes a private photo.</li>
+  <li><strong>Presigned Upload Constraints:</strong> Enforce max byte size, exact MIME allow-list, and malware/CSAM scanning before flipping media status to <code>READY</code>.</li>
+  <li><strong>Anti-Scraping &amp; Rate Limiting:</strong> Per-IP and per-user token buckets on profile/hashtag endpoints plus cursor signing to prevent trivial enumeration.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION L: TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="section-l-tradeoffs">L. Architectural Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Choice</th>
+        <th>Alternative</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Feed Strategy</strong></td>
+        <td>Hybrid Push + Pull</td>
+        <td>Pure Push or Pure Pull</td>
+        <td>Best balance of P99 read speed and celebrity write safety, at the cost of dual code paths and merge logic.</td>
+      </tr>
+      <tr>
+        <td><strong>Timeline Cache Content</strong></td>
+        <td>Store <code>post_id</code> pointers only</td>
+        <td>Store full JSON posts</td>
+        <td>Cuts Redis RAM by ~50× and makes caption/like edits instantly visible, adding one batched <code>MGET</code> hydration hop.</td>
+      </tr>
+      <tr>
+        <td><strong>Counter Consistency</strong></td>
+        <td>Eventually consistent sharded counters</td>
+        <td>Exact <code>SELECT COUNT(*)</code></td>
+        <td>Eliminates catastrophic viral lock contention; showing <code>14.8K</code> vs <code>14,821</code> is invisible to humans.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION M: INTERVIEW SUMMARY, Q&A & QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="section-m-summary">M. Interview Summary, Deep Q&amp;As &amp; Quiz</h2>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why not push posts into followers’ feeds synchronously inside POST /v1/posts?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Synchronous fan-out couples upload latency to follower count. A user with 5,000 followers would suffer timeouts and partial writes if Redis hiccups mid-loop. Publishing to Kafka makes <code>POST /v1/posts</code> return in &lt; 50 ms while workers retry fan-out independently.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. What happens if a normal user with 50 followers suddenly goes viral and hits 200K followers overnight?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>A periodic job (or follow-count threshold trigger) automatically flips <code>is_celebrity = true</code> once they cross e.g. 50K followers. Subsequent posts stop pushing and switch to the pull-time celebrity cache. Existing old posts remain harmlessly in followers’ timelines and naturally age out.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. Why use cursor-based (keyset) pagination instead of OFFSET / LIMIT for the home feed?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>With <code>OFFSET 40 LIMIT 20</code>, if 3 new posts arrive while the user is scrolling page 1, page 2 shifts downward and shows <strong>3 duplicate posts</strong>! Keyset cursors anchored on <code>(score/ts, post_id)</code> are immune to live insertions and stay O(log N) instead of scanning discarded rows.</p>
+  </div>
+</div>
+
+<h3>Knowledge Check Quiz</h3>
+<div data-quiz-id="hld-cs-instagram">
+  <script type="application/json">
+    {
+      "title": "Instagram-like Platform Architecture Check",
+      "questions": [
+        {
+          "type": "Architecture Decision",
+          "question": "What is the primary motivation for Hybrid Fanout over pure Fanout-on-Write?",
+          "options": [
+            "Pure Fanout-on-Write cannot store post IDs in Redis.",
+            "Avoiding massive write amplification when celebrities with tens of millions of followers publish a single post.",
+            "Eliminating the need for a CDN.",
+            "Preventing users from liking posts more than once."
+          ],
+          "answer": 1,
+          "explanation": "Pushing to 50M timelines for one celebrity post clogs queues and burns Redis CPU/RAM. Hybrid skips push for celebrities and merges their recent posts at read time."
+        },
+        {
+          "type": "Caching",
+          "question": "What should be stored inside each user's Redis home timeline ZSET?",
+          "options": [
+            "Base64-encoded 1080p images.",
+            "Complete denormalized JSON including all comments and author bio.",
+            "Lightweight (post_id, score/timestamp) pointers hydrated at read time from a shared Post Cache.",
+            "Raw SQL CREATE TABLE statements."
+          ],
+          "answer": 2,
+          "explanation": "Caching lightweight IDs slashes RAM by ~50× and prevents stale duplicated captions/counters when a post is edited or deleted."
+        },
+        {
+          "type": "Concurrency",
+          "question": "How do you prevent InnoDB row-lock contention when 50,000 users like the same viral post in one second?",
+          "options": [
+            "Use SELECT COUNT(*) on every feed load.",
+            "Increment sharded Redis counters with idempotency tracking and flush deltas asynchronously to SQL.",
+            "Lock the entire posts table during peak hours.",
+            "Disable likes for verified accounts."
+          ],
+          "answer": 1,
+          "explanation": "Sharding the counter across 16–64 Redis keys eliminates the single hot-row lock while background batching keeps SQL durable."
+        },
+        {
+          "type": "Resilience",
+          "question": "If the ML Ranking Service times out during a peak traffic spike, what should the Feed Read Service do?",
+          "options": [
+            "Return HTTP 500 to all mobile clients.",
+            "Wait indefinitely until the ML cluster recovers.",
+            "Degrade gracefully by returning candidates sorted chronologically.",
+            "Delete the user's Redis timeline."
+          ],
+          "answer": 2,
+          "explanation": "Chronological fallback keeps the core product fast and available during downstream ML degradation."
+        }
+      ]
+    }
+  </script>
+</div>

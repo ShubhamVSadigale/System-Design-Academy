@@ -1,0 +1,327 @@
+<!-- Phase 2 OOP Chapter: Method Overriding -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Method Overriding — 2-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Rule:</strong> A subclass redefines an inherited non-private, non-static, non-final instance method with the <strong>exact same name and parameter list</strong>. Always annotate with <strong><code>@Override</code></strong>!</li>
+      <li><strong>Covariant Return Type:</strong> Overriding method may return a <em>subtype</em> of the parent's return type (e.g., <code>CardReceipt</code> instead of <code>PaymentReceipt</code>). Primitives must match exactly.</li>
+      <li><strong>Access Rule:</strong> Cannot narrow visibility (parent <code>protected</code> &rarr; child <code>public</code> OK; child <code>private</code> compile error!).</li>
+      <li><strong>Checked Exceptions Rule:</strong> Child may throw <em>no</em> checked exception, the same, or a <em>narrower</em> subclass — never a broader checked exception! Unchecked (<code>RuntimeException</code>) has no restriction.</li>
+      <li><strong>Static Method Hiding Trap:</strong> Redefining a <code>static</code> method in a subclass does <strong>NOT</strong> override it — it <em>hides</em> it and binds to the compile-time reference type!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives</div>
+  <ul>
+    <li>Master every Java overriding contract rule: signature match, <strong>covariant return types</strong>, access visibility, and checked exceptions.</li>
+    <li>Avoid silent overload bugs using <strong><code>@Override</code></strong> and recognize why <code>static</code> methods undergo <strong>hiding</strong> rather than overriding.</li>
+    <li>Contrast <strong>Overloading vs Overriding</strong> accurately across compile-time vs runtime behavior.</li>
+    <li>Apply overriding cleanly in Spring Boot customizations, domain hierarchies, and Template Method hooks.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Customizing Inherited Behavior Safely</h2>
+
+<div class="deep-dive-only">
+  <p>Inheritance gives a subclass all non-private behavior from its parent — yet real domain subtypes rarely act identically in every step. A generic <code>PaymentProcessor</code> might return a base <code>PaymentReceipt</code> and charge zero fees, whereas <code>CardPaymentProcessor</code> needs to authorize 3DS security and return a richer <code>CardReceipt</code>.</p>
+
+  <p><strong>Method overriding</strong> lets a subclass supply its own implementation for an inherited instance method using the same signature. When callers hold a <code>PaymentProcessor</code> reference pointing to a <code>CardPaymentProcessor</code> object, the JVM invokes the child's specialized version automatically at runtime.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">&#128220; Real-World Analogy — Company Policy vs Regional Branch Override</div>
+    <p>Corporate HQ defines a global policy: <em>"Standard shipping takes 5 days."</em> A metropolitan branch overrides that rule: <em>"Same-day bike delivery inside the city!"</em> Customers always ask for <code>shipOrder()</code> using the exact same request, yet the branch handling their order executes its own updated policy.</p>
+  </div>
+</div>
+
+<h2 id="overloading-vs-overriding"><span class="level-tag level-2">Level 2 – Technical</span> Overloading vs Overriding (Comparison Table)</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Feature</th>
+        <th>Method Overloading</th>
+        <th>Method Overriding</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Polymorphism Type</strong></td><td>Compile-time (static binding)</td><td>Runtime (dynamic dispatch via vtable)</td></tr>
+      <tr><td><strong>Where Defined</strong></td><td>Same class or inherited</td><td>Subclass / implementing class only</td></tr>
+      <tr><td><strong>Parameter List</strong></td><td><strong>Must differ</strong> (count, type, or order)</td><td><strong>Must match identically</strong></td></tr>
+      <tr><td><strong>Return Type</strong></td><td>Unrestricted (cannot differ alone)</td><td>Same or <strong>covariant subtype</strong> (primitives exact)</td></tr>
+      <tr><td><strong>Access Visibility</strong></td><td>Any modifier allowed</td><td>Same or <strong>wider</strong> (never narrower)</td></tr>
+      <tr><td><strong>Checked Exceptions</strong></td><td>Independent per overload</td><td>Same, narrower, or none (never broader)</td></tr>
+      <tr><td><strong><code>static</code> Methods</strong></td><td>Can be overloaded</td><td><strong>Hidden</strong>, never overridden!</td></tr>
+      <tr><td><strong>Binding Basis</strong></td><td>Declared reference type</td><td>Actual Heap object class</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Four Rules Enforced by <code>javac</code> &amp; JVM</h3>
+  <ol>
+    <li><strong>Exact Signature + <code>@Override</code>:</strong> Writing <code>public boolean equals(Order o)</code> instead of <code>equals(Object o)</code> accidentally <em>overloads</em> instead of overriding — silently breaking <code>HashSet</code>! Always add <code>@Override</code> so the compiler catches mismatches immediately.</li>
+    <li><strong>Covariant Returns (Java 5+):</strong> Because every <code>CardReceipt</code> <em>IS-A</em> <code>PaymentReceipt</code>, returning the narrower subtype honors the parent's contract and eliminates casts when callers already hold a <code>CardPaymentProcessor</code> reference. (Under the hood, <code>javac</code> emits a synthetic <em>bridge method</em> in bytecode so JVM descriptor lookup works!)</li>
+    <li><strong>Checked Exceptions &amp; Visibility (LSP Compatibility):</strong> A caller coding against <code>Parent</code> already has a <code>try/catch</code> matching <code>Parent</code>'s exceptions and expects visibility at least as open as <code>Parent</code>. Tightening visibility or throwing a wider checked exception would break any polymorphic caller.</li>
+    <li><strong>Static Method Hiding &amp; Non-Overridable Modifiers:</strong> <code>static</code> methods belong to the class, not an instance — calling <code>ref.channelType()</code> runs the method belonging to <code>ref</code>'s <em>declared type</em>. <code>private</code> and <code>final</code> methods cannot be overridden either.</li>
+  </ol>
+</div>
+
+<figure style="margin:24px 0;">
+  <div class="lab-canvas">
+    <svg viewBox="0 0 740 245" role="img" aria-label="UML Class Diagram illustrating Method Overriding with covariant return type and static method hiding">
+      <defs>
+        <marker id="ovr-tri" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="10" markerHeight="10" orient="auto">
+          <path d="M 1 1 L 11 6 L 1 11 z" fill="var(--bg-canvas)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+        </marker>
+      </defs>
+      <!-- Receipt Hierarchy -->
+      <rect x="24" y="28" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+      <text x="112" y="51" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">PaymentReceipt</text>
+      <text x="112" y="70" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">base return type</text>
+
+      <rect x="24" y="150" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      <text x="112" y="173" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">CardReceipt</text>
+      <text x="112" y="192" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">covariant subtype</text>
+      <line x1="112" y1="150" x2="112" y2="88" stroke="var(--accent-purple)" stroke-width="1.6" marker-end="url(#ovr-tri)"/>
+
+      <!-- Processor Hierarchy -->
+      <rect x="280" y="18" width="430" height="86" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.8"/>
+      <text x="495" y="38" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12.5" font-weight="700">PaymentProcessor</text>
+      <line x1="280" y1="46" x2="710" y2="46" stroke="var(--border-strong)"/>
+      <text x="294" y="65" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.5"># process(amt) : PaymentReceipt  [overridable]</text>
+      <text x="294" y="83" fill="var(--accent-amber)" font-family="var(--font-mono)" font-size="9.5">+ protocol()$ : String           [static - hidden!]</text>
+      <text x="294" y="96" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.6">final audit() cannot be overridden</text>
+
+      <rect x="280" y="144" width="430" height="86" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+      <text x="495" y="164" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12.5" font-weight="700">CardProcessor</text>
+      <line x1="280" y1="172" x2="710" y2="172" stroke="var(--border-strong)"/>
+      <text x="294" y="191" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.5">+ process(amt) : CardReceipt     [@Override + wider]</text>
+      <text x="294" y="209" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9.5">+ protocol()$ : String           [HIDES parent static!]</text>
+      <text x="294" y="222" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.6">Base ref calls Parent.protocol() statically</text>
+
+      <line x1="495" y1="144" x2="495" y2="106" stroke="var(--accent-purple)" stroke-width="1.8" marker-end="url(#ovr-tri)"/>
+    </svg>
+  </div>
+  <figcaption style="text-align:center; font-size:0.8rem; color:var(--text-muted); margin-top:8px;">UML view of overriding with a covariant return (<code>CardReceipt</code>), widened access (<code># &rarr; +</code>), and static method hiding (<code>$</code> underlined/static convention).</figcaption>
+</figure>
+
+<h2 id="java-example"><span class="level-tag level-3">Level 3 – Practical</span> Complete Java Example (Covariant Return &amp; Static Hiding)</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>OverridingDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.io.IOException;
+import java.math.BigDecimal;
+
+public class OverridingDemo {
+
+    static class PaymentReceipt {
+        final String id;
+        PaymentReceipt(String id) { this.id = id; }
+        @Override public String toString() { return "Receipt(" + id + ")"; }
+    }
+
+    static class CardReceipt extends PaymentReceipt {
+        final String authCode;
+        CardReceipt(String id, String authCode) {
+            super(id);
+            this.authCode = authCode;
+        }
+        @Override public String toString() {
+            return "CardReceipt(" + id + ", auth=" + authCode + ")";
+        }
+    }
+
+    static class PaymentProcessor {
+        // protected + declares IOException
+        protected PaymentReceipt process(BigDecimal amount) throws IOException {
+            return new PaymentReceipt("BASE-" + amount);
+        }
+
+        // Static method — CANNOT be overridden, only HIDDEN!
+        public static String protocol() { return "GENERIC-V1"; }
+
+        // Final method — locked invariant workflow
+        public final String version() { return "1.0"; }
+    }
+
+    static class CardProcessor extends PaymentProcessor {
+        // Wider access (public), covariant return (CardReceipt), NO checked exception!
+        @Override
+        public CardReceipt process(BigDecimal amount) {
+            return new CardReceipt("CARD-" + amount, "3DS-OK");
+        }
+
+        // Static method HIDING (adding @Override here is a compile error!)
+        public static String protocol() { return "ISO-8583"; }
+    }
+
+    public static void main(String[] args) throws IOException {
+        PaymentProcessor polyRef = new CardProcessor();
+        CardProcessor cardRef = new CardProcessor();
+
+        // Runtime polymorphism for instance method:
+        PaymentReceipt r1 = polyRef.process(new BigDecimal("250.00"));
+        // Covariant return avoids any cast when holding CardProcessor reference!
+        CardReceipt r2 = cardRef.process(new BigDecimal("250.00"));
+
+        System.out.println("polyRef.process()  -&gt; " + r1);
+        System.out.println("cardRef authCode   -&gt; " + r2.authCode);
+
+        // Static hiding trap: binds to reference type, NOT runtime object!
+        System.out.println("polyRef.protocol() -&gt; " + polyRef.protocol());
+        System.out.println("cardRef.protocol() -&gt; " + cardRef.protocol());
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Output</span><span>Console</span></div></div>
+<pre><code>polyRef.process()  -&gt; CardReceipt(CARD-250.00, auth=3DS-OK)
+cardRef authCode   -&gt; 3DS-OK
+polyRef.protocol() -&gt; GENERIC-V1
+cardRef.protocol() -&gt; ISO-8583</code></pre>
+</div>
+
+<h2 id="backend-use-cases"><span class="level-tag level-3">Level 3 – Backend</span> Spring Boot &amp; Backend Use Cases</h2>
+<div class="deep-dive-only">
+  <ul>
+    <li><strong><code>Object.equals()</code>, <code>hashCode()</code>, and <code>toString()</code>:</strong> Overridden across domain entities, value objects, and custom keys in caches/maps.</li>
+    <li><strong>Spring Security &amp; MVC Customizations:</strong> Extending <code>OncePerRequestFilter</code> and overriding <code>doFilterInternal()</code> for JWT authentication, or overriding <code>ResponseEntityExceptionHandler</code> hooks for uniform RFC 7807 Problem Details JSON errors.</li>
+    <li><strong>Template Method Pattern:</strong> Spring's <code>AbstractPlatformTransactionManager</code> locks transaction orchestration in <code>final</code> methods while letting JPA, JDBC, or JMS override specific <code>doBegin()</code>/<code>doCommit()</code> hooks.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#9888;&#65039; Common Mistakes</div>
+  <ul>
+    <li><strong>Omitting <code>@Override</code>:</strong> A single typo (<code>public boolean equal(Object o)</code>) compiles silently as a brand-new method and never runs polymorphically!</li>
+    <li><strong>Calling <code>static</code> methods on object references:</strong> <code>polyRef.protocol()</code> misleads readers into expecting runtime dispatch — always qualify static calls with the class name (<code>CardProcessor.protocol()</code>).</li>
+    <li><strong>Forgetting <code>super</code> inside decorators/overrides:</strong> Accidentally dropping parent validation or logging when overriding a method without calling <code>super.process()</code>.</li>
+  </ul>
+</div>
+
+<h3>Advantages &amp; Trade-offs</h3>
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Advantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Core engine of runtime polymorphism and Template Method frameworks.</li>
+      <li>Covariant returns keep fluent APIs and subtype callers cast-free.</li>
+      <li><code>@Override</code> gives strong compile-time contract checking.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">Trade-offs / Disadvantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Improper overrides break LSP expectations (e.g., returning unexpected nulls or throwing stubs).</li>
+      <li>Overriding without understanding parent self-calls causes fragile base class bugs.</li>
+      <li>Requires careful documentation of which methods are safe extension hooks (<em>Effective Java</em> Item 19).</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-qa"><span class="level-tag level-5">Interview Q&amp;A</span> Top Questions</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why can't an overriding method declare a broader checked exception than the parent?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Callers referencing the parent type only compiled <code>catch</code> blocks for the parent's declared checked exceptions. If a subclass threw a wider checked exception (like <code>Exception</code> when the parent declared <code>IOException</code>), polymorphic callers would break type-safety at runtime. Unchecked <code>RuntimeException</code>s have no such restriction.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do covariant return types work under the hood in JVM bytecode?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In JVM bytecode, method descriptors include the return type! So <code>CardProcessor.process()</code> returning <code>CardReceipt</code> technically differs from <code>PaymentProcessor.process()</code> returning <code>PaymentReceipt</code>. To preserve polymorphism, <code>javac</code> automatically generates a synthetic <strong>bridge method</strong> returning <code>PaymentReceipt</code> that simply delegates to the <code>CardReceipt</code> method.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Explain the difference between method overriding and static method hiding.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Overriding replaces an instance method in the runtime vtable so calls dispatch on the <strong>actual Heap object</strong>. Hiding redefines a <code>static</code> method on the subclass; calls resolve statically via <code>invokestatic</code> using the <strong>declared reference type</strong>. Putting <code>@Override</code> on a static method is a compile-time error.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Can a subclass override a parent method with a primitive return type like int using long?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>No. Covariant return types apply strictly to <strong>reference types</strong> (subclasses/subinterfaces). Primitive return types must match identically (<code>int</code> must stay <code>int</code>).</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="oop-method-overriding">
+  <script type="application/json">
+    {
+      "title": "Method Overriding — Quick Check",
+      "questions": [
+        {
+          "type": "Code Output",
+          "question": "Parent defines static String id() { return \"P\"; } and Child defines static String id() { return \"C\"; }. What does Parent p = new Child(); System.out.println(p.id()); output?",
+          "options": ["C", "P", "Compile error", "NullPointerException"],
+          "answer": 1,
+          "explanation": "Static methods are hidden, not overridden. Calls bind statically at compile time to the declared reference type Parent, printing P."
+        },
+        {
+          "type": "MCQ",
+          "question": "Parent declares: protected Number calc() throws IOException. Which subclass declaration is a VALID override?",
+          "options": [
+            "private Integer calc()",
+            "public Integer calc() throws Exception",
+            "public Integer calc()",
+            "public Object calc() throws IOException"
+          ],
+          "answer": 2,
+          "explanation": "public is wider than protected, Integer is a covariant subtype of Number, and omitting IOException throws fewer checked exceptions — all valid!"
+        },
+        {
+          "type": "True / False",
+          "question": "Putting @Override on a method in a subclass prevents accidental overloading caused by parameter-type typos.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! javac fails compilation immediately if an @Override-annotated method does not actually override a supertype method."
+        },
+        {
+          "type": "Scenario",
+          "question": "Why does javac generate a synthetic 'bridge method' when you override a method using a covariant return type?",
+          "options": [
+            "To make the method execute on a background thread.",
+            "Because JVM bytecode descriptors include the return type, so the bridge delegates from the parent return descriptor to the narrower child method.",
+            "To disable JIT inlining.",
+            "To hide the method from reflection."
+          ],
+          "answer": 1,
+          "explanation": "Bridge methods let JVM dynamic dispatch match the parent's exact bytecode descriptor and forward seamlessly to the covariant subclass implementation."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li>Overriding enables runtime dispatch — enforce it with <code>@Override</code>, honor covariant reference returns, never narrow visibility or widen checked exceptions.</li>
+    <li>Remember: <code>static</code> methods undergo <strong>hiding</strong> (compile-time reference binding), never overriding.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/method-overloading">Method Overloading</a> · <a href="#/chapter/oop/polymorphism">Polymorphism</a> · <a href="#/chapter/oop/inheritance">Inheritance</a> · <a href="#/chapter/solid/lsp">Liskov Substitution Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/oop/interfaces">Interfaces &rarr;</a> — pure capability contracts, Java 8+/9+ default/static/private methods, and diamond resolution.</li>
+  </ul>
+</div>

@@ -1,0 +1,466 @@
+<!-- Phase 4 Structural Pattern 3: Composite -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Composite Pattern — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Compose objects into <strong>tree structures</strong> to represent part-whole hierarchies, allowing clients to treat individual objects (<strong>Leaf</strong>) and compositions (<strong>Composite</strong>) uniformly.</li>
+      <li><strong>Core Problem:</strong> Without Composite, client code is littered with <code>if (node instanceof Folder) ... else if (node instanceof File) ...</code> checks wherever trees are traversed.</li>
+      <li><strong>Uniform API:</strong> Both <code>FileItem</code> (Leaf) and <code>Folder</code> (Composite) implement <code>FileNode</code> (<code>getSize()</code>, <code>printTree(indent)</code>).</li>
+      <li><strong>Design Choice — Safety vs Transparency:</strong> Put <code>add()</code>/<code>remove()</code> only on <code>Folder</code> (<strong>Safety</strong> — prevents compile-time invalid calls on leaves, preferred in Java!) OR on <code>FileNode</code> (<strong>Transparency</strong> — throws <code>UnsupportedOperationException</code> on leaves).</li>
+      <li><strong>JDK &amp; Enterprise Examples:</strong> Swing/JavaFX UI component trees (<code>Container</code>/<code>Component</code>), DOM XML/HTML trees, Spring Security composite filters, org charts, nested menu items.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Model recursive part-whole hierarchies cleanly using the <strong>Component / Leaf / Composite</strong> roles in Java 17.</li>
+    <li>Eliminate brittle <code>instanceof</code> branching from tree traversal algorithms via polymorphism.</li>
+    <li>Evaluate the classic GoF trade-off between <strong>Safety</strong> (child methods on Composite only) and <strong>Transparency</strong> (child methods on Component).</li>
+    <li>Spot Composite trees in UI frameworks, file systems, e-commerce bundles, and expression ASTs.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> Treating One Item and a Whole Tree the Same Way</h2>
+
+<p>Every developer has written tree traversal code for a file system, an organization chart, or a nested shopping cart bundle. A <code>Folder</code> can contain individual <code>File</code> objects <em>or</em> other <code>Folder</code> objects nested five levels deep. If <code>File</code> and <code>Folder</code> do not share a common interface, every operation — computing total disk size, printing a directory tree, searching by name — degenerates into awkward recursive <code>instanceof</code> checks.</p>
+
+<p>The <strong>Composite Pattern</strong> gives both single elements (<strong>Leaves</strong>) and containers (<strong>Composites</strong>) the exact same <strong>Component</strong> interface. The client simply calls <code>root.getSize()</code> once — leaves return their own size immediately, while folders recursively sum the sizes of all their children and bubble the total back up.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📦 Real-World Analogy — Moving Boxes Inside Moving Boxes</div>
+  <p>When a warehouse weighs a shipment, it might pick up a single laptop (a <strong>Leaf</strong>) or a taped shipping crate containing two smaller boxes and three chargers (a <strong>Composite</strong>). From the shipping scale's perspective, both answer the exact same question: <em>"How much do you weigh?"</em> A crate simply sums the weights of everything inside it plus its own box — the clerk never unboxes everything manually to run different logic for boxes vs items.</p>
+</div>
+
+<h2 id="problem-statement">Problem Statement &amp; Before (Naive Java)</h2>
+
+<p>Without a unified interface, callers must inspect concrete runtime types on every node of the tree:</p>
+
+<pre><code class="language-java">// Naive approach: client must distinguish File vs Folder everywhere!
+class NaiveFile {
+    final String name;
+    final long sizeKb;
+    NaiveFile(String name, long sizeKb) { this.name = name; this.sizeKb = sizeKb; }
+}
+
+class NaiveFolder {
+    final String name;
+    final java.util.List&lt;Object&gt; children = new java.util.ArrayList&lt;&gt;();
+    NaiveFolder(String name) { this.name = name; }
+}
+
+class NaiveDiskUsageCalculator {
+    long totalSize(Object node) {
+        if (node instanceof NaiveFile f) {
+            return f.sizeKb;
+        } else if (node instanceof NaiveFolder folder) {
+            long sum = 0;
+            for (Object child : folder.children) {
+                sum += totalSize(child); // fragile recursive Object casting
+            }
+            return sum;
+        }
+        throw new IllegalArgumentException("Unknown node: " + node);
+    }
+}</code></pre>
+
+<p>This loses compile-time type safety (<code>List&lt;Object&gt;</code> accepts literally anything, even a <code>String</code>), and adding a third node type like <code>Symlink</code> forces you to hunt down and update every <code>instanceof</code> chain across the codebase.</p>
+
+<h2 id="understanding-pattern"><span class="level-tag level-2">Level 2 – Technical</span> Understanding the Composite Pattern</h2>
+
+<p>Composite models a recursive tree where <strong>every node implements the Component interface</strong>, and Composite nodes maintain a <code>List&lt;Component&gt;</code> of children. One classic interview decision is <em>where</em> to declare child-management methods (<code>add()</code>, <code>remove()</code>):</p>
+
+<ul>
+  <li><strong>Safety Design (Recommended in Java):</strong> Declare <code>add()</code> and <code>remove()</code> only on <code>Folder</code> (Composite), not on <code>FileNode</code> (Component). It is impossible at compile time to accidentally call <code>file.add(otherFile)</code>. Clients build trees using <code>Folder</code> references and traverse uniformly using <code>FileNode</code>.</li>
+  <li><strong>Transparency Design:</strong> Declare <code>add()</code> and <code>remove()</code> on <code>FileNode</code> so every node looks identical even while building the tree. The downside is that <code>FileItem</code> must either throw <code>UnsupportedOperationException</code> or silently ignore invalid calls, moving errors from compile time to runtime.</li>
+</ul>
+
+<h2 id="participants">Pattern Participants</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Java Element</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Component</strong></td>
+        <td><code>FileNode</code></td>
+        <td>Common interface declaring uniform tree operations (<code>getName()</code>, <code>getSizeKb()</code>, <code>print(indent)</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Leaf</strong></td>
+        <td><code>FileItem</code></td>
+        <td>Terminal node with no children; computes and returns its own size directly.</td>
+      </tr>
+      <tr>
+        <td><strong>Composite</strong></td>
+        <td><code>Folder</code></td>
+        <td>Container storing <code>List&lt;FileNode&gt;</code> children; delegates operations recursively and aggregates results.</td>
+      </tr>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td><code>CompositePatternDemo</code></td>
+        <td>Manipulates any subtree through <code>FileNode</code> without checking concrete types.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Composite Pattern — File System Tree",
+      "subtitle": "Click any class to inspect how Folder composes FileNode children recursively alongside FileItem leaves",
+      "classes": [
+        {
+          "id": "comp",
+          "name": "FileNode",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+getName(): String", "+getSizeKb(): long", "+print(indent: String): void"],
+          "responsibility": "Uniform Component interface shared by both individual files and nested folders."
+        },
+        {
+          "id": "leaf",
+          "name": "FileItem",
+          "layer": "entity",
+          "attributes": ["-name: String", "-sizeKb: long"],
+          "methods": ["+getName(): String", "+getSizeKb(): long", "+print(indent: String): void"],
+          "responsibility": "Leaf node representing a single file with a fixed size and no children."
+        },
+        {
+          "id": "composite",
+          "name": "Folder",
+          "layer": "entity",
+          "attributes": ["-name: String", "-children: List<FileNode>"],
+          "methods": ["+add(node: FileNode): Folder", "+remove(node: FileNode): void", "+getSizeKb(): long", "+print(indent: String): void"],
+          "responsibility": "Composite node storing child FileNode elements and delegating operations recursively."
+        }
+      ],
+      "relations": [
+        { "from": "leaf", "to": "comp", "type": "implements", "label": "implements" },
+        { "from": "composite", "to": "comp", "type": "implements", "label": "implements" },
+        { "from": "composite", "to": "comp", "type": "aggregation", "label": "children 0..*" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">Execution Flow &amp; Step-by-Step Animation</h2>
+
+<p>Step through the recursive traversal of <code>/docs</code> containing <code>a.pdf</code> and a nested <code>/img</code> subfolder with <code>logo.png</code>:</p>
+
+<div data-widget="anim-dp-composite"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+public class CompositePatternDemo {
+
+    // Component: uniform API for both Leaves and Composites
+    interface FileNode {
+        String getName();
+        long getSizeKb();
+        void print(String indent);
+    }
+
+    // Leaf: terminal node with no children
+    static final class FileItem implements FileNode {
+        private final String name;
+        private final long sizeKb;
+
+        FileItem(String name, long sizeKb) {
+            this.name = Objects.requireNonNull(name);
+            if (sizeKb &lt; 0) throw new IllegalArgumentException("sizeKb must be &gt;= 0");
+            this.sizeKb = sizeKb;
+        }
+
+        @Override public String getName() { return name; }
+        @Override public long getSizeKb() { return sizeKb; }
+
+        @Override
+        public void print(String indent) {
+            System.out.println(indent + "📄 " + name + " (" + sizeKb + " KB)");
+        }
+    }
+
+    // Composite: container holding any mix of FileItem and nested Folder nodes
+    static final class Folder implements FileNode {
+        private final String name;
+        private final List&lt;FileNode&gt; children = new ArrayList&lt;&gt;();
+
+        Folder(String name) {
+            this.name = Objects.requireNonNull(name);
+        }
+
+        // Safety design: add/remove live ONLY on Composite, never on Leaf
+        public Folder add(FileNode node) {
+            Objects.requireNonNull(node, "child node must not be null");
+            if (node == this) {
+                throw new IllegalArgumentException("Cannot add folder to itself (cycle guard)");
+            }
+            children.add(node);
+            return this;
+        }
+
+        public void remove(FileNode node) {
+            children.remove(node);
+        }
+
+        @Override public String getName() { return name; }
+
+        @Override
+        public long getSizeKb() {
+            return children.stream()
+                    .mapToLong(FileNode::getSizeKb)
+                    .sum();
+        }
+
+        @Override
+        public void print(String indent) {
+            System.out.println(indent + "📁 " + name + "/ (" + getSizeKb() + " KB)");
+            for (FileNode child : children) {
+                child.print(indent + "  ");
+            }
+        }
+    }
+
+    // Client method treats a single file and a deeply nested folder identically!
+    static void printSummary(FileNode node) {
+        System.out.println("Node '" + node.getName() + "' total size = " + node.getSizeKb() + " KB");
+    }
+
+    public static void main(String[] args) {
+        FileItem report = new FileItem("a.pdf", 120);
+        FileItem logo   = new FileItem("logo.png", 80);
+        FileItem banner = new FileItem("banner.webp", 240);
+
+        Folder imgFolder = new Folder("img")
+                .add(logo)
+                .add(banner);
+
+        Folder rootDocs = new Folder("docs")
+                .add(report)
+                .add(imgFolder);
+
+        rootDocs.print("");
+        System.out.println();
+        printSummary(report);    // single leaf
+        printSummary(imgFolder); // nested subtree
+        printSummary(rootDocs);  // whole tree
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code>📁 docs/ (440 KB)
+  📄 a.pdf (120 KB)
+  📁 img/ (320 KB)
+    📄 logo.png (80 KB)
+    📄 banner.webp (240 KB)
+
+Node 'a.pdf' total size = 120 KB
+Node 'img' total size = 320 KB
+Node 'docs' total size = 440 KB</code></pre>
+
+<h2 id="walkthrough">Code Walkthrough &amp; After vs Before Comparison</h2>
+
+<p>Notice how <code>printSummary(FileNode node)</code> accepts a single file, a subfolder, or the entire root directory without a single <code>instanceof</code> check. <code>Folder.add()</code> returns <code>this</code> for clean fluent tree construction while keeping child-management methods off <code>FileItem</code> (Safety design).</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Aspect</th>
+        <th>Before (<code>instanceof</code> Checks)</th>
+        <th>After (Composite)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Type Safety</strong></td>
+        <td><code>List&lt;Object&gt;</code> accepts invalid types.</td>
+        <td><code>List&lt;FileNode&gt;</code> enforced by compiler.</td>
+      </tr>
+      <tr>
+        <td><strong>Adding New Node Types</strong></td>
+        <td>Edit every <code>if/else instanceof</code> loop.</td>
+        <td>Add a new class implementing <code>FileNode</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Client Simplicity</strong></td>
+        <td>Caller must understand tree internals.</td>
+        <td>Caller invokes one uniform method: <code>node.getSizeKb()</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid-principles">How Composite Aligns with SOLID Principles</h2>
+
+<ul>
+  <li><strong>Open/Closed Principle (OCP):</strong> New node types (e.g., <code>ZipArchive</code>, <code>Symlink</code>) can be added cleanly without altering existing tree traversal code.</li>
+  <li><strong>Liskov Substitution Principle (LSP):</strong> With the Safety design, every <code>FileNode</code> genuinely fulfills <code>getName()</code>, <code>getSizeKb()</code>, and <code>print()</code> without throwing <code>UnsupportedOperationException</code>.</li>
+  <li><strong>Interface Segregation Principle (ISP):</strong> Leaves are not forced to implement meaningless <code>add()</code> or <code>remove()</code> methods.</li>
+</ul>
+
+<h2 id="real-world">Real-World Applications (JDK &amp; Enterprise)</h2>
+
+<ul>
+  <li><strong>UI Frameworks (Java Swing / JavaFX):</strong> <code>java.awt.Component</code> is the base, <code>JButton</code>/<code>JLabel</code> are leaves, and <code>Container</code>/<code>JPanel</code> are composites holding nested components.</li>
+  <li><strong>DOM / XML / JSON Trees:</strong> Elements contain attributes and child nodes forming recursive document trees rendered or queried uniformly.</li>
+  <li><strong>E-Commerce Product Bundles:</strong> Individual SKUs and promo gift boxes both implement <code>SellableItem.getPrice()</code>.</li>
+  <li><strong>Expression ASTs &amp; Validation Rules:</strong> Combining atomic predicates with <code>AndRule</code>/<code>OrRule</code> composite nodes.</li>
+</ul>
+
+<h2 id="pros-cons">Advantages, Trade-offs &amp; When to Use / Avoid</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Pros &amp; When to Use</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Simplifies client code working with arbitrarily deep tree hierarchies.</li>
+      <li>Makes adding new Leaf or Composite node types effortless (OCP).</li>
+      <li>Pairs naturally with recursive algorithms and <a href="#/chapter/design-patterns/visitor">Visitor</a>.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Cons &amp; When to Avoid</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Can make it overly broad to restrict which child types belong inside a specific composite.</li>
+      <li>Deep trees without cycle guards or memoization can cause <code>StackOverflowError</code> or repeated recomputation.</li>
+      <li><strong>Avoid</strong> for flat lists or non-hierarchical data where no part-whole recursion exists.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="related-patterns">Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/decorator"><strong>Decorator:</strong></a> Looks structurally similar (recursive wrapping), but Decorator has exactly <em>one</em> child to add behavior layers, whereas Composite manages <em>zero to many</em> children to aggregate a tree.</li>
+  <li><a href="#/chapter/design-patterns/iterator"><strong>Iterator:</strong></a> Often used alongside Composite to traverse complex trees without exposing internal collections.</li>
+  <li><a href="#/chapter/design-patterns/visitor"><strong>Visitor:</strong></a> Lets you add new operations (e.g., virus scan, compression estimate) across a stable Composite tree without editing every node class.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Composite Mistakes</div>
+  <ul>
+    <li><strong>Forgetting cycle detection:</strong> If Folder A contains Folder B and someone adds Folder A into Folder B, <code>getSizeKb()</code> loops forever until <code>StackOverflowError</code>. Guard against direct and ancestor cycles!</li>
+    <li><strong>Violating LSP with Transparency:</strong> Putting <code>add()</code> on <code>FileNode</code> so leaves throw <code>UnsupportedOperationException</code> forces callers to check node types anyway.</li>
+    <li><strong>Recalculating expensive subtrees repeatedly:</strong> For huge trees with frequent reads, consider caching computed aggregates with invalidation on mutation.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. What is the difference between Composite and Decorator if both recursively implement a shared interface?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Composite</strong> represents a <em>tree (part-whole hierarchy)</em> where a composite holds <strong>0..N children</strong> and aggregates their results (e.g., summing file sizes). <strong>Decorator</strong> forms a <em>linear wrapper chain</em> holding exactly <strong>1 wrapped component</strong> to layer additional responsibilities like compression, encryption, or logging.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Should add() and remove() live on the Component interface or only on Composite?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>This is the <strong>Safety vs Transparency</strong> trade-off. In strongly typed languages like Java, <strong>Safety</strong> (putting <code>add()</code>/<code>remove()</code> only on Composite) is usually preferred because it prevents invalid calls on Leaf nodes at compile time and preserves LSP.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you prevent StackOverflowError when traversing a Composite tree in production?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Enforce acyclic invariants on <code>add()</code> (check that the node isn't an ancestor of the container), enforce a maximum nesting depth if untrusted input builds the tree, or replace deep recursion with an explicit iterative <code>Deque</code> traversal.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-composite">
+  <script type="application/json">
+    {
+      "title": "Composite Pattern Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What is the primary benefit of the Composite pattern?",
+          "options": [
+            "Clients can treat individual Leaf objects and nested Composite trees uniformly through a shared interface.",
+            "It guarantees only one root folder exists in memory.",
+            "It caches heavy objects by sharing intrinsic state.",
+            "It translates incompatible third-party XML APIs."
+          ],
+          "answer": 0,
+          "explanation": "Composite gives both Leaf and Composite nodes the same Component interface so client code avoids instanceof branching."
+        },
+        {
+          "type": "True / False",
+          "question": "Putting add() and remove() only on Folder (Composite) rather than on FileNode (Component) is known as the Safety design.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! The Safety design prevents calling add() on a Leaf at compile time, preserving LSP."
+        },
+        {
+          "type": "Scenario",
+          "question": "In an e-commerce catalog, customers can buy a single Laptop or a HolidayBundle containing a Laptop, Mouse, and a nested AccessoryKit. Which pattern lets Cart.totalPrice() treat them identically?",
+          "options": [
+            "Facade",
+            "Composite",
+            "Singleton",
+            "Builder"
+          ],
+          "answer": 1,
+          "explanation": "A nested bundle containing individual SKUs and smaller bundles is a textbook recursive part-whole tree modeled by Composite."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which bug is most critical to guard against when implementing mutable Composite containers?",
+          "options": [
+            "Adding a parent folder inside one of its own descendants, causing infinite recursion.",
+            "Forgetting to mark the Leaf class as abstract.",
+            "Using a List instead of a HashMap for children.",
+            "Returning a long instead of an int from getSizeKb()."
+          ],
+          "answer": 0,
+          "explanation": "Cycles in a Composite tree cause infinite recursion and StackOverflowError during traversal."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">Practice Exercise</h2>
+<div class="card">
+  <p><strong>Challenge:</strong> Model a company org chart using Composite: <code>OrgUnit</code> (Component) with <code>getBudget()</code> and <code>headcount()</code>; <code>Employee</code> (Leaf) returning salary and <code>1</code>; and <code>Department</code> (Composite) aggregating both direct employees and sub-departments. Add a cycle guard preventing a department from being added to itself or any descendant.</p>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Composite = Recursive Trees with a Uniform API:</strong> Leaves and Containers implement the same interface.</li>
+    <li>Prefer the <strong>Safety design</strong> (child mutators on Composite only) in Java to catch invalid operations at compile time.</li>
+    <li>Always think about cycle detection and traversal depth for mutable production trees.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/decorator">Decorator</a> · <a href="#/chapter/design-patterns/iterator">Iterator</a> · <a href="#/chapter/design-patterns/visitor">Visitor</a> · <a href="#/chapter/solid/lsp">Liskov Substitution Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/decorator">Structural: Decorator →</a></li>
+  </ul>
+</div>

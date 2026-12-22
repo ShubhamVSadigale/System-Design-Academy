@@ -1,0 +1,308 @@
+<!-- Chapter: Transactions & ACID Guarantees -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Transactions &amp; ACID — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Transaction:</strong> A logical unit of work grouping one or more SQL statements so they behave as a single indivisible operation — either <em>all succeed</em> or <em>none take effect</em>.</li>
+      <li><strong>Core SQL Commands:</strong> <code>BEGIN</code> / <code>START TRANSACTION</code> (open), <code>COMMIT</code> (make permanent), <code>ROLLBACK</code> (undo everything), <code>SAVEPOINT sp_name</code> / <code>ROLLBACK TO SAVEPOINT sp_name</code> (partial undo inside a transaction).</li>
+      <li><strong>A — Atomicity:</strong> All-or-nothing execution. Powered by the <strong>Undo Log</strong> so mid-flight failures reverse every partial write.</li>
+      <li><strong>C — Consistency:</strong> Every transaction transforms the DB from one valid state to another, enforcing <em>both</em> DB constraints (<code>CHECK</code>, <code>UNIQUE</code>, <code>FK</code>) <em>and</em> application invariants (total money conserved!).</li>
+      <li><strong>I — Isolation:</strong> Concurrent transactions execute without corrupting each other's view — powered by <strong>MVCC + locking</strong>.</li>
+      <li><strong>D — Durability:</strong> Once <code>COMMIT</code> returns OK, data survives process crashes and power loss — powered by <strong>WAL / Redo Log + <code>fsync()</code></strong> (<code>innodb_flush_log_at_trx_commit=1</code>).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Write clean, safe MySQL 8+ transactions using <code>START TRANSACTION</code>, <code>COMMIT</code>, <code>ROLLBACK</code>, and <code>SAVEPOINT</code>.</li>
+    <li>Explain how each letter of <strong>ACID</strong> maps to concrete storage-engine machinery (Undo Log, constraints, locks/MVCC, Redo Log/WAL).</li>
+    <li>Catch subtle real-world bugs — like <strong>autocommit surprises</strong>, <strong>DDL implicit commits</strong>, and confusing <strong>ACID Consistency vs CAP Consistency</strong>.</li>
+    <li>Apply transactional invariants to a classic double-entry bank transfer with zero risk of lost or duplicated money.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why Sending ₹1,000 Needs More Than Two Separate Queries</h2>
+
+<div class="deep-dive-only">
+  <p>Suppose Alice sends ₹1,000 to Bob. In SQL, that takes at least two separate updates: subtract ₹1,000 from Alice's account, and add ₹1,000 to Bob's account. Now ask: <strong>what happens if the database server crashes, loses power, or throws a constraint error 1 millisecond after the first update?</strong></p>
+
+  <p>Without a <strong>transaction</strong>, Alice's ₹1,000 vanishes into thin air — Bob never receives it! A database transaction wraps multiple SQL statements into a single atomic envelope: either <em>every</em> statement succeeds and becomes permanent together, or the entire envelope is erased as if nothing ever happened.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">✉️ Real-World Analogy — Signing a Contract in Escrow</div>
+    <p>When buying a house, you do not hand over cash and hope the seller signs the deed next Tuesday. An escrow agent holds <em>both</em> the cash and the deed in a locked folder. Only when every condition clears does the agent release both simultaneously (<strong>COMMIT</strong>). If financing falls through at the last second, the agent hands the cash back to you and the deed back to the seller (<strong>ROLLBACK</strong>). No half-sold houses!</p>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Dissecting A, C, I, D — And the Engine Parts Behind Them</h2>
+
+<div class="deep-dive-only">
+  <p>ACID is not marketing poetry — each guarantee maps directly to concrete mechanisms inside InnoDB and every serious OLTP RDBMS:</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Property</th>
+        <th>Promise to the Developer</th>
+        <th>Bank Transfer Example</th>
+        <th>Under-the-Hood Engine Mechanism</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>A — Atomicity</strong></td>
+        <td>All statements succeed, or <em>zero</em> statements take effect.</td>
+        <td>If crediting Bob fails, Alice's ₹1,000 debit is completely reversed.</td>
+        <td><strong>Undo Log</strong> (logical inverse entries replayed on <code>ROLLBACK</code> or crash).</td>
+      </tr>
+      <tr>
+        <td><strong>C — Consistency</strong></td>
+        <td>Database moves from one valid state to another — no broken invariants.</td>
+        <td>Total money (<code>Alice + Bob</code>) stays unchanged; <code>balance &gt;= 0</code> holds.</td>
+        <td>DB constraints (<code>CHECK</code>, <code>FOREIGN KEY</code>, <code>UNIQUE</code>, <code>NOT NULL</code>) + <strong>application logic</strong>!</td>
+      </tr>
+      <tr>
+        <td><strong>I — Isolation</strong></td>
+        <td>Concurrent transactions don't corrupt or expose half-baked intermediate states.</td>
+        <td>An auditor reading balances mid-transfer never sees ₹1,000 "missing" in transit.</td>
+        <td><strong>MVCC</strong> read views + <strong>Row/Gap/Next-Key locks</strong> (configurable isolation levels).</td>
+      </tr>
+      <tr>
+        <td><strong>D — Durability</strong></td>
+        <td>Committed writes survive process crashes, OS panics, and power cuts.</td>
+        <td>Once the app returns "Transfer Sent", ₹1,000 stays in Bob's account even after unplugging the server.</td>
+        <td><strong>WAL / Redo Log</strong> + <code>fsync()</code> before ACK (<code>innodb_flush_log_at_trx_commit=1</code>).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <p><strong>Crucial Nuance on Consistency (C):</strong> Notice that unlike A, I, and D, the database engine <em>cannot enforce every business rule alone</em>! Adding <code>CHECK (balance &gt;= 0)</code> prevents negative balances, yet if your application code accidentally credits ₹1,000 to Alice instead of Bob, the database happily commits it. That is why Jim Gray famously observed that C is a <em>shared responsibility</em> between database constraints and correct application transactions — and why ACID's C is totally different from CAP Theorem's C (linearizability across replicas).</p>
+</div>
+
+<div data-widget="anim-db-acid-flow"></div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Bank Transfer &amp; SAVEPOINT Examples in MySQL 8+</h2>
+
+<div class="deep-dive-only">
+  <p>Let's see the exact lifecycle commands in action using a production-style MySQL 8+ double-entry transfer schema. By default, MySQL runs with <code>autocommit = 1</code>, meaning every standalone SQL statement commits immediately. Calling <code>START TRANSACTION</code> (or its synonym <code>BEGIN</code>) disables autocommit for that block until you explicitly run <code>COMMIT</code> or <code>ROLLBACK</code>.</p>
+</div>
+
+<div class="code-block" data-lang="sql">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">SQL</span><span>MySQL 8+ — Schema + Atomic Bank Transfer (BEGIN, COMMIT, ROLLBACK)</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>-- Enforced in MySQL 8.0.16+ (older MySQL parsed CHECK silently!)
+CREATE TABLE accounts (
+  account_id BIGINT PRIMARY KEY,
+  owner_name VARCHAR(100) NOT NULL,
+  balance    DECIMAL(15, 2) NOT NULL,
+  CONSTRAINT chk_non_negative CHECK (balance &gt;= 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE ledger_entries (
+  entry_id    BIGINT AUTO_INCREMENT PRIMARY KEY,
+  from_acct   BIGINT NOT NULL,
+  to_acct     BIGINT NOT NULL,
+  amount      DECIMAL(15, 2) NOT NULL CHECK (amount &gt; 0),
+  created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (from_acct) REFERENCES accounts(account_id),
+  FOREIGN KEY (to_acct)   REFERENCES accounts(account_id)
+) ENGINE=InnoDB;
+
+-- Seed accounts: Alice = ₹5,000, Bob = ₹2,000
+INSERT INTO accounts (account_id, owner_name, balance) VALUES
+  (101, 'Alice', 5000.00),
+  (102, 'Bob',   2000.00);
+
+-- ✅ Happy Path: Transfer ₹1,000 from Alice (101) to Bob (102)
+START TRANSACTION; -- synonym: BEGIN
+
+  -- Lock rows in consistent ascending account_id order to prevent deadlocks!
+  SELECT balance FROM accounts WHERE account_id IN (101, 102) ORDER BY account_id FOR UPDATE;
+
+  -- Conditional debit protects against overdraft race conditions
+  UPDATE accounts
+     SET balance = balance - 1000.00
+   WHERE account_id = 101 AND balance &gt;= 1000.00;
+
+  -- App checks ROW_COUNT() == 1 before continuing!
+  UPDATE accounts
+     SET balance = balance + 1000.00
+   WHERE account_id = 102;
+
+  INSERT INTO ledger_entries (from_acct, to_acct, amount)
+  VALUES (101, 102, 1000.00);
+
+COMMIT; -- Redo Log fsync()'d to disk -&gt; permanent!
+
+-- ❌ Error Path: Insufficient funds or failure mid-flight
+START TRANSACTION;
+  UPDATE accounts SET balance = balance - 9000.00 WHERE account_id = 101;
+  -- ERROR 3819 (HY000): Check constraint 'chk_non_negative' is violated!
+ROLLBACK; -- Undo Log restores Alice's balance cleanly to ₹4,000.00</code></pre>
+</div>
+
+<div class="deep-dive-only">
+  <p><strong>Partial Undo With <code>SAVEPOINT</code>:</strong> Sometimes you want to undo <em>only part</em> of a complex transaction without discarding earlier valid work — for example, keeping a core transfer while rolling back an optional promo cashback bonus or loyalty-tier upgrade if a secondary constraint trips.</p>
+</div>
+
+<div class="code-block" data-lang="sql">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">SQL</span><span>MySQL 8+ — Partial Rollback with SAVEPOINT &amp; RELEASE SAVEPOINT</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>START TRANSACTION;
+
+  -- Step 1: Core ₹1,000 transfer (must succeed)
+  UPDATE accounts SET balance = balance - 1000.00 WHERE account_id = 101;
+  UPDATE accounts SET balance = balance + 1000.00 WHERE account_id = 102;
+  INSERT INTO ledger_entries (from_acct, to_acct, amount) VALUES (101, 102, 1000.00);
+
+  -- Mark a safe checkpoint inside the open transaction
+  SAVEPOINT before_cashback;
+
+  -- Step 2: Attempt optional promo cashback (say promo pool hits zero!)
+  UPDATE accounts SET balance = balance + 50.00 WHERE account_id = 101;
+  UPDATE accounts SET balance = balance - 50.00 WHERE account_id = 999; -- promo pool fails!
+
+  -- Undo ONLY Step 2; Alice-&gt;Bob ₹1,000 transfer remains intact!
+  ROLLBACK TO SAVEPOINT before_cashback;
+
+  -- Optional cleanup (savepoints also vanish on COMMIT/ROLLBACK)
+  RELEASE SAVEPOINT before_cashback;
+
+COMMIT; -- Alice-&gt;Bob transfer committed; failed cashback cleanly discarded!</code></pre>
+</div>
+
+<h2 id="level-3-sim"><span class="level-tag level-3">Level 3 – Interactive Lab</span> Test ACID Guarantees Live</h2>
+
+<p>Use the simulator below to step through commits, mid-transaction crashes, and rollbacks — watch how balances and logs react to uphold Atomicity and Durability.</p>
+
+<div data-widget="db-acid-sim"></div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Real-World Transaction Pitfalls &amp; Best Practices</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ 4 Transaction Bugs That Cause Production Outages</div>
+  <ul>
+    <li><strong>DDL Causes Implicit Commit in MySQL!</strong> Running <code>CREATE TABLE</code>, <code>ALTER TABLE</code>, or <code>TRUNCATE</code> inside an open MySQL transaction <em>silently commits everything before it</em> — destroying Atomicity! (PostgreSQL uniquely supports transactional DDL.)</li>
+    <li><strong>Calling External HTTP APIs Inside a DB Transaction:</strong> Never call Stripe, SendGrid, or a slow microservice while holding an open DB transaction! If Stripe hangs for 8 seconds, your row locks stay pinned and your connection pool drains out. Use the <strong>Transactional Outbox Pattern</strong> instead.</li>
+    <li><strong>Long-Running Transactions Bloat Undo Logs:</strong> An idle open transaction (e.g. a forgotten terminal or debugger breakpoint) prevents InnoDB from purging old MVCC undo versions — ballooning history list length and degrading every query on the table!</li>
+    <li><strong><code>ROLLBACK TO SAVEPOINT</code> Does NOT Release Locks:</strong> Rolling back to a savepoint undoes row changes, yet locks acquired <em>before and after</em> the savepoint in InnoDB typically remain held until the final <code>COMMIT</code> or full <code>ROLLBACK</code>.</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How does MySQL guarantee Durability (D) if the OS server loses power 2 ms after returning COMMIT OK?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>With default ACID settings (<code>innodb_flush_log_at_trx_commit = 1</code> and <code>sync_binlog = 1</code>), InnoDB writes the transaction's Redo Log records sequentially and calls <strong><code>fsync()</code></strong> so bytes physically hit durable SSD storage <em>before</em> sending the <code>COMMIT</code> acknowledgment back to the client. Even though the 16 KB dirty data pages may still sit in RAM, crash recovery replays the Redo Log on restart and reconstructs the committed state with zero data loss.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why shouldn't you wrap an external payment gateway API call inside a SQL <code>@Transactional</code> block?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Two huge reasons: (1) <strong>Availability/Throughput:</strong> Network latency or timeouts hold scarce DB connections and row locks open for seconds, triggering cascading pool exhaustion and deadlocks. (2) <strong>Broken Atomicity:</strong> A SQL <code>ROLLBACK</code> cannot undo a remote credit card charge that already succeeded! The right pattern is reserving state locally in a short transaction, calling the external API with an <strong>idempotency key</strong>, and recording the result (or using the Transactional Outbox pattern).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. What happens if you run <code>ALTER TABLE</code> inside a MySQL transaction and then call <code>ROLLBACK</code>?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In MySQL, DDL statements (<code>ALTER</code>, <code>CREATE</code>, <code>DROP</code>, <code>TRUNCATE</code>) trigger an <strong>implicit <code>COMMIT</code></strong> immediately before executing. All prior DML updates are permanently committed and cannot be rolled back afterward! By contrast, PostgreSQL supports fully transactional DDL (except a few commands like <code>VACUUM</code> or <code>CREATE INDEX CONCURRENTLY</code>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Explain the difference between ACID Consistency and CAP Theorem Consistency.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>ACID Consistency</strong> means a single database preserves domain invariants and schema constraints (<code>CHECK</code>, <code>FK</code>, <code>UNIQUE</code>, conservation of money) from one committed transaction to the next. <strong>CAP Consistency (Linearizability)</strong> is a distributed-systems property: after a write completes on one node, every subsequent read across <em>any</em> replica must return that latest value (or an error during a partition).</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="db-transactions-acid">
+  <script type="application/json">
+    {
+      "title": "Transactions & ACID Guarantees Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In a bank transfer inside MySQL InnoDB, which command lets you undo ONLY an optional cashback step without rolling back the main transfer?",
+          "options": [
+            "COMMIT PARTIAL",
+            "ROLLBACK TO SAVEPOINT before_cashback",
+            "TRUNCATE SAVEPOINT before_cashback",
+            "BEGIN NESTED"
+          ],
+          "answer": 1,
+          "explanation": "SAVEPOINT creates a named marker inside an active transaction, and ROLLBACK TO SAVEPOINT reverts only statements executed after that marker."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which InnoDB setting ensures every committed transaction's Redo Log is flushed AND fsync()'d to disk before COMMIT returns?",
+          "options": [
+            "innodb_flush_log_at_trx_commit = 0",
+            "innodb_flush_log_at_trx_commit = 1",
+            "innodb_flush_log_at_trx_commit = 2",
+            "autocommit = 0"
+          ],
+          "answer": 1,
+          "explanation": "Value 1 provides full ACID Durability by writing and fsync()-ing the Redo Log buffer on every single commit."
+        },
+        {
+          "type": "True / False",
+          "question": "Running TRUNCATE TABLE inside a MySQL START TRANSACTION block can be undone safely with ROLLBACK.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! TRUNCATE TABLE is a DDL statement in MySQL and triggers an implicit COMMIT, making both prior changes and the truncation permanent."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "An engineer adds an external HTTP call to a payment processor inside a 2-row SQL transaction. What is the biggest risk at high traffic?",
+          "options": [
+            "SQL syntax errors become more frequent",
+            "Row locks and DB connections stay pinned during network latency, draining the connection pool",
+            "The Buffer Pool shrinks to zero bytes",
+            "Primary keys automatically turn into UUIDs"
+          ],
+          "answer": 1,
+          "explanation": "External network calls can stall for seconds, holding locks and pool connections hostage — keep DB transactions strictly local and as short as possible."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li>Transactions wrap SQL steps into one indivisible envelope via <code>START TRANSACTION</code>, <code>COMMIT</code>, <code>ROLLBACK</code>, and <code>SAVEPOINT</code>.</li>
+    <li>Each ACID letter maps to real machinery: <strong>Undo Log</strong> (A), <strong>Constraints + App Invariants</strong> (C), <strong>MVCC + Locks</strong> (I), <strong>Redo Log / WAL + <code>fsync()</code></strong> (D).</li>
+    <li>Keep transactions <strong>short, ordered, and free of external network calls</strong>; watch out for MySQL DDL implicit commits!</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/concurrency-isolation">Concurrency Control, Isolation Levels &amp; Locking →</a></li>
+  </ul>
+</div>

@@ -1,0 +1,329 @@
+<!-- LLD Fundamentals Chapter 8: Defining Attributes & Methods -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Defining Attributes &amp; Methods — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Rich Domain Model vs. Anemic Model:</strong> Do not expose <code>setStatus()</code> or <code>setBalance()</code>; expose <em>intention-revealing methods</em> (<code>debit(amount)</code>, <code>confirm(paymentRef)</code>, <code>releaseHold()</code>) that enforce invariants atomically.</li>
+      <li><strong>Tell, Don't Ask:</strong> Ask an object to execute a guarded behavior (<code>spot.assign(vehicle)</code>) rather than pulling out fields (<code>if (spot.isFree() &amp;&amp; spot.getType() == ...)</code>) across 5 callers.</li>
+      <li><strong>Zero Derived-State Drift:</strong> Store minimal source-of-truth fields—compute derived values like <code>total()</code> or <code>isExpired(now)</code> via methods instead of caching stale duplicates unless profiling demands it.</li>
+      <li><strong>Clean Method Signatures:</strong> Keep parameters small &amp; typed (use parameter objects for 4+ args), return <code>Optional&lt;T&gt;</code> or explicit outcomes instead of <code>null</code>, and return unmodifiable defensive copies for collections.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Replace anemic getter/setter bags with rich, intention-revealing domain methods that enforce invariants.</li>
+    <li>Apply <strong>Tell, Don't Ask</strong> and avoid duplicated derived attributes that silently fall out of sync.</li>
+    <li>Design crisp, safe Java 17 method signatures (defensive copies, <code>Optional</code> returns, parameter records, explicit exceptions).</li>
+    <li>Audit UML attribute visibility (<code>-</code>, <code>#</code>, <code>+</code>) and immutability markers (<code>final</code>) through an architecture lens.</li>
+  </ul>
+</div>
+
+<h2 id="attr-intro"><span class="level-tag level-1">Level 1 – Beginner</span> Attributes Protect Facts; Methods Express Domain Verbs</h2>
+<div class="deep-dive-only">
+  <p>After drawing class boxes, the fastest way to sabotage a clean LLD is filling every box with 10 public getters and setters—creating what Martin Fowler famously called an <strong>Anemic Domain Model</strong>. When any caller can write <code>order.setStatus(SHIPPED)</code> or <code>wallet.setBalance(-50)</code>, business rules scatter across controllers and services, guaranteeing duplicated checks and illegal states.</p>
+  <p>In strong LLD (building on <a href="#/chapter/oop/encapsulation">OOP Encapsulation</a>), <strong>attributes are minimal, private, and mostly <code>final</code></strong>, while <strong>methods read like the ubiquitous language of the business</strong>: <code>applyCoupon()</code>, <code>lockFor(userId, ttl)</code>, <code>refund(amount)</code>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🏧 Real-World Analogy — Bank Teller Window vs. Open Cash Drawer</div>
+    <p>An anemic model is an open cash drawer: anyone reaches in, reads the balance, subtracts money, and promises to leave a note. A rich domain model is a bank teller window: you cannot edit the ledger directly—you call <em>"withdraw $200"</em>, and the teller verifies balance, checks daily limits, records the transaction, and hands back either cash or a clear refusal.</p>
+  </div>
+</div>
+
+<h2 id="design-rules"><span class="level-tag level-2">Level 2 – Technical</span> Four Rules for Clean Attributes &amp; Method Contracts</h2>
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Minimize Stored State (Single Source of Truth):</strong> If <code>Cart</code> stores both <code>items</code> and a mutable <code>double cachedTotal</code>, forgetting to update <code>cachedTotal</code> inside <code>removeItem()</code> creates silent billing bugs. Compute <code>subtotal()</code> on the fly unless high-frequency reads justify an encapsulated, atomically updated cache.</li>
+    <li><strong>Tell, Don't Ask (Avoid Law-of-Demeter Trains):</strong> Rather than writing <code>order.getPayment().getCard().isExpired(today)</code> inside <code>CheckoutService</code>, let each boundary answer its own question (<code>order.hasValidPayment(today)</code>). Fewer train wrecks mean fewer broken callers when internals refactor.</li>
+    <li><strong>Command–Query Separation (CQS):</strong> Queries read state without side effects (<code>availableSpots()</code>, <code>isExpired(now)</code>); commands mutate state clearly (<code>reserve(spotId)</code>, <code>cancel()</code>). Mixing reads and unexpected mutations makes debugging and retries hazardous—atomic CAS methods like <code>tryReserve()</code> are the rare, clearly named concurrency exception.</li>
+    <li><strong>Defensive Signatures &amp; Zero-Null APIs:</strong> Wrap incoming/outgoing collections with <code>List.copyOf()</code> or <code>Collections.unmodifiableList()</code>. Return <code>Optional&lt;T&gt;</code> for legitimate "not found" queries (never return <code>null</code> lists—return <code>List.of()</code>!), and group 4+ related parameters into a typed Java <code>record</code>.</li>
+  </ul>
+</div>
+
+<h2 id="anemic-vs-rich-diagram">Visual Comparison: Anemic Data Bag vs. Rich Domain Model</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 264" width="100%" role="img" aria-label="Side by side UML comparison showing anemic Order with raw getters and setters versus rich Order enforcing Tell-Dont-Ask invariants" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <rect x="14" y="14" width="792" height="236" rx="14" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.6"/>
+        <text x="34" y="39" fill="var(--accent-cyan)" font-size="11.5" font-weight="700">DESIGN QUALITY LENS: ANEMIC MODEL VS. RICH DOMAIN API</text>
+
+        <!-- Bad side -->
+        <rect x="34" y="58" width="352" height="172" rx="10" fill="rgba(244,63,94,0.09)" stroke="var(--accent-rose)" stroke-width="1.7"/>
+        <text x="210" y="80" text-anchor="middle" fill="var(--accent-rose)" font-size="11" font-weight="700">✗ ANEMIC "ASK &amp; MUTATE" (FRAGILE)</text>
+        <line x1="34" y1="88" x2="386" y2="88" stroke="var(--border-strong)"/>
+        <text x="50" y="109" fill="var(--text-primary)" font-size="10.2">- status : OrderStatus</text>
+        <text x="50" y="125" fill="var(--text-primary)" font-size="10.2">- items : List&lt;OrderItem&gt;  (mutable ref!)</text>
+        <text x="50" y="141" fill="var(--text-primary)" font-size="10.2">- cachedTotal : double     (drifts!)</text>
+        <line x1="34" y1="152" x2="386" y2="152" stroke="var(--border-strong)"/>
+        <text x="50" y="172" fill="var(--accent-rose)" font-size="10.1">+ setStatus(s)             // illegal jumps!</text>
+        <text x="50" y="188" fill="var(--accent-rose)" font-size="10.1">+ setTotal(t)              // bypasses math!</text>
+        <text x="50" y="204" fill="var(--accent-rose)" font-size="10.1">+ getItems().clear()       // mutates inside!</text>
+        <text x="50" y="220" fill="var(--text-muted)" font-size="9.3">Rules duplicated across every service &amp; controller</text>
+
+        <!-- Good side -->
+        <rect x="434" y="58" width="352" height="172" rx="10" fill="rgba(16,185,129,0.1)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+        <text x="610" y="80" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">✓ RICH "TELL, DON'T ASK" (SAFE)</text>
+        <line x1="434" y1="88" x2="786" y2="88" stroke="var(--border-strong)"/>
+        <text x="450" y="109" fill="var(--text-primary)" font-size="10.2">- final orderId : String</text>
+        <text x="450" y="125" fill="var(--text-primary)" font-size="10.2">- final items : List&lt;OrderItem&gt; (private)</text>
+        <text x="450" y="141" fill="var(--text-primary)" font-size="10.2">- status : OrderStatus     (guarded FSM)</text>
+        <line x1="434" y1="152" x2="786" y2="152" stroke="var(--border-strong)"/>
+        <text x="450" y="172" fill="var(--accent-emerald)" font-size="10.1">+ addItem(item)            // DRAFT only</text>
+        <text x="450" y="188" fill="var(--accent-emerald)" font-size="10.1">+ markPaid(paymentRef)     // FSM enforced</text>
+        <text x="450" y="204" fill="var(--accent-emerald)" font-size="10.1">+ total() : BigDecimal     // derived, exact</text>
+        <text x="450" y="220" fill="var(--text-muted)" font-size="9.3">Unmodifiable snapshot returned by items()</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="java-example"><span class="level-tag level-3">Level 3 – Practical</span> Java 17 Example: Rich Order Aggregate API</h2>
+<div class="deep-dive-only">
+  <p>Examine how every attribute and method inside this <a href="#/chapter/lld-cases/online-shopping">E-Commerce Order</a> enforces correctness without leaking internal lists or duplicating totals:</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java 17</span><span>RichOrder.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+public enum OrderStatus { DRAFT, PAID, SHIPPED, CANCELLED }
+
+public record OrderLine(String sku, int quantity, BigDecimal unitPrice) {
+    public OrderLine {
+        if (sku == null || sku.isBlank()) throw new IllegalArgumentException("sku required");
+        if (quantity &lt;= 0) throw new IllegalArgumentException("quantity must be positive");
+        Objects.requireNonNull(unitPrice, "unitPrice required");
+        if (unitPrice.signum() &lt; 0) throw new IllegalArgumentException("unitPrice cannot be negative");
+    }
+
+    public BigDecimal lineTotal() {
+        return unitPrice.multiply(BigDecimal.valueOf(quantity));
+    }
+}
+
+public final class RichOrder {
+    private final String orderId;
+    private final List&lt;OrderLine&gt; lines = new ArrayList&lt;&gt;();
+    private OrderStatus status = OrderStatus.DRAFT;
+    private String paymentReference;
+    private Instant paidAt;
+
+    public RichOrder(String orderId) {
+        this.orderId = Objects.requireNonNull(orderId);
+    }
+
+    // Command: guarded mutation in domain language (no public setStatus / setItems!)
+    public void addLine(OrderLine line) {
+        requireStatus(OrderStatus.DRAFT, "add items");
+        lines.add(Objects.requireNonNull(line));
+    }
+
+    public void markPaid(String paymentRef, Instant timestamp) {
+        requireStatus(OrderStatus.DRAFT, "mark paid");
+        if (lines.isEmpty()) {
+            throw new IllegalStateException("Cannot pay for an empty order");
+        }
+        this.paymentReference = Objects.requireNonNull(paymentRef);
+        this.paidAt = Objects.requireNonNull(timestamp);
+        this.status = OrderStatus.PAID;
+    }
+
+    public void cancel() {
+        if (status == OrderStatus.SHIPPED || status == OrderStatus.CANCELLED) {
+            throw new IllegalStateException("Cannot cancel order in state " + status);
+        }
+        this.status = OrderStatus.CANCELLED;
+    }
+
+    // Pure queries: derived total (zero drift), immutable list copy, Optional for absent data
+    public BigDecimal total() {
+        return lines.stream().map(OrderLine::lineTotal).reduce(BigDecimal.ZERO, BigDecimal::add);
+    }
+
+    public List&lt;OrderLine&gt; lines() {
+        return List.copyOf(lines);
+    }
+
+    public Optional&lt;String&gt; paymentReference() {
+        return Optional.ofNullable(paymentReference);
+    }
+
+    public Optional&lt;Instant&gt; paidAt() { return Optional.ofNullable(paidAt); }
+    public OrderStatus status() { return status; }
+    public String orderId() { return orderId; }
+
+    private void requireStatus(OrderStatus expected, String action) {
+        if (status != expected) {
+            throw new IllegalStateException("Cannot " + action + " when order is " + status);
+        }
+    }
+}</code></pre>
+  </div>
+  <p>Look closely at <code>lines()</code>: returning <code>List.copyOf(lines)</code> guarantees callers cannot mutate the order's items behind <code>RichOrder</code>'s back, and computing <code>total()</code> via stream ensures the invoice never disagrees with line items.</p>
+</div>
+
+<h2 id="comparison-table">Method Signature Checklist: Weak vs. Strong LLD APIs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>API Choice</th>
+        <th>Weak Signature (Avoid)</th>
+        <th>Strong Signature (Prefer)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>State Change</strong></td>
+        <td><code>void setStatus(String s)</code></td>
+        <td><code>void markPaid(String ref, Instant at)</code></td>
+      </tr>
+      <tr>
+        <td><strong>Collection Getter</strong></td>
+        <td><code>List&lt;OrderLine&gt; getLines()</code> (raw mutable)</td>
+        <td><code>List&lt;OrderLine&gt; lines()</code> (<code>List.copyOf</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>Missing Lookup</strong></td>
+        <td><code>Ticket find(String id)</code> (returns <code>null</code>)</td>
+        <td><code>Optional&lt;Ticket&gt; find(String id)</code></td>
+      </tr>
+      <tr>
+        <td><strong>Long Arg List</strong></td>
+        <td><code>book(String, String, int, int, boolean, String)</code></td>
+        <td><code>book(BookingRequest req)</code> (Java <code>record</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>Boolean Flag Trap</strong></td>
+        <td><code>cancel(boolean isAdmin, boolean refund)</code></td>
+        <td><code>cancelByUser()</code> / <code>cancelByAdmin(RefundPolicy)</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="common-mistakes"><span class="level-tag level-4">Level 4 – Trade-offs</span> Subtle Attribute &amp; Method Traps</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Frequent API Design Mistakes</div>
+  <ul>
+    <li><strong>Boolean flag parameters:</strong> Calling <code>charge(amt, true, false)</code> forces readers to open the implementation—prefer explicit enum modes or distinct intention-revealing method names.</li>
+    <li><strong>Redundant mutable counters:</strong> Maintaining both <code>List&lt;Spot&gt; occupied</code> and <code>int freeCount</code> manually invites mismatch bugs; derive counts or update atomically inside one synchronized invariant.</li>
+    <li><strong>Leaking internal mutable references:</strong> Returning <code>return this.items;</code> or accepting a caller's <code>List</code> without <code>List.copyOf()</code> breaks encapsulation completely!</li>
+    <li><strong>Passing raw <code>Optional</code> as method parameters:</strong> Use <code>Optional</code> strictly for return types—for optional parameters, use overloads or a typed request record.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is an Anemic Domain Model sometimes okay for simple DTOs, yet dangerous for core entities?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>DTOs merely transport JSON data across network boundaries—zero business rules belong in them. Core domain entities (<code>Order</code>, <code>Account</code>, <code>Booking</code>), however, govern invariants across multiple callers; stripping their behavior forces duplicated guards across every service and invites illegal states.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you explain "Tell, Don't Ask" using a real LLD case?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In a Parking Lot, instead of asking <code>if (!spot.isOccupied() &amp;&amp; spot.getSize() &gt;= v.getSize()) spot.setOccupied(true)</code> inside <code>GateService</code>, tell the spot or floor: <code>spot.tryOccupy(vehicle)</code>. The check and transition stay co-located inside one atomic, reusable guard.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When SHOULD you store a derived attribute instead of recomputing it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Two genuine cases: (1) <strong>Historical snapshots</strong> (storing <code>unitPrice</code> at purchase time on <code>OrderLine</code> so future catalog price hikes do not rewrite past invoices), and (2) <strong>measured hot-path performance</strong> (an encapsulated <code>availableCount</code> maintained atomically on a 50,000-spot lot so boards display availability in O(1)).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the difference between Collections.unmodifiableList() and List.copyOf()?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>Collections.unmodifiableList(lines)</code> creates a read-only <em>view</em> backed by the live mutable list—if another thread mutates <code>lines</code> while a caller iterates, it throws <code>ConcurrentModificationException</code>! <code>List.copyOf(lines)</code> creates an independent immutable snapshot (note: it forbids <code>null</code> elements, which is usually a welcome bonus).</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="lld-attributes-methods">
+  <script type="application/json">
+    {
+      "title": "Defining Attributes & Methods — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which method signature best follows 'Tell, Don't Ask' and invariant protection?",
+          "options": [
+            "order.setStatus(OrderStatus.PAID)",
+            "order.getItems().add(newLine)",
+            "order.markPaid(paymentRef, paidAt)",
+            "order.setTotal(recomputedAmount)"
+          ],
+          "answer": 2,
+          "explanation": "markPaid() expresses business intent and enforces preconditions (e.g., DRAFT status, non-empty lines) atomically inside the entity."
+        },
+        {
+          "type": "True / False",
+          "question": "Returning Collections.unmodifiableList(internalList) creates an isolated snapshot immune to concurrent mutations of internalList.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. unmodifiableList() wraps the live backing list as a read-only view. Use List.copyOf() when callers need an independent immutable snapshot."
+        },
+        {
+          "type": "Scenario",
+          "question": "An e-commerce Order stores unitPrice directly on each OrderLine instead of looking up Product.currentPrice() dynamically inside Order.total(). Is that a derived-state bug?",
+          "options": [
+            "Yes — prices should always be queried live from Catalog.",
+            "No — it is a required historical snapshot so later catalog price changes never alter past invoices.",
+            "Yes — BigDecimal cannot be stored inside a record.",
+            "No — only because SQL forbids foreign keys."
+          ],
+          "answer": 1,
+          "explanation": "Prices charged at checkout are immutable historical facts, not live derived values. Capturing unitPrice on OrderLine prevents silent accounting corruption."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "A search method finds zero matching parking spots. Which return contract is cleanest in Java 17?",
+          "options": [
+            "Return null and document it in a comment.",
+            "Return Optional.empty() for single-item lookups, or List.of() for collection searches.",
+            "Return a dummy ParkingSpot with id = '-1'.",
+            "Throw RuntimeException('OK, empty')."
+          ],
+          "answer": 1,
+          "explanation": "Optional<T> and empty immutable lists eliminate NullPointerException traps and force callers to handle absence explicitly."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Favor <strong>rich domain methods</strong> over anemic setters so state transitions and invariants stay guarded in one place.</li>
+    <li>Keep attributes minimal and derived where possible—snapshot only immutable historical facts like checkout prices.</li>
+    <li>Use <code>List.copyOf()</code>, <code>Optional&lt;T&gt;</code> returns, and typed parameter records to make APIs hard to misuse.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Chapters:</strong> <a href="#/chapter/oop/encapsulation">OOP Encapsulation</a> · <a href="#/chapter/lld/encapsulation-abstraction-lld">Encapsulation &amp; Abstraction (LLD)</a> · <a href="#/chapter/lld-cases/online-shopping">Online Shopping</a> · <a href="#/chapter/uml/class-diagrams">UML Class Diagrams</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/lld/class-relationships">Class Relationships Overview</a> with the interactive Relationship Explorer and Lifecycle Ownership animator.</p>

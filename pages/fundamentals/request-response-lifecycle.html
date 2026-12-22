@@ -1,0 +1,261 @@
+<!-- Chapter: Request-Response Lifecycle -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Request–Response Lifecycle — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>End-to-End Hops:</strong> URL Parse → <strong>DNS Lookup</strong> (browser → OS → recursive resolver → root/TLD/auth) → <strong>TCP 3-Way Handshake</strong> (<code>SYN → SYN-ACK → ACK</code>) → <strong>TLS 1.3 Handshake</strong> (1 RTT, symmetric keys) → <strong>LB / API Gateway</strong> (terminate TLS, rate limit) → <strong>Spring Boot</strong> (Tomcat thread → Filters → <code>DispatcherServlet</code> → Controller → Service) → <strong>Redis Cache</strong> (&lt;1 ms) / <strong>MySQL DB</strong> (~4 ms) → <strong>JSON 200 OK</strong> → Browser render.</li>
+      <li><strong>Why Subsequent Calls Feel Instant:</strong> DNS caching + <strong>HTTP Keep-Alive</strong> / <strong>HTTP/2 multiplexing</strong> reuse the warm TCP + TLS socket — skipping 50–150 ms of setup overhead!</li>
+      <li><strong>Latency Budget Intuition:</strong> Same-AZ LAN hop ≈ 0.5 ms · Redis GET ≈ 0.8 ms · Indexed DB read ≈ 2–8 ms · Cross-continent RTT ≈ 150–250 ms.</li>
+      <li><strong>Debugging Power:</strong> Every timeout, <code>502</code>, <code>504</code>, or slow P99 lives inside <em>one specific hop</em> — measure each hop with <code>curl -w</code>, browser Network Timing, and OpenTelemetry spans.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Trace every network and application hop from typing an HTTPS URL in a browser to rendering JSON pixels on screen.</li>
+    <li>Explain what <strong>DNS resolution</strong>, <strong>TCP 3-way handshake</strong>, and <strong>TLS 1.3</strong> each contribute to first-request latency.</li>
+    <li>Follow an HTTP request inside <strong>Spring Boot</strong> (Tomcat → Filter Chain → <code>DispatcherServlet</code> → Controller → Service → Redis/MySQL).</li>
+    <li>Diagnose exactly which hop broke when users see <code>502</code>, <code>504</code>, DNS failures, or slow P99 spikes.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> What Actually Happens When You Press Enter?</h2>
+
+<div class="deep-dive-only">
+  <p>A classic interview warm-up asks: <em>"What happens when you type <code>https://api.shop.com/products/42</code> and hit Enter?"</em> Beginners say "the browser asks the server and gets JSON." Senior engineers trace an exact relay race of caches, handshakes, proxies, thread pools, and indexes happening in under 90 milliseconds — because every performance outage hides inside one of those hops.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">📬 Real-World Analogy — Calling an Executive Through a Secure Reception Desk</div>
+    <p>First you look up the company's street address in your phonebook (<strong>DNS</strong>). You walk to the lobby and verify both identities before starting a private conversation (<strong>TCP + TLS handshake</strong>). The front-desk security host checks your badge and guides you to an available desk (<strong>Load Balancer + Rate Limiter</strong>). The specialist checks a quick sticky note on their desk (<strong>Redis cache</strong>) or walks back to the filing room (<strong>MySQL</strong>), writes down the answer (<strong>JSON serialization</strong>), and hands it back over the same open line (<strong>keep-alive</strong>).</p>
+  </div>
+</div>
+
+<h2 id="level-2-animation"><span class="level-tag level-2">Level 2 – Interactive</span> Animated Hop-by-Hop Lifecycle Trace</h2>
+
+<div class="deep-dive-only">
+  <p>Use the step controls below to follow a live <code>GET /products/42</code> request from browser URL parsing through DNS, TLS/TCP, Spring Boot, Redis miss, MySQL indexed query, and JSON response rendering.</p>
+</div>
+
+<div data-widget="anim-request-lifecycle"></div>
+
+<div class="deep-dive-only">
+  <h3>Latency Budget Breakdown (Cold First Request vs Warm Keep-Alive)</h3>
+  <p>Notice how dramatically <strong>connection reuse</strong> changes latency. On a cold first connection, DNS + TCP + TLS dominate total time; on subsequent API calls over the same keep-alive socket, your backend DB and serialization own almost 100% of the budget!</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Lifecycle Phase</th>
+        <th>Cold Request (First Visit)</th>
+        <th>Warm Request (Keep-Alive)</th>
+        <th>Common Failure Mode</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. DNS Resolution</strong></td>
+        <td>~5–45 ms (cache miss)</td>
+        <td>0 ms (browser/OS cached)</td>
+        <td><code>NXDOMAIN</code>, stale TTL IP, slow resolver</td>
+      </tr>
+      <tr>
+        <td><strong>2. TCP 3-Way Handshake</strong></td>
+        <td>1 RTT (~10–80 ms)</td>
+        <td>0 ms (socket pooled)</td>
+        <td>Firewall drop, port closed, SYN flood</td>
+      </tr>
+      <tr>
+        <td><strong>3. TLS 1.3 Negotiation</strong></td>
+        <td>1 RTT (~10–80 ms)</td>
+        <td>0 ms (session reused)</td>
+        <td>Expired certificate, hostname mismatch</td>
+      </tr>
+      <tr>
+        <td><strong>4. LB / API Gateway</strong></td>
+        <td>~1–3 ms</td>
+        <td>~1–3 ms</td>
+        <td><code>502 Bad Gateway</code>, <code>429 Rate Limit</code></td>
+      </tr>
+      <tr>
+        <td><strong>5. Spring Boot Pipeline</strong></td>
+        <td>~1–5 ms</td>
+        <td>~1–5 ms</td>
+        <td>Thread pool full, GC pause, <code>401/403</code></td>
+      </tr>
+      <tr>
+        <td><strong>6. Redis + MySQL Query</strong></td>
+        <td>~0.8 ms (hit) / ~5 ms (miss)</td>
+        <td>~0.8–5 ms</td>
+        <td>Missing index, lock wait, pool exhausted</td>
+      </tr>
+      <tr>
+        <td><strong>7. JSON Return + Render</strong></td>
+        <td>~1–10 ms (+ payload size)</td>
+        <td>~1–10 ms</td>
+        <td>Unbounded payload, missing gzip/Brotli</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Inside Spring Boot: From Socket Bytes to JSON</h2>
+
+<div class="deep-dive-only">
+  <p>Once the Load Balancer forwards plaintext HTTP/1.1 bytes into your Spring Boot container, a structured pipeline executes on a Tomcat worker thread:</p>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>ProductController.java — Filter → DispatcherServlet → Cache-Aside → DTO</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>// Hop 5 inside JVM:
+// Tomcat Socket -&gt; Security/Tracing Filters -&gt; DispatcherServlet -&gt; ProductController
+@GetMapping("/products/{id}")
+public ResponseEntity&lt;ProductDto&gt; getProduct(@PathVariable long id) {
+    // Hop 6a: Redis lookup (~0.8 ms) — fast path avoids hitting MySQL!
+    ProductDto cached = cache.get("product:" + id, ProductDto.class);
+    if (cached != null) {
+        return ResponseEntity.ok()
+            .cacheControl(CacheControl.maxAge(Duration.ofSeconds(60)))
+            .body(cached); // Hop 7: Jackson serializes DTO -&gt; JSON bytes
+    }
+    // Hop 6b: Indexed MySQL query (~4 ms) on cache miss + populate Redis
+    ProductDto fresh = repository.findById(id)
+        .map(ProductDto::from)
+        .orElseThrow(() -&gt; new ResponseStatusException(HttpStatus.NOT_FOUND));
+    cache.put("product:" + id, fresh, Duration.ofMinutes(5));
+    return ResponseEntity.ok(fresh);
+}</code></pre>
+</div>
+
+<div class="callout callout-tip deep-dive-only">
+  <div class="callout-title">💡 Measure Every Hop in One Shell Command</div>
+  <p>Want to see DNS, TCP, TLS, and server processing time separately for any live API? Run <code>curl -w "dns:%{time_namelookup} tcp:%{time_connect} tls:%{time_appconnect} ttfb:%{time_starttransfer} total:%{time_total}\n" -o /dev/null -s https://api.example.com/health</code> — instant X-ray vision during latency incidents!</p>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Cutting Hops vs Adding Layers</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Latency Traps Hidden in the Lifecycle</div>
+  <ul>
+    <li><strong>Opening a new TCP/TLS connection per request:</strong> Creating a fresh <code>HttpClient</code> or <code>RestTemplate</code> inside a loop pays DNS + TCP + TLS on every call! Always reuse pooled HTTP clients (keep-alive).</li>
+    <li><strong>Serializing giant ORM entities directly:</strong> Returning a raw JPA <code>@Entity</code> with lazy collections triggers hidden N+1 SQL queries right inside Jackson serialization (after your service method already returned!). Always map to lean DTOs.</li>
+    <li><strong>Too many proxy hops:</strong> CDN → WAF → L4 NLB → L7 ALB → Ingress → Service Mesh Sidecar → App adds 6+ hops of latency, TLS churn, and timeout misconfiguration risk. Justify every layer!</li>
+  </ul>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">502 Bad Gateway vs 504 Gateway Timeout</h4>
+    <p style="font-size:0.88rem;"><strong>502:</strong> The upstream server closed/reset the connection or returned invalid HTTP (crashed pod, keep-alive timeout mismatch). <strong>504:</strong> The upstream server stayed silent past the LB's read timeout (slow SQL query, deadlock, GC freeze).</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">How HTTP/2 &amp; HTTP/3 Speed Up the Wire</h4>
+    <p style="font-size:0.88rem;"><strong>HTTP/2</strong> multiplexes dozens of parallel API calls over 1 TCP connection (header compression via HPACK). <strong>HTTP/3 (QUIC over UDP)</strong> eliminates TCP head-of-line blocking and cuts connection setup to 0–1 RTT on flaky mobile networks.</p>
+  </div>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is the VERY FIRST API call from a mobile app 200 ms slower than the next 20 calls?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The first call pays <strong>cold connection setup</strong>: DNS lookup (~20–40 ms) + TCP 3-way handshake (1 RTT) + TLS 1.3 handshake (1 RTT) — easily 150–250 ms on mobile cellular RTT. Subsequent calls reuse both the cached DNS entry and the persistent keep-alive / HTTP/2 socket, leaving only ~1 RTT plus server processing.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Your users report intermittent 504 Gateway Timeouts — where in the lifecycle do you look first?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>504</code> means the Load Balancer/API Gateway successfully connected to your app, sent the request, and <em>waited past its read timeout</em> without receiving a response. Check distributed traces (or slow-request logs) for: unindexed SQL queries, DB row-lock waits, downstream third-party APIs missing timeouts, exhausted Tomcat/HikariCP pools, or long JVM Stop-The-World GC pauses.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why should the Load Balancer sit closer to the backend and compress responses?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Terminating TLS and serving HTTP/2+Brotli/gzip at the edge/LB keeps internal VPC hops simple and lightweight while shrinking large JSON payloads by 70–85% across slow last-mile cellular links. Pair with a CDN for static/cacheable GETs so requests don't even cross oceans to your origin region.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="fundamentals-request-response-lifecycle">
+  <script type="application/json">
+    {
+      "title": "Request-Response Lifecycle Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In what order do these steps occur on a cold HTTPS request to an uncached domain?",
+          "options": [
+            "TLS handshake → DNS lookup → TCP handshake → HTTP GET",
+            "DNS lookup → TCP 3-way handshake → TLS handshake → HTTP GET",
+            "HTTP GET → DNS lookup → TCP handshake → TLS handshake",
+            "Database query → DNS lookup → TLS handshake → Browser render"
+          ],
+          "answer": 1,
+          "explanation": "You need the IP address (DNS) before opening a TCP socket, TCP must connect before encrypting with TLS, and only then does the encrypted HTTP GET travel."
+        },
+        {
+          "type": "True / False",
+          "question": "HTTP keep-alive requires re-running the TCP 3-way handshake and TLS handshake before every single API call.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Keep-alive reuses the already-established TCP + TLS connection across multiple sequential requests, cutting latency dramatically."
+        },
+        {
+          "type": "Scenario",
+          "question": "A Spring Boot endpoint returns 504 Gateway Timeout from AWS ALB after 60 seconds during heavy load. What does 504 specifically tell you?",
+          "options": [
+            "DNS failed to resolve the domain name.",
+            "The client's TLS certificate expired.",
+            "The Load Balancer forwarded the request, but the backend did not finish replying before the gateway timeout expired.",
+            "The JSON body was missing a semicolon."
+          ],
+          "answer": 2,
+          "explanation": "504 means upstream timeout (slow DB query, lock wait, stuck downstream HTTP call, or thread starvation), whereas 502 means invalid/closed upstream connection."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why does returning a lean ProductDto instead of a raw JPA @Entity prevent hidden latency spikes?",
+          "options": [
+            "DTOs bypass TCP networking entirely.",
+            "DTOs avoid accidental lazy-loading N+1 SQL queries during JSON serialization and limit exposed fields/payload size.",
+            "DTOs disable TLS encryption.",
+            "JPA entities cannot store integers."
+          ],
+          "answer": 1,
+          "explanation": "Jackson touching lazy @OneToMany fields triggers surprise SQL round-trips right inside the HTTP serialization step."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li>Master the 7-step relay: <strong>DNS → TCP → TLS → LB → Spring Boot → Cache/DB → JSON Render</strong>.</li>
+    <li>Reuse pooled connections (<strong>keep-alive / HTTP/2</strong>) and add <strong>CDN + Redis</strong> so most requests skip expensive hops.</li>
+    <li>Always diagnose failures by hop: DNS error vs TLS expiry vs <code>502</code> reset vs <code>504</code> timeout vs slow SQL.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/fundamentals/client-server-architecture">Client-Server Architecture</a> · <a href="#/chapter/fundamentals/latency">Latency &amp; Percentiles</a> · <a href="#/chapter/hld/load-balancing">Load Balancing</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/fundamentals/sync-vs-async">Synchronous vs Asynchronous Communication →</a></li>
+  </ul>
+</div>

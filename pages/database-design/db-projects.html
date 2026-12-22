@@ -1,0 +1,312 @@
+<!-- Phase 5: Database Design & Internals — 5 Complete Practical SQL Database Projects -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ 5 SQL Projects — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>Project 1 — E-commerce:</strong> Customers, products, orders, order_items; revenue by category, repeat-buyer analytics, atomic stock decrement.</li>
+      <li><strong>Project 2 — Banking:</strong> Accounts, immutable double-entry ledger; deadlock-free ordered locking transfer, statement running balance via window function.</li>
+      <li><strong>Project 3 — Social Media:</strong> Users, follows, posts, likes; trending posts, mutual followers, keyset feed query.</li>
+      <li><strong>Project 4 — Food Delivery:</strong> Restaurants, menu_items, delivery_orders; top restaurants, average prep time, state-guarded updates.</li>
+      <li><strong>Project 5 — Inventory Management:</strong> Warehouses, products, stock_levels, stock_movements; multi-warehouse reorder alerts, audit-safe stock adjustment ledger.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Run complete, copy-paste-ready MySQL 8+ schemas locally—each with DDL, seed data, constraints, indexes, and business analytics queries.</li>
+    <li>Verify query outputs against expected result sets and inspect real transaction safety guards.</li>
+    <li>Understand production scaling notes for each project before adding it to your engineering portfolio.</li>
+  </ul>
+</div>
+
+<!-- PROJECT 1 -->
+<h2 id="proj-ecommerce"><span class="level-tag level-1">Project 1</span> E-commerce Order &amp; Revenue Database</h2>
+<div class="deep-dive-only">
+  <pre><code>CREATE DATABASE IF NOT EXISTS proj_ecommerce;
+USE proj_ecommerce;
+
+CREATE TABLE customers (
+  id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  email      VARCHAR(180) NOT NULL UNIQUE,
+  full_name  VARCHAR(120) NOT NULL,
+  city       VARCHAR(80)  NOT NULL,
+  created_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB;
+
+CREATE TABLE products (
+  id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  sku        VARCHAR(40)   NOT NULL UNIQUE,
+  name       VARCHAR(160)  NOT NULL,
+  category   VARCHAR(60)   NOT NULL,
+  unit_price DECIMAL(10,2) NOT NULL CHECK (unit_price &gt;= 0),
+  stock_qty  INT           NOT NULL DEFAULT 0 CHECK (stock_qty &gt;= 0),
+  INDEX idx_prod_cat (category)
+) ENGINE=InnoDB;
+
+CREATE TABLE orders (
+  id           BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  customer_id  BIGINT UNSIGNED NOT NULL,
+  status       ENUM('PENDING','PAID','SHIPPED','CANCELLED') NOT NULL DEFAULT 'PENDING',
+  total_amount DECIMAL(12,2)   NOT NULL CHECK (total_amount &gt;= 0),
+  ordered_at   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_ord_cust_date (customer_id, ordered_at DESC),
+  CONSTRAINT fk_ord_cust FOREIGN KEY (customer_id) REFERENCES customers(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE order_items (
+  id                  BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  order_id            BIGINT UNSIGNED NOT NULL,
+  product_id          BIGINT UNSIGNED NOT NULL,
+  qty                 INT UNSIGNED    NOT NULL CHECK (qty &gt; 0),
+  unit_price_snapshot DECIMAL(10,2)   NOT NULL CHECK (unit_price_snapshot &gt;= 0),
+  UNIQUE KEY uq_oi_ord_prod (order_id, product_id),
+  CONSTRAINT fk_oi_ord  FOREIGN KEY (order_id)   REFERENCES orders(id),
+  CONSTRAINT fk_oi_prod FOREIGN KEY (product_id) REFERENCES products(id)
+) ENGINE=InnoDB;
+
+-- Seed Data
+INSERT INTO customers (email, full_name, city) VALUES
+  ('aarav@example.com', 'Aarav Mehta', 'Bengaluru'),
+  ('meera@example.com', 'Meera Nair',  'Mumbai'),
+  ('rohan@example.com', 'Rohan Verma', 'Delhi');
+
+INSERT INTO products (sku, name, category, unit_price, stock_qty) VALUES
+  ('KB-01', 'Mechanical Keyboard', 'Electronics', 4999.00, 25),
+  ('MS-02', 'Wireless Mouse',      'Electronics', 1499.00, 40),
+  ('BK-03', 'Designing Data Apps', 'Books',       2199.00, 15);
+
+INSERT INTO orders (customer_id, status, total_amount) VALUES
+  (1, 'PAID', 6498.00),
+  (1, 'SHIPPED', 2199.00),
+  (2, 'PAID', 4999.00);
+
+INSERT INTO order_items (order_id, product_id, qty, unit_price_snapshot) VALUES
+  (1, 1, 1, 4999.00), (1, 2, 1, 1499.00),
+  (2, 3, 1, 2199.00),
+  (3, 1, 1, 4999.00);
+
+-- Business Query: Revenue &amp; units sold by category (paid/shipped only)
+SELECT p.category,
+       SUM(oi.qty) AS units_sold,
+       SUM(oi.qty * oi.unit_price_snapshot) AS gross_revenue
+FROM order_items oi
+JOIN orders o   ON o.id = oi.order_id
+JOIN products p ON p.id = oi.product_id
+WHERE o.status IN ('PAID','SHIPPED')
+GROUP BY p.category
+ORDER BY gross_revenue DESC;</code></pre>
+  <p><strong>Expected Result:</strong> <code>Electronics | 3 | 11497.00</code>, <code>Books | 1 | 2199.00</code>.</p>
+  <p><strong>Transaction Scenario &amp; Production Note:</strong> Always run <code>UPDATE products SET stock_qty = stock_qty - ? WHERE id = ? AND stock_qty &gt;= ?</code> before inserting the order row. Partition <code>orders</code> by year once past 100M rows and move product search to Elasticsearch.</p>
+</div>
+
+<!-- PROJECT 2 -->
+<h2 id="proj-banking"><span class="level-tag level-2">Project 2</span> Banking Double-Entry Ledger Database</h2>
+<div class="deep-dive-only">
+  <pre><code>CREATE DATABASE IF NOT EXISTS proj_banking;
+USE proj_banking;
+
+CREATE TABLE accounts (
+  id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  account_no VARCHAR(24)   NOT NULL UNIQUE,
+  owner_name VARCHAR(120)  NOT NULL,
+  balance    DECIMAL(18,4) NOT NULL DEFAULT 0.0000 CHECK (balance &gt;= 0)
+) ENGINE=InnoDB;
+
+CREATE TABLE ledger_entries (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  tx_ref      CHAR(36)      NOT NULL,
+  account_id  BIGINT UNSIGNED NOT NULL,
+  entry_type  ENUM('DEBIT','CREDIT') NOT NULL,
+  amount      DECIMAL(18,4) NOT NULL CHECK (amount &gt; 0),
+  created_at  DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  INDEX idx_led_acct_time (account_id, created_at, id),
+  CONSTRAINT fk_led_acct FOREIGN KEY (account_id) REFERENCES accounts(id)
+) ENGINE=InnoDB;
+
+INSERT INTO accounts (account_no, owner_name, balance) VALUES
+  ('ACCT-1001', 'Priya Sharma', 10000.0000),
+  ('ACCT-1002', 'Karan Singh',   2500.0000);
+
+-- Atomic deadlock-free transfer: 1500.00 from 1 to 2
+START TRANSACTION;
+SELECT id, balance FROM accounts WHERE id IN (1, 2) ORDER BY id ASC FOR UPDATE;
+UPDATE accounts SET balance = balance - 1500.0000 WHERE id = 1 AND balance &gt;= 1500.0000;
+UPDATE accounts SET balance = balance + 1500.0000 WHERE id = 2;
+INSERT INTO ledger_entries (tx_ref, account_id, entry_type, amount) VALUES
+  ('uuid-tx-001', 1, 'DEBIT',  1500.0000),
+  ('uuid-tx-001', 2, 'CREDIT', 1500.0000);
+COMMIT;
+
+-- Business Query: Running statement balance per account using Window Function
+SELECT account_id,
+       tx_ref,
+       entry_type,
+       amount,
+       SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE -amount END)
+         OVER (PARTITION BY account_id ORDER BY created_at, id) AS net_delta_running
+FROM ledger_entries
+ORDER BY account_id, id;</code></pre>
+  <p><strong>Expected Result:</strong> Account 1 shows <code>DEBIT 1500.0000 | -1500.0000</code>; Account 2 shows <code>CREDIT 1500.0000 | 1500.0000</code>. Global reconciliation check <code>SUM(CREDIT) - SUM(DEBIT)</code> MUST equal <code>0.0000</code>.</p>
+</div>
+
+<!-- PROJECT 3 -->
+<h2 id="proj-social"><span class="level-tag level-2">Project 3</span> Social Media Feed &amp; Engagement Database</h2>
+<div class="deep-dive-only">
+  <pre><code>CREATE DATABASE IF NOT EXISTS proj_social;
+USE proj_social;
+
+CREATE TABLE users (
+  id       BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  handle   VARCHAR(40) NOT NULL UNIQUE
+) ENGINE=InnoDB;
+
+CREATE TABLE follows (
+  follower_id BIGINT UNSIGNED NOT NULL,
+  followee_id BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (follower_id, followee_id),
+  INDEX idx_followee (followee_id),
+  CHECK (follower_id &lt;&gt; followee_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE posts (
+  id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  author_id  BIGINT UNSIGNED NOT NULL,
+  body       VARCHAR(500)    NOT NULL,
+  created_at DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_post_author_time (author_id, created_at DESC, id DESC),
+  CONSTRAINT fk_post_author FOREIGN KEY (author_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE post_likes (
+  post_id BIGINT UNSIGNED NOT NULL,
+  user_id BIGINT UNSIGNED NOT NULL,
+  PRIMARY KEY (post_id, user_id)
+) ENGINE=InnoDB;
+
+INSERT INTO users (handle) VALUES ('@dev_ana'), ('@ops_sam'), ('@db_raj');
+INSERT INTO follows VALUES (1, 2), (1, 3), (2, 3);
+INSERT INTO posts (author_id, body) VALUES
+  (2, 'Always set open-in-view=false!'),
+  (3, 'Covering indexes kill random disk I/O.'),
+  (3, 'Composite key order matters.');
+INSERT INTO post_likes VALUES (2, 1), (2, 2), (3, 1);
+
+-- Business Query: Home feed for @dev_ana (id=1) with like counts
+SELECT p.id, u.handle, p.body, COUNT(pl.user_id) AS likes
+FROM follows f
+JOIN posts p          ON p.author_id = f.followee_id
+JOIN users u          ON u.id = p.author_id
+LEFT JOIN post_likes pl ON pl.post_id = p.id
+WHERE f.follower_id = 1
+GROUP BY p.id, u.handle, p.body
+ORDER BY p.id DESC
+LIMIT 20;</code></pre>
+  <p><strong>Expected Result:</strong> Post 3 (<code>@db_raj</code>, 1 like), Post 2 (<code>@db_raj</code>, 2 likes), Post 1 (<code>@ops_sam</code>, 0 likes). In production, precompute feeds into Redis Sorted Sets and flush batched like counts.</p>
+</div>
+
+<!-- PROJECT 4 -->
+<h2 id="proj-food"><span class="level-tag level-2">Project 4</span> Food Delivery Operations Database</h2>
+<div class="deep-dive-only">
+  <pre><code>CREATE DATABASE IF NOT EXISTS proj_food;
+USE proj_food;
+
+CREATE TABLE restaurants (
+  id      BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  name    VARCHAR(120) NOT NULL,
+  city    VARCHAR(60)  NOT NULL,
+  INDEX idx_rest_city (city)
+) ENGINE=InnoDB;
+
+CREATE TABLE delivery_orders (
+  id            BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  restaurant_id BIGINT UNSIGNED NOT NULL,
+  status        ENUM('PLACED','PREPARING','DELIVERED','CANCELLED') NOT NULL DEFAULT 'PLACED',
+  total_amount  DECIMAL(10,2)   NOT NULL CHECK (total_amount &gt;= 0),
+  placed_at     DATETIME        NOT NULL,
+  delivered_at  DATETIME        NULL,
+  INDEX idx_do_rest_status (restaurant_id, status),
+  CONSTRAINT fk_do_rest FOREIGN KEY (restaurant_id) REFERENCES restaurants(id)
+) ENGINE=InnoDB;
+
+INSERT INTO restaurants (name, city) VALUES ('Spice Route', 'Bengaluru'), ('Pasta Lab', 'Bengaluru');
+INSERT INTO delivery_orders (restaurant_id, status, total_amount, placed_at, delivered_at) VALUES
+  (1, 'DELIVERED', 650.00, '2026-05-01 12:00:00', '2026-05-01 12:32:00'),
+  (1, 'DELIVERED', 480.00, '2026-05-01 13:00:00', '2026-05-01 13:28:00'),
+  (2, 'DELIVERED', 920.00, '2026-05-01 19:00:00', '2026-05-01 19:45:00');
+
+-- Business Query: Avg delivery time &amp; revenue per restaurant
+SELECT r.name,
+       COUNT(*) AS completed_orders,
+       ROUND(AVG(TIMESTAMPDIFF(MINUTE, d.placed_at, d.delivered_at)), 1) AS avg_mins,
+       SUM(d.total_amount) AS revenue
+FROM delivery_orders d
+JOIN restaurants r ON r.id = d.restaurant_id
+WHERE d.status = 'DELIVERED'
+GROUP BY r.id, r.name
+ORDER BY revenue DESC;</code></pre>
+  <p><strong>Expected Result:</strong> <code>Spice Route | 2 | 30.0 | 1130.00</code>, <code>Pasta Lab | 1 | 45.0 | 920.00</code>. Guard status changes with <code>WHERE id = ? AND status = 'PLACED'</code>.</p>
+</div>
+
+<!-- PROJECT 5 -->
+<h2 id="proj-inventory"><span class="level-tag level-2">Project 5</span> Multi-Warehouse Inventory Management Database</h2>
+<div class="deep-dive-only">
+  <pre><code>CREATE DATABASE IF NOT EXISTS proj_inventory;
+USE proj_inventory;
+
+CREATE TABLE warehouses (
+  id   BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  code VARCHAR(16) NOT NULL UNIQUE,
+  city VARCHAR(60) NOT NULL
+) ENGINE=InnoDB;
+
+CREATE TABLE items (
+  id            BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  sku           VARCHAR(40)  NOT NULL UNIQUE,
+  name          VARCHAR(140) NOT NULL,
+  reorder_point INT UNSIGNED NOT NULL DEFAULT 10
+) ENGINE=InnoDB;
+
+CREATE TABLE stock_levels (
+  warehouse_id BIGINT UNSIGNED NOT NULL,
+  item_id      BIGINT UNSIGNED NOT NULL,
+  qty_on_hand  INT             NOT NULL DEFAULT 0 CHECK (qty_on_hand &gt;= 0),
+  PRIMARY KEY (warehouse_id, item_id),
+  CONSTRAINT fk_sl_wh   FOREIGN KEY (warehouse_id) REFERENCES warehouses(id),
+  CONSTRAINT fk_sl_item FOREIGN KEY (item_id)      REFERENCES items(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE stock_movements (
+  id           BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  warehouse_id BIGINT UNSIGNED NOT NULL,
+  item_id      BIGINT UNSIGNED NOT NULL,
+  delta_qty    INT             NOT NULL CHECK (delta_qty &lt;&gt; 0),
+  reason       ENUM('PO_RECEIPT','SALE','DAMAGE','TRANSFER_IN','TRANSFER_OUT') NOT NULL,
+  created_at   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_sm_item_time (item_id, created_at DESC)
+) ENGINE=InnoDB;
+
+INSERT INTO warehouses (code, city) VALUES ('BLR-1', 'Bengaluru'), ('DEL-1', 'Delhi');
+INSERT INTO items (sku, name, reorder_point) VALUES ('USB-C-2M', 'USB-C Cable 2m', 20), ('HUB-7P', '7-Port Hub', 15);
+INSERT INTO stock_levels VALUES (1, 1, 12), (1, 2, 40), (2, 1, 55), (2, 2, 8);
+
+-- Business Query: Low-stock reorder alert across all warehouses
+SELECT w.code AS warehouse, i.sku, i.name, s.qty_on_hand, i.reorder_point,
+       (i.reorder_point - s.qty_on_hand) AS deficit
+FROM stock_levels s
+JOIN warehouses w ON w.id = s.warehouse_id
+JOIN items i      ON i.id = s.item_id
+WHERE s.qty_on_hand &lt; i.reorder_point
+ORDER BY deficit DESC;</code></pre>
+  <p><strong>Expected Result:</strong> <code>BLR-1 | USB-C-2M | 12 | 20 | 8</code> and <code>DEL-1 | HUB-7P | 8 | 15 | 7</code>. Every change to <code>stock_levels</code> runs in the same transaction as an append-only row in <code>stock_movements</code> for full warehouse auditability.</p>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Every production-ready schema combines strict constraints (<code>CHECK</code>, <code>UNIQUE</code>, <code>FOREIGN KEY</code>), targeted composite indexes, immutable audit/ledger tables, and atomic conditional SQL guards.</li>
+  </ul>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/database-design/db-interview-100">100+ Database Design &amp; Internals Interview Q&amp;As</a> to master Beginner, Intermediate, Advanced, and 8 Scenario-Based Architecture questions.</p>

@@ -1,0 +1,299 @@
+<!-- Phase 2 OOP Chapter: Method Overloading -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Method Overloading — 2-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Rule:</strong> Same method name in the same class (or subclass) with a <strong>different parameter list</strong> (count, type, or order). Return type alone <em>cannot</em> overload a method!</li>
+      <li><strong>Compile-Time Binding:</strong> Resolved strictly by <code>javac</code> using declared <em>reference/argument types</em> — never runtime object types.</li>
+      <li><strong>JLS 3-Phase Resolution Order:</strong> (1) Exact match / Primitive widening (no boxing, no varargs) &rarr; (2) Boxing/unboxing + widening &rarr; (3) Varargs (<code>T...</code>).</li>
+      <li><strong>Most Specific Rule:</strong> For <code>null</code> literals, <code>String</code> beats <code>Object</code>; two unrelated sibling types (<code>String</code> vs <code>Integer</code>) cause a compile-time <em>ambiguous reference</em> error!</li>
+      <li><strong>Autoboxing Gotcha:</strong> <code>List.remove(1)</code> removes <em>index 1</em> (<code>int</code>), while <code>List.remove(Integer.valueOf(1))</code> removes <em>value 1</em> (<code>Object</code>).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives</div>
+  <ul>
+    <li>Apply Java's exact <strong>3-phase compile-time overload resolution</strong> (exact &amp; widening, autoboxing, varargs) accurately.</li>
+    <li>Avoid notorious traps: ambiguous <code>null</code> calls, <code>int</code> vs <code>Integer</code> list removal, and overloading across erased generics.</li>
+    <li>Contrast <strong>Method Overloading vs Method Overriding</strong> clearly in interviews.</li>
+    <li>Know when clean overloads improve API ergonomics — and when distinct method names or Builders beat confusing overloads.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Same Action, Different Inputs</h2>
+
+<div class="deep-dive-only">
+  <p>Think of <code>System.out.println(...)</code> in Java. Whether you pass an <code>int</code>, a <code>String</code>, a <code>boolean</code>, or an arbitrary <code>Object</code>, you always call <code>println</code> — never <code>printlnInt()</code>, <code>printlnString()</code>, or <code>printlnBool()</code>. That ergonomic convenience is <strong>method overloading</strong>.</p>
+
+  <p>Method overloading lets one class define multiple methods sharing the same name as long as their <strong>parameter lists differ</strong> in number, type, or parameter order. Access modifiers, checked exceptions, and return types may differ too, but changing <em>only</em> the return type fails to compile because callers are allowed to ignore return values (e.g., calling <code>parse("42");</code>).</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">&#9749; Real-World Analogy — Calling "Search" on an App</div>
+    <p>When you ask a bookstore assistant to "find a book," you might hand them an ISBN number, a title string, or a title plus author name. The request name stays the same ("find"), while the clerk chooses the right lookup drawer purely from the <em>kind of input you handed over</em>.</p>
+  </div>
+</div>
+
+<h2 id="overloading-vs-overriding"><span class="level-tag level-2">Level 2 – Technical</span> Overloading vs Overriding (Comparison Table)</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Feature</th>
+        <th>Method Overloading</th>
+        <th>Method Overriding</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Polymorphism Type</strong></td><td>Compile-time (static / early binding)</td><td>Runtime (dynamic / late binding)</td></tr>
+      <tr><td><strong>Where Defined</strong></td><td>Same class or inherited into subclass</td><td>Subclass / implementing class only</td></tr>
+      <tr><td><strong>Method Signature</strong></td><td>Same name, <strong>different</strong> parameter list</td><td>Same name, <strong>identical</strong> parameter list</td></tr>
+      <tr><td><strong>Return Type</strong></td><td>Can be completely different (not sufficient alone)</td><td>Same or <strong>covariant subtype</strong></td></tr>
+      <tr><td><strong>Access Modifier</strong></td><td>No restriction (can narrow or widen)</td><td>Cannot be <em>more</em> restrictive than parent</td></tr>
+      <tr><td><strong><code>static</code> / <code>private</code> / <code>final</code></strong></td><td>Can be overloaded freely</td><td>Cannot be overridden (<code>static</code> is <em>hidden</em>)</td></tr>
+      <tr><td><strong><code>@Override</code> Annotation</strong></td><td>Causes compile error if applied</td><td>Recommended safety guard against typos</td></tr>
+      <tr><td><strong>Resolution Basis</strong></td><td>Declared reference &amp; argument types at compile time</td><td>Actual Heap object type via vtable at runtime</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Inside <code>javac</code>: The 3-Phase Resolution Pipeline</h3>
+  <p>When compiling <code>search(arg)</code>, the Java Language Specification (JLS &sect;15.12.2) resolves candidate methods strictly in three passes — stopping at the first pass that finds at least one match:</p>
+  <ol>
+    <li><strong>Phase 1 — Strict Invocation (No Boxing, No Varargs):</strong> Exact match wins first; otherwise smallest <em>primitive widening</em> (<code>byte &rarr; short &rarr; int &rarr; long &rarr; float &rarr; double</code>) or closest reference subtype wins.</li>
+    <li><strong>Phase 2 — Loose Invocation (Autoboxing Allowed, No Varargs):</strong> Only checked if Phase 1 found nothing. Matches boxing (<code>int &rarr; Integer</code>) or unboxing (<code>Integer &rarr; int</code>). Note: Java <em>cannot</em> both widen and box in one jump (e.g., <code>int</code> cannot directly become <code>Long</code>!).</li>
+    <li><strong>Phase 3 — Variable Arity (Varargs):</strong> Only checked as a last resort (<code>int...</code> or <code>Object...</code>).</li>
+  </ol>
+  <p>If two candidates tie inside the winning phase (such as <code>find(int, long)</code> vs <code>find(long, int)</code> called with <code>find(1, 2)</code>), compilation halts with <code>error: reference to find is ambiguous</code>.</p>
+</div>
+
+<figure style="margin:24px 0;">
+  <div class="lab-canvas">
+    <svg viewBox="0 0 740 232" role="img" aria-label="UML Class Diagram and compile-time 3-phase overload resolution pipeline for PaymentFinder">
+      <defs>
+        <marker id="ovl-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+        </marker>
+      </defs>
+      <!-- UML Class -->
+      <rect x="20" y="24" width="268" height="184" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.8"/>
+      <text x="154" y="45" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12.5" font-weight="700">PaymentSearch</text>
+      <line x1="20" y1="54" x2="288" y2="54" stroke="var(--border-strong)"/>
+      <text x="32" y="72" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">- index : Map&lt;String, Txn&gt;</text>
+      <line x1="20" y1="84" x2="288" y2="84" stroke="var(--border-strong)"/>
+      <text x="32" y="105" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.4">+ describe(int) : String</text>
+      <text x="32" y="124" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.4">+ describe(long) : String</text>
+      <text x="32" y="143" fill="var(--accent-amber)" font-family="var(--font-mono)" font-size="9.4">+ describe(Integer) : String</text>
+      <text x="32" y="162" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9.4">+ describe(int...) : String</text>
+      <text x="32" y="188" fill="var(--text-muted)" font-family="var(--font-sans)" font-size="9">Same name · Unique param tuples</text>
+
+      <!-- Resolution Pipeline -->
+      <rect x="336" y="24" width="384" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      <text x="352" y="45" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="10" font-weight="700">PHASE 1: Exact / Primitive Widening</text>
+      <text x="352" y="63" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.2">describe((short)5) &#8594; describe(int)</text>
+
+      <rect x="336" y="92" width="384" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+      <text x="352" y="113" fill="var(--accent-amber)" font-family="var(--font-mono)" font-size="10" font-weight="700">PHASE 2: Autoboxing / Unboxing</text>
+      <text x="352" y="131" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.2">Used only if Phase 1 has no match (no widen+box!)</text>
+
+      <rect x="336" y="160" width="384" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+      <text x="352" y="181" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="10" font-weight="700">PHASE 3: Varargs (Last Resort)</text>
+      <text x="352" y="199" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.2">describe(1, 2, 3) &#8594; describe(int...)</text>
+
+      <line x1="288" y1="105" x2="334" y2="50" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#ovl-arrow)"/>
+      <line x1="528" y1="74" x2="528" y2="90" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#ovl-arrow)"/>
+      <line x1="528" y1="142" x2="528" y2="158" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#ovl-arrow)"/>
+    </svg>
+  </div>
+  <figcaption style="text-align:center; font-size:0.8rem; color:var(--text-muted); margin-top:8px;">Compile-time overload resolution walks Phases 1 &rarr; 2 &rarr; 3 inside <code>javac</code> before bytecode is even emitted.</figcaption>
+</figure>
+
+<h2 id="java-example"><span class="level-tag level-3">Level 3 – Practical</span> Complete Java Example &amp; Output</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>OverloadingDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.util.ArrayList;
+import java.util.List;
+
+public class OverloadingDemo {
+
+    static String describe(int x) { return "exact/widened-int:" + x; }
+    static String describe(long x) { return "exact-long:" + x; }
+    static String describe(Integer x) { return "boxed-Integer:" + x; }
+    static String describe(int... x) { return "varargs-count:" + x.length; }
+
+    static String pick(Object o) { return "Object"; }
+    static String pick(String s) { return "String"; }
+
+    public static void main(String[] args) {
+        short s = 5;
+        System.out.println("describe(5)       -&gt; " + describe(5));
+        System.out.println("describe(short 5) -&gt; " + describe(s));      // widens short -&gt; int
+        System.out.println("describe(5L)      -&gt; " + describe(5L));
+        System.out.println("describe(Integer) -&gt; " + describe(Integer.valueOf(5)));
+        System.out.println("describe(1,2,3)   -&gt; " + describe(1, 2, 3));
+
+        // Compile-time type vs runtime object trap!
+        Object hiddenString = "hello";
+        System.out.println("pick(hiddenString)-&gt; " + pick(hiddenString)); // Object!
+        System.out.println("pick(null)        -&gt; " + pick(null));         // String (more specific)
+
+        // Classic List.remove(int) vs List.remove(Object) pitfall
+        List&lt;Integer&gt; nums = new ArrayList&lt;&gt;(List.of(10, 20, 30));
+        nums.remove(1);                   // Calls remove(int index) -&gt; drops 20!
+        nums.remove(Integer.valueOf(30)); // Calls remove(Object)    -&gt; drops 30!
+        System.out.println("Remaining nums    -&gt; " + nums);
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Output</span><span>Console</span></div></div>
+<pre><code>describe(5)       -&gt; exact/widened-int:5
+describe(short 5) -&gt; exact/widened-int:5
+describe(5L)      -&gt; exact-long:5
+describe(Integer) -&gt; boxed-Integer:5
+describe(1,2,3)   -&gt; varargs-count:3
+pick(hiddenString)-&gt; Object
+pick(null)        -&gt; String
+Remaining nums    -&gt; [10]</code></pre>
+</div>
+
+<h2 id="backend-use-cases"><span class="level-tag level-3">Level 3 – Backend</span> Spring Boot &amp; Backend Use Cases</h2>
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Convenience Defaults on SDKs &amp; Clients:</strong> <code>httpClient.get(url)</code> delegating to <code>httpClient.get(url, Duration.ofSeconds(5))</code> keeps 90% of call sites clean while exposing timeouts when needed.</li>
+    <li><strong>Spring <code>JdbcTemplate</code> &amp; <code>RestClient</code>:</strong> Provides overloaded helpers accepting raw SQL, positional args, or <code>RowMapper</code> lambdas without inventing clunky method suffixes.</li>
+    <li><strong>Logging APIs (SLF4J):</strong> Overloaded <code>log.info(msg, arg1)</code> and <code>log.info(msg, arg1, arg2)</code> avoid allocating a varargs <code>Object[]</code> array on the hot path!</li>
+  </ul>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#9888;&#65039; Common Mistakes</div>
+  <ul>
+    <li><strong>Overloading on <code>Object</code> vs <code>String</code> with Runtime Subtypes:</strong> Calling <code>pick(obj)</code> where <code>obj</code> holds a <code>String</code> at runtime still picks <code>pick(Object)</code> because overloading is locked at compile time!</li>
+    <li><strong>Type Erasure Collision in Generics:</strong> Writing <code>void save(List&lt;String&gt; s)</code> and <code>void save(List&lt;Integer&gt; i)</code> fails to compile — both erase to <code>save(List)</code> in bytecode.</li>
+    <li><strong>Overloading Same-Arity Functions With Confusing Behavior:</strong> <em>Effective Java</em> Item 52 warns against overloading methods that accept the same number of parameters with different semantics (like <code>ArrayList.remove(int)</code> vs <code>remove(Object)</code> or <code>new StringBuilder(char)</code> vs <code>new StringBuilder(int)</code>). Use descriptive names instead (<code>findById</code> vs <code>findByEmail</code>).</li>
+  </ul>
+</div>
+
+<h3>Advantages &amp; Trade-offs</h3>
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Advantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Clean, memorable API surface (one verb for closely related inputs).</li>
+      <li>Zero runtime dispatch cost — target selected by <code>javac</code>.</li>
+      <li>Supports optional default-parameter ergonomics cleanly in Java.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">Trade-offs / Disadvantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Confusing resolution surprises with autoboxing, widening, and <code>null</code> literals.</li>
+      <li>Same-arity overloads degrade readability and break method references (<code>Foo::bar</code>).</li>
+      <li>Cannot overload solely on return type or generic type arguments.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-qa"><span class="level-tag level-5">Interview Q&amp;A</span> Top Questions</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Can you overload a method by changing only its return type?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>No. A method's overload signature consists solely of its <strong>name and parameter list</strong>. Because Java allows ignoring return values at call sites, <code>int parse(String s)</code> and <code>double parse(String s)</code> would be impossible for <code>javac</code> to disambiguate.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Given void f(long x) and void f(Integer x), which method executes for f(5)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong><code>f(long x)</code></strong>! Phase 1 permits primitive widening (<code>int &rarr; long</code>) without autoboxing. Phase 2 (autoboxing <code>int &rarr; Integer</code>) is never reached once Phase 1 matches — preserving backwards compatibility with pre-Java 5 code.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why can't you overload void log(List&lt;String&gt;) and void log(List&lt;Integer&gt;)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because of Java <strong>type erasure</strong>. After compilation, generic type arguments are stripped from bytecode descriptors, leaving two identical methods with signature <code>log(Ljava/util/List;)V</code>. Give them distinct names like <code>logNames</code> and <code>logCounts</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Can main() be overloaded in Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Yes — you can define <code>main(int x)</code> or <code>main(String a, String b)</code> freely. However, the JVM launcher strictly looks for the standard entry point <code>public static void main(String[] args)</code> (or Java 21+ preview/instance main forms) and calls your overloads only if you invoke them explicitly.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="oop-method-overloading">
+  <script type="application/json">
+    {
+      "title": "Method Overloading — Quick Check",
+      "questions": [
+        {
+          "type": "Code Output",
+          "question": "Given f(Object o) -> \"OBJ\" and f(String s) -> \"STR\", what does Object x = \"hi\"; System.out.println(f(x)); print?",
+          "options": ["STR", "OBJ", "Compile error: ambiguous", "ClassCastException"],
+          "answer": 1,
+          "explanation": "Overloading resolves strictly at compile time from the declared reference type (Object), not the runtime String instance."
+        },
+        {
+          "type": "True / False",
+          "question": "When calling f(5) with candidates f(Long x) and f(int... x), Java widens 5 to long and then boxes it to Long.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Java cannot widen AND box in a single conversion step. f(Long) is inapplicable, so Phase 3 picks f(int... x)!"
+        },
+        {
+          "type": "MCQ",
+          "question": "Which change creates a VALID overload of 'public int charge(int cents)' in the same class?",
+          "options": [
+            "public double charge(int cents)",
+            "private int charge(int amount)",
+            "public int charge(long cents)",
+            "public int charge(int cents) throws IOException"
+          ],
+          "answer": 2,
+          "explanation": "Only a different parameter list (count, type, or order) creates an overload. Return type, access modifier, parameter name, or throws clause alone do not."
+        },
+        {
+          "type": "Scenario",
+          "question": "List<Integer> list = new ArrayList<>(List.of(1, 2, 3)); list.remove(1); What remains in list?",
+          "options": ["[2, 3]", "[1, 3]", "[1, 2]", "Compile error"],
+          "answer": 1,
+          "explanation": "Exact primitive match remove(int index) beats boxing to remove(Object), so element at index 1 (value 2) is removed, leaving [1, 3]."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li>Method overloading provides compile-time polymorphism via distinct parameter lists — resolved in 3 phases (exact/widening &rarr; boxing &rarr; varargs).</li>
+    <li>Keep overloads intuitive (avoid confusing same-arity traps like <code>remove(int)</code> vs <code>remove(Object)</code> and generic erasure collisions).</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/polymorphism">Polymorphism</a> · <a href="#/chapter/oop/method-overriding">Method Overriding</a> · <a href="#/chapter/oop/constructors">Constructors</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/oop/method-overriding">Method Overriding &rarr;</a> — <code>@Override</code>, covariant returns, exception rules, and the static hiding trap.</li>
+  </ul>
+</div>

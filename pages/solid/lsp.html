@@ -1,0 +1,455 @@
+<!-- Phase 2 SOLID Chapter 3: Liskov Substitution Principle (LSP) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ LSP — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Definition (Barbara Liskov):</strong> If <code>S</code> is a subtype of <code>T</code>, objects of type <code>T</code> must be replaceable with objects of type <code>S</code> <strong>without breaking program correctness</strong>.</li>
+      <li><strong>Core Rule:</strong> A subclass must honor the <strong>behavioral contract</strong> (expectations), not just compile with the right method names!</li>
+      <li><strong>Classic Example 1 (Geometry):</strong> <code>Square extends Rectangle</code> breaks callers assuming <code>setWidth(5); setHeight(4); assert area() == 20;</code>. Fix: common <code>Shape</code> interface (or immutable value objects).</li>
+      <li><strong>Classic Example 2 (Payments):</strong> <code>GiftVoucher extends PaymentMethod</code> where base demands <code>refund()</code> — voucher throws <code>UnsupportedOperationException</code>! Fix: minimal <code>Chargeable</code> + separate <code>Refundable</code> contract.</li>
+      <li><strong>Dead Giveaway Smells:</strong> Throwing <code>UnsupportedOperationException</code> in an override, empty no-op overrides, or callers checking <code>if (!(x instanceof GiftVoucher))</code>.</li>
+      <li><strong>Contract Rules:</strong> Don't <em>strengthen preconditions</em>, don't <em>weaken postconditions</em>, preserve <em>invariants</em>, don't throw unexpected broader exceptions.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Distinguish English real-world "IS-A" relationships from true OOP <strong>behavioral subtyping</strong>.</li>
+    <li>Explain both famous LSP violations: <strong>Square / Rectangle</strong> and <strong>GiftVoucher / Refundable payments</strong>.</li>
+    <li>Apply Design-by-Contract intuition (preconditions, postconditions, invariants) when overriding methods in Java.</li>
+    <li>Spot and eliminate <code>UnsupportedOperationException</code> stubs and defensive <code>instanceof</code> checks across your codebase.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Trusting Parent Contracts Without Surprises</h2>
+
+<div class="deep-dive-only">
+  <p>In school math, every square is a rectangle. In Java, writing <code>class Square extends Rectangle</code> compiles cleanly — and silently blows up tests in production. Why? Because Java only checks <strong>signatures</strong> (method names and types), never <strong>promises</strong> (what callers expect those methods to do).</p>
+
+  <p><strong>Simple Definition:</strong> The <strong>Liskov Substitution Principle (LSP)</strong> says that wherever your code expects a parent type (like <code>PaymentMethod</code> or <code>Rectangle</code>), you should be able to pass <em>any</em> child class and the program should still behave correctly — no surprise crashes, no silently broken math, no secret <code>if (obj instanceof SpecialChild)</code> workarounds.</p>
+
+  <h3>Why LSP Was Introduced &amp; What Problem It Solves</h3>
+  <p>Introduced by Barbara Liskov and Jeannette Wing (1994), LSP guards the foundation of <a href="#/chapter/oop/polymorphism">polymorphism</a> and <a href="#/chapter/solid/ocp">OCP</a>. Imagine plugging a new payment subtype into your checkout flow because it "compiles against the interface" — only for it to throw <code>UnsupportedOperationException</code> when an automated refund job runs at 2 AM! LSP guarantees that <strong>substituting a subtype never violates the caller's assumptions</strong>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🔋 Real-World Analogy — AA Battery vs Look-Alike Dummy Plastic Cylinder</div>
+    <p>A remote control promises: <em>"Give me any two AA batteries and I will power on."</em> An alkaline AA, a rechargeable NiMH AA, and a lithium AA all fulfill LSP — they fit the slot and deliver ~1.2–1.5V power. Now imagine a cheap store swaps in a solid plastic tube painted like an AA battery. It fits the compartment (it <em>compiles</em>!), yet when you press Power, nothing works (it <em>violates the behavioral contract</em>).</p>
+    <p>In Java, a <code>GiftVoucher</code> pretending to implement a <code>refund()</code> method by throwing an exception is that plastic fake battery.</p>
+  </div>
+</div>
+
+<div data-widget="anim-lsp"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Behavioral Subtyping &amp; Design by Contract</h2>
+
+<div class="deep-dive-only">
+  <p>When is <code>Sub extends Super</code> actually safe? Bertrand Meyer's <strong>Design by Contract</strong> gives four exact rules:</p>
+  <ol>
+    <li><strong>Preconditions cannot be strengthened:</strong> If parent accepts <code>amount &gt; 0</code>, child cannot suddenly require <code>amount &gt;= 500</code> — callers passing <code>₹100</code> legitimately would unexpectedly fail.</li>
+    <li><strong>Postconditions cannot be weakened:</strong> If parent promises "after <code>refund()</code> succeeds, customer receives funds and status becomes <code>REFUNDED</code>," a child cannot silently do nothing or only return partial store credit.</li>
+    <li><strong>Invariants must be preserved:</strong> Every truth that always holds on the parent (e.g., <em>width and height change independently on a mutable Rectangle</em>) must still hold on the child.</li>
+    <li><strong>History &amp; Exception rule:</strong> Don't throw surprising runtime exceptions (like <code>UnsupportedOperationException</code>) where the parent contract implies normal completion. (Java enforces checked-exception compatibility at compile time, yet unchecked exceptions can still sabotage LSP!)</li>
+  </ol>
+
+  <h3>Two Classic LSP Traps: Geometry &amp; Payments</h3>
+  <p>Toggle between both famous examples below to see why <em>"IS-A in English"</em> does <em>not</em> mean <em>"IS-A in mutable OOP"</em>:</p>
+</div>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="lsp-pay">Example 1: GiftVoucher vs Refundable (Payments)</button>
+    <button type="button" class="tab-btn" data-tab="lsp-rect">Example 2: Square extends Rectangle (Geometry)</button>
+  </div>
+  <div class="tab-panel active" data-panel="lsp-pay">
+    <div class="compare-grid" style="margin:0;">
+      <div class="compare-card bad">
+        <div class="compare-label">✕ Before — GiftVoucher Breaks Refund Contract</div>
+        <div class="code-block" data-lang="java" style="margin:0;">
+          <div class="code-header">
+            <div class="code-meta"><span class="code-lang">Java</span><span>BadPaymentHierarchy.java</span></div>
+            <button type="button" class="copy-code-btn">Copy</button>
+          </div>
+<pre><code>public abstract class PaymentMethod {
+    public abstract String pay(double amount);
+    public abstract String refund(String txnId, double amount);
+}
+
+public class CardPayment extends PaymentMethod {
+    public String pay(double amt) { return "CARD-PAY"; }
+    public String refund(String id, double amt) { return "CARD-REFUND"; }
+}
+
+public class GiftVoucher extends PaymentMethod {
+    public String pay(double amt) { return "VOUCHER-PAY"; }
+
+    @Override
+    public String refund(String txnId, double amount) {
+        // LSP VIOLATION! Explodes when substituted for PaymentMethod!
+        throw new UnsupportedOperationException("Vouchers cannot be refunded!");
+    }
+}
+
+// Caller forced to know subtypes — breaks OCP too!
+public class RefundService {
+    public void refundOrder(PaymentMethod method, String txnId, double amt) {
+        if (method instanceof GiftVoucher) {
+            throw new IllegalStateException("Manual support ticket required");
+        }
+        method.refund(txnId, amt);
+    }
+}</code></pre>
+        </div>
+      </div>
+      <div class="compare-card good">
+        <div class="compare-label">✓ After — Honest Contracts (Chargeable vs Refundable)</div>
+        <div class="code-block" data-lang="java" style="margin:0;">
+          <div class="code-header">
+            <div class="code-meta"><span class="code-lang">Java</span><span>SafePaymentHierarchy.java</span></div>
+            <button type="button" class="copy-code-btn">Copy</button>
+          </div>
+<pre><code>public interface Chargeable {
+    String pay(double amount);
+}
+
+public interface Refundable extends Chargeable {
+    String refund(String txnId, double amount);
+}
+
+public class CardPayment implements Refundable {
+    public String pay(double amt) { return "CARD-PAY"; }
+    public String refund(String id, double amt) { return "CARD-REFUND"; }
+}
+
+// GiftVoucher ONLY promises what it truly supports!
+public class GiftVoucher implements Chargeable {
+    public String pay(double amt) { return "VOUCHER-PAY"; }
+}
+
+// Compile-time safety! Impossible to pass a GiftVoucher here!
+public class RefundService {
+    public String refundOrder(Refundable method, String txnId, double amt) {
+        return method.refund(txnId, amt);
+    }
+}</code></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="tab-panel" data-panel="lsp-rect">
+    <div class="compare-grid" style="margin:0;">
+      <div class="compare-card bad">
+        <div class="compare-label">✕ Before — Square Mutates Width &amp; Height Together</div>
+        <div class="code-block" data-lang="java" style="margin:0;">
+          <div class="code-header">
+            <div class="code-meta"><span class="code-lang">Java</span><span>BadRectangleSquare.java</span></div>
+            <button type="button" class="copy-code-btn">Copy</button>
+          </div>
+<pre><code>public class Rectangle {
+    protected int width;
+    protected int height;
+
+    public void setWidth(int w)  { this.width = w; }
+    public void setHeight(int h) { this.height = h; }
+    public int area()            { return width * height; }
+}
+
+public class Square extends Rectangle {
+    @Override
+    public void setWidth(int w) {
+        this.width = w;
+        this.height = w; // secretly overwrites height!
+    }
+    @Override
+    public void setHeight(int h) {
+        this.width = h;  // secretly overwrites width!
+        this.height = h;
+    }
+}
+
+// Fails silently when passed a Square!
+static void verifyArea(Rectangle r) {
+    r.setWidth(5);
+    r.setHeight(4);
+    // Expected: 20, Actual with Square: 16!
+    if (r.area() != 20) throw new AssertionError("Broken LSP: " + r.area());
+}</code></pre>
+        </div>
+      </div>
+      <div class="compare-card good">
+        <div class="compare-label">✓ After — Common Shape Interface + Immutable Records</div>
+        <div class="code-block" data-lang="java" style="margin:0;">
+          <div class="code-header">
+            <div class="code-meta"><span class="code-lang">Java</span><span>SafeShapes.java</span></div>
+            <button type="button" class="copy-code-btn">Copy</button>
+          </div>
+<pre><code>public interface Shape {
+    int area();
+}
+
+// Immutable Java records: no broken setters to contradict each other!
+public record Rectangle(int width, int height) implements Shape {
+    public Rectangle {
+        if (width &lt;= 0 || height &lt;= 0) {
+            throw new IllegalArgumentException("Dimensions must be positive");
+        }
+    }
+    @Override public int area() { return width * height; }
+}
+
+public record Square(int side) implements Shape {
+    public Square {
+        if (side &lt;= 0) {
+            throw new IllegalArgumentException("Side must be positive");
+        }
+    }
+    @Override public int area() { return side * side; }
+}
+
+// Every Shape honors area() cleanly with zero surprises!
+static int totalArea(List&lt;Shape&gt; shapes) {
+    return shapes.stream().mapToInt(Shape::area).sum();
+}</code></pre>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<h2 id="uml-diagram">UML Class Diagram — Honest Subtyping</h2>
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 780 250" role="img" aria-label="LSP UML diagram contrasting invalid GiftVoucher inheritance with honest Chargeable and Refundable hierarchy">
+    <defs>
+      <marker id="lsp-tri" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="9" markerHeight="9" orient="auto">
+        <path d="M 1 1 L 11 6 L 1 11 z" fill="var(--bg-canvas)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      </marker>
+      <marker id="lsp-bad" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="9" markerHeight="9" orient="auto">
+        <path d="M 1 1 L 11 6 L 1 11 z" fill="var(--bg-canvas)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+      </marker>
+    </defs>
+    <!-- Left: BAD -->
+    <text x="165" y="22" text-anchor="middle" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="11" font-weight="700">✕ BROKEN (LSP VIOLATION)</text>
+    <g transform="translate(65,38)">
+      <rect width="200" height="68" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.8"/>
+      <text x="100" y="22" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">PaymentMethod</text>
+      <text x="12" y="42" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">+ pay(amount)</text>
+      <text x="12" y="57" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="10">+ refund(txnId, amount)</text>
+    </g>
+    <g transform="translate(65,158)">
+      <rect width="200" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.8" stroke-dasharray="5 3"/>
+      <text x="100" y="22" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">GiftVoucher</text>
+      <text x="12" y="42" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="10">refund() → THROWS!</text>
+    </g>
+    <line x1="165" y1="158" x2="165" y2="108" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#lsp-bad)"/>
+
+    <!-- Divider -->
+    <line x1="330" y1="18" x2="330" y2="232" stroke="var(--border-subtle)" stroke-dasharray="4 4"/>
+
+    <!-- Right: GOOD -->
+    <text x="555" y="22" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="11" font-weight="700">✓ HONEST CONTRACT (LSP SAFE)</text>
+    <g transform="translate(380,38)">
+      <rect width="160" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+      <text x="80" y="16" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9">«interface»</text>
+      <text x="80" y="31" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">Chargeable</text>
+      <text x="14" y="50" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">+ pay(amount)</text>
+    </g>
+    <g transform="translate(592,38)">
+      <rect width="162" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+      <text x="81" y="16" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">«interface»</text>
+      <text x="81" y="31" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">Refundable</text>
+      <text x="14" y="50" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">+ refund(txnId, amt)</text>
+    </g>
+    <g transform="translate(380,158)">
+      <rect width="160" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <text x="80" y="24" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">GiftVoucher</text>
+      <text x="80" y="42" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.5">only pay()</text>
+    </g>
+    <g transform="translate(592,158)">
+      <rect width="162" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <text x="81" y="24" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">Card / UPI</text>
+      <text x="81" y="42" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.5">pay() + refund()</text>
+    </g>
+    <line x1="592" y1="69" x2="542" y2="69" stroke="var(--accent-emerald)" stroke-width="1.6" marker-end="url(#lsp-tri)"/>
+    <line x1="460" y1="158" x2="460" y2="102" stroke="var(--accent-emerald)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#lsp-tri)"/>
+    <line x1="673" y1="158" x2="673" y2="102" stroke="var(--accent-emerald)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#lsp-tri)"/>
+  </svg>
+</div>
+
+<h2 id="spring-boot-application"><span class="level-tag level-4">Level 4 – Spring Boot</span> LSP in Spring Boot &amp; Contract Testing</h2>
+
+<div class="deep-dive-only">
+  <p>In Spring Boot, LSP keeps <strong>auto-injected strategy lists safe</strong>. If <code>RefundService</code> injects <code>List&lt;PaymentMethod&gt;</code>, one non-refundable bean crashes batch refunds. Injecting <code>List&lt;Refundable&gt;</code> lets Spring wire <em>only</em> beans that truly honor refunds — moving the failure from 2 AM production to compile time!</p>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>Spring Boot RefundService + JDK Example</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>@Service
+public class RefundService {
+    // Spring injects ONLY beans implementing Refundable — GiftVoucher is excluded safely!
+    private final Map&lt;PaymentType, Refundable&gt; refundableGateways;
+
+    public RefundService(List&lt;Refundable&gt; gateways) {
+        Map&lt;PaymentType, Refundable&gt; map = new EnumMap&lt;&gt;(PaymentType.class);
+        for (Refundable g : gateways) {
+            map.put(g.supportedType(), g);
+        }
+        this.refundableGateways = Collections.unmodifiableMap(map);
+    }
+
+    public RefundResult refund(PaymentType type, String txnId, double amount) {
+        Refundable gateway = refundableGateways.get(type);
+        if (gateway == null) {
+            // Honest domain outcome instead of crashing inside a subtype override!
+            return RefundResult.notSupported("Refunds unsupported for " + type);
+        }
+        return gateway.refund(txnId, amount);
+    }
+}
+
+// Famous real-world JDK LSP violation to recognize in interviews:
+// List&lt;String&gt; fixed = Arrays.asList("A", "B");
+// fixed.add("C"); // throws UnsupportedOperationException!</code></pre>
+</div>
+
+<h2 id="advantages-limitations">Advantages, Limitations &amp; Common Mistakes</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Key Advantages</h4>
+    <ul style="font-size:0.88rem;">
+      <li><strong>Trustworthy polymorphism:</strong> Callers use base types confidently without defensive <code>instanceof</code> checks.</li>
+      <li><strong>Compile-time safety:</strong> Invalid substitutions like passing <code>GiftVoucher</code> to <code>RefundService</code> simply don't compile.</li>
+      <li><strong>Shared contract tests:</strong> You can run one JUnit contract suite against every <code>Refundable</code> implementation.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Limitations &amp; Nuance</h4>
+    <ul style="font-size:0.88rem;">
+      <li><strong>Over-splitting types:</strong> Don't create 8 nested subtypes for subtle flags (like <code>InstantRefundable</code> vs <code>T2Refundable</code>) when a metadata attribute (<code>settlementWindow()</code>) is clearer.</li>
+      <li><strong>Pragmatic JDK trade-off:</strong> Notice Java's own <code>Collections.unmodifiableList()</code> throws on <code>add()</code> to avoid doubling the Collections hierarchy — sometimes API ergonomics deliberately weigh against strict LSP, though your domain services should avoid it!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common LSP Smells</div>
+  <ul>
+    <li><strong>Empty / no-op overrides:</strong> Overriding <code>saveAuditLog()</code> with <code>// do nothing</code> breaks callers expecting durability.</li>
+    <li><strong>Tightened validation in child classes:</strong> If <code>PaymentProcessor</code> allows ₹1+, a subclass throwing for amounts under ₹100 violates LSP unless documented in the base contract.</li>
+    <li><strong><code>Arrays.asList()</code> / <code>List.of()</code> confusion:</strong> Remember these violate mutable <code>List.add()</code> contracts if callers assume mutability.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Answers</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is "Square extends Rectangle" a classic LSP violation even though a square IS-A rectangle mathematically?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because in OOP, inheritance models <strong>mutable behavior</strong>, not static geometry. A mutable <code>Rectangle</code> establishes the invariant that <code>setWidth()</code> and <code>setHeight()</code> vary independently. <code>Square</code> must break that invariant to stay square, causing <code>area()</code> to return 16 when callers expect 20. Making both immutable value objects implementing <code>Shape</code> fixes it completely.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How are LSP and OCP connected?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>LSP is what makes OCP actually work!</strong> OCP lets you plug new subtypes into a closed core service. If a new subtype violates LSP (like <code>GiftVoucher</code> throwing on <code>refund()</code>), you are forced to reopen that closed service and add <code>if (!(p instanceof GiftVoucher))</code> — breaking OCP immediately.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Can you spot a real-world LSP violation inside the Java Standard Library?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Yes! <code>List.of("a", "b")</code>, <code>Arrays.asList(...)</code>, and <code>Collections.unmodifiableList(...)</code> all implement <code>java.util.List</code>, yet calling <code>add()</code> or <code>remove()</code> throws <code>UnsupportedOperationException</code>. Java's designers accepted this trade-off rather than exploding the collection hierarchy into mutable/immutable pairs for every interface.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What are the precondition and postcondition rules in LSP?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A subtype may <strong>weaken preconditions</strong> (accept equal or broader inputs) and <strong>strengthen postconditions</strong> (guarantee equal or stricter outputs) — never the reverse. Strengthening preconditions or weakening postconditions surprises callers written against the base contract.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="solid-lsp">
+  <script type="application/json">
+    {
+      "title": "Liskov Substitution Principle (LSP) Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which code pattern is the strongest warning sign of an LSP violation?",
+          "options": [
+            "Using private final fields with constructor injection.",
+            "Overriding a parent method solely to throw UnsupportedOperationException.",
+            "Implementing two small interfaces on one class.",
+            "Returning Optional from a repository lookup."
+          ],
+          "answer": 1,
+          "explanation": "Throwing UnsupportedOperationException in an override breaks the parent contract and surprises callers relying on polymorphism."
+        },
+        {
+          "type": "Scenario",
+          "question": "A PaymentMethod base class declares pay() and refund(). GiftVoucher cannot be refunded. What is the cleanest LSP-compliant fix?",
+          "options": [
+            "Have GiftVoucher.refund() log a warning and silently return null.",
+            "Add if (!(pm instanceof GiftVoucher)) inside every caller.",
+            "Keep Chargeable minimal (pay only) and define Refundable for payment types that truly support refunds.",
+            "Catch Exception around every refund() call and ignore it."
+          ],
+          "answer": 2,
+          "explanation": "Splitting Chargeable and Refundable gives every type an honest contract and lets the compiler prevent refunding non-refundable vouchers."
+        },
+        {
+          "type": "True / False",
+          "question": "A subclass is allowed to strengthen preconditions (require stricter inputs than its parent) while still obeying LSP.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Strengthening preconditions breaks valid callers written for the parent contract. Subclasses may only weaken preconditions (accept broader inputs)."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why does making Rectangle and Square immutable records implementing Shape solve the Square/Rectangle LSP issue?",
+          "options": [
+            "Records bypass Java type checking.",
+            "Neither type exposes conflicting mutating setters (setWidth/setHeight) that violate the other's invariant.",
+            "Square automatically inherits Rectangle's fields.",
+            "Immutable classes cannot implement interfaces."
+          ],
+          "answer": 1,
+          "explanation": "Removing mutable width/height setters eliminates the contradictory invariant; both simply honor Shape.area() honestly."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Related Chapters</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Inheritance is about behavioral compatibility</strong>, not English nouns or code reuse tricks.</li>
+    <li>Never force a subtype (like <code>GiftVoucher</code>) to fake unsupported behavior with exceptions or no-ops.</li>
+    <li>When LSP breaks, OCP and polymorphism silently collapse behind defensive <code>instanceof</code> checks.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/inheritance">Inheritance</a> · <a href="#/chapter/oop/method-overriding">Method Overriding</a> · <a href="#/chapter/oop/composition-vs-inheritance">Composition vs Inheritance</a> · <a href="#/chapter/solid/payment-processing-project">Payment Processing Mini-Project</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/solid/isp">Interface Segregation Principle (ISP) →</a></li>
+  </ul>
+</div>

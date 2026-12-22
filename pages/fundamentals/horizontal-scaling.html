@@ -1,0 +1,299 @@
+<!-- Chapter: Horizontal Scaling (Flagship 5-Stage Evolution Walkthrough) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Horizontal Scaling — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Definition:</strong> <em>Scale out</em> by adding more commodity servers/pods instead of buying one giant machine. Theoretically unlimited capacity + built-in fault tolerance.</li>
+      <li><strong>Mandatory Prerequisite:</strong> Application servers must be <strong>stateless</strong> (move sessions to Redis/JWT; move uploaded files to S3/object storage).</li>
+      <li><strong>5-Stage Evolution:</strong> <strong>100 users</strong> (1 box: app + DB) → <strong>1,000</strong> (separate managed DB) → <strong>10,000</strong> (LB + stateless fleet across AZs) → <strong>100,000</strong> (CDN + Redis + read replicas) → <strong>1,000,000+</strong> (Kafka async queues, DB sharding, multi-region &amp; autoscaling).</li>
+      <li><strong>Hidden Bottleneck Rule:</strong> Scaling app servers from 2 to 50 multiplies DB connections by 25× — protect MySQL/Postgres with <strong>connection pool limits / PgBouncer</strong>!</li>
+      <li><strong>Trade-offs:</strong> Higher operational complexity (load balancing, discovery, distributed tracing, eventual consistency) vs zero single-box ceiling and zero-downtime deploys.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Explain how horizontal scaling ("scaling out") removes both hardware ceilings and single-server outages.</li>
+    <li>Trace the complete <strong>5-stage architecture evolution</strong> from 100 users to 1,000,000+ users, naming the exact bottleneck and fix at each jump.</li>
+    <li>Identify why naive horizontal scaling fails (local RAM sessions, local disk uploads, DB connection storms, cron duplicate runs).</li>
+    <li>Configure Spring Boot + Kubernetes <code>HorizontalPodAutoscaler</code> pragmatically and defend scaling trade-offs in interviews.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why Adding Machines Beats Buying One Giant Box</h2>
+
+<div class="deep-dive-only">
+  <p>Every high-growth system eventually hits a wall where a single server cannot keep up. You have two choices: swap that server for a bigger, pricier machine (<em>vertical scaling</em>), or run <strong>many smaller commodity servers side by side</strong> behind a traffic distributor (<strong>horizontal scaling</strong>, or <em>scaling out</em>).</p>
+
+  <p><strong>Simple Definition:</strong> Horizontal scaling increases system capacity and resilience by adding more identical instances (VMs, containers, or pods) to a pool so incoming work is shared across machines in parallel.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">☕ Real-World Analogy — Hiring More Baristas vs Training One Superhero</div>
+    <p>When your coffee shop line reaches the sidewalk, you can try training one barista to move 10× faster (vertical scaling) — eventually human physics wins, and if that barista catches the flu, the shop closes. Instead, you hire <strong>five baristas working in parallel</strong> (horizontal scaling) behind a single cashier counter (load balancer). Now lines vanish, one barista taking a break only slows service by 20%, and during morning rush you call in extra part-timers (autoscaling).</p>
+  </div>
+
+  <p>Notice the subtle catch from that analogy: every barista must be able to read <em>any</em> customer's order cup from a shared rack (externalized state). If Barista #2 secretly keeps half the espresso recipe in her personal notebook, customers get chaos. That is why <a href="#/chapter/fundamentals/stateless-vs-stateful">stateless application design</a> and <a href="#/chapter/hld/load-balancing">load balancing</a> are the twin foundations of scaling out.</p>
+</div>
+
+<h2 id="level-2-evolution"><span class="level-tag level-2">Level 2 – Evolution Lab</span> Complete 5-Stage Evolution: 100 → 1,000,000+ Users</h2>
+
+<div class="deep-dive-only">
+  <p>A legendary system design interview question is: <em>"Design an e-commerce app starting from day one and scale it to one million users."</em> Step through the interactive animation right below first, then read the deep bottleneck-by-bottleneck breakdown for every single 10× leap.</p>
+</div>
+
+<div data-widget="anim-single-to-scalable"></div>
+
+<div class="deep-dive-only">
+  <h3>Stage 1 — Day One: 100 Users (Single Server MVP)</h3>
+  <p><strong>Architecture:</strong> One $10–$20/month cloud VM runs Linux, Nginx, your Spring Boot JAR, static assets, and MySQL all on the same host.</p>
+  <ul>
+    <li><strong>Traffic profile:</strong> ~1–5 RPS, a few MB of data, tiny team (1–2 engineers).</li>
+    <li><strong>Why this is smart:</strong> Zero network hops between app and DB, sub-millisecond SQL queries over <code>localhost</code>, one deployment command, minimal cost.</li>
+    <li><strong>Emerging bottleneck (why you outgrow it):</strong> CPU/RAM contention — a heavy analytics query steals memory from the JVM and triggers an OOM kill. Worse, there is <strong>zero redundancy</strong>: an OS reboot or disk crash creates 100% downtime, and backups share the same failing box.</li>
+  </ul>
+
+  <h3>Stage 2 — Early Traction: 1,000 Users (Separate Compute &amp; Storage)</h3>
+  <p><strong>Architecture:</strong> Split the monolith into two dedicated hosts: one VM running Spring Boot and a <strong>separate managed database</strong> (AWS RDS / Cloud SQL / dedicated Postgres box) with automated daily snapshots and point-in-time recovery.</p>
+  <ul>
+    <li><strong>Traffic profile:</strong> ~10–50 RPS, growing tables, real paying customers who notice outages.</li>
+    <li><strong>What changed &amp; why:</strong> Application workloads are CPU-bound and bursty; databases are RAM/IOPS-bound and stateful. Separating them lets you tune JVM heap independently of InnoDB buffer pool, protect backups off-host, and lock the database inside a private subnet with zero public IP.</li>
+    <li><strong>Emerging bottleneck:</strong> Even with the DB isolated, your <em>single</em> Spring Boot instance is still a single point of failure. Deploying a new JAR drops active user checkouts, and one flash tweet pins CPU at 100%.</li>
+  </ul>
+
+  <h3>Stage 3 — Growth: 10,000 Users (Load Balancer + Stateless Fleet)</h3>
+  <p><strong>Architecture:</strong> Place a redundant L7 Load Balancer (AWS ALB / Nginx / Envoy) in front of <strong>3–5 stateless Spring Boot pods</strong> spread across multiple Availability Zones (AZ-1, AZ-2, AZ-3). Move HTTP sessions to <strong>Redis</strong> (or signed JWTs) and move user-uploaded images to <strong>Object Storage (S3/GCS)</strong>.</p>
+  <ul>
+    <li><strong>Traffic profile:</strong> ~100–500 RPS with daily peak spikes (e.g., 8 PM shopping rush).</li>
+    <li><strong>What changed &amp; why:</strong> Now any server can serve any user. You achieve <strong>zero-downtime rolling deployments</strong>, automatic eviction of crashed pods, and survival of an entire rack or AZ outage.</li>
+    <li><strong>Emerging bottleneck:</strong> Look right behind the app tier! Three app servers turn into ten — and every <code>SELECT</code> hits the <strong>single primary database</strong>. At 80–90% reads, CPU and disk IOPS on the primary DB hit 95% while static assets eat app bandwidth.</li>
+  </ul>
+
+  <h3>Stage 4 — Scale: 100,000 Users (CDN, Redis Caching &amp; Read Replicas)</h3>
+  <p><strong>Architecture:</strong> Put a <strong>CDN</strong> (Cloudflare / CloudFront) at the edge for images, JS/CSS bundles, and cacheable GET responses. Add a <strong>Redis cache cluster</strong> (Cache-Aside pattern) for hot product catalogs, pricing, and sessions. Attach <strong>2–3 DB Read Replicas</strong> so read traffic routes off the primary writer.</p>
+  <ul>
+    <li><strong>Traffic profile:</strong> ~1,000–5,000 RPS; 9:1 or 20:1 read-to-write ratio; global users sensitive to RTT.</li>
+    <li><strong>What changed &amp; why:</strong> CDN absorbs static bandwidth at edge POPs close to users (&lt;20 ms). Redis satisfies 80–95% of hot reads in &lt;1 ms from memory, cutting DB queries dramatically. Read replicas multiply read throughput horizontally — only writes (orders, payments, stock updates) touch Primary.</li>
+    <li><strong>Emerging bottleneck:</strong> Two new limits appear: (1) <em>Slow synchronous side-effects</em> — checkout waits 2.5 s for SMTP email, invoice PDF generation, and analytics writes, tying up Tomcat threads; (2) <em>Write saturation &amp; replication lag</em> — the single primary writer nears max disk IOPS, and replica lag briefly shows stale data right after a user edits their profile.</li>
+  </ul>
+
+  <h3>Stage 5 — Hyper-Scale: 1,000,000+ Users (Async Queues, Sharding &amp; Multi-Region)</h3>
+  <p><strong>Architecture:</strong> Introduce <strong>Kafka / RabbitMQ</strong> to offload non-critical work to autoscaled background worker fleets. Partition/<strong>shard</strong> massive write-heavy tables (e.g., orders by <code>user_id</code> or time) across multiple DB clusters. Split hot bounded domains into dedicated services only where team/scaling autonomy demands it. Add <strong>multi-region active-active (or warm standby)</strong> edge routing, distributed tracing (OpenTelemetry), circuit breakers, rate limiters, and PgBouncer/ProxySQL connection pooling.</p>
+  <ul>
+    <li><strong>Traffic profile:</strong> 10,000–100,000+ RPS, terabytes of data, strict 99.95–99.99% availability SLAs.</li>
+    <li><strong>What changed &amp; why:</strong> Checkout writes one durable record + outbox event and returns in ~40 ms while dozens of workers handle emails, fraud scoring, search indexing, and recommendations asynchronously. Sharding multiplies write capacity linearly; multi-region GeoDNS keeps latency low worldwide and survives regional cloud outages.</li>
+    <li><strong>Ongoing discipline:</strong> At this scale, <em>partial failure is constant</em>. Idempotency keys, dead-letter queues, retry budgets, and load shedding keep the system alive when one dependency misbehaves.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>Users / Peak RPS</th>
+        <th>Key Bottleneck Solved</th>
+        <th>Architecture Additions</th>
+        <th>New Next Bottleneck</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Stage 1</strong></td>
+        <td>100 (~2 RPS)</td>
+        <td>Fast MVP launch</td>
+        <td>Single VM (App + DB + static)</td>
+        <td>Resource contention, 100% SPOF</td>
+      </tr>
+      <tr>
+        <td><strong>Stage 2</strong></td>
+        <td>1,000 (~30 RPS)</td>
+        <td>App vs DB fighting for RAM/CPU</td>
+        <td>Dedicated managed DB + backups</td>
+        <td>App server SPOF &amp; deploy downtime</td>
+      </tr>
+      <tr>
+        <td><strong>Stage 3</strong></td>
+        <td>10,000 (~400 RPS)</td>
+        <td>Single app ceiling &amp; outages</td>
+        <td>L7 LB + stateless fleet (multi-AZ) + Redis sessions + S3</td>
+        <td>Single primary DB flooded by reads</td>
+      </tr>
+      <tr>
+        <td><strong>Stage 4</strong></td>
+        <td>100,000 (~4k RPS)</td>
+        <td>Read load &amp; static egress</td>
+        <td>CDN + Redis Cache-Aside + DB Read Replicas</td>
+        <td>Sync side-effects &amp; single DB writer</td>
+      </tr>
+      <tr>
+        <td><strong>Stage 5</strong></td>
+        <td>1,000,000+ (30k+ RPS)</td>
+        <td>Write ceiling &amp; blast radius</td>
+        <td>Kafka async workers + DB sharding + Pooler + Multi-Region</td>
+        <td>Distributed complexity, lag, consistency</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Autoscaling Rules &amp; Connection-Pool Math</h2>
+
+<div class="deep-dive-only">
+  <p>Horizontal scaling shines when paired with elastic autoscaling: add pods before the latency knee (say 65% CPU or queue lag threshold), and shrink slowly so flapping doesn't waste cold JVM warm-ups. Before scaling pods up to 50 replicas, always calculate the <strong>database connection explosion</strong>!</p>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java / Properties</span><span>HikariCP Safe Sizing Across a Scaled Fleet</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>// BAD: 40 pods × 50 HikariCP connections = 2,000 DB connections -&gt; Postgres crashes!
+// Formula: maxPoolPerPod = safeDbMaxConnections / maxAutoScaleReplicas
+// Example: Postgres safely handles 400 direct connections (or use PgBouncer!).
+// With maxReplicas = 40: 400 / 40 = 10 connections per pod (leaving headroom).
+
+@Bean
+HikariDataSource dataSource() {
+    HikariConfig cfg = new HikariConfig();
+    cfg.setJdbcUrl("jdbc:postgresql://pgbouncer.internal:6432/shop");
+    cfg.setMaximumPoolSize(10);      // Bounded so scale-out never DDoSes the DB
+    cfg.setConnectionTimeout(2000);  // Fail fast under saturation (2s, not 30s!)
+    cfg.setIdleTimeout(30000);
+    return new HikariDataSource(cfg);
+}</code></pre>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Four Traps That Break Horizontal Scaling Instantly</div>
+  <ul>
+    <li><strong>Local in-memory state:</strong> Caching user sessions, OTP codes, or rate-limit counters inside a <code>HashMap</code> breaks the second pod #2 boots.</li>
+    <li><strong>Local disk file writes:</strong> Saving uploaded PDFs to <code>/tmp/uploads</code> means another pod returns <code>404 Not Found</code> when downloading it — use S3/GCS/Blob Storage.</li>
+    <li><strong>Unprotected <code>@Scheduled</code> cron jobs:</strong> Scaling a Spring Boot app from 1 to 10 pods makes every billing cron fire <strong>10 times</strong>! Guard jobs with ShedLock, Quartz clustering, or move them to a single job runner/queue.</li>
+    <li><strong>Forgotten cold-start JVM warm-up:</strong> Autoscaling during a flash sale dumps traffic on cold pods whose JIT compiler and caches aren't warm yet; use LB slow-start and scale out at 60–65% CPU instead of 90%.</li>
+  </ul>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Horizontal Scaling Pros, Cons &amp; Hidden Tax</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Strengths</h4>
+    <ul style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Virtually unlimited ceiling:</strong> Keep adding cheap commodity nodes as traffic grows 100×.</li>
+      <li><strong>Built-in fault tolerance:</strong> Losing 1 of 10 nodes cuts capacity by only 10% instead of causing an outage.</li>
+      <li><strong>Elastic cost control:</strong> Scale up for Black Friday and scale back down at 2 AM automatically.</li>
+      <li><strong>Zero-downtime releases:</strong> Drain and replace pods rolling one batch at a time.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-rose);">✕ Costs &amp; Trade-offs</h4>
+    <ul style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Distributed complexity:</strong> Needs load balancers, health checks, centralized logs, and tracing.</li>
+      <li><strong>Network latency &amp; partial failures:</strong> Calls to Redis/S3/replicas now cross the network and can time out.</li>
+      <li><strong>Consistency trade-offs:</strong> Replicas lag slightly; caches go stale; sharded transactions become hard.</li>
+      <li><strong>Idle overhead for tiny apps:</strong> Running 3 pods + managed Redis + ALB costs far more than 1 box for 100 users.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. You scaled your Spring Boot API from 3 pods to 30 pods during a sale, yet response times got WORSE. What happened?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The bottleneck was never the app tier — you just <strong>DDoSed a shared downstream resource</strong>! Most commonly: (1) 30 pods × 30 HikariCP connections flooded Postgres with 900 connections, exhausting memory/locks; (2) every cold pod hammered the DB during cache misses; or (3) a downstream payment API rate-limited you. Fix by adding connection pooling (PgBouncer), Redis caching, read replicas, and circuit breakers before scaling compute further.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Which tier is hardest to scale horizontally: Web/API, Cache, or Relational Database?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>The relational database (specifically writes).</strong> Web tiers are stateless and scale trivially. Caches scale cleanly with consistent hashing. Relational DBs hold durable mutable state with ACID guarantees: read scaling works easily with replicas, but <em>write scaling</em> forces sharding/partitioning — which complicates joins, unique constraints, resharding, and cross-shard transactions.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you handle duplicate scheduled jobs when horizontally scaling Spring Boot?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Never rely on bare <code>@Scheduled</code> across multiple replicas. Use a distributed lock (e.g., <strong>ShedLock</strong> backed by Redis/Postgres) so only one instance acquires the lock per window, deploy Kubernetes <code>CronJob</code> as a separate singleton task, or publish scheduled triggers to a queue consumed by idempotent workers.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="fundamentals-horizontal-scaling">
+  <script type="application/json">
+    {
+      "title": "Horizontal Scaling & Evolution Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In the 5-stage evolution from 100 to 1,000,000+ users, what is the primary upgrade when moving from Stage 3 (stateless fleet + single DB) to Stage 4 (100k users)?",
+          "options": [
+            "Combining app and database back onto one giant server",
+            "Adding CDN, Redis caching, and DB read replicas to offload read-heavy traffic",
+            "Removing the load balancer to reduce network hops",
+            "Storing user sessions inside local JVM HashMaps"
+          ],
+          "answer": 1,
+          "explanation": "Most web apps are 80–95% reads. CDN, Redis, and read replicas absorb read traffic so the single primary DB only handles writes."
+        },
+        {
+          "type": "Scenario",
+          "question": "You autoscale from 4 pods to 40 pods and each pod uses HikariCP maximumPoolSize=25 against Postgres (max_connections=300). What happens immediately?",
+          "options": [
+            "Throughput grows exactly 10× with no errors.",
+            "Pods attempt up to 1,000 DB connections, triggering connection-exhaustion failures.",
+            "HikariCP automatically shards the database.",
+            "Postgres drops read replicas."
+          ],
+          "answer": 1,
+          "explanation": "40 × 25 = 1,000 > 300. Cap per-pod pool sizes based on max replicas and place a connection pooler like PgBouncer in front of Postgres."
+        },
+        {
+          "type": "True / False",
+          "question": "Adding more pods guarantees zero-downtime operation even if each pod stores uploaded user images on its local disk (/var/uploads).",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Local disk state breaks horizontal scaling — a request routed to a different pod cannot find the file. Move uploads to shared object storage (S3/GCS)."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your Spring Boot service handles 150 RPS comfortably, except checkout takes 2.5 seconds waiting on invoice PDF generation and SMTP email. What Stage 5 addition solves this cleanly?",
+          "options": [
+            "Triple the size of the primary database CPU",
+            "Introduce a message queue (Kafka/RabbitMQ) with async background workers",
+            "Switch from HTTPS to HTTP",
+            "Increase Tomcat max threads to 5,000"
+          ],
+          "answer": 1,
+          "explanation": "Decoupling slow non-critical side effects via a queue frees HTTP threads immediately (~40 ms checkout response) and buffers downstream SMTP failures safely."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Scale horizontally for elasticity and resilience</strong> — make compute stateless, put a load balancer in front, and expect individual nodes to fail.</li>
+    <li><strong>Evolve incrementally:</strong> don't build Stage 5 sharded microservices for 100 users. Solve <em>today's actual bottleneck</em> — DB separation → stateless fleet → read offloading → async queues &amp; sharding.</li>
+    <li>Always guard shared bottlenecks (DB connection pools, cron jobs, cold JVM warm-up) before cranking replica counts.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/hld/load-balancing">Load Balancing</a> · <a href="#/chapter/fundamentals/stateless-vs-stateful">Stateless vs Stateful</a> · <a href="#/chapter/fundamentals/single-point-of-failure">Single Point of Failure</a> · <a href="#/chapter/fundamentals/sync-vs-async">Sync vs Async</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/fundamentals/vertical-scaling">Vertical Scaling →</a></li>
+  </ul>
+</div>

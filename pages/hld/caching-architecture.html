@@ -1,0 +1,438 @@
+<!-- Phase 6 HLD Chapter: Caching Architecture & Redis -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Caching Architecture &amp; Redis — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Cache?</strong> Serving a hot record from RAM (~0.1–1 ms) is 10x–100x faster than disk/network SQL (~10–50 ms) and shields the primary DB from read spikes.</li>
+      <li><strong>5 Caching Strategies:</strong> <em>Cache-Aside</em> (app manages miss + invalidate) · <em>Read-Through</em> (cache loads from DB) · <em>Write-Through</em> (sync write to cache + DB) · <em>Write-Behind / Write-Back</em> (async batched DB flush; fast but risky on crash) · <em>Refresh-Ahead</em> (proactively reload before TTL expires).</li>
+      <li><strong>Eviction Policies:</strong> <code>LRU</code> (recency) · <code>LFU</code> (frequency) · <code>FIFO</code> (insertion order) · <code>TTL</code> (time-based expiration).</li>
+      <li><strong>Redis Core Structures:</strong> Strings, Hashes, Lists, Sets, Sorted Sets (<code>ZSET</code>), and Streams — single-threaded event loop with optional I/O threads.</li>
+      <li><strong>Durability &amp; Scale:</strong> <code>RDB</code> snapshots, <code>AOF</code> append-only log, primary-replica replication, Sentinel failover, and Redis Cluster (16,384 hash slots).</li>
+      <li><strong>Big 3 Failure Modes:</strong> <em>Stampede / Thundering Herd</em> (singleflight mutex, jittered TTL, refresh-ahead) · <em>Penetration</em> (Bloom filter + null caching) · <em>Avalanche</em> (staggered TTLs, HA cluster, fallback/circuit breaker).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain where caches sit across a distributed system (browser, CDN, API gateway, L1 in-process, L2 distributed Redis, DB buffer pool).</li>
+    <li>Select and defend the right strategy among <strong>Cache-Aside, Read-Through, Write-Through, Write-Behind, and Refresh-Ahead</strong>.</li>
+    <li>Compare <strong>LRU, LFU, FIFO, and TTL</strong> eviction policies and understand Redis memory management.</li>
+    <li>Design data models using <strong>Redis Strings, Hashes, Lists, Sets, Sorted Sets, and Streams</strong> plus persistence, replication, and Cluster sharding.</li>
+    <li>Implement production-ready <strong>Spring Boot + Redis</strong> caching with explicit TTLs, safe serialization, and failure mitigation.</li>
+    <li>Prevent <strong>Cache Stampede, Cache Penetration, and Cache Avalanche</strong> in high-throughput systems.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-fundamentals"><span class="level-tag level-1">Level 1 – Beginner</span> Caching Fundamentals &amp; Latency Hierarchy</h2>
+
+<div class="deep-dive-only">
+  <p>In almost every read-heavy system, traffic follows a <strong>power-law (Zipf) distribution</strong>: roughly 20% of keys generate 80% of reads (the Pareto principle). Re-running the same SQL join for a viral product page or a user profile 50,000 times per second wastes CPU, saturates database connection pools, and inflates tail latency.</p>
+
+  <p><strong>Caching</strong> stores a copy of expensive or frequently read data in a faster storage tier closer to the caller. Every read becomes either a <strong>cache hit</strong> (served directly from fast memory) or a <strong>cache miss</strong> (fetched from the source of truth and optionally populated back into the cache).</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — The Chef's Prep Counter</div>
+    <p>A chef does not walk to the basement walk-in freezer (database disk) every single time an order asks for garlic or parsley. Instead, the chef keeps a small stainless-steel tray right on the cutting board (<strong>L1/L2 cache</strong>) stocked with the ingredients used constantly during dinner rush. When the tray runs out of parsley (<strong>cache miss</strong>), the chef walks to the freezer once, refills the tray, and serves the next 40 plates instantly.</p>
+  </div>
+
+  <h3>Key Metrics Every Architect Tracks</h3>
+  <ul>
+    <li><strong>Hit Ratio:</strong> <code>hits / (hits + misses)</code>. Moving from 95% to 99% hit ratio cuts database load by <strong>5x</strong> (misses drop from 5% to 1%).</li>
+    <li><strong>Miss Latency Penalty:</strong> Cache lookup + DB round-trip + cache write-back.</li>
+    <li><strong>Staleness Window:</strong> Maximum time cached data may lag behind the database before expiration or invalidation.</li>
+    <li><strong>Memory Footprint &amp; Key Cardinality:</strong> Caching unbounded unique queries without TTLs quickly triggers OOM evictions and thrashing.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Cache Layer</th>
+        <th>Typical Latency</th>
+        <th>Scope</th>
+        <th>Best For</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>L1 In-Process (Caffeine/Guava)</strong></td>
+        <td>~0.01–0.1 ms</td>
+        <td>Single JVM pod</td>
+        <td>Tiny, ultra-hot config, feature flags, currency rates</td>
+      </tr>
+      <tr>
+        <td><strong>L2 Distributed (Redis / Memcached)</strong></td>
+        <td>~0.5–2 ms</td>
+        <td>Shared across fleet</td>
+        <td>Sessions, user profiles, feeds, rate-limit counters</td>
+      </tr>
+      <tr>
+        <td><strong>HTTP / Edge / CDN</strong></td>
+        <td>~5–30 ms</td>
+        <td>Global PoPs</td>
+        <td>Static assets, public catalog pages, cacheable GETs</td>
+      </tr>
+      <tr>
+        <td><strong>Primary RDBMS Query</strong></td>
+        <td>~5–50+ ms</td>
+        <td>Shared DB cluster</td>
+        <td>Source of truth, strong ACID reads/writes</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-2-strategies"><span class="level-tag level-2">Level 2 – Technical</span> The 5 Core Caching Strategies</h2>
+
+<div class="deep-dive-only">
+  <p>Choosing how reads and writes coordinate between your application, cache, and database determines your consistency guarantees, write latency, and failure behavior. Test each strategy interactively in the simulator below before digging into the trade-offs.</p>
+</div>
+
+<div data-widget="hld-cache-sim"></div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Read Flow</th>
+        <th>Write Flow</th>
+        <th>Pros &amp; Trade-offs</th>
+        <th>Typical Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Cache-Aside (Lazy Loading)</strong></td>
+        <td>App checks cache → on miss, reads DB → writes to cache.</td>
+        <td>App writes DB → <em>deletes</em> (invalidates) cache key.</td>
+        <td>Simple, resilient to cache outage; only hot keys consume RAM. First read pays miss penalty; race condition possible between concurrent miss &amp; write.</td>
+        <td>General-purpose web apps, Spring Boot APIs, user profiles</td>
+      </tr>
+      <tr>
+        <td><strong>Read-Through</strong></td>
+        <td>App reads only from cache; cache library loads from DB on miss.</td>
+        <td>Often paired with Write-Through or explicit invalidation.</td>
+        <td>Clean app code; centralizes loading logic. Still suffers initial cold-miss latency and requires cache-provider integration.</td>
+        <td>Dedicated cache proxies, DynamoDB DAX, ORM L2 cache</td>
+      </tr>
+      <tr>
+        <td><strong>Write-Through</strong></td>
+        <td>Reads hit cache (always warm for newly written keys).</td>
+        <td>App writes to cache → cache synchronously writes to DB before returning.</td>
+        <td>Strong cache-DB alignment; zero cold misses after writes. Higher write latency; pollutes cache with write-only keys that may never be read.</td>
+        <td>Financial account summaries, config stores, session metadata</td>
+      </tr>
+      <tr>
+        <td><strong>Write-Behind (Write-Back)</strong></td>
+        <td>Reads hit cache directly.</td>
+        <td>App writes to cache → returns immediately → cache asynchronously batches &amp; flushes to DB.</td>
+        <td>Lowest write latency &amp; absorbs write bursts (coalescing repeated updates). <strong>Risk of data loss</strong> if cache crashes before flush.</td>
+        <td>Analytics counters, likes/view counts, IoT telemetry, gaming state</td>
+      </tr>
+      <tr>
+        <td><strong>Refresh-Ahead</strong></td>
+        <td>App reads warm data from cache; background job refreshes expiring hot keys proactively.</td>
+        <td>Normal DB writes + scheduled/triggered background refresh.</td>
+        <td>Eliminates tail-latency spikes from cache misses on popular keys. Wastes compute if predicted hot keys go cold.</td>
+        <td>Homepages, top leaderboards, exchange rates, catalog snapshots</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">Always Delete on Write — Never Update Cache Blindly</div>
+  <p>Under Cache-Aside, two concurrent writes updating the cache directly can finish out of order (Thread A writes DB=v1, Thread B writes DB=v2, Thread B sets cache=v2, Thread A overwrites cache=v1 forever). Prefer <strong>update DB first, then <code>DEL</code> the cache key</strong>, and always keep a finite TTL as your safety net.</p>
+</div>
+
+<h2 id="eviction-policies"><span class="level-tag level-2">Level 2 – Technical</span> Eviction Policies: LRU, LFU, FIFO &amp; TTL</h2>
+
+<div class="deep-dive-only">
+  <p>RAM is finite. Once Redis reaches <code>maxmemory</code>, it must either reject new writes (<code>noeviction</code>) or evict existing keys according to a policy. Choosing the wrong policy degrades hit ratio dramatically.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Policy</th>
+        <th>Rule</th>
+        <th>Strength</th>
+        <th>Weakness</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>LRU (Least Recently Used)</strong></td>
+        <td>Evict key not accessed for the longest time.</td>
+        <td>Adapts quickly to shifting hot sets; standard default (Redis <code>allkeys-lru</code>).</td>
+        <td>A single bulk scan of cold items can flush truly popular keys out of cache.</td>
+      </tr>
+      <tr>
+        <td><strong>LFU (Least Frequently Used)</strong></td>
+        <td>Evict key with the lowest access count (with decay in Redis).</td>
+        <td>Protects perennial hot keys against one-off scan bursts (<code>allkeys-lfu</code>).</td>
+        <td>Slow to adapt if a historically popular key suddenly goes cold without decay.</td>
+      </tr>
+      <tr>
+        <td><strong>FIFO (First-In, First-Out)</strong></td>
+        <td>Evict oldest inserted key regardless of access pattern.</td>
+        <td>Trivial O(1) queue implementation; zero metadata updates on read.</td>
+        <td>Ignores popularity completely — frequently evicts the hottest long-lived keys.</td>
+      </tr>
+      <tr>
+        <td><strong>TTL (Time-To-Live)</strong></td>
+        <td>Expire key after fixed duration (e.g., 5 min or 24 hr).</td>
+        <td>Bounds data staleness automatically; pairs with LRU/LFU.</td>
+        <td>Not sufficient alone against sudden memory spikes if traffic cardinality surges.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-3-redis"><span class="level-tag level-3">Level 3 – Deep Dive</span> Redis Internals &amp; Data Structures</h2>
+
+<div class="deep-dive-only">
+  <p><strong>Redis</strong> is an in-memory, key-value data structure server. Its command execution engine is famously <strong>single-threaded</strong> for data mutations — eliminating lock contention and race conditions across complex atomic commands like <code>INCR</code> or Lua scripts — while Redis 6+ adds optional multi-threaded I/O for socket read/write parsing. Because all work happens in RAM with an event loop (<code>epoll</code>/<code>kqueue</code>), a single node easily exceeds 100,000+ ops/sec.</p>
+
+  <h3>Core Redis Data Structures</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Type</th>
+          <th>Internal Concept</th>
+          <th>Key Commands</th>
+          <th>Production Use Cases</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>String</strong></td>
+          <td>Binary-safe bytes (up to 512 MB), counters</td>
+          <td><code>GET</code>, <code>SET EX</code>, <code>INCR</code>, <code>SET NX</code></td>
+          <td>Cached JSON/DTOs, rate limits, distributed locks, OTPs</td>
+        </tr>
+        <tr>
+          <td><strong>Hash</strong></td>
+          <td>Field-value map inside a single key</td>
+          <td><code>HGET</code>, <code>HSET</code>, <code>HMGET</code>, <code>HINCRBY</code></td>
+          <td>User profile fields, shopping carts, partial updates without full overwrite</td>
+        </tr>
+        <tr>
+          <td><strong>List</strong></td>
+          <td>Doubly-linked quicklist ordered by insertion</td>
+          <td><code>LPUSH</code>, <code>RPOP</code>, <code>LRANGE</code>, <code>BLPOP</code></td>
+          <td>Simple work queues, latest-N activity feeds, recent logs</td>
+        </tr>
+        <tr>
+          <td><strong>Set</strong></td>
+          <td>Unordered collection of unique strings</td>
+          <td><code>SADD</code>, <code>SISMEMBER</code>, <code>SINTER</code></td>
+          <td>Tags, unique daily visitors, mutual friends, blocklists</td>
+        </tr>
+        <tr>
+          <td><strong>Sorted Set (ZSET)</strong></td>
+          <td>Unique members ordered by floating-point score (skip list + hash table)</td>
+          <td><code>ZADD</code>, <code>ZRANGE</code>, <code>ZRANK</code>, <code>ZREVRANGE</code></td>
+          <td>Real-time leaderboards, sliding-window rate limiters, delayed job queues</td>
+        </tr>
+        <tr>
+          <td><strong>Streams</strong></td>
+          <td>Append-only log with consumer groups &amp; ACKs</td>
+          <td><code>XADD</code>, <code>XREADGROUP</code>, <code>XACK</code></td>
+          <td>Lightweight event pipelines, chat history, audit streams</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>TTL Expiration, Persistence, Replication &amp; Cluster</h3>
+  <ul>
+    <li><strong>TTL Expiration:</strong> Redis combines <em>lazy expiration</em> (checked on access) and <em>active expiration</em> (periodic background sampling of random keys with TTLs) so expired keys never leak memory indefinitely.</li>
+    <li><strong>Persistence (RDB vs AOF):</strong> <code>RDB</code> forks a child process to write compact point-in-time binary snapshots (fast restarts, may lose minutes of writes). <code>AOF</code> (Append-Only File) logs every write command (<code>appendfsync everysec</code> loses at most ~1 second). Production durability commonly enables <strong>both</strong>.</li>
+    <li><strong>Replication &amp; Sentinel:</strong> Asynchronous primary-replica replication scales read throughput and enables HA. <strong>Redis Sentinel</strong> monitors primaries, runs quorum votes on failure, and promotes a healthy replica automatically.</li>
+    <li><strong>Redis Cluster:</strong> Horizontally shards keys across <strong>16,384 hash slots</strong> using <code>CRC16(key) % 16384</code>. Multi-key commands (<code>MGET</code>, Lua scripts) must map to the same slot — use <strong>hash tags</strong> like <code>user:{42}:profile</code> and <code>user:{42}:cart</code> so both hash only <code>42</code>.</li>
+    <li><strong>Memory &amp; Eviction:</strong> Watch <code>maxmemory</code> and <code>maxmemory-policy</code> (use <code>allkeys-lru</code> or <code>allkeys-lfu</code> for pure caches; <code>noeviction</code> for queues/locks). Remember Linux copy-on-write overhead during RDB/AOF fork spikes memory usage transiently.</li>
+  </ul>
+</div>
+
+<h2 id="level-4-spring-boot"><span class="level-tag level-4">Level 4 – Implementation</span> Spring Boot + Redis Production Pattern</h2>
+
+<div class="deep-dive-only">
+  <p>In Spring Boot, avoid default JDK binary serialization (brittle across deployments and unreadable in <code>redis-cli</code>). Configure JSON serialization, explicit TTLs with jitter, and clean Cache-Aside invalidation.</p>
+
+  <pre><code class="language-java">@Service
+@RequiredArgsConstructor
+public class ProductCacheService {
+
+    private final StringRedisTemplate redis;
+    private final ProductRepository productRepo;
+    private final ObjectMapper objectMapper;
+
+    private static final Duration BASE_TTL = Duration.ofMinutes(10);
+
+    public ProductDto getProduct(long productId) {
+        String key = "product:" + productId;
+        String cached = redis.opsForValue().get(key);
+
+        if (cached != null) {
+            // Sentinel value prevents repeated DB lookups for missing IDs (penetration)
+            if ("__NULL__".equals(cached)) return null;
+            return deserialize(cached);
+        }
+
+        ProductDto product = productRepo.findById(productId)
+            .map(ProductDto::from)
+            .orElse(null);
+
+        if (product == null) {
+            redis.opsForValue().set(key, "__NULL__", Duration.ofSeconds(60));
+            return null;
+        }
+
+        // Jittered TTL avoids synchronized expiration (avalanche)
+        long jitterSeconds = ThreadLocalRandom.current().nextLong(0, 120);
+        redis.opsForValue().set(key, serialize(product), BASE_TTL.plusSeconds(jitterSeconds));
+        return product;
+    }
+
+    @Transactional
+    public ProductDto updateProduct(long productId, UpdateProductReq req) {
+        Product saved = productRepo.save(applyChanges(productId, req));
+        // Delete after DB update so stale reads don't persist
+        redis.delete("product:" + productId);
+        return ProductDto.from(saved);
+    }
+}</code></pre>
+</div>
+
+<h2 id="level-5-failure-modes"><span class="level-tag level-5">Level 5 – Production</span> The Big 3 Cache Failure Modes</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Failure Mode</th>
+        <th>What Happens</th>
+        <th>Root Cause</th>
+        <th>Battle-Tested Mitigations</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Cache Stampede (Thundering Herd)</strong></td>
+        <td>10,000 concurrent requests miss the same hot key at the exact millisecond it expires and hammer the DB simultaneously.</td>
+        <td>Popular key expires under heavy traffic without coordination.</td>
+        <td><strong>Singleflight / distributed mutex</strong> (only 1 caller reloads DB), <strong>Refresh-Ahead</strong>, logical soft-TTL, stale-while-revalidate.</td>
+      </tr>
+      <tr>
+        <td><strong>Cache Penetration</strong></td>
+        <td>Requests for non-existent IDs (e.g., <code>user:-1</code> or random UUID attack) miss cache <em>every time</em> and hit the DB directly.</td>
+        <td>Negative results are not cached or validated upstream.</td>
+        <td><strong>Bloom Filter</strong> in front of cache/DB, <strong>short-TTL null caching</strong> (<code>__NULL__</code> for 30–60s), strict API input validation &amp; rate limiting.</td>
+      </tr>
+      <tr>
+        <td><strong>Cache Avalanche</strong></td>
+        <td>A huge batch of keys expires together — or the entire Redis cluster goes down — dumping 100% of read load onto the DB and causing cascading failure.</td>
+        <td>Identical TTLs assigned in bulk, or Redis SPOF outage.</td>
+        <td><strong>TTL jitter</strong> (<code>base + random(0..20%)</code>), Redis Sentinel/Cluster HA, L1 local fallback cache, circuit breakers &amp; load shedding.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-qa">Interview Q&amp;A (Deep Scenarios)</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does a single-threaded Redis server outperform multi-threaded databases for simple reads and writes?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Redis operates completely in RAM using multiplexed non-blocking I/O (<code>epoll</code>/<code>kqueue</code>). The bottleneck is normally network I/O and memory bandwidth — not CPU. Keeping command execution single-threaded eliminates mutex lock contention, context switching, and deadlock complexity while preserving atomicity for operations like <code>INCR</code> and Lua scripts.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you stop a Cache Stampede without hurting latency for all other keys?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use a <strong>per-key lock (singleflight / <code>SET lock:key token NX PX 3000</code>)</strong> so only one thread rebuilds that specific expired key while other callers wait briefly and re-read cache (or return stale data). For ultra-hot keys, combine with <strong>proactive Refresh-Ahead</strong> or a logical expiration timestamp inside the cached payload so readers never block on the DB refresh.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When should you pick Redis Hashes over storing a serialized JSON String?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use <strong>Hashes</strong> when you frequently read or atomically update individual fields (e.g., incrementing a cart item quantity with <code>HINCRBY</code>) without deserializing and rewriting the entire object. Redis also compresses small Hashes efficiently using compact memory encodings. Use JSON Strings when you always read/write the whole object as a unit and want per-field simplicity.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What breaks when you migrate from standalone Redis to Redis Cluster?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Multi-key commands (<code>MGET</code>, <code>SUNION</code>, multi-key Lua scripts, <code>MULTI/EXEC</code>) fail with <code>CROSSSLOT</code> if keys land on different hash slots among the 16,384 slots. Solve this by co-locating related keys with <strong>hash tags</strong> such as <code>{order:99}:items</code> and <code>{order:99}:status</code>, and note that multiple logical databases (<code>SELECT 1</code>) are not supported in Cluster mode.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-caching-architecture">
+  <script type="application/json">
+    {
+      "title": "Caching Architecture & Redis Check",
+      "questions": [
+        {
+          "type": "Scenario",
+          "question": "A flash-sale product page caches data with a 1-hour TTL. At 12:00:00, the key expires and 20,000 concurrent requests hit the database simultaneously, crashing it. What is this called?",
+          "options": ["Cache Penetration", "Cache Stampede (Thundering Herd)", "Split Brain", "Write Amplification"],
+          "answer": 1,
+          "explanation": "A Cache Stampede occurs when many concurrent callers miss the exact same hot key at expiration and rebuild it from the database simultaneously. Mitigate with per-key mutex/singleflight, refresh-ahead, or stale-while-revalidate."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which caching strategy gives the lowest write latency while risking data loss if the cache node crashes before flushing?",
+          "options": ["Cache-Aside", "Read-Through", "Write-Through", "Write-Behind (Write-Back)"],
+          "answer": 3,
+          "explanation": "Write-Behind acknowledges writes directly from cache and flushes them asynchronously in batches to the database, trading durability for extreme write throughput."
+        },
+        {
+          "type": "MCQ",
+          "question": "How does Redis Cluster shard keys across multiple nodes?",
+          "options": ["Naive modulo N across node count", "CRC16(key) % 16384 hash slots", "Consistent hashing on 360 degrees with no slots", "Alphabetical range partitioning"],
+          "answer": 1,
+          "explanation": "Redis Cluster maps every key to one of 16,384 hash slots using CRC16(key) mod 16384 (or only the substring inside curly braces for hash tags)."
+        },
+        {
+          "type": "Scenario",
+          "question": "Attackers spam GET /users/nonexistent-id-12345 with random IDs, bypassing Redis and overloading PostgreSQL. Which combination defends best?",
+          "options": ["Switch from LRU to FIFO", "Increase maxmemory", "Bloom Filter plus short-TTL null caching", "Enable AOF persistence"],
+          "answer": 2,
+          "explanation": "That is Cache Penetration. A Bloom Filter rejects unknown IDs in O(1) memory, and short-TTL negative caching blocks repeated lookups for missing keys."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/hld/proxy-api-gateway-edge" class="btn btn-outline">← Previous: Proxy, API Gateway &amp; Edge</a>
+  <a href="#/chapter/hld/cdn-architecture" class="btn btn-primary">Next: Content Delivery Networks (CDN) →</a>
+</div>

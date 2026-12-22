@@ -1,0 +1,310 @@
+<!-- Phase 6 HLD Chapter: Message Queues, Kafka & RabbitMQ -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Message Queues, Kafka &amp; RabbitMQ — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Async Messaging?</strong> Decouples producers from slow consumers, smooths traffic spikes (shock absorber), enables fan-out Event-Driven Architecture (EDA), and isolates failures.</li>
+      <li><strong>Kafka Core Model:</strong> Append-only distributed log → <strong>Topics</strong> → <strong>Partitions</strong> (unit of ordering &amp; parallelism) → <strong>Offsets</strong> → <strong>Consumer Groups</strong> (max active consumers = partition count).</li>
+      <li><strong>RabbitMQ Core Model:</strong> Smart broker, dumb consumer — Producers → <strong>Exchanges</strong> (Direct, Fanout, Topic, Headers) → Bindings → <strong>Queues</strong> → ACKed &amp; deleted on consume.</li>
+      <li><strong>Delivery Guarantees:</strong> <em>At-most-once</em> (ack before process; fast, may lose) · <em>At-least-once</em> (ack after process; standard, needs <strong>idempotent consumers</strong>) · <em>Exactly-once</em> (broker-scoped only via Kafka idempotent producer + txns; end-to-end across external DBs still needs Outbox + idempotency!).</li>
+      <li><strong>Reliability Toolkit:</strong> Manual ACKs, bounded retries with exponential backoff, <strong>Dead-Letter Queue (DLQ)</strong> for poison pills, and backpressure (pull/prefetch).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain <strong>queues, topics, partitions, offsets, consumer groups, ACKs, DLQs, retries, ordering, and backpressure</strong>.</li>
+    <li>Design <strong>Event-Driven Architectures (EDA)</strong> and choose the right delivery guarantee (and know the real limits of "exactly-once").</li>
+    <li>Compare <strong>Apache Kafka</strong> vs <strong>RabbitMQ</strong> deeply across storage model, routing, throughput, replayability, and ops.</li>
+    <li>Implement production-safe <strong>Spring Boot Kafka &amp; RabbitMQ</strong> producer/consumer examples with DLQ and idempotency awareness.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-basics"><span class="level-tag level-1">Level 1 – Beginner</span> Why Asynchronous Messaging &amp; EDA Exist</h2>
+
+<div class="deep-dive-only">
+  <p>When a user clicks <em>Place Order</em>, calling inventory, payment, invoice PDF generation, email, SMS, and analytics synchronously over HTTP creates a brittle chain: if the email server takes 8 seconds or crashes, checkout fails! By publishing an <code>OrderPlaced</code> event to a message broker, the checkout API returns <code>202 Accepted</code> in 40 ms while independent consumers process side effects asynchronously.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Restaurant Kitchen Ticket Rail</div>
+    <p>Waiters don't stand frozen at the grill waiting for every steak to finish before taking the next table's order. They clip an order ticket onto the <strong>kitchen rail (message queue)</strong> and immediately walk back to serve guests. Cooks pull tickets at a sustainable pace (<strong>backpressure</strong>), and if a ticket is illegible (<strong>poison pill</strong>), it's moved aside to the manager's clipboard (<strong>Dead-Letter Queue</strong>) instead of stalling the entire kitchen.</p>
+  </div>
+
+  <h3>Two Foundational Messaging Patterns</h3>
+  <div class="grid-2">
+    <div class="card">
+      <h4 style="margin-top:0;">Point-to-Point (Work Queue)</h4>
+      <p style="font-size:0.88rem;">One producer sends a task; <strong>exactly one</strong> worker in a pool processes it (e.g., send email, transcode video, resize image).</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">Publish-Subscribe (Event-Driven / Fan-Out)</h4>
+      <p style="font-size:0.88rem;">One producer emits an immutable fact (<code>OrderCreated</code>); <strong>multiple independent services</strong> (Billing, Shipping, Analytics) each receive their own copy.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="level-2-partitions"><span class="level-tag level-2">Level 2 – Technical</span> Topics, Partitions, Offsets &amp; Consumer Groups</h2>
+
+<div class="deep-dive-only">
+  <p><strong>Apache Kafka</strong> models messaging as an immutable, append-only commit log. A <strong>Topic</strong> is split into <strong>Partitions</strong> distributed across brokers. Every message appended to a partition gets a sequential integer <strong>Offset</strong>. Crucially, <strong>ordering is guaranteed strictly within a single partition — never across partitions</strong>. To keep all events for one order in order, publish with <code>key = orderId</code> so they hash to the same partition.</p>
+</div>
+
+<div data-widget="anim-hld-kafka-partitions"></div>
+
+<div class="deep-dive-only">
+  <p>Inside a <strong>Consumer Group</strong>, Kafka assigns each partition to at most <strong>one consumer instance</strong> at a time. That gives you both horizontal scaling (add consumers up to the partition count) and ordered per-key processing. Adding more consumers than partitions leaves the extra consumers <em>idle</em>. Meanwhile, two <em>different</em> consumer groups (e.g., <code>billing-group</code> and <code>analytics-group</code>) each track their own committed offsets independently and read the entire topic without interfering with one another.</p>
+</div>
+
+<div data-widget="anim-hld-consumer-groups"></div>
+
+<h2 id="level-3-guarantees"><span class="level-tag level-3">Level 3 – Deep Dive</span> Delivery Guarantees, ACKs, Retries, DLQ &amp; Backpressure</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Guarantee</th>
+        <th>Behavior</th>
+        <th>How It Happens</th>
+        <th>Trade-off &amp; Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>At-Most-Once</strong></td>
+        <td>0 or 1 times (never duplicated, may lose)</td>
+        <td>Commit offset / ACK <em>before</em> processing finishes</td>
+        <td>Lowest latency; acceptable for non-critical metrics or click telemetry</td>
+      </tr>
+      <tr>
+        <td><strong>At-Least-Once</strong></td>
+        <td>1 or more times (never lost, may duplicate)</td>
+        <td>Commit offset / ACK <em>only after</em> processing succeeds</td>
+        <td><strong>Industry standard.</strong> Requires <strong>idempotent consumers</strong> (dedupe by <code>event_id</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>Exactly-Once (EOS)</strong></td>
+        <td>Effect applied once despite retries</td>
+        <td>Kafka idempotent producer (<code>enable.idempotence=true</code>) + Kafka Transactions (read-process-write inside Kafka)</td>
+        <td><strong>Crucial limit:</strong> True end-to-end EOS across Kafka → PostgreSQL → external HTTP API does <em>not</em> exist magically! Combine at-least-once + Transactional Outbox + idempotency keys.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Retries, Dead-Letter Queues (DLQ) &amp; Backpressure</h3>
+  <ul>
+    <li><strong>ACKs &amp; Offset Commits:</strong> Never enable blind auto-commit for critical workflows — if a pod crashes mid-processing, the message is silently lost. Commit manually after durable state updates.</li>
+    <li><strong>Retry Topics vs Blocking Retries:</strong> Don't sleep 30 seconds inside a Kafka consumer thread (blocks the entire partition and triggers rebalance!). Route transient failures to retry topics (<code>orders.retry.10s</code>, <code>orders.retry.1m</code>) or bounded exponential backoff.</li>
+    <li><strong>Dead-Letter Queue (DLQ):</strong> After N failed attempts (or immediately on non-retryable schema errors), route the poison-pill message to <code>orders.dlq</code> with exception headers and stack metadata for alerting, inspection, and replay.</li>
+    <li><strong>Backpressure:</strong> Consumers pull batches at their own speed (Kafka <code>max.poll.records</code>) or bound unACKed in-flight messages (RabbitMQ <code>prefetchCount</code>) so slow downstream DBs aren't drowned in memory exhaustion.</li>
+  </ul>
+</div>
+
+<h2 id="level-4-comparison"><span class="level-tag level-4">Level 4 – Deep Comparison</span> Kafka vs RabbitMQ</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Apache Kafka</th>
+        <th>RabbitMQ</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Core Metaphor</strong></td>
+        <td>Distributed append-only log ("dumb broker, smart consumer")</td>
+        <td>Message queue &amp; router ("smart broker, dumb consumer")</td>
+      </tr>
+      <tr>
+        <td><strong>Message Retention</strong></td>
+        <td>Retained by time/size (days–forever); <strong>replayable</strong> by resetting offset</td>
+        <td>Deleted immediately once ACKed by consumers</td>
+      </tr>
+      <tr>
+        <td><strong>Routing Flexibility</strong></td>
+        <td>Simple topic + partition key</td>
+        <td>Rich Exchanges: Direct, Fanout, Topic wildcards (<code>order.*.eu</code>), Headers</td>
+      </tr>
+      <tr>
+        <td><strong>Delivery Model</strong></td>
+        <td>Consumer <strong>pulls</strong> batches (great backpressure)</td>
+        <td>Broker <strong>pushes</strong> with <code>prefetch</code> QoS control</td>
+      </tr>
+      <tr>
+        <td><strong>Throughput</strong></td>
+        <td>Very high (100k–1M+ msgs/sec via zero-copy &amp; sequential disk I/O)</td>
+        <td>Moderate–high (tens of thousands msgs/sec; Quorum Queues for HA)</td>
+      </tr>
+      <tr>
+        <td><strong>Per-Message Priority / Delay</strong></td>
+        <td>Not native (requires separate topics)</td>
+        <td>Native priority queues, TTL + dead-letter delayed retry patterns</td>
+      </tr>
+      <tr>
+        <td><strong>Best Fit</strong></td>
+        <td>Event streaming, CDC, audit logs, high-throughput EDA, replay</td>
+        <td>Complex task routing, background jobs, delayed retries, RPC-over-queue</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-5-spring-boot"><span class="level-tag level-5">Level 5 – Implementation</span> Spring Boot Examples (Kafka &amp; RabbitMQ)</h2>
+
+<div class="deep-dive-only">
+  <h3>Kafka Producer &amp; Idempotent Consumer (Spring Kafka)</h3>
+  <pre><code class="language-java">// Producer — use orderId as partition key for per-order ordering
+@Service
+@RequiredArgsConstructor
+public class OrderEventProducer {
+    private final KafkaTemplate&lt;String, OrderCreatedEvent&gt; kafkaTemplate;
+
+    public void publish(OrderCreatedEvent event) {
+        kafkaTemplate.send("orders.created", String.valueOf(event.orderId()), event);
+    }
+}
+
+// Consumer — manual ack + idempotency check
+@Service
+@RequiredArgsConstructor
+public class OrderEventConsumer {
+    private final ProcessedEventRepo processedRepo;
+    private final BillingService billingService;
+
+    @KafkaListener(topics = "orders.created", groupId = "billing-service")
+    @Transactional
+    public void onOrderCreated(OrderCreatedEvent event, Acknowledgment ack) {
+        if (processedRepo.existsById(event.eventId())) {
+            ack.acknowledge(); // Duplicate delivery safely ignored
+            return;
+        }
+        billingService.charge(event);
+        processedRepo.save(new ProcessedEvent(event.eventId()));
+        ack.acknowledge();
+    }
+}</code></pre>
+
+  <h3>RabbitMQ Topic Exchange + DLQ Configuration (Spring AMQP)</h3>
+  <pre><code class="language-java">@Configuration
+public class RabbitConfig {
+    @Bean
+    public TopicExchange ordersExchange() {
+        return new TopicExchange("orders.exchange");
+    }
+
+    @Bean
+    public Queue paymentQueue() {
+        return QueueBuilder.durable("orders.payment.queue")
+            .withArgument("x-dead-letter-exchange", "orders.dlx")
+            .withArgument("x-dead-letter-routing-key", "orders.payment.dlq")
+            .build();
+    }
+
+    @Bean
+    public Binding paymentBinding(Queue paymentQueue, TopicExchange ordersExchange) {
+        return BindingBuilder.bind(paymentQueue).to(ordersExchange).with("order.created.*");
+    }
+}</code></pre>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">Dual-Write Trap — Use the Transactional Outbox Pattern</div>
+  <p>Never write to PostgreSQL and call <code>kafkaTemplate.send(...)</code> independently without coordination: if the app crashes between the two calls, your DB and event stream diverge permanently. Instead, insert the event into an <code>outbox</code> table in the <strong>same SQL transaction</strong>, and let a relay/Debezium CDC publisher forward it reliably to Kafka.</p>
+</div>
+
+<h2 id="interview-qa">Interview Q&amp;A (Deep Scenarios)</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. You have a Kafka topic with 6 partitions and scale your consumer group to 10 pods. What happens?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Only <strong>6 pods</strong> will actively receive partitions; the remaining <strong>4 pods sit completely idle</strong>. Within a single consumer group, each partition is assigned to at most one consumer to preserve per-partition ordering. To increase parallelism beyond 6, you must increase the topic's partition count (keeping in mind that re-keying changes future partition mapping).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you guarantee strict ordering for all events of a single user without limiting the topic to 1 partition?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use <strong><code>userId</code> as the Kafka message key</strong> across many partitions (e.g., 32 or 64). Every event with the same key hashes to the same partition, preserving strict FIFO order per user while allowing different users to be processed in parallel across all partitions. Also enable <code>enable.idempotence=true</code> so producer retries don't reorder messages.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is "exactly-once delivery" across Kafka and PostgreSQL considered a myth?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because committing a Kafka offset and committing a PostgreSQL transaction are two separate distributed systems — there is no atomic single commit spanning both without slow 2PC. If the pod crashes after the DB commit and before the offset commit, Kafka redelivers the message. The practical industry solution is <strong>at-least-once delivery + idempotent processing</strong> (unique <code>event_id</code> table/constraint inside the same DB transaction).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. When would you choose RabbitMQ over Apache Kafka?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pick <strong>RabbitMQ</strong> when you need complex broker-side routing (topic wildcards, headers), per-message priority, native TTL/dead-letter delayed retries, low-latency work queues with immediate deletion after ACK, and modest throughput. Pick <strong>Kafka</strong> for high-volume event streaming, log replayability, multiple independent consumers reading history, and CDC pipelines.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-message-queues-event-driven">
+  <script type="application/json">
+    {
+      "title": "Message Queues, Kafka & RabbitMQ Check",
+      "questions": [
+        {
+          "type": "Scenario",
+          "question": "A Kafka topic has 4 partitions. Your consumer group has 7 running pods. How many pods actively consume messages?",
+          "options": ["1 pod", "4 pods (3 sit idle)", "7 pods sharing partitions", "All 7 receive duplicates"],
+          "answer": 1,
+          "explanation": "In a Kafka consumer group, a partition can be assigned to at most one consumer instance at a time, so 4 pods consume and 3 remain idle standby."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which combination achieves effectively-once processing when a Kafka consumer writes to PostgreSQL?",
+          "options": ["Auto-commit offsets every 100ms", "At-least-once delivery + idempotent event_id deduplication in the DB transaction", "Disabling broker replication", "Using Fanout exchanges"],
+          "answer": 1,
+          "explanation": "Since Kafka offset commits and PostgreSQL commits cannot share one native atomic transaction, record the processed event_id inside the DB transaction so duplicate deliveries are safely skipped."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the purpose of a Dead-Letter Queue (DLQ)?",
+          "options": ["Speed up healthy message consumption by skipping ACKs", "Isolate poison-pill messages that fail repeatedly so they do not block healthy traffic", "Store backups of all successful messages forever", "Replace database indexes"],
+          "answer": 1,
+          "explanation": "Routing repeatedly failing messages to a DLQ keeps the main queue flowing while preserving failed payloads and error metadata for debugging and replay."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which capability is a signature strength of Apache Kafka over classic RabbitMQ work queues?",
+          "options": ["Deleting every message immediately after first ACK", "Retaining an append-only log so new consumer groups can replay historical events", "Native header-based wildcard routing exchanges", "Single-node priority queues"],
+          "answer": 1,
+          "explanation": "Kafka persists messages on disk for a configured retention window and tracks independent offsets per consumer group, allowing historical replay and multiple independent subscribers."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/hld/database-architecture-hld" class="btn btn-outline">← Previous: Database Architecture in HLD</a>
+  <a href="#/chapter/hld/microservices-intro" class="btn btn-primary">Next: Microservices Architecture →</a>
+</div>

@@ -1,0 +1,1092 @@
+<!-- LLD Beginner Case Study 4: ATM Machine -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">ATM Machine LLD — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Two Classic Patterns Working Together:</strong> <strong>State Pattern</strong> (<code>Idle</code> → <code>CardInserted</code> → <code>Authenticated</code> → <code>Transaction</code> / <code>OutOfCash</code>) + <strong>Chain of Responsibility</strong> (<code>NoteDispenser2000 → NoteDispenser500 → NoteDispenser100</code>).</li>
+      <li><strong>Card Auth Security:</strong> Tracks <code>failedAttempts</code>; 3 consecutive wrong PINs lock the card (<code>CardLockedException</code>) and eject it immediately.</li>
+      <li><strong>Operations Supported:</strong> Balance inquiry, Cash withdrawal, Deposit, Mini-statement (append-only <code>BankTransaction</code> ledger).</li>
+      <li><strong>Atomic Rollback Safety:</strong> Two-phase cassette dispense (<code>planDispense</code> previews across the entire chain with zero mutation before deducting). If cassettes fail to compose exact notes after bank debit, <strong>rollback immediately credits the account and records a reversal entry</strong>!</li>
+      <li><strong>Critical Distinction:</strong> Vault having <code>₹1,300</code> total does NOT mean it can dispense <code>₹900</code> if cassettes only hold <code>2×₹500 + 3×₹100</code>!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Combine the <strong>State Pattern</strong> (lifecycle control) and <strong>Chain of Responsibility</strong> (denomination dispensing) naturally without forcing either pattern.</li>
+    <li>Build a <strong>card/PIN authentication guard</strong> with 3-strike brute-force lockout and safe card ejection.</li>
+    <li>Implement <strong>atomic rollback safety</strong> between an external <code>BankService</code> debit and a physical ATM cash cassette chain.</li>
+    <li>Model an accurate <strong>append-only mini-statement</strong> recording withdrawals, deposits, and rollback reversals.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p>An <strong>ATM (Automated Teller Machine)</strong> bridges two completely different failure domains: a <strong>software bank ledger</strong> and <strong>physical note cassettes</strong> (₹2000, ₹500, ₹100). If a bank account is debited ₹900 and the ATM discovers it cannot assemble ₹900 from its remaining cassettes, the system must <em>never</em> keep the customer's money — it must roll back atomically and leave both the ledger and cassettes consistent.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Security Vestibule + Bank Teller Relay</div>
+  <p>The ATM's screen and slot act like a <strong>security vestibule</strong> (State Pattern): you cannot request cash before inserting your card and passing the PIN check. Inside the vault, the cash dispenser works like a <strong>relay line of tellers</strong> (Chain of Responsibility): the ₹2000 teller counts as many ₹2000 notes as possible and hands only the remainder to the ₹500 teller, who hands the rest to the ₹100 teller. Nobody releases a single bill until the last teller confirms remainder = ₹0!</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Deliver secure, strict-state banking interactions with <strong>exact denomination dispensing</strong> and <strong>zero silent money loss</strong> when cash cassettes run short or denominations don't add up.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Bank Customer:</strong> Inserts card, enters PIN, checks balance, withdraws, deposits, views mini-statement, ejects card.</li>
+      <li><strong>Bank Backend Service:</strong> Authorizes PINs, debits/credits accounts, logs reversal entries, serves mini-statements.</li>
+      <li><strong>ATM Operator:</strong> Refills ₹2000 / ₹500 / ₹100 cassettes to bring an <code>OUT_OF_CASH</code> ATM back online.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>Insert Card &amp; Authenticate PIN:</strong> Transition <code>IDLE → CARD_INSERTED → AUTHENTICATED</code>; lock card after 3 failed PIN attempts.</li>
+  <li><strong>Check Balance &amp; Mini-Statement:</strong> Read current balance and recent immutable <code>BankTransaction</code> entries.</li>
+  <li><strong>Withdraw Cash:</strong> Validate multiple of ₹100, debit bank account, run two-phase cassette chain (<code>2000 → 500 → 100</code>), roll back bank debit if exact notes cannot be dispensed, and transition to <code>OUT_OF_CASH</code> if vault hits ₹0.</li>
+  <li><strong>Deposit Cash:</strong> Accept valid deposit notes, credit account balance, and append ledger entry.</li>
+  <li><strong>Refill Cassettes &amp; Eject Card:</strong> Return to <code>IDLE</code> safely without leaking authenticated session state.</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Validate ATM card existence, lock status, and PIN (max <code>3</code> wrong attempts before locking).</li>
+      <li>Support <strong>Balance Inquiry</strong>, <strong>Cash Withdrawal</strong>, <strong>Cash Deposit</strong>, and <strong>Mini-Statement</strong> (last N entries).</li>
+      <li>Dispense cash via a <strong>Chain of Responsibility</strong> (<code>₹2000 → ₹500 → ₹100</code>) respecting real per-cassette note counts.</li>
+      <li>Reject non-multiple-of-₹100 withdrawal amounts cleanly before touching bank balance.</li>
+      <li>Guarantee <strong>atomic rollback</strong> on insufficient vault cash or undispensable denominations.</li>
+      <li>Enter <code>OUT_OF_CASH</code> when vault reserves reach ₹0; recover via operator <code>refillCash()</code>.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Atomicity &amp; Financial Correctness:</strong> Zero partial cassette deduction and zero unreversed debit when dispense fails.</li>
+      <li><strong>Security Hygiene:</strong> Never store raw PINs in plaintext in production (hash simulated cleanly in model; mask card numbers).</li>
+      <li><strong>Extensibility (OCP):</strong> Adding a <code>₹200</code> note cassette inserts one handler node in the chain with zero edits to <code>AtmMachine</code>.</li>
+      <li><strong>Deterministic Money Math:</strong> Integer rupee amounts (zero floating-point bugs).</li>
+      <li><strong>Single-Session Serialization:</strong> Synchronized methods on <code>AtmMachine</code> enforce one card session at a time.</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions</h3>
+<ul>
+  <li>Single currency (INR) with smallest dispensable note <code>₹100</code>; deposit slot accepts cash credited immediately (envelope verification out of scope).</li>
+  <li>Each card links to one checking/savings <code>BankAccount</code> (multi-account selection is an extension).</li>
+  <li><code>BankService</code> runs in-memory in this Java 17 implementation; distributed Saga / 2PC recovery is covered in Section O and <a href="#/chapter/distributed-systems/distributed-transactions">Distributed Transactions</a>.</li>
+</ul>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Question</th><th>Why It Matters</th><th>Our Design Decision</th></tr></thead>
+    <tbody>
+      <tr><td>What denominations does the ATM hold?</td><td>Defines the Chain of Responsibility links and divisibility guard.</td><td><code>₹2000 → ₹500 → ₹100</code>; withdrawal must be positive multiple of 100.</td></tr>
+      <tr><td>What if vault total ≥ requested amount, yet cassettes can't compose it?</td><td>E.g., vault has <code>2×500 + 3×100 = 1300</code>, user wants <code>900</code>!</td><td>Two-phase <code>planDispense</code> detects remainder <code>100</code>, deducts zero notes, and rolls back bank debit!</td></tr>
+      <tr><td>How many wrong PIN attempts lock the card?</td><td>Models security state transitions and session reset.</td><td>3 consecutive failures permanently lock the card and eject it back to <code>IDLE</code>.</td></tr>
+      <tr><td>Should failed/rolled-back withdrawals appear in the mini-statement?</td><td>Drives audit trail integrity vs clean ledger UX.</td><td>Yes — append <code>WITHDRAWAL_REVERSED</code> matching the original debit amount so ledger stays auditable.</td></tr>
+      <tr><td>If the ATM runs completely out of cash, should it still accept cards?</td><td>Defines <code>OutOfCashState</code> behavior.</td><td>Rejects card insertion with <code>InvalidAtmStateException</code> until operator refills cassettes (see Section M for inquiry-only variant).</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Entity / Type</th><th>Kind</th><th>Why It Exists &amp; Responsibilities</th></tr></thead>
+    <tbody>
+      <tr><td><code>Card</code></td><td>Entity</td><td>Stores masked number, linked account ID, PIN hash/check, failed attempt counter, and lock flag.</td></tr>
+      <tr><td><code>BankAccount</code></td><td>Entity</td><td>Owns account ID, holder name, integer balance, and append-only <code>List&lt;BankTransaction&gt;</code>.</td></tr>
+      <tr><td><code>BankTransaction</code></td><td>Record</td><td>Immutable ledger row (txId, type, amount, balanceAfter, note, timestamp).</td></tr>
+      <tr><td><code>BankService</code></td><td>Service</td><td>Authenticates PIN, checks balance, performs debit/credit/rollback, returns mini-statement.</td></tr>
+      <tr><td><code>CashDispenser</code></td><td>Abstract Class</td><td>Chain of Responsibility base node holding denomination, note count, and <code>next</code> link.</td></tr>
+      <tr><td><code>NoteDispenser2000 / 500 / 100</code></td><td>Handlers</td><td>Concrete denomination nodes configured via <code>super(denom, count)</code>.</td></tr>
+      <tr><td><code>AtmState</code></td><td>Interface</td><td>State Pattern contract covering card insert, PIN entry, balance, withdraw, deposit, mini-statement, eject, refill.</td></tr>
+      <tr><td><code>Idle / CardInserted / Authenticated / Transaction / OutOfCash</code></td><td>State Classes</td><td>Enforce strict lifecycle transitions and invalid-action guards.</td></tr>
+      <tr><td><code>AtmMachine</code></td><td>Context</td><td>Coordinates active state, active session card, <code>BankService</code>, and head of <code>CashDispenser</code> chain.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Class Design &amp; Reasoning</h2>
+
+<p>Notice how clean <code>CashDispenser</code> is: instead of duplicating algorithm logic in three subclasses, the abstract base implements the recursive <strong>Template Method + Chain of Responsibility</strong> algorithms (<code>planDispense</code> and <code>deductPlan</code>), while <code>NoteDispenser2000</code>, <code>NoteDispenser500</code>, and <code>NoteDispenser100</code> stay lean, expressive, and type-safe — and you can even configure a custom note cassette in one line!</p>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "ATM Machine — State + Chain of Responsibility UML Diagram",
+      "subtitle": "Click any class to inspect State Pattern lifecycle classes and the CashDispenser handler chain",
+      "classes": [
+        {
+          "id": "atmstate",
+          "name": "AtmState",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ insertCard(atm, card)", "+ authenticate(atm, pin)", "+ checkBalance(atm): int", "+ withdraw(atm, amt): Map", "+ deposit(atm, amt): int", "+ miniStatement(atm, limit): List", "+ ejectCard(atm)", "+ refillCash(atm, denom, count)"],
+          "responsibility": "State Pattern contract enforcing valid operations per ATM session phase.",
+          "notes": "Default throwing methods keep concrete states concise and bug-free."
+        },
+        {
+          "id": "dispenser",
+          "name": "CashDispenser",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": ["# denomination: int", "# noteCount: int", "# next: CashDispenser"],
+          "methods": ["+ setNext(next): CashDispenser", "+ planDispense(amt, plan): boolean", "+ tryDispense(amt): Map<Integer, Integer>", "+ refill(denom, count)", "+ getTotalCash(): int"],
+          "responsibility": "Chain of Responsibility base providing two-phase non-mutating dispense planning.",
+          "notes": "Guarantees zero partial cassette deductions when remainder != 0."
+        },
+        {
+          "id": "atm",
+          "name": "AtmMachine",
+          "layer": "service",
+          "attributes": ["- bankService: BankService", "- dispenserChain: CashDispenser", "- currentState: AtmState", "- activeCard: Card"],
+          "methods": ["+ insertCard(card)", "+ authenticate(pin)", "+ checkBalance(): int", "+ withdraw(amt): Map", "+ deposit(amt): int", "+ getMiniStatement(n): List", "+ ejectCard()", "+ refillCash(denom, qty)"],
+          "responsibility": "FSM Context bridging customer sessions, bank ledger, and physical cash cassettes.",
+          "notes": "Synchronized public API enforces single active user session."
+        },
+        {
+          "id": "bank",
+          "name": "BankService",
+          "layer": "service",
+          "attributes": ["- accountsById: Map<String, BankAccount>", "- txSeq: AtomicLong"],
+          "methods": ["+ authenticate(card, pin): boolean", "+ debitForWithdrawal(accId, amt): String", "+ rollbackWithdrawal(accId, amt, refTxId)", "+ deposit(accId, amt): BankTransaction", "+ getMiniStatement(accId, limit): List"],
+          "responsibility": "Owns authentication verification, ledger mutations, and reversal compensation.",
+          "notes": "Reversal keeps ledger auditable instead of silently erasing rows."
+        },
+        {
+          "id": "states",
+          "name": "Idle / CardInserted / Authenticated / OutOfCash",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ insertCard()", "+ authenticate()", "+ withdraw()", "+ refillCash()"],
+          "responsibility": "Concrete states governing session progression, 3-strike lockout & out-of-cash recovery.",
+          "notes": "TransactionState wraps active cash dispensing to block concurrent presses."
+        },
+        {
+          "id": "n2000",
+          "name": "NoteDispenser2000",
+          "layer": "service",
+          "attributes": ["denomination = 2000"],
+          "methods": ["+ NoteDispenser2000(initialCount)"],
+          "responsibility": "Handles ₹2000 notes first in the chain before forwarding remainder to ₹500.",
+          "notes": "Extends CashDispenser."
+        },
+        {
+          "id": "n500",
+          "name": "NoteDispenser500",
+          "layer": "service",
+          "attributes": ["denomination = 500"],
+          "methods": ["+ NoteDispenser500(initialCount)"],
+          "responsibility": "Handles ₹500 notes before forwarding remainder to ₹100.",
+          "notes": "Extends CashDispenser."
+        },
+        {
+          "id": "n100",
+          "name": "NoteDispenser100",
+          "layer": "service",
+          "attributes": ["denomination = 100"],
+          "methods": ["+ NoteDispenser100(initialCount)"],
+          "responsibility": "Terminal cassette link verifying remainder reaches exactly 0.",
+          "notes": "Extends CashDispenser."
+        },
+        {
+          "id": "card",
+          "name": "Card",
+          "layer": "entity",
+          "attributes": ["- maskedNumber: String", "- accountId: String", "- pin: String", "- failedAttempts: int", "- locked: boolean"],
+          "methods": ["+ verifyPin(input): boolean", "+ isLocked(): boolean", "+ recordFailure()", "+ resetFailures()"],
+          "responsibility": "Encapsulates PIN verification and 3-attempt brute-force lockout invariant.",
+          "notes": "In production, compare salted bcrypt/Argon2 hash instead of plaintext."
+        },
+        {
+          "id": "account",
+          "name": "BankAccount",
+          "layer": "entity",
+          "attributes": ["- accountId: String", "- holderName: String", "- balance: int", "- transactions: List<BankTransaction>"],
+          "methods": ["+ debit(amt, txId, type, note)", "+ credit(amt, txId, type, note)", "+ getRecentTransactions(n): List"],
+          "responsibility": "Protects non-negative balance invariant and owns immutable mini-statement history.",
+          "notes": "Returns unmodifiable recent slice."
+        },
+        {
+          "id": "tx",
+          "name": "BankTransaction",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ txId: String", "+ type: TransactionType", "+ amount: int", "+ balanceAfter: int", "+ note: String"],
+          "methods": ["+ BankTransaction(...)"],
+          "responsibility": "Immutable audit record rendered in customer mini-statements.",
+          "notes": "Includes WITHDRAWAL_REVERSED compensation records."
+        },
+        {
+          "id": "enums",
+          "name": "AtmStateName / TransactionType",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["IDLE, CARD_INSERTED, AUTHENTICATED, TRANSACTION, OUT_OF_CASH", "WITHDRAWAL, WITHDRAWAL_REVERSED, DEPOSIT"],
+          "methods": [],
+          "responsibility": "Type-safe state and ledger category vocabulary.",
+          "notes": "Prevents magic strings."
+        }
+      ],
+      "relations": [
+        { "from": "states", "to": "atmstate", "type": "implements" },
+        { "from": "n2000", "to": "dispenser", "type": "extends" },
+        { "from": "n500", "to": "dispenser", "type": "extends" },
+        { "from": "n100", "to": "dispenser", "type": "extends" },
+        { "from": "n2000", "to": "n500", "type": "association", "label": "next" },
+        { "from": "n500", "to": "n100", "type": "association", "label": "next" },
+        { "from": "atm", "to": "atmstate", "type": "association", "label": "delegates" },
+        { "from": "atm", "to": "dispenser", "type": "composition", "label": "vault chain" },
+        { "from": "atm", "to": "bank", "type": "aggregation", "label": "calls" },
+        { "from": "bank", "to": "account", "type": "composition", "label": "manages", "mult": "1..*" },
+        { "from": "account", "to": "tx", "type": "composition", "label": "records", "mult": "0..*" },
+        { "from": "atm", "to": "card", "type": "association", "label": "holds session", "mult": "0..1" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram — Withdrawal With Atomic Rollback</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 850 340" role="img" aria-label="ATM Withdrawal and Atomic Rollback Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="atm-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="atm-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#f43f5e" stroke-width="1.8"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="11" font-weight="700" text-anchor="middle">
+      <rect x="24" y="14" width="90" height="32" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+      <text x="69" y="34" fill="var(--text-primary)">Customer</text>
+      <line x1="69" y1="46" x2="69" y2="322" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="164" y="14" width="120" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="224" y="34" fill="var(--text-primary)">AtmMachine</text>
+      <line x1="224" y1="46" x2="224" y2="322" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="334" y="14" width="118" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="393" y="34" fill="var(--text-primary)">BankService</text>
+      <line x1="393" y1="46" x2="393" y2="322" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="502" y="14" width="118" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="561" y="34" fill="var(--text-primary)">Disp 2000→500</text>
+      <line x1="561" y1="46" x2="561" y2="322" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="676" y="14" width="132" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="1.4"></rect>
+      <text x="742" y="34" fill="var(--text-primary)">Disp 100 (Tail)</text>
+      <line x1="742" y1="46" x2="742" y2="322" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="9.3">
+      <line x1="69" y1="78" x2="220" y2="78" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#atm-arr)"></line>
+      <text x="145" y="72" text-anchor="middle" fill="#22d3ee">1. withdraw(900)</text>
+
+      <line x1="224" y1="108" x2="389" y2="108" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#atm-arr)"></line>
+      <text x="307" y="102" text-anchor="middle" fill="var(--text-secondary)">2. debitForWithdrawal(900) [TX-2]</text>
+
+      <line x1="224" y1="142" x2="557" y2="142" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#atm-arr)"></line>
+      <text x="390" y="136" text-anchor="middle" fill="var(--text-secondary)">3. planDispense(900): 0×2000, 1×500 (rem=400)</text>
+
+      <line x1="561" y1="174" x2="738" y2="174" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#atm-arr)"></line>
+      <text x="650" y="168" text-anchor="middle" fill="var(--text-secondary)">4. planDispense(400): only 3×100!</text>
+
+      <rect x="186" y="192" width="584" height="86" rx="8" fill="rgba(244,63,94,0.06)" stroke="#f43f5e" stroke-dasharray="5 3"></rect>
+      <text x="198" y="208" fill="#f43f5e" font-size="9.2" font-weight="700">ATOMIC ROLLBACK [rem = 100 != 0 — 0 notes deducted!]</text>
+
+      <line x1="742" y1="226" x2="228" y2="226" stroke="#f43f5e" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#atm-err)"></line>
+      <text x="485" y="220" text-anchor="middle" fill="#f43f5e">5. returns false → InsufficientAtmCashException</text>
+
+      <line x1="224" y1="258" x2="389" y2="258" stroke="#f59e0b" stroke-width="1.8" marker-end="url(#atm-arr)"></line>
+      <text x="307" y="252" text-anchor="middle" fill="#f59e0b">6. rollbackWithdrawal(900, ref=TX-2)</text>
+
+      <line x1="224" y1="300" x2="73" y2="300" stroke="#f43f5e" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#atm-err)"></line>
+      <text x="145" y="294" text-anchor="middle" fill="#f43f5e">7. Balance restored (₹20,300) ✓</text>
+    </g>
+  </svg>
+</div>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> State Management Table</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Current State</th><th>Allowed Operations</th><th>Next State</th><th>Rejected Actions</th></tr></thead>
+    <tbody>
+      <tr><td><strong><code>IDLE</code></strong></td><td><code>insertCard()</code>, <code>refillCash()</code></td><td><code>CARD_INSERTED</code> / <code>IDLE</code></td><td>PIN, Balance, Withdraw, Deposit, Mini-Statement, Eject</td></tr>
+      <tr><td><strong><code>CARD_INSERTED</code></strong></td><td><code>authenticate(pin)</code>, <code>ejectCard()</code></td><td><code>AUTHENTICATED</code> (or <code>IDLE</code> on lock/eject)</td><td>Balance, Withdraw, Deposit, Mini-Statement</td></tr>
+      <tr><td><strong><code>AUTHENTICATED</code></strong></td><td><code>checkBalance</code>, <code>withdraw</code>, <code>deposit</code>, <code>miniStatement</code>, <code>ejectCard</code></td><td><code>TRANSACTION</code> during dispense → <code>AUTHENTICATED</code> or <code>OUT_OF_CASH</code></td><td><code>insertCard</code>, <code>authenticate</code>, <code>refillCash</code></td></tr>
+      <tr><td><strong><code>TRANSACTION</code></strong></td><td>Internal cassette execution only</td><td><code>AUTHENTICATED</code> or <code>OUT_OF_CASH</code></td><td>All external user button presses blocked</td></tr>
+      <tr><td><strong><code>OUT_OF_CASH</code></strong></td><td><code>refillCash(denom, qty)</code></td><td><code>IDLE</code> (when total cash &gt; 0)</td><td><code>insertCard</code>, cash operations</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="atm-model">1. Model &amp; BankService</button>
+    <button type="button" class="tab-btn" data-tab="atm-chain">2. CashDispenser Chain</button>
+    <button type="button" class="tab-btn" data-tab="atm-states">3. State Pattern + AtmMachine</button>
+    <button type="button" class="tab-btn" data-tab="atm-demo">4. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="atm-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>model/*, exception/* &amp; BankService.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.atm.model;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
+
+public enum AtmStateName { IDLE, CARD_INSERTED, AUTHENTICATED, TRANSACTION, OUT_OF_CASH }
+public enum TransactionType { WITHDRAWAL, WITHDRAWAL_REVERSED, DEPOSIT }
+
+public record BankTransaction(
+        String txId,
+        TransactionType type,
+        int amount,
+        int balanceAfter,
+        String note
+) {}
+
+public class Card {
+    private static final int MAX_FAILED_ATTEMPTS = 3;
+
+    private final String maskedNumber;
+    private final String accountId;
+    private final String pin;
+    private int failedAttempts = 0;
+    private boolean locked = false;
+
+    public Card(String maskedNumber, String accountId, String pin) {
+        this.maskedNumber = Objects.requireNonNull(maskedNumber);
+        this.accountId = Objects.requireNonNull(accountId);
+        this.pin = Objects.requireNonNull(pin);
+    }
+
+    public boolean verifyPin(String input) {
+        if (locked) return false;
+        if (pin.equals(input)) {
+            failedAttempts = 0;
+            return true;
+        }
+        failedAttempts++;
+        if (failedAttempts &gt;= MAX_FAILED_ATTEMPTS) {
+            locked = true;
+        }
+        return false;
+    }
+
+    public String getMaskedNumber() { return maskedNumber; }
+    public String getAccountId() { return accountId; }
+    public int getFailedAttempts() { return failedAttempts; }
+    public boolean isLocked() { return locked; }
+}
+
+public class BankAccount {
+    private final String accountId;
+    private final String holderName;
+    private int balance;
+    private final List&lt;BankTransaction&gt; transactions = new ArrayList&lt;&gt;();
+
+    public BankAccount(String accountId, String holderName, int initialBalance) {
+        this.accountId = Objects.requireNonNull(accountId);
+        this.holderName = Objects.requireNonNull(holderName);
+        if (initialBalance &lt; 0) throw new IllegalArgumentException("Negative initial balance");
+        this.balance = initialBalance;
+    }
+
+    public BankTransaction debit(int amount, String txId, TransactionType type, String note) {
+        if (amount &lt;= 0) throw new IllegalArgumentException("Debit amount must be positive");
+        if (balance &lt; amount) {
+            throw new IllegalStateException("Insufficient account balance: INR " + balance);
+        }
+        balance -= amount;
+        BankTransaction tx = new BankTransaction(txId, type, amount, balance, note);
+        transactions.add(tx);
+        return tx;
+    }
+
+    public BankTransaction credit(int amount, String txId, TransactionType type, String note) {
+        if (amount &lt;= 0) throw new IllegalArgumentException("Credit amount must be positive");
+        balance += amount;
+        BankTransaction tx = new BankTransaction(txId, type, amount, balance, note);
+        transactions.add(tx);
+        return tx;
+    }
+
+    public List&lt;BankTransaction&gt; getRecentTransactions(int limit) {
+        int start = Math.max(0, transactions.size() - limit);
+        return List.copyOf(transactions.subList(start, transactions.size()));
+    }
+
+    public String getAccountId() { return accountId; }
+    public String getHolderName() { return holderName; }
+    public int getBalance() { return balance; }
+}
+
+// --- package com.sda.atm.exception ---
+public class InvalidAtmStateException extends RuntimeException {
+    public InvalidAtmStateException(String msg) { super(msg); }
+}
+
+public class CardLockedException extends RuntimeException {
+    public CardLockedException(String msg) { super(msg); }
+}
+
+public class InsufficientAtmCashException extends RuntimeException {
+    public InsufficientAtmCashException(String msg) { super(msg); }
+}
+
+// --- package com.sda.atm.service ---
+public class BankService {
+    private final Map&lt;String, BankAccount&gt; accountsById = new HashMap&lt;&gt;();
+    private final AtomicLong txSeq = new AtomicLong(1);
+
+    public void registerAccount(BankAccount account) {
+        accountsById.put(account.getAccountId(), account);
+    }
+
+    public BankAccount getAccount(String accountId) {
+        BankAccount acc = accountsById.get(accountId);
+        if (acc == null) throw new IllegalArgumentException("Unknown account: " + accountId);
+        return acc;
+    }
+
+    public boolean authenticate(Card card, String pin) {
+        if (card.isLocked()) {
+            throw new CardLockedException("Card " + card.getMaskedNumber() + " is locked");
+        }
+        return card.verifyPin(pin);
+    }
+
+    public int getBalance(String accountId) {
+        return getAccount(accountId).getBalance();
+    }
+
+    public BankTransaction debitForWithdrawal(String accountId, int amount) {
+        String txId = "TX-" + txSeq.getAndIncrement();
+        return getAccount(accountId).debit(amount, txId, TransactionType.WITHDRAWAL, "ATM cash withdrawal");
+    }
+
+    public BankTransaction rollbackWithdrawal(String accountId, int amount, String failedTxId) {
+        String txId = "TX-" + txSeq.getAndIncrement();
+        return getAccount(accountId).credit(
+                amount, txId, TransactionType.WITHDRAWAL_REVERSED,
+                "Auto-reversal for " + failedTxId + " (ATM dispense failed)");
+    }
+
+    public BankTransaction deposit(String accountId, int amount) {
+        String txId = "TX-" + txSeq.getAndIncrement();
+        return getAccount(accountId).credit(amount, txId, TransactionType.DEPOSIT, "ATM cash deposit");
+    }
+
+    public List&lt;BankTransaction&gt; getMiniStatement(String accountId, int limit) {
+        return getAccount(accountId).getRecentTransactions(limit);
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="atm-chain">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>dispenser/* — Chain of Responsibility</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.atm.dispenser;
+
+import com.sda.atm.exception.InsufficientAtmCashException;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+
+public abstract class CashDispenser {
+    protected final int denomination;
+    protected int noteCount;
+    protected CashDispenser next;
+
+    protected CashDispenser(int denomination, int initialNotes) {
+        if (denomination &lt;= 0 || initialNotes &lt; 0) {
+            throw new IllegalArgumentException("Invalid cassette configuration");
+        }
+        this.denomination = denomination;
+        this.noteCount = initialNotes;
+    }
+
+    public CashDispenser setNext(CashDispenser next) {
+        this.next = next;
+        return next;
+    }
+
+    // Two-phase atomic dispense: plan WITHOUT mutating, then deduct exact notes
+    public Map&lt;Integer, Integer&gt; tryDispense(int amount) {
+        Map&lt;Integer, Integer&gt; plan = new LinkedHashMap&lt;&gt;();
+        if (!planDispense(amount, plan)) {
+            throw new InsufficientAtmCashException(
+                    "ATM cannot dispense exact denomination mix for INR " + amount);
+        }
+        deductPlan(plan);
+        return plan;
+    }
+
+    protected boolean planDispense(int remaining, Map&lt;Integer, Integer&gt; plan) {
+        if (remaining == 0) return true;
+        int use = Math.min(remaining / denomination, noteCount);
+        if (use &gt; 0) {
+            plan.put(denomination, use);
+        }
+        int left = remaining - (use * denomination);
+        if (left == 0) return true;
+        return next != null &amp;&amp; next.planDispense(left, plan);
+    }
+
+    protected void deductPlan(Map&lt;Integer, Integer&gt; plan) {
+        int used = plan.getOrDefault(denomination, 0);
+        if (used &gt; 0) {
+            noteCount -= used;
+        }
+        if (next != null) {
+            next.deductPlan(plan);
+        }
+    }
+
+    public void refill(int targetDenom, int count) {
+        if (count &lt;= 0) throw new IllegalArgumentException("Refill count must be positive");
+        if (this.denomination == targetDenom) {
+            this.noteCount += count;
+            return;
+        }
+        if (next == null) {
+            throw new IllegalArgumentException("Unsupported denomination: " + targetDenom);
+        }
+        next.refill(targetDenom, count);
+    }
+
+    public int getTotalCash() {
+        return (denomination * noteCount) + (next != null ? next.getTotalCash() : 0);
+    }
+}
+
+public class NoteDispenser2000 extends CashDispenser {
+    public NoteDispenser2000(int initialNotes) { super(2000, initialNotes); }
+}
+
+public class NoteDispenser500 extends CashDispenser {
+    public NoteDispenser500(int initialNotes) { super(500, initialNotes); }
+}
+
+public class NoteDispenser100 extends CashDispenser {
+    public NoteDispenser100(int initialNotes) { super(100, initialNotes); }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="atm-states">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>state/* &amp; AtmMachine.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.atm.state;
+
+import com.sda.atm.AtmMachine;
+import com.sda.atm.exception.*;
+import com.sda.atm.model.*;
+
+import java.util.List;
+import java.util.Map;
+
+public interface AtmState {
+    AtmStateName name();
+    default void insertCard(AtmMachine atm, Card card) {
+        throw new InvalidAtmStateException("Cannot insert card in state " + name());
+    }
+    default boolean authenticate(AtmMachine atm, String pin) {
+        throw new InvalidAtmStateException("Cannot enter PIN in state " + name());
+    }
+    default int checkBalance(AtmMachine atm) {
+        throw new InvalidAtmStateException("Authenticate before checking balance (" + name() + ")");
+    }
+    default Map&lt;Integer, Integer&gt; withdraw(AtmMachine atm, int amount) {
+        throw new InvalidAtmStateException("Cannot withdraw in state " + name());
+    }
+    default int deposit(AtmMachine atm, int amount) {
+        throw new InvalidAtmStateException("Cannot deposit in state " + name());
+    }
+    default List&lt;BankTransaction&gt; miniStatement(AtmMachine atm, int limit) {
+        throw new InvalidAtmStateException("Authenticate before viewing mini-statement (" + name() + ")");
+    }
+    default void ejectCard(AtmMachine atm) {
+        throw new InvalidAtmStateException("No card to eject in state " + name());
+    }
+    default void refillCash(AtmMachine atm, int denom, int count) {
+        throw new InvalidAtmStateException("Cannot refill while session active (" + name() + ")");
+    }
+}
+
+public class IdleState implements AtmState {
+    @Override public AtmStateName name() { return AtmStateName.IDLE; }
+
+    @Override
+    public void insertCard(AtmMachine atm, Card card) {
+        if (card.isLocked()) {
+            throw new CardLockedException("Card " + card.getMaskedNumber() + " is locked");
+        }
+        atm.setActiveCard(card);
+        atm.setState(atm.cardInsertedState());
+    }
+
+    @Override
+    public void refillCash(AtmMachine atm, int denom, int count) {
+        atm.getDispenserChain().refill(denom, count);
+    }
+}
+
+public class CardInsertedState implements AtmState {
+    @Override public AtmStateName name() { return AtmStateName.CARD_INSERTED; }
+
+    @Override
+    public boolean authenticate(AtmMachine atm, String pin) {
+        Card card = atm.getActiveCard();
+        boolean ok = atm.getBankService().authenticate(card, pin);
+        if (ok) {
+            atm.setState(atm.authenticatedState());
+            return true;
+        }
+        if (card.isLocked()) {
+            atm.clearActiveCard();
+            atm.setState(atm.idleState());
+            throw new CardLockedException("Card locked after 3 failed PIN attempts; ejected");
+        }
+        return false;
+    }
+
+    @Override
+    public void ejectCard(AtmMachine atm) {
+        atm.clearActiveCard();
+        atm.setState(atm.idleState());
+    }
+}
+
+public class AuthenticatedState implements AtmState {
+    @Override public AtmStateName name() { return AtmStateName.AUTHENTICATED; }
+
+    @Override
+    public int checkBalance(AtmMachine atm) {
+        return atm.getBankService().getBalance(atm.getActiveCard().getAccountId());
+    }
+
+    @Override
+    public Map&lt;Integer, Integer&gt; withdraw(AtmMachine atm, int amount) {
+        if (amount &lt;= 0 || amount % 100 != 0) {
+            throw new IllegalArgumentException("Withdrawal must be a positive multiple of INR 100");
+        }
+        String accId = atm.getActiveCard().getAccountId();
+        BankTransaction debitTx = atm.getBankService().debitForWithdrawal(accId, amount);
+
+        atm.setState(atm.transactionState());
+        try {
+            Map&lt;Integer, Integer&gt; notes = atm.getDispenserChain().tryDispense(amount);
+            if (atm.getDispenserChain().getTotalCash() == 0) {
+                atm.clearActiveCard();
+                atm.setState(atm.outOfCashState());
+            } else {
+                atm.setState(atm.authenticatedState());
+            }
+            return notes;
+        } catch (InsufficientAtmCashException e) {
+            // Atomic compensation: restore customer's bank balance immediately!
+            atm.getBankService().rollbackWithdrawal(accId, amount, debitTx.txId());
+            atm.setState(atm.dispenserChainHasCash() ? atm.authenticatedState() : atm.outOfCashState());
+            throw e;
+        }
+    }
+
+    @Override
+    public int deposit(AtmMachine atm, int amount) {
+        if (amount &lt;= 0 || amount % 100 != 0) {
+            throw new IllegalArgumentException("Deposit must be a positive multiple of INR 100");
+        }
+        BankTransaction tx = atm.getBankService().deposit(atm.getActiveCard().getAccountId(), amount);
+        return tx.balanceAfter();
+    }
+
+    @Override
+    public List&lt;BankTransaction&gt; miniStatement(AtmMachine atm, int limit) {
+        return atm.getBankService().getMiniStatement(atm.getActiveCard().getAccountId(), limit);
+    }
+
+    @Override
+    public void ejectCard(AtmMachine atm) {
+        atm.clearActiveCard();
+        atm.setState(atm.dispenserChainHasCash() ? atm.idleState() : atm.outOfCashState());
+    }
+}
+
+public class TransactionState implements AtmState {
+    @Override public AtmStateName name() { return AtmStateName.TRANSACTION; }
+}
+
+public class OutOfCashState implements AtmState {
+    @Override public AtmStateName name() { return AtmStateName.OUT_OF_CASH; }
+
+    @Override
+    public void insertCard(AtmMachine atm, Card card) {
+        throw new InvalidAtmStateException("ATM is OUT_OF_CASH; service temporarily unavailable");
+    }
+
+    @Override
+    public void refillCash(AtmMachine atm, int denom, int count) {
+        atm.getDispenserChain().refill(denom, count);
+        if (atm.dispenserChainHasCash()) {
+            atm.setState(atm.idleState());
+        }
+    }
+}
+
+// --- package com.sda.atm ---
+package com.sda.atm;
+
+import com.sda.atm.dispenser.CashDispenser;
+import com.sda.atm.model.*;
+import com.sda.atm.service.BankService;
+import com.sda.atm.state.*;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+public class AtmMachine {
+    private final AtmState idleState = new IdleState();
+    private final AtmState cardInsertedState = new CardInsertedState();
+    private final AtmState authenticatedState = new AuthenticatedState();
+    private final AtmState transactionState = new TransactionState();
+    private final AtmState outOfCashState = new OutOfCashState();
+
+    private final BankService bankService;
+    private final CashDispenser dispenserChain;
+    private AtmState currentState;
+    private Card activeCard;
+
+    public AtmMachine(BankService bankService, CashDispenser dispenserChain) {
+        this.bankService = Objects.requireNonNull(bankService);
+        this.dispenserChain = Objects.requireNonNull(dispenserChain);
+        this.currentState = dispenserChain.getTotalCash() &gt; 0 ? idleState : outOfCashState;
+    }
+
+    public synchronized void insertCard(Card card) { currentState.insertCard(this, card); }
+    public synchronized boolean authenticate(String pin) { return currentState.authenticate(this, pin); }
+    public synchronized int checkBalance() { return currentState.checkBalance(this); }
+    public synchronized Map&lt;Integer, Integer&gt; withdraw(int amt) { return currentState.withdraw(this, amt); }
+    public synchronized int deposit(int amt) { return currentState.deposit(this, amt); }
+    public synchronized List&lt;BankTransaction&gt; getMiniStatement(int limit) {
+        return currentState.miniStatement(this, limit);
+    }
+    public synchronized void ejectCard() { currentState.ejectCard(this); }
+    public synchronized void refillCash(int denom, int count) { currentState.refillCash(this, denom, count); }
+
+    public synchronized AtmStateName getStateName() { return currentState.name(); }
+    public synchronized int getVaultTotal() { return dispenserChain.getTotalCash(); }
+    public boolean dispenserChainHasCash() { return dispenserChain.getTotalCash() &gt; 0; }
+
+    public BankService getBankService() { return bankService; }
+    public CashDispenser getDispenserChain() { return dispenserChain; }
+    public Card getActiveCard() { return activeCard; }
+    public void setActiveCard(Card card) { this.activeCard = card; }
+    public void clearActiveCard() { this.activeCard = null; }
+    public void setState(AtmState state) { this.currentState = Objects.requireNonNull(state); }
+
+    public AtmState idleState() { return idleState; }
+    public AtmState cardInsertedState() { return cardInsertedState; }
+    public AtmState authenticatedState() { return authenticatedState; }
+    public AtmState transactionState() { return transactionState; }
+    public AtmState outOfCashState() { return outOfCashState; }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="atm-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>AtmDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.atm;
+
+import com.sda.atm.dispenser.*;
+import com.sda.atm.exception.*;
+import com.sda.atm.model.*;
+import com.sda.atm.service.BankService;
+
+import java.util.Map;
+
+public class AtmDemo {
+    public static void main(String[] args) {
+        BankService bank = new BankService();
+        bank.registerAccount(new BankAccount("ACC-1001", "Riya", 25000));
+        Card card = new Card("4111-XXXX-9012", "ACC-1001", "2468");
+
+        CashDispenser d2000 = new NoteDispenser2000(2); // 4000
+        CashDispenser d500 = new NoteDispenser500(3);   // 1500
+        CashDispenser d100 = new NoteDispenser100(5);   //  500
+        d2000.setNext(d500).setNext(d100);              // Total: 6000
+
+        AtmMachine atm = new AtmMachine(bank, d2000);
+        System.out.println("Initial: state=" + atm.getStateName() + ", vault=" + atm.getVaultTotal());
+
+        try {
+            atm.checkBalance();
+        } catch (InvalidAtmStateException e) {
+            System.out.println("IDLE guard: " + e.getMessage());
+        }
+
+        atm.insertCard(card);
+        System.out.println("Wrong PIN ok=" + atm.authenticate("1111")
+                + " (attempts=" + card.getFailedAttempts() + ", state=" + atm.getStateName() + ")");
+        System.out.println("Correct PIN ok=" + atm.authenticate("2468")
+                + " (state=" + atm.getStateName() + ")");
+        System.out.println("Balance: INR " + atm.checkBalance());
+
+        Map&lt;Integer, Integer&gt; w1 = atm.withdraw(4700);
+        System.out.println("Withdrew 4700 -&gt; notes=" + w1
+                + ", balance=" + atm.checkBalance() + ", vault=" + atm.getVaultTotal());
+
+        try {
+            atm.withdraw(900); // vault has 2x500 + 3x100 = 1300, cannot form 900!
+        } catch (InsufficientAtmCashException e) {
+            System.out.println("Rollback triggered: " + e.getMessage());
+            System.out.println("After rollback -&gt; balance=" + atm.checkBalance()
+                    + ", vault=" + atm.getVaultTotal() + ", state=" + atm.getStateName());
+        }
+
+        int newBal = atm.deposit(1000);
+        System.out.println("Deposited 1000 -&gt; balance=" + newBal);
+
+        System.out.println("Mini-statement (" + atm.getMiniStatement(5).size() + " entries):");
+        for (BankTransaction tx : atm.getMiniStatement(5)) {
+            System.out.println("  " + tx.txId() + " | " + tx.type()
+                    + " | " + tx.amount() + " | bal=" + tx.balanceAfter());
+        }
+
+        Map&lt;Integer, Integer&gt; w2 = atm.withdraw(1300); // drains remaining 2x500 + 3x100
+        System.out.println("Withdrew 1300 -&gt; notes=" + w2
+                + ", vault=" + atm.getVaultTotal() + ", state=" + atm.getStateName());
+
+        try {
+            atm.insertCard(card);
+        } catch (InvalidAtmStateException e) {
+            System.out.println("OOS guard: " + e.getMessage());
+        }
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>Initial: state=IDLE, vault=6000
+IDLE guard: Authenticate before checking balance (IDLE)
+Wrong PIN ok=false (attempts=1, state=CARD_INSERTED)
+Correct PIN ok=true (state=AUTHENTICATED)
+Balance: INR 25000
+Withdrew 4700 -&gt; notes={2000=2, 500=1, 100=2}, balance=20300, vault=1300
+Rollback triggered: ATM cannot dispense exact denomination mix for INR 900
+After rollback -&gt; balance=20300, vault=1300, state=AUTHENTICATED
+Deposited 1000 -&gt; balance=21300
+Mini-statement (4 entries):
+  TX-1 | WITHDRAWAL | 4700 | bal=20300
+  TX-2 | WITHDRAWAL | 900 | bal=19400
+  TX-3 | WITHDRAWAL_REVERSED | 900 | bal=20300
+  TX-4 | DEPOSIT | 1000 | bal=21300
+Withdrew 1300 -&gt; notes={500=2, 100=3}, vault=0, state=OUT_OF_CASH
+OOS guard: ATM is OUT_OF_CASH; service temporarily unavailable</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong>First Withdrawal (<code>₹4,700</code>):</strong> <code>NoteDispenser2000</code> plans <code>2</code> notes (₹4000, rem ₹700) → <code>NoteDispenser500</code> plans <code>1</code> note (₹500, rem ₹200) → <code>NoteDispenser100</code> plans <code>2</code> notes (₹200, rem ₹0). Because remainder is <code>0</code>, <code>deductPlan()</code> updates all three cassettes simultaneously, leaving <code>2×500 + 3×100 = ₹1,300</code>.</li>
+  <li><strong>The Denomination Trap &amp; Atomic Rollback (<code>₹900</code>):</strong> Although vault total (<code>₹1,300</code>) exceeds <code>₹900</code>, <code>500</code> takes <code>1</code> note (rem ₹400) and <code>100</code> only has <code>3</code> notes (rem ₹100). <code>planDispense()</code> returns <code>false</code> with <strong>zero</strong> cassette mutations. <code>AuthenticatedState</code> catches <code>InsufficientAtmCashException</code>, calls <code>rollbackWithdrawal("ACC-1001", 900, "TX-2")</code> creating reversal <code>TX-3</code>, and restores balance straight back to <code>₹20,300</code>!</li>
+  <li><strong>Empty Vault Detection (<code>₹1,300</code>):</strong> Dispensing <code>{500=2, 100=3}</code> drops <code>getTotalCash()</code> to <code>0</code>, auto-ejecting the card and flipping state straight to <code>OUT_OF_CASH</code>.</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<ul>
+  <li><strong><a href="#/chapter/solid/srp">SRP</a>:</strong> <code>Card</code> owns PIN lockout, <code>BankAccount</code> owns ledger balance, <code>CashDispenser</code> owns denomination math, and <code>AtmState</code> owns session rules.</li>
+  <li><strong><a href="#/chapter/solid/ocp">OCP</a>:</strong> Inserting a <code>NoteDispenser200</code> cassette or adding a <code>PINChange</code> flow requires minimal/zero edits to existing dispenser nodes.</li>
+  <li><strong><a href="#/chapter/solid/dip">DIP</a>:</strong> <code>AtmMachine</code> interacts with <code>CashDispenser</code> and <code>AtmState</code> abstractions rather than concrete denominations.</li>
+</ul>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used</h2>
+
+<ul>
+  <li><strong>State Pattern (<a href="#/chapter/design-patterns/state">deep dive</a>):</strong> Enforces strict physical security sequencing (no balance/withdrawal before PIN auth).</li>
+  <li><strong>Chain of Responsibility (<a href="#/chapter/design-patterns/chain-of-responsibility">deep dive</a>):</strong> Decouples each denomination cassette into an independent link that passes only the unfulfilled remainder downstream.</li>
+  <li><strong>Template Method (subtle bonus):</strong> <code>CashDispenser</code> defines the invariant two-phase <code>planDispense</code> + <code>deductPlan</code> algorithm shared by all note subclasses.</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility</h2>
+
+<ul>
+  <li><strong>Add ₹200 Notes:</strong> Create <code>NoteDispenser200 extends CashDispenser</code> and link <code>d2000.setNext(d500).setNext(d200).setNext(d100)</code> — zero edits inside <code>AtmMachine</code>!</li>
+  <li><strong>Inquiry-Only Mode When Out of Cash:</strong> Let <code>OutOfCashState</code> allow <code>insertCard</code> into a restricted session where only <code>checkBalance()</code> and <code>miniStatement()</code> succeed while <code>withdraw()</code> rejects cleanly.</li>
+  <li><strong>Daily Withdrawal Limit:</strong> Add a <code>DailyLimitPolicy</code> check inside <code>BankService.debitForWithdrawal()</code> tracking cumulative withdrawals per date.</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Scenario</th><th>Input</th><th>Expected Outcome</th></tr></thead>
+    <tbody>
+      <tr><td>3 wrong PINs</td><td>Call <code>authenticate("0000")</code> × 3</td><td>3rd attempt sets <code>locked=true</code>, ejects card, throws <code>CardLockedException</code></td></tr>
+      <tr><td>Non-multiple of 100</td><td><code>withdraw(350)</code></td><td>Throws <code>IllegalArgumentException</code> before touching bank account</td></tr>
+      <tr><td>Insufficient bank funds</td><td><code>withdraw(50000)</code> on ₹25k balance</td><td>Throws <code>IllegalStateException</code>; vault untouched</td></tr>
+      <tr><td>Undispensable mix</td><td><code>withdraw(900)</code> with <code>2×500 + 3×100</code></td><td>Throws <code>InsufficientAtmCashException</code>; debit reversed via <code>WITHDRAWAL_REVERSED</code></td></tr>
+      <tr><td>Vault empty on startup</td><td>Construct ATM with <code>0</code> notes</td><td>Initial state is <code>OUT_OF_CASH</code></td></tr>
+      <tr><td>Refill recovery</td><td><code>refillCash(500, 10)</code> in <code>OUT_OF_CASH</code></td><td>Transitions back to <code>IDLE</code> with ₹5,000 reserve</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why run planDispense() recursively BEFORE deducting any notes?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If <code>NoteDispenser500</code> mutated <code>noteCount--</code> immediately before forwarding to <code>NoteDispenser100</code>, and <code>NoteDispenser100</code> ran short, every upstream cassette would have to unwind its mutation manually. Separating <strong>plan</strong> (read-only) from <strong>deduct</strong> (commit) guarantees zero partial cassette corruption.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. In real banking, the ATM crashes after bank debit succeeds and BEFORE cash leaves the shutter. How do real ATMs solve that?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In distributed systems, an in-memory <code>catch</code> block doesn't survive power loss! Real ATM networks use <strong>ISO 8583 two-phase advice + idempotent reconciliation</strong>: a persistent local hardware journal records <code>DEBIT_OK → DISPENSE_STARTED → DISPENSE_CONFIRMED</code>. On reboot or network timeout, automated SAF (Store-and-Forward) reversal jobs send an idempotent reversal message to the core bank switch, crediting the customer within minutes (<a href="#/chapter/distributed-systems/distributed-transactions">Saga / 2PC deep dive</a>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why combine BOTH State Pattern and Chain of Responsibility instead of putting dispensing logic in AuthenticatedState?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>They solve completely orthogonal axes of change: <strong>State Pattern</strong> varies behavior by <em>session phase</em> (Idle vs Authenticated vs OutOfCash), while <strong>Chain of Responsibility</strong> varies behavior by <em>note denomination pipeline</em> (adding ₹200 cassettes or reordering note-depletion policies). Merging them would break SRP and clutter authentication logic with cassette math.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. With ₹500 and ₹200 notes, could greedy dispensing fail even when an exact mix exists?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Yes!</strong> Suppose the ATM has <code>1×₹500 + 3×₹200</code> (₹1,100) and the user asks for <code>₹600</code>. Greedy takes <code>₹500</code> first, leaving <code>₹100</code>, and fails — even though <code>3×₹200 = ₹600</code> is valid! Upgrade <code>planDispense()</code> to try descending counts <code>for (int use = maxUse; use &gt;= 0; use--)</code> (backtracking) so the chain always finds a valid mix if one exists.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-atm">
+  <script type="application/json">
+    {
+      "title": "ATM Machine LLD Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "An ATM vault holds 2×500 notes and 3×100 notes (total INR 1,300). A user with INR 20,300 requests INR 900. What must happen?",
+          "options": [
+            "Dispense 800 and debit 800 silently.",
+            "Debit 900 and tell the user to contact support tomorrow.",
+            "Abort dispense with zero notes deducted, atomically reverse the bank debit back to INR 20,300, and throw InsufficientAtmCashException.",
+            "Crash the JVM."
+          ],
+          "answer": 2,
+          "explanation": "Because no combination of 500 and 100 notes equals 900 with only three 100-rupee notes, planDispense returns false, zero notes leave cassettes, and the bank debit is reversed atomically."
+        },
+        {
+          "type": "True / False",
+          "question": "In the Chain of Responsibility cash dispenser, adding a NoteDispenser200 cassette requires modifying NoteDispenser2000 and NoteDispenser500 code.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Each link only knows its own denomination and a reference to next. You simply re-wire d2000.setNext(d500).setNext(d200).setNext(d100)."
+        },
+        {
+          "type": "Scenario",
+          "question": "A customer enters the wrong PIN 3 times in a row during CardInsertedState. What should occur on the 3rd failure?",
+          "options": [
+            "Let them retry infinitely with a 1-second pause.",
+            "Mark the card locked, clear activeCard, transition ATM back to IDLE, and throw CardLockedException.",
+            "Log them into read-only balance mode.",
+            "Transition the ATM into OUT_OF_CASH."
+          ],
+          "answer": 1,
+          "explanation": "Locking the card and ejecting it cleanly back to IDLE prevents brute-force attacks while leaving the ATM usable for the next customer."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why does BankService record a WITHDRAWAL_REVERSED ledger row during rollback instead of deleting the original WITHDRAWAL row?",
+          "options": [
+            "ArrayList.remove() is prohibited in Java 17.",
+            "Append-only ledger entries preserve an immutable audit trail for reconciliation and dispute resolution.",
+            "Reversal rows double the customer's balance.",
+            "Deleting rows breaks the Chain of Responsibility."
+          ],
+          "answer": 1,
+          "explanation": "Financial ledgers are append-only: reversing an erroneous debit with a compensating credit keeps balance accurate while maintaining full forensic auditability."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Case Study</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> <code>AtmMachine</code> cleanly composes the <strong>State Pattern</strong> (session security &amp; lifecycle) with a two-phase <strong>Chain of Responsibility</strong> (<code>2000 → 500 → 100</code>) and compensating bank ledger rollbacks.</li>
+    <li><strong>Key Takeaway:</strong> Whenever a workflow spans two systems (ledger + physical hardware), plan non-destructively first and always build an explicit compensating rollback path.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/state">State Pattern</a> · <a href="#/chapter/design-patterns/chain-of-responsibility">Chain of Responsibility</a> · <a href="#/chapter/distributed-systems/distributed-transactions">Distributed Transactions</a></li>
+    <li><strong>Next Beginner Case Study:</strong> <a href="#/chapter/lld-cases/tic-tac-toe">Tic-Tac-Toe (Extensible N×N, O(1) Win Detection) →</a></li>
+  </ul>
+</div>

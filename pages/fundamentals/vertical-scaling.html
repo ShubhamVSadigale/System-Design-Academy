@@ -1,0 +1,292 @@
+<!-- Chapter: Vertical Scaling -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Vertical Scaling — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Definition:</strong> <em>Scale up</em> by upgrading a single machine with more CPU cores, RAM, faster NVMe SSDs, or higher network bandwidth.</li>
+      <li><strong>Superpower:</strong> <strong>Zero code changes</strong>, zero distributed consistency headaches, single-machine ACID transactions, microsecond in-memory IPC.</li>
+      <li><strong>Hard Limits:</strong> Physical motherboard/cloud instance ceiling (e.g., max RAM/vCPU), <strong>super-linear cost</strong> (doubling size near the top costs 3–5× more), reboot downtime to resize, and <strong>Single Point of Failure (SPOF)</strong>.</li>
+      <li><strong>Smart Rule:</strong> Scale <em>vertically first</em> for databases and early-stage MVPs (far cheaper engineering time!). Trigger horizontal migration when you approach ~60–70% of max viable box size, hit non-negotiable HA SLAs, or suffer multi-region latency.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Explain vertical scaling ("scaling up") and why experienced engineers often use it <em>before</em> jumping to distributed clusters.</li>
+    <li>Contrast vertical vs horizontal scaling across hardware limits, pricing curves, consistency, downtime, and fault tolerance.</li>
+    <li>Recognize the <strong>exact migration triggers</strong> indicating when it is time to stop sizing up and start scaling out.</li>
+    <li>Tune JVM/database settings so a vertically scaled machine actually utilizes its extra cores and RAM.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> The Power of Simply Buying a Bigger Machine</h2>
+
+<div class="deep-dive-only">
+  <p>Junior engineers sometimes hear "vertical scaling doesn't scale!" and assume resizing a server is an anti-pattern. That myth wastes millions of dollars in unnecessary Kubernetes and sharding complexity. In reality, modern cloud instances pack <strong>192 vCPUs and 4+ TB of RAM</strong> — enough for a single well-tuned PostgreSQL server to handle tens of thousands of reads per second and billions of rows!</p>
+
+  <p><strong>Simple Definition:</strong> <strong>Vertical scaling (scaling up)</strong> adds more hardware capacity — CPU cores, memory, faster SSD storage, or 100 Gbps NICs — to an <em>existing</em> single machine.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🚛 Real-World Analogy — Upgrading From a Van to a Semi-Truck</div>
+    <p>When your delivery business grows from 50 boxes a day to 500, buying one larger box truck (vertical scaling) is drastically simpler than hiring five drivers, coordinating five GPS routes, and splitting fragile shipments across vehicles (horizontal scaling). You hit vertical scaling's limit only when your load exceeds the widest truck allowed on the highway — or when one flat tire shutting down 100% of deliveries becomes unacceptable.</p>
+  </div>
+</div>
+
+<div class="interactive-lab">
+  <div class="lab-header">
+    <div class="lab-title-group">
+      <div class="lab-title">Vertical Scaling Cost &amp; Hardware Ceiling Curve</div>
+      <div class="lab-subtitle">Why cloud pricing grows steeply near the largest instance tier while a single SPOF remains</div>
+    </div>
+    <span class="pill pill-purple">Diagram</span>
+  </div>
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 740 245" role="img" aria-label="Vertical vs Horizontal scaling cost and ceiling comparison">
+        <!-- Left card: Vertical -->
+        <rect x="28" y="24" width="320" height="196" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+        <text x="188" y="48" text-anchor="middle" style="fill:var(--text-primary); font-size:12.5px; font-weight:700;">Vertical Scaling (Scale Up)</text>
+        <!-- Small box to giant box -->
+        <rect x="54" y="138" width="44" height="44" rx="6" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)"></rect>
+        <text x="76" y="164" text-anchor="middle" style="fill:var(--text-primary); font-size:9px; font-family:var(--font-mono);">2 vCPU</text>
+        <text x="76" y="198" text-anchor="middle" style="fill:var(--text-muted); font-size:9px;">$</text>
+        <text x="115" y="164" text-anchor="middle" style="fill:var(--text-muted); font-size:14px;">→</text>
+        <rect x="132" y="114" width="66" height="68" rx="6" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)"></rect>
+        <text x="165" y="146" text-anchor="middle" style="fill:var(--text-primary); font-size:9.5px; font-family:var(--font-mono);">16 vCPU</text>
+        <text x="165" y="162" text-anchor="middle" style="fill:var(--text-muted); font-size:9px;">64 GB</text>
+        <text x="165" y="198" text-anchor="middle" style="fill:var(--text-muted); font-size:9px;">$$$$</text>
+        <text x="215" y="150" text-anchor="middle" style="fill:var(--text-muted); font-size:14px;">→</text>
+        <rect x="232" y="72" width="96" height="110" rx="6" fill="rgba(244,63,94,0.12)" stroke="var(--accent-rose)"></rect>
+        <text x="280" y="116" text-anchor="middle" style="fill:var(--text-primary); font-size:10px; font-family:var(--font-mono);">192 vCPU</text>
+        <text x="280" y="132" text-anchor="middle" style="fill:var(--accent-rose); font-size:9px; font-weight:600;">HARD CEILING</text>
+        <text x="280" y="150" text-anchor="middle" style="fill:var(--text-muted); font-size:9px;">Still 1 SPOF!</text>
+        <text x="280" y="198" text-anchor="middle" style="fill:var(--accent-rose); font-size:9px; font-weight:600;">$$$$$$$$</text>
+        <!-- Right card: Horizontal -->
+        <rect x="392" y="24" width="320" height="196" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+        <text x="552" y="48" text-anchor="middle" style="fill:var(--text-primary); font-size:12.5px; font-weight:700;">Horizontal Scaling (Scale Out)</text>
+        <!-- Commodity nodes grid -->
+        <rect x="424" y="84" width="68" height="44" rx="6" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)"></rect>
+        <text x="458" y="110" text-anchor="middle" style="fill:var(--text-primary); font-size:9.5px; font-family:var(--font-mono);">Node 1</text>
+        <rect x="518" y="84" width="68" height="44" rx="6" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)"></rect>
+        <text x="552" y="110" text-anchor="middle" style="fill:var(--text-primary); font-size:9.5px; font-family:var(--font-mono);">Node 2</text>
+        <rect x="612" y="84" width="68" height="44" rx="6" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)"></rect>
+        <text x="646" y="110" text-anchor="middle" style="fill:var(--text-primary); font-size:9.5px; font-family:var(--font-mono);">Node 3</text>
+        <rect x="424" y="142" width="68" height="44" rx="6" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)"></rect>
+        <text x="458" y="168" text-anchor="middle" style="fill:var(--text-primary); font-size:9.5px; font-family:var(--font-mono);">Node 4</text>
+        <rect x="518" y="142" width="68" height="44" rx="6" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)"></rect>
+        <text x="552" y="168" text-anchor="middle" style="fill:var(--text-primary); font-size:9.5px; font-family:var(--font-mono);">Node 5</text>
+        <rect x="612" y="142" width="68" height="44" rx="6" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-dasharray="4 3"></rect>
+        <text x="646" y="168" text-anchor="middle" style="fill:var(--text-muted); font-size:9.5px; font-family:var(--font-mono);">+ Node N</text>
+        <text x="552" y="205" text-anchor="middle" style="fill:var(--accent-emerald); font-size:10px; font-family:var(--font-mono);">Linear commodity cost · No single-box SPOF</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Why Bigger Hardware Doesn’t Always Equal Linear Speed</h2>
+
+<div class="deep-dive-only">
+  <p>Upgrading from 4 cores / 16 GB RAM to 64 cores / 256 GB RAM gives <strong>far less than a 16× speedup</strong> unless software is engineered to exploit it:</p>
+  <ul>
+    <li><strong>Amdahl’s Law:</strong> Any sequential portion of your app (a synchronized Java lock, a single hot DB row update, or a Python GIL) caps speedup regardless of core count.</li>
+    <li><strong>GC Pause Pressure:</strong> Giving a JVM a 200 GB heap with an old garbage collector can create multi-second Stop-The-World pauses unless you switch to modern low-latency collectors (ZGC / G1GC tuning).</li>
+    <li><strong>NUMA Memory Access:</strong> Dual-socket or quad-socket giant servers split RAM across physical CPU sockets; crossing sockets adds measurable memory latency.</li>
+    <li><strong>Reboot Downtime:</strong> On most bare-metal or single-instance cloud setups, upgrading CPU/RAM requires stopping the instance (minutes of downtime) unless you have a standby replica to promote first.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Criterion</th>
+        <th>Vertical Scaling (Scale Up)</th>
+        <th>Horizontal Scaling (Scale Out)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>How It Grows</strong></td>
+        <td>More CPU, RAM, NVMe IOPS on 1 box</td>
+        <td>More commodity servers / containers</td>
+      </tr>
+      <tr>
+        <td><strong>Code &amp; Architecture Impact</strong></td>
+        <td>Minimal / zero changes</td>
+        <td>Requires statelessness, LB, externalized state</td>
+      </tr>
+      <tr>
+        <td><strong>Data Consistency</strong></td>
+        <td>Trivial (single-node ACID locks)</td>
+        <td>Harder (replication lag, eventual consistency, sagas)</td>
+      </tr>
+      <tr>
+        <td><strong>Fault Tolerance</strong></td>
+        <td>Poor — single box = 100% SPOF</td>
+        <td>High — survives individual node/AZ crashes</td>
+      </tr>
+      <tr>
+        <td><strong>Scaling Ceiling</strong></td>
+        <td>Hard physical &amp; cloud SKU limit</td>
+        <td>Virtually unbounded</td>
+      </tr>
+      <tr>
+        <td><strong>Cost Curve</strong></td>
+        <td>Super-linear at giant tiers (custom silicon)</td>
+        <td>Roughly linear commodity pricing + ops cost</td>
+      </tr>
+      <tr>
+        <td><strong>Sweet Spot</strong></td>
+        <td>Primary relational DBs, Redis single-node, MVPs, legacy monoliths</td>
+        <td>Stateless APIs, workers, CDNs, read replicas, big data/Kafka</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Hybrid Strategy &amp; Tuning a Scaled-Up JVM</h2>
+
+<div class="deep-dive-only">
+  <p>Production systems almost always combine <strong>both</strong>: scale horizontally across <em>right-sized</em> nodes (say <code>4 vCPU / 8 GB</code> or <code>8 vCPU / 16 GB</code>), and scale vertically inside each node when profiling shows bigger caches, larger InnoDB buffer pools, or fewer network hops win.</p>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">JVM Flags / Java</span><span>Tuning a Vertically Scaled 64 GB Spring Boot Host</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>// Anti-pattern: giving a big box 60 GB heap blindly triggers massive GC stalls!
+// Better: explicit memory headroom for OS page cache + ZGC for low tail latency
+// Launch command:
+//   java -Xms32g -Xmx32g -XX:+UseZGC -XX:+AlwaysPreTouch -jar orders.jar
+
+// Verify available cores at runtime before sizing thread pools:
+int cores = Runtime.getRuntime().availableProcessors();
+// CPU-bound pool size ~= cores (or cores + 1); never hardcode "8"!
+ExecutorService cpuPool = Executors.newFixedThreadPool(cores);</code></pre>
+</div>
+
+<h2 id="level-4-triggers"><span class="level-tag level-4">Level 4 – Trade-offs</span> When to Stop Scaling Up (Migration Triggers)</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Concrete Triggers to Switch From Vertical → Horizontal</div>
+  <ul>
+    <li><strong>Availability trigger:</strong> Business requires 99.9%+ uptime — a single resized server cannot survive hardware faults or zero-downtime OS patching.</li>
+    <li><strong>Cost inflection trigger:</strong> Upgrading from e.g. <code>r6i.8xlarge</code> to <code>r6i.16xlarge</code> doubles cost again while spare headroom keeps shrinking.</li>
+    <li><strong>Geographic latency trigger:</strong> Users in Tokyo and London both connect to one box in Virginia (~150–250 ms RTT purely from speed of light).</li>
+    <li><strong>Hard IOPS / write ceiling:</strong> Your primary database still saturates max NVMe IOPS after indexing, query tuning, caching, and archiving cold rows.</li>
+  </ul>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">When Vertical Scaling Wins Easily</h4>
+    <p style="font-size:0.88rem;">Early startups (&lt;10k users), internal admin tools, single-primary Postgres/MySQL before sharding (a modern 64-core box avoids years of distributed-transaction pain!), and in-memory graph engines where RAM locality beats network hops.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-rose);">Hidden Mistake: Oversizing Before Profiling</h4>
+    <p style="font-size:0.88rem;">Throwing 128 GB RAM at an unindexed <code>LIKE '%shoe%'</code> full-table scan or an N+1 JPA query loop masks the bug for two months — then blows up at 10× higher cloud spend. Always profile first!</p>
+  </div>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why do real companies like Stack Overflow or Shopify run surprisingly large vertically scaled databases?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Sharding a relational database introduces huge engineering overhead: distributed joins break, unique constraints become complex, resharding is risky, and cross-shard transactions require sagas/2PC. Buying a 1 TB RAM NVMe primary (with read replicas for HA + reads!) costs a fraction of five full-time engineers maintaining a sharded cluster — so pragmatic teams exhaust vertical DB scaling + caching + indexing <em>first</em>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Does vertical scaling help high availability (HA)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>No — it can actually make blast radius worse.</strong> A bigger machine may carry slightly higher-grade ECC RAM or redundant PSUs, yet it remains a single machine with one OS kernel, one rack power strip, and one AZ. True HA requires <em>horizontal redundancy</em> across isolated failure domains (multi-AZ standby or active-active fleet).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you vertically resize a production primary database with minimal downtime?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use <strong>blue-green / standby promotion</strong>: provision a replica with the larger SKU, let replication catch up to ~0 ms lag, briefly pause writes or switch DNS/proxy to promote the bigger node as primary (seconds of cutover instead of 10–20 minutes of reboot downtime), and decommission the old host after verification.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="fundamentals-vertical-scaling">
+  <script type="application/json">
+    {
+      "title": "Vertical Scaling Mastery Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What is the biggest practical advantage of vertical scaling over horizontal scaling?",
+          "options": [
+            "Eliminates Single Points of Failure automatically",
+            "Requires minimal or zero application code changes and keeps single-node ACID consistency",
+            "Provides infinite hardware capacity",
+            "Automatically places servers near global users"
+          ],
+          "answer": 1,
+          "explanation": "Scaling up upgrades CPU/RAM on one machine without introducing load balancers, distributed caches, replication lag, or sharding."
+        },
+        {
+          "type": "True / False",
+          "question": "Doubling CPU cores on a vertically scaled server is guaranteed to double throughput if requests share a single synchronized global lock.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! By Amdahl's Law, the serialized locked section caps parallelism — extra cores simply sit idle waiting for the lock."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your Postgres primary runs on 8 vCPU / 32 GB RAM at 90% CPU with frequent full-table scans. What is the BEST first step before sharding into 16 clusters?",
+          "options": [
+            "Shard immediately across 16 regions",
+            "Profile and add missing indexes / tune queries, add caching/read replicas, and scale the primary box vertically",
+            "Switch from Postgres to CSV files",
+            "Disable database transactions"
+          ],
+          "answer": 1,
+          "explanation": "Always fix inefficient queries first, offload reads with caches/replicas, and exhaust pragmatic vertical scaling before paying the massive operational tax of sharding."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which trigger makes vertical scaling fundamentally insufficient regardless of how much money you spend?",
+          "options": [
+            "Need for simple ACID joins",
+            "Requirement to survive a full data-center/AZ outage with zero downtime",
+            "Small 50-user internal admin dashboard",
+            "Single-region prototype testing"
+          ],
+          "answer": 1,
+          "explanation": "A single machine, no matter how powerful, always lives inside one rack and one AZ — redundancy across failure domains requires horizontal scaling."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Vertical scaling is not an anti-pattern</strong> — it is the fastest, simplest way to handle early growth and delay painful database sharding.</li>
+    <li>Respect <strong>hard hardware ceilings, super-linear top-tier pricing, Amdahl’s Law, and GC tuning</strong>.</li>
+    <li>Remember: vertical scaling boosts <em>capacity</em>, never <em>fault tolerance</em> — pair it with replicas/standbys for availability.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/fundamentals/horizontal-scaling">Horizontal Scaling</a> · <a href="#/chapter/fundamentals/scalability">Scalability</a> · <a href="#/chapter/fundamentals/single-point-of-failure">Single Point of Failure</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/fundamentals/stateless-vs-stateful">Stateless vs Stateful Applications →</a></li>
+  </ul>
+</div>

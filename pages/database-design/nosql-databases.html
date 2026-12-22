@@ -1,0 +1,429 @@
+<!-- Phase 5: Database Design & Internals — NoSQL Databases Deep Dive -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ NoSQL Databases — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>SQL vs. NoSQL:</strong> RDBMS optimizes for strict ACID, joins, and normalized schemas; NoSQL trades rigid schemas and cross-row joins for horizontal scale, flexible shapes, and specialized access patterns (query-driven modeling).</li>
+      <li><strong>4 Categories:</strong> Document (<strong>MongoDB</strong> — JSON/BSON aggregates), Key-Value (<strong>Redis</strong> — sub-ms in-memory structures), Wide-Column (<strong>Cassandra</strong> — LSM-tree partition-keyed scale), Graph (<strong>Neo4j</strong> — index-free adjacency via Cypher).</li>
+      <li><strong>MongoDB:</strong> Embed bounded 1:few data that is read together; reference unbounded 1:many/many:many. Use compound ESR (Equality, Sort, Range) indexes, aggregation pipelines, replica sets (Oplog + primary election), and sharding keys that avoid hot shards.</li>
+      <li><strong>Redis:</strong> Strings, Hashes, Lists, Sets, Sorted Sets, Streams, HyperLogLog. Persistence: <strong>RDB</strong> (compact point-in-time snapshots) vs. <strong>AOF</strong> (append-only command log). Eviction: <code>allkeys-lru</code>/<code>allkeys-lfu</code> for caches, <code>noeviction</code> for queues/locks.</li>
+      <li><strong>Cassandra:</strong> <code>PRIMARY KEY ((partition_key), clustering_col)</code>. Writes hit CommitLog + Memtable → SSTables (LSM-tree, no read-before-write!). Deletes create <strong>tombstones</strong>. Tunable consistency: <code>R + W &gt; N</code> yields strong consistency.</li>
+      <li><strong>Graph DBs:</strong> Index-free adjacency makes 5-hop friend-of-friend traversals O(degree) instead of expensive SQL recursive JOINs.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Decide objectively between SQL (RDBMS), NoSQL, and polyglot persistence using access patterns, consistency needs, and scale profiles.</li>
+    <li>Explain eventual consistency, read-your-writes, and tunable quorum math (<code>R + W &gt; N</code>) across distributed NoSQL clusters.</li>
+    <li>Model data and write real queries for <strong>MongoDB</strong> (CRUD, indexing, aggregation, transactions, replication, sharding).</li>
+    <li>Choose the right <strong>Redis</strong> data structure, persistence mode (RDB vs. AOF), TTL strategy, and eviction policy.</li>
+    <li>Design <strong>Cassandra</strong> tables query-first using partition keys, clustering columns, LSM compaction, and tombstone hygiene.</li>
+    <li>Model relationships and write multi-hop <strong>Cypher</strong> traversals in Graph databases like Neo4j.</li>
+  </ul>
+</div>
+
+<h2 id="sql-vs-nosql"><span class="level-tag level-1">Level 1 – Beginner</span> SQL vs. NoSQL &amp; Eventual Consistency</h2>
+<div class="deep-dive-only">
+  <p>NoSQL does <em>not</em> mean "no schema" or "better than SQL." It means <strong>Not Only SQL</strong>—purpose-built storage engines that relax relational joins or strict multi-row ACID guarantees so they can scale horizontally, ingest massive write streams, or serve specialized access patterns in sub-millisecond latency.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🗂️ Real-World Analogy — Filing Cabinet vs. Pre-Packed Suitcases</div>
+    <p>A relational database is a master filing cabinet: every address lives in one folder, every customer in another, and you cross-reference folders whenever you need a complete report. A document or wide-column NoSQL store is a rack of pre-packed suitcases labeled by lookup key—grabbing suitcase <code>user_42</code> gives you everything in one instant read, without walking across five aisles.</p>
+  </div>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Dimension</th>
+          <th>Relational (MySQL / PostgreSQL)</th>
+          <th>NoSQL (MongoDB / Redis / Cassandra / Neo4j)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Data Model</strong></td>
+          <td>Normalized tables, rows, strict foreign keys</td>
+          <td>Documents (BSON), key-value, wide-column, or property graph</td>
+        </tr>
+        <tr>
+          <td><strong>Schema Enforcement</strong></td>
+          <td>Schema-on-write (ALTER TABLE migrations)</td>
+          <td>Schema-flexible (application / validator enforced)</td>
+        </tr>
+        <tr>
+          <td><strong>Query Pattern</strong></td>
+          <td>Ad-hoc joins, aggregations, flexible filtering</td>
+          <td>Query-driven modeling; optimize for known read/write paths</td>
+        </tr>
+        <tr>
+          <td><strong>Transactions</strong></td>
+          <td>Strong ACID across tables by default</td>
+          <td>Strong single-doc/row ACID; multi-shard txns cost extra latency</td>
+        </tr>
+        <tr>
+          <td><strong>Scaling Model</strong></td>
+          <td>Vertical first, read replicas, manual/proxy sharding</td>
+          <td>Horizontal native partitioning across commodity nodes</td>
+        </tr>
+        <tr>
+          <td><strong>Best Fit</strong></td>
+          <td>Banking ledgers, ERP, orders, strict relational integrity</td>
+          <td>Catalogs, sessions, caches, time-series, IoT, social graphs</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="eventual-consistency">Eventual Consistency &amp; Tunable Quorums</h3>
+  <p>Under the CAP theorem, when a network partition occurs between replicas, a distributed store must choose between rejecting writes (<strong>CP</strong>) or accepting writes that diverge temporarily (<strong>AP</strong>). In an <strong>eventually consistent</strong> system, if no new writes arrive for a key, all replicas converge to the same value—typically within milliseconds.</p>
+  <ul>
+    <li><strong>Read-Your-Writes Consistency:</strong> Route a user's reads to the leader for a short window after they edit their profile, or pass a write token/LSN so they never see their own update vanish on refresh.</li>
+    <li><strong>Monotonic Reads:</strong> Sticky routing ensures a user never jumps from an up-to-date replica (value v3) back to a lagging replica (value v2).</li>
+    <li><strong>Quorum Math (<code>W + R &gt; N</code>):</strong> With replication factor <code>N = 3</code>, writing to <code>W = 2</code> replicas and reading from <code>R = 2</code> replicas guarantees at least one overlapping node holds the newest write (<em>strong quorum consistency</em>). Setting <code>W = 1, R = 1</code> minimizes latency at the cost of stale reads.</li>
+  </ul>
+</div>
+
+<h2 id="mongodb-deep-dive"><span class="level-tag level-2">Level 2 – Technical</span> Category 1: Document Stores (MongoDB)</h2>
+<div class="deep-dive-only">
+  <p>MongoDB stores records as <strong>BSON</strong> (Binary JSON) documents inside <strong>collections</strong>. BSON extends JSON with rich native types—<code>ObjectId</code>, <code>ISODate</code>, <code>Decimal128</code> (crucial for money—never use floating point!), <code>Int64</code>, and binary buffers—while remaining fast to traverse without parsing text.</p>
+
+  <h3 id="mongo-embed-vs-ref">Embedding vs. Referencing</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Choose Embedding (Denormalized)</th>
+          <th>Choose Referencing (Normalized)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td>1:1 or bounded 1:few relationships (e.g., shipping address, order line items snapshot).</td>
+          <td>Unbounded 1:many or many:many relationships (e.g., millions of followers, comments, IoT events).</td>
+        </tr>
+        <tr>
+          <td>Child data is always read together with the parent document.</td>
+          <td>Child data is queried independently or updated far more frequently than the parent.</td>
+        </tr>
+        <tr>
+          <td>Atomic single-document writes are sufficient and document size stays well below the <strong>16 MB BSON limit</strong>.</td>
+          <td>Embedding would duplicate heavily mutated entities (e.g., store author profile by <code>authorId</code>, not full bio inside 10,000 posts).</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="mongo-queries">Real MongoDB Queries: CRUD, Indexes &amp; Aggregation</h3>
+  <pre><code>// 1. Insert document with Decimal128 for exact currency
+db.orders.insertOne({
+  orderNo: "ORD-2026-9041",
+  userId: ObjectId("65f1a2b3c4d5e6f708091011"),
+  status: "PAID",
+  items: [
+    { sku: "KB-MECH-01", qty: 1, unitPrice: NumberDecimal("129.99") },
+    { sku: "MS-WL-09",   qty: 2, unitPrice: NumberDecimal("49.50") }
+  ],
+  total: NumberDecimal("228.99"),
+  createdAt: new Date("2026-05-01T10:15:00Z")
+});
+
+// 2. Compound ESR index (Equality -&gt; Sort -&gt; Range)
+db.orders.createIndex({ status: 1, createdAt: -1, total: 1 });
+
+// 3. Query covered by the ESR index + projection
+db.orders.find(
+  { status: "PAID", total: { $gte: NumberDecimal("100.00") } },
+  { orderNo: 1, total: 1, createdAt: 1, _id: 0 }
+).sort({ createdAt: -1 }).limit(20);
+
+// 4. Explain plan check (look for IXSCAN, not COLLSCAN)
+db.orders.find({ status: "PAID" }).sort({ createdAt: -1 }).explain("executionStats");
+
+// 5. Aggregation pipeline: Top 5 SKUs by revenue in the last 30 days
+db.orders.aggregate([
+  { $match: { status: "PAID", createdAt: { $gte: new Date(Date.now() - 30*86400e3) } } },
+  { $unwind: "$items" },
+  { $group: {
+      _id: "$items.sku",
+      unitsSold: { $sum: "$items.qty" },
+      revenue: { $sum: { $multiply: ["$items.qty", "$items.unitPrice"] } }
+  }},
+  { $sort: { revenue: -1 } },
+  { $limit: 5 }
+]);
+
+// 6. Multi-document ACID transaction (requires replica set / sharded cluster)
+const session = db.getMongo().startSession();
+session.startTransaction({ readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } });
+try {
+  const orders = session.getDatabase("shop").orders;
+  const inventory = session.getDatabase("shop").inventory;
+  const res = inventory.updateOne(
+    { sku: "KB-MECH-01", stock: { $gte: 1 } },
+    { $inc: { stock: -1 } },
+    { session }
+  );
+  if (res.modifiedCount !== 1) throw new Error("Out of stock");
+  orders.insertOne({ sku: "KB-MECH-01", status: "CONFIRMED", createdAt: new Date() }, { session });
+  session.commitTransaction();
+} catch (err) {
+  session.abortTransaction();
+  throw err;
+} finally {
+  session.endSession();
+}</code></pre>
+
+  <div class="callout callout-warn">
+    <div class="callout-title">⚠️ MongoDB Indexing Rule: ESR</div>
+    <p>When building a compound index, order fields as <strong>Equality</strong> (exact match), then <strong>Sort</strong> (<code>orderBy</code>), then <strong>Range</strong> (<code>$gt</code>, <code>$lt</code>, <code>$in</code>). Putting a range field before the sort field forces an in-memory blocking sort that fails once it exceeds 100 MB (without <code>allowDiskUse</code>).</p>
+  </div>
+
+  <h3 id="mongo-scale">Replication &amp; Sharding</h3>
+  <ul>
+    <li><strong>Replica Set:</strong> 1 Primary + N Secondaries (typically 3 voting nodes). Secondaries tail the primary's capped <code>oplog.rs</code> collection asynchronously. If the primary fails, secondaries hold a Raft-like election within ~10 seconds. Use <code>writeConcern: { w: "majority", j: true }</code> to survive primary failover without losing acknowledged writes.</li>
+    <li><strong>Sharding:</strong> Horizontal partitioning via a <code>shardKey</code>. A <strong>poor shard key</strong> like monotonically increasing <code>createdAt</code> or <code>ObjectId</code> sends 100% of inserts to the single highest chunk (<em>hot shard</em>). Prefer high-cardinality, evenly distributed keys such as <code>{ tenantId: 1, orderId: "hashed" }</code> or compound keys that align with your most frequent query predicate (avoiding scatter-gather across every shard).</li>
+  </ul>
+</div>
+
+<h2 id="redis-deep-dive"><span class="level-tag level-2">Level 2 – Technical</span> Category 2: Key-Value &amp; In-Memory Stores (Redis)</h2>
+<div class="deep-dive-only">
+  <p>Redis keeps the entire hot working set in RAM and executes commands on a single main event-loop thread (with background I/O threads for networking and persistence). That design eliminates row-lock contention and delivers <strong>100,000+ ops/sec at sub-millisecond latency</strong>.</p>
+
+  <div data-widget="anim-db-redis-cache"></div>
+
+  <h3 id="redis-structures">Core Data Structures &amp; Real-World Use Cases</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Structure</th>
+          <th>Typical Commands</th>
+          <th>Primary Use Cases</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>String</strong></td>
+          <td><code>GET</code>, <code>SET key val EX 300 NX</code>, <code>INCRBY</code></td>
+          <td>Serialized cache values, distributed locks (<code>NX PX</code>), rate-limit counters</td>
+        </tr>
+        <tr>
+          <td><strong>Hash</strong></td>
+          <td><code>HSET</code>, <code>HGETALL</code>, <code>HINCRBY</code></td>
+          <td>User sessions, product metadata, shopping carts (update one field without rewriting blob)</td>
+        </tr>
+        <tr>
+          <td><strong>List</strong></td>
+          <td><code>LPUSH</code>, <code>RPOP</code>, <code>BLPOP</code>, <code>LTRIM</code></td>
+          <td>Recent activity feeds, lightweight FIFO work queues, capped event logs</td>
+        </tr>
+        <tr>
+          <td><strong>Set</strong></td>
+          <td><code>SADD</code>, <code>SISMEMBER</code>, <code>SINTER</code></td>
+          <td>Unique tags, online user sets, mutual-friend intersections</td>
+        </tr>
+        <tr>
+          <td><strong>Sorted Set (ZSET)</strong></td>
+          <td><code>ZADD</code>, <code>ZREVRANGE</code>, <code>ZRANGEBYSCORE</code></td>
+          <td>Real-time leaderboards, sliding-window rate limiters, delayed job schedulers</td>
+        </tr>
+        <tr>
+          <td><strong>Stream / HLL</strong></td>
+          <td><code>XADD</code>, <code>XREADGROUP</code> / <code>PFADD</code>, <code>PFCOUNT</code></td>
+          <td>Consumer-group event streaming; HyperLogLog counts millions of uniques in 12 KB RAM</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="redis-persistence">Persistence (RDB vs. AOF) &amp; Eviction Policies</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Mode / Policy</th>
+          <th>How It Works</th>
+          <th>Trade-offs &amp; Best For</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>RDB (Snapshot)</strong></td>
+          <td>Forks a child process periodically (e.g., every 5 min if ≥100 writes) to write a compact binary dump.</td>
+          <td>Fast restarts, tiny backups; can lose up to the last snapshot interval on crash. Ideal for pure caches.</td>
+        </tr>
+        <tr>
+          <td><strong>AOF (Append-Only File)</strong></td>
+          <td>Logs every mutating command sequentially; <code>appendfsync everysec</code> balances safety and speed.</td>
+          <td>At most ~1 second data loss; larger files (mitigated by auto-rewrite). Best for durable state.</td>
+        </tr>
+        <tr>
+          <td><strong>RDB + AOF Hybrid</strong></td>
+          <td>AOF rewrite writes an RDB preamble followed by incremental AOF commands.</td>
+          <td>Production default when durability <em>and</em> fast restart both matter.</td>
+        </tr>
+        <tr>
+          <td><strong>Eviction Policies</strong></td>
+          <td><code>allkeys-lru</code>, <code>allkeys-lfu</code>, <code>volatile-ttl</code>, <code>noeviction</code>.</td>
+          <td>Use <code>allkeys-lfu</code> for hot-skewed caches; <code>noeviction</code> for sessions/queues so writes fail loudly instead of silently dropping data.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <pre><code># Distributed cache entry with jittered TTL (prevents thundering herd)
+SET product:4210 '{"id":4210,"price":79.99,"stock":18}' EX 337
+
+# Atomic sliding-window rate limiter check
+ZADD rl:user:901 1746094500123 "req-abc12"
+ZREMRANGEBYSCORE rl:user:901 0 1746094440123
+ZCARD rl:user:901
+EXPIRE rl:user:901 65
+
+# Real-time leaderboard top 10
+ZINCRBY lb:weekly 150 "player_42"
+ZREVRANGE lb:weekly 0 9 WITHSCORES</code></pre>
+</div>
+
+<h2 id="cassandra-deep-dive"><span class="level-tag level-3">Level 3 – Advanced</span> Category 3: Wide-Column Stores (Apache Cassandra)</h2>
+<div class="deep-dive-only">
+  <p>Cassandra is a leaderless, ring-based distributed database built on the Dynamo paper and Google Bigtable's <strong>LSM-tree</strong> storage engine. Every node is equal—no single primary bottleneck—so you achieve linear write scaling simply by adding nodes to the ring.</p>
+
+  <h3 id="cassandra-keys">Query-First Modeling: Partition Keys &amp; Clustering Columns</h3>
+  <p>In Cassandra, you <strong>design one table per query</strong>, never normalized tables joined at runtime. The primary key structure determines both physical placement and on-disk sort order:</p>
+  <pre><code>-- Query: "Fetch the latest 50 messages for a given chat channel"
+CREATE TABLE messages_by_channel (
+    channel_id   uuid,
+    bucket_month text,            -- e.g. '2026-05' to cap partition size!
+    created_at   timeuuid,        -- clustering column (time-ordered, unique)
+    sender_id    uuid,
+    body         text,
+    PRIMARY KEY ((channel_id, bucket_month), created_at)
+) WITH CLUSTERING ORDER BY (created_at DESC)
+  AND default_time_to_live = 7776000; -- 90 days auto-expiry
+
+-- Fast single-partition slice read (NO ALLOW FILTERING!)
+SELECT created_at, sender_id, body
+FROM messages_by_channel
+WHERE channel_id = 550e8400-e29b-41d4-a716-446655440000
+  AND bucket_month = '2026-05'
+LIMIT 50;</code></pre>
+  <ul>
+    <li><strong>Composite Partition Key <code>(channel_id, bucket_month)</code>:</strong> Hashing decides which node owns the partition. Bucketing by month prevents a busy channel from creating an unbounded 10 GB "hot partition" that causes GC pauses and timeouts (aim for partitions &lt; 100 MB).</li>
+    <li><strong>Clustering Column <code>created_at</code>:</strong> Controls physical sort order <em>inside</em> the partition on disk, turning range queries and <code>LIMIT 50</code> into fast sequential disk scans.</li>
+  </ul>
+
+  <h3 id="cassandra-lsm">LSM Write/Read Path, Compaction &amp; Tombstones</h3>
+  <ol>
+    <li><strong>Write Path (Zero Random Reads!):</strong> Every write appends sequentially to an on-disk <strong>CommitLog</strong> (for durability) and inserts into an in-memory <strong>Memtable</strong>. When the Memtable fills, it flushes immutably to disk as a sorted <strong>SSTable</strong>. Updates and deletes are simply new timestamped writes—there is no in-place disk overwrite!</li>
+    <li><strong>Read Path:</strong> Checks the Memtable, consults <strong>Bloom filters</strong> (probabilistic bit arrays that rule out SSTables that definitely do not contain the key), checks the partition key cache, reads matching SSTables, and merges rows by newest timestamp.</li>
+    <li><strong>Compaction:</strong> Background threads merge multiple SSTables into larger sorted SSTables, discarding superseded cell versions and expired tombstones (<code>SizeTieredCompactionStrategy</code> for write-heavy workloads, <code>LeveledCompactionStrategy</code> for read-heavy workloads, <code>TimeWindowCompactionStrategy</code> for TTL time-series).</li>
+    <li><strong>Tombstones (The Silent Killer):</strong> A <code>DELETE</code> or explicit <code>NULL</code> write inserts a <strong>tombstone marker</strong> so offline replicas learn about the deletion rather than resurrecting old data (<em>zombie rows</em>). Tombstones stay until <code>gc_grace_seconds</code> (default 10 days) and subsequent compaction. Queries scanning 100,000+ tombstones trigger <code>TombstoneOverwhelmingException</code> and tank latency.</li>
+  </ol>
+
+  <h3 id="cassandra-consistency">Consistency Levels</h3>
+  <p>Cassandra lets every individual query pick its consistency level: <code>ONE</code> (fastest, stale possible), <code>QUORUM</code> (majority of cluster), <code>LOCAL_QUORUM</code> (majority in local datacenter — the multi-region production favorite), or <code>ALL</code> (zero fault tolerance). Combining <code>LOCAL_QUORUM</code> writes + <code>LOCAL_QUORUM</code> reads gives strong consistency within a region while keeping cross-region replication asynchronous.</p>
+</div>
+
+<h2 id="graph-databases"><span class="level-tag level-3">Level 3 – Advanced</span> Category 4: Graph Databases (Neo4j &amp; Cypher)</h2>
+<div class="deep-dive-only">
+  <p>Relational databases struggle with deeply recursive relationships—finding "friends of friends up to 5 hops who live in Bengaluru and follow a mutual brand" forces massive intermediate self-JOIN explosions. Graph databases store <strong>Nodes</strong> (entities), <strong>Edges / Relationships</strong> (typed, directed connections), and <strong>Properties</strong> (key-value pairs on both) using <strong>index-free adjacency</strong>: each node stores direct memory/disk pointers to its neighbors.</p>
+
+  <pre><code>// Create nodes and directed relationships in Cypher
+CREATE (a:User {id: 101, name: "Aarav", city: "Bengaluru"})
+CREATE (b:User {id: 102, name: "Meera", city: "Mumbai"})
+CREATE (c:User {id: 103, name: "Rohan", city: "Bengaluru"})
+CREATE (a)-[:FOLLOWS {since: date("2025-02-10")}]-&gt;(b)
+CREATE (b)-[:FOLLOWS {since: date("2025-04-01")}]-&gt;(c);
+
+// Multi-hop recommendation: friends-of-friends in same city not yet followed
+MATCH (me:User {id: 101})-[:FOLLOWS]-&gt;(friend)-[:FOLLOWS]-&gt;(candidate:User)
+WHERE candidate.city = me.city
+  AND candidate &lt;&gt; me
+  AND NOT (me)-[:FOLLOWS]-&gt;(candidate)
+RETURN candidate.name AS suggestion, COUNT(friend) AS mutualCount
+ORDER BY mutualCount DESC
+LIMIT 10;
+
+// Fraud ring detection: shared device or card across 3+ accounts in 2-4 hops
+MATCH p = (u1:Account)-[:USED_DEVICE|USED_CARD*2..4]-(u2:Account)
+WHERE u1.id &lt;&gt; u2.id
+RETURN p LIMIT 25;</code></pre>
+
+  <p><strong>When NOT to use a Graph DB:</strong> Do not store flat logs, massive binary blobs, or simple lookup-by-ID orders in Neo4j. Use <strong>polyglot persistence</strong>—keep transactional ledgers in PostgreSQL/MySQL, search indexes in Elasticsearch, sessions/caches in Redis, and sync only the relationship subgraph to Neo4j for fraud detection, recommendations, or RBAC permission resolution.</p>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-4">Level 4 – Architect</span> Interview Q&amp;A Check</h2>
+<div class="deep-dive-only">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is Redis so fast despite being mostly single-threaded?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>All data resides in RAM (nanoseconds vs. milliseconds for disk), commands run via non-blocking epoll/kqueue I/O multiplexing, and single-threaded execution avoids lock/mutex overhead and context switching. Beware <code>O(N)</code> blocking commands like <code>KEYS *</code> or huge <code>SMEMBERS</code>—always use cursor-based <code>SCAN</code>/<code>SSCAN</code> in production.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. In Cassandra, why shouldn't you use <code>ALLOW FILTERING</code> or insert <code>NULL</code> values carelessly?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>ALLOW FILTERING</code> triggers a full scatter-gather table scan across every node in the cluster—catastrophic at TB scale. Inserting explicit <code>NULL</code> values writes a <strong>tombstone</strong> marker for every null column; always omit absent fields on insert instead.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="db-nosql-databases">
+  <script type="application/json">
+    {
+      "title": "NoSQL Databases — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In MongoDB, what is the recommended field order for a compound index covering filter, sort, and range predicates?",
+          "options": ["Range, Sort, Equality", "Equality, Sort, Range (ESR)", "Sort, Range, Equality", "Any order—MongoDB ignores index order"],
+          "answer": 1,
+          "explanation": "ESR (Equality, Sort, Range) lets MongoDB narrow to exact matches, stream results already in sort order, and then evaluate the range scan without an in-memory blocking sort."
+        },
+        {
+          "type": "MCQ",
+          "question": "A Cassandra cluster uses replication factor N = 3. Which write/read consistency pair guarantees strong consistency?",
+          "options": ["W = ONE, R = ONE", "W = ONE, R = QUORUM", "W = QUORUM, R = QUORUM", "W = ANY, R = ONE"],
+          "answer": 2,
+          "explanation": "For N = 3, QUORUM = 2. Since W + R = 4 > 3, every read overlaps at least one replica that accepted the newest write."
+        },
+        {
+          "type": "True / False",
+          "question": "Setting explicit NULL values on omitted columns in Cassandra is free because Cassandra simply skips storing them.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Writing explicit NULLs creates tombstones on disk, degrading read latency and potentially causing TombstoneOverwhelmingException."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which Redis eviction policy should you configure for a Redis instance storing background job queues or distributed locks?",
+          "options": ["allkeys-lru", "volatile-random", "noeviction", "allkeys-random"],
+          "answer": 2,
+          "explanation": "Evicting a lock key or pending job silently breaks correctness. Use noeviction so Redis returns an error when full instead of dropping live jobs or locks."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Match the database to the access pattern: <strong>MongoDB</strong> for document aggregates, <strong>Redis</strong> for sub-ms memory structures, <strong>Cassandra</strong> for write-heavy ring-scaled time-series, and <strong>Neo4j</strong> for multi-hop relationship traversals.</li>
+    <li>Use ESR indexes and safe shard keys in MongoDB, RDB+AOF &amp; appropriate eviction in Redis, bounded partitions &amp; tombstone hygiene in Cassandra, and polyglot persistence when no single engine fits all workloads.</li>
+  </ul>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/database-design/db-case-studies-1">Database Case Studies (Part 1: E-commerce, Banking, Social Media, Food Delivery &amp; Ride Booking)</a> to apply these principles to real production schemas.</p>

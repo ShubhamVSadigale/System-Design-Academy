@@ -1,0 +1,726 @@
+<!-- Flagship HLD Case Study: WhatsApp-like Real-Time Chat Platform -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ WhatsApp-like Chat — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Challenge:</strong> Billions of persistent, stateful full-duplex connections with low-latency message delivery, strict per-chat ordering, offline buffering, and small-to-medium group fan-out.</li>
+      <li><strong>Protocol Choice:</strong> Persistent <strong>WebSockets</strong> over TLS (port 443) or custom framed binary protocol (Noise/Protobuf-like) for bidirectional push with minimal header overhead.</li>
+      <li><strong>Stateful Routing:</strong> Connection Gateway holds live socket; <strong>Session/Presence Registry (Redis Cluster)</strong> maps <code>user_id → (gateway_node_id, device_id, last_seen)</code>. Gateways scale horizontally via consistent hashing / L4 LB + internal gRPC/pub-sub mesh.</li>
+      <li><strong>Delivery Receipts:</strong> 3-state monotonicity — <em>Sent</em> (persisted by server, 1 grey tick), <em>Delivered</em> (ACKed by recipient device, 2 grey ticks), <em>Read</em> (opened by recipient, 2 blue ticks).</li>
+      <li><strong>Storage Engine:</strong> Wide-column LSM-tree DB (<strong>Cassandra / ScyllaDB</strong>) partitioned by <code>conversation_id</code> + bucket (month/day) and clustered by monotonic <strong>Snowflake / time-ordered ID</strong> for ultra-fast write ingestion and paginated range reads.</li>
+      <li><strong>Offline Queue &amp; Push:</strong> If recipient is offline, message stays in an inbox queue / Cassandra pending table; trigger <strong>APNs / FCM</strong> wake-up notification. Purge server-side payload only after client ACK (E2EE store-and-forward).</li>
+      <li><strong>E2EE (Conceptual):</strong> Signal-style Double Ratchet + X3DH key agreement using pre-key bundles stored on server. Server relays opaque ciphertext only — it cannot read message bodies.</li>
+      <li><strong>Group Chat Cap:</strong> Practical limit (e.g., 256–1,024 members) allows bounded fan-out via Message Queue (Kafka) to online gateways + Sender Keys optimization for E2EE so the sender encrypts once instead of N times.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this flagship case study, you will be able to:</p>
+  <ul>
+    <li>Design a globally distributed, real-time messaging platform handling <strong>hundreds of millions of concurrent WebSocket connections</strong> and <strong>billions of messages per day</strong>.</li>
+    <li>Architect stateful <strong>WebSocket Gateway clusters</strong>, cross-node message routing, session registries, and graceful zero-downtime draining.</li>
+    <li>Guarantee <strong>at-least-once delivery with client-side idempotency</strong>, per-conversation ordering, offline message queues, and monotonic delivery/read receipts.</li>
+    <li>Model <strong>Cassandra/ScyllaDB time-bucketed schemas</strong> for chat history and separate binary media uploads via presigned S3 URLs + CDN.</li>
+    <li>Explain <strong>conceptual End-to-End Encryption (E2EE)</strong> using pre-keys, Diffie-Hellman ratchets, and Group Sender Keys — plus how push notifications work when payloads are encrypted.</li>
+    <li>Defend presence heartbeats, multi-device sync, last-seen privacy, and hot-group fan-out trade-offs in Senior &amp; Staff System Design interviews.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📮 Real-World Analogy — The Global Postal Sorting Hub &amp; Private Safes</div>
+  <p>Imagine a global courier network where every customer keeps a dedicated pneumatic tube open directly to their neighborhood branch office (<strong>WebSocket Gateway</strong>). A central switchboard directory (<strong>Session Registry</strong>) tracks which branch tube each person is currently plugged into. When Alice drops a locked titanium box (<strong>E2EE ciphertext</strong>) into her tube addressed to Bob, the branch stamps it with a tracking number (<strong>Snowflake ID</strong>), logs a receipt (<strong>Sent ✓</strong>), and routes it to Bob’s branch. If Bob is plugged in, it shoots down his tube immediately (<strong>Delivered ✓✓</strong>). If Bob is on a flight, the box sits in a temporary locker (<strong>Offline Queue</strong>) while a receptionist rings his pager (<strong>FCM/APNs Push</strong>). The postal workers can never open the titanium box — they only read the routing label.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION A: PROBLEM UNDERSTANDING -->
+<!-- ====================================================================== -->
+<h2 id="section-a-problem">A. Problem Understanding</h2>
+<p>Designing a WhatsApp-like real-time chat system is a classic <strong>stateful distributed systems</strong> problem. Unlike a stateless REST blog where every HTTP request is short-lived and interchangeable, a chat platform must maintain <strong>hundreds of millions of long-lived bidirectional TCP connections</strong> simultaneously while delivering tiny messages in under a second across flaky mobile networks.</p>
+<p>What makes messaging uniquely challenging compared to generic pub/sub or email?</p>
+<ul>
+  <li><strong>Instant bidirectional push:</strong> Polling every second wastes mobile battery and crushes backend servers. Connections must stay open and push immediately.</li>
+  <li><strong>Strict perceived ordering:</strong> A reply must never appear above the question that triggered it within a conversation, even across multiple backend nodes and retries.</li>
+  <li><strong>Transient offline users:</strong> Mobile users enter tunnels, switch from Wi-Fi to 5G, and kill background apps constantly. Messages must survive reliably until delivered and acknowledged.</li>
+  <li><strong>Privacy &amp; End-to-End Encryption (E2EE):</strong> Modern chat apps treat the server as an untrusted relay that routes ciphertext and metadata only.</li>
+  <li><strong>Multi-device consistency:</strong> A user may stay signed in on a phone, a tablet, and a web browser simultaneously, expecting synced history and read states.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION B: REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="section-b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>1:1 Messaging:</strong> Send and receive real-time text messages between two users.</li>
+      <li><strong>Group Messaging:</strong> Create groups (up to 512 members), add/remove members, and broadcast messages.</li>
+      <li><strong>Delivery &amp; Read Status:</strong> Single tick (<em>Sent</em>), double grey tick (<em>Delivered</em>), double blue tick (<em>Read</em>).</li>
+      <li><strong>Offline Messaging:</strong> Store messages while recipient is offline and deliver in order upon reconnect; send push notifications (APNs/FCM).</li>
+      <li><strong>Media Attachments:</strong> Send and receive images, voice notes, short videos, and documents.</li>
+      <li><strong>Online Presence &amp; Last Seen:</strong> Show online status, typing indicator (ephemeral), and privacy-controlled last-seen timestamp.</li>
+      <li><strong>Multi-Device Support:</strong> Sync active messages across up to 4 linked devices per user.</li>
+      <li><strong>E2EE (Conceptual):</strong> Messages are encrypted on the sender’s device and decrypted only on the recipient’s devices.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Low Latency:</strong> P99 1:1 message delivery &lt; 250 ms (same region) and &lt; 500 ms (cross-region) when both users are online.</li>
+      <li><strong>High Availability:</strong> 99.99% uptime target (~52.6 minutes downtime/year). Favor availability + eventual delivery over blocking sends during minor partitions (<a href="#/chapter/fundamentals/cap-theorem-intro">AP-leaning with durable queues</a>).</li>
+      <li><strong>Durability &amp; Zero Loss:</strong> Once a message receives <em>Sent ✓</em>, it must not be lost even if a server crashes before delivery.</li>
+      <li><strong>Ordering:</strong> Per-conversation causal/chronological ordering (no global total order across unrelated chats required).</li>
+      <li><strong>Scalability:</strong> Horizontal scaling for WebSocket gateways, message routers, media storage, and chat persistence.</li>
+      <li><strong>Minimal Bandwidth &amp; Battery:</strong> Compact binary frames, tuned keep-alive heartbeats, and efficient reconnection backoff.</li>
+      <li><strong>Security:</strong> TLS 1.3 transport encryption, E2EE payloads, strict authz on group membership, and rate limiting against spam.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Explicit Scope &amp; Key Assumptions</h3>
+<ul>
+  <li><strong>In Scope:</strong> 1:1 &amp; group text messaging, media upload/download flow, delivery/read receipts, offline queuing, push wake-ups, presence/typing, horizontal WebSocket scaling, conceptual E2EE.</li>
+  <li><strong>Out of Scope (for this design):</strong> Real-time VoIP voice/video calling (WebRTC/TURN relays), disappearing Stories/Status broadcasts, payment integrations, full-text server-side search (conflicts with E2EE — handled via local device index).</li>
+  <li><strong>Key Assumption:</strong> Server acts as a transient relay + encrypted history backup (optional user-enabled backup). Users authenticate via phone-number OTP + device-bound tokens.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION C: CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="section-c-capacity">C. Capacity Estimation (Hypothetical Educational Estimates)</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Hypothetical Educational Estimates</div>
+  <p>The figures below are <strong>hypothetical, rounded educational estimates</strong> constructed to teach back-of-the-envelope capacity planning for a WhatsApp-scale system. They are not official vendor telemetry or real production figures.</p>
+</div>
+
+<h3>Step-by-Step Traffic, Storage, Bandwidth &amp; Connection Math</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Formula &amp; Assumptions</th>
+        <th>Estimated Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Total Users / DAU</strong></td>
+        <td>Assume 1B registered users, 50% active daily</td>
+        <td><strong>500M DAU</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Peak Concurrent Connections</strong></td>
+        <td>Assume 20% of DAU online simultaneously during peak evening window (500M × 0.20)</td>
+        <td><strong>100M concurrent WebSockets</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Messages per Day</strong></td>
+        <td>500M DAU × 40 messages/user/day average</td>
+        <td><strong>20B messages/day</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Average Write QPS</strong></td>
+        <td>20B ÷ 86,400 sec (≈ 100,000 sec for fast mental math → 20B ÷ 10<sup>5</sup>)</td>
+        <td><strong>~231,000 msg/s</strong> (use ~200K–230K/s)</td>
+      </tr>
+      <tr>
+        <td><strong>Peak Write QPS</strong></td>
+        <td>Assume 3× peak-to-average multiplier (New Year’s/evening spikes can hit 5–10×)</td>
+        <td><strong>~700,000 msg/s peak</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Average Text Payload</strong></td>
+        <td>100 bytes text + 200 bytes metadata/envelope (IDs, timestamps, E2EE header)</td>
+        <td><strong>~300 bytes / message</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Daily Text Storage</strong></td>
+        <td>20B × 300 bytes = 6,000 GB</td>
+        <td><strong>~6 TB / day</strong> (~2.2 PB / year raw; ~6.6 PB with RF=3)</td>
+      </tr>
+      <tr>
+        <td><strong>Media Storage (Images/Audio)</strong></td>
+        <td>Assume 10% of messages carry media (2B media msg/day) × 200 KB avg compressed size</td>
+        <td><strong>~400 TB / day</strong> (~146 PB / year before TTL/dedup)</td>
+      </tr>
+      <tr>
+        <td><strong>Ingress Bandwidth (Text)</strong></td>
+        <td>700K peak msg/s × 300 bytes</td>
+        <td><strong>~210 MB/s (~1.7 Gbps)</strong> text only</td>
+      </tr>
+      <tr>
+        <td><strong>WebSocket Server Count</strong></td>
+        <td>Assume 100K–250K active TLS sockets per tuned Linux node (RAM ~16–32 KB/socket → ~3–8 GB socket memory)</td>
+        <td><strong>~400–1,000 WS Gateway nodes</strong> (plus 25% headroom)</td>
+      </tr>
+      <tr>
+        <td><strong>Presence Heartbeat Load</strong></td>
+        <td>100M online users sending 1 ping every 30s → 100M ÷ 30</td>
+        <td><strong>~3.3M lightweight heartbeats/s</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Key Engineering Insight from the Math:</strong> Notice how <em>tiny</em> text bandwidth (1.7 Gbps) is compared to <strong>connection concurrency (100M sockets)</strong>, <strong>heartbeat churn (3.3M/s)</strong>, and <strong>media storage (400 TB/day)</strong>! That immediately tells us: decouple media entirely to S3+CDN, keep heartbeats ultra-small and local to the WS gateway, and optimize WS servers for file descriptors, epoll/kqueue, and memory footprint rather than raw CPU.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION D: API DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="section-d-api">D. API Design (WebSocket Frames + REST APIs)</h2>
+<p>A real-time chat platform splits traffic cleanly into <strong>two planes</strong>: (1) a <strong>persistent WebSocket plane</strong> for low-latency messages, ACKs, typing, and presence; and (2) a <strong>stateless HTTPS REST plane</strong> for authentication, group management, E2EE key bundles, media presigned URLs, and history pagination.</p>
+
+<h3>1. WebSocket Frame Contract (<code>wss://chat.example.com/v1/ws</code>)</h3>
+<p>Authenticated via <code>Authorization: Bearer &lt;JWT&gt;</code> header during the HTTP Upgrade handshake (plus <code>X-Device-Id</code>). Every outgoing message includes a client-generated UUID <code>client_msg_id</code> for <strong>end-to-end idempotency</strong> so retries after packet drops never create duplicate bubbles.</p>
+
+<pre><code>// Client -&gt; Server: Send Message Frame
+{
+  "type": "MSG_SEND",
+  "client_msg_id": "c7a8d1f0-4b92-4e11-9f3a-92a1e2b3c4d5",
+  "conversation_id": "conv_1:1_a1b2",
+  "recipient_ids": ["u_2049"],
+  "e2ee_envelope": {
+    "key_version": 3,
+    "ciphertext_b64": "qL9z...opaque...",
+    "ratchet_pub": "x25519..."
+  },
+  "media_ref": null,
+  "sent_at_ms": 1735689600123
+}
+
+// Server -&gt; Sender: Persisted ACK (1 Grey Tick)
+{
+  "type": "MSG_ACK",
+  "client_msg_id": "c7a8d1f0-4b92-4e11-9f3a-92a1e2b3c4d5",
+  "server_msg_id": "728394812039481234",
+  "status": "SENT",
+  "server_ts_ms": 1735689600148
+}
+
+// Recipient -&gt; Server: Delivery/Read Receipt
+{
+  "type": "RECEIPT_UPDATE",
+  "conversation_id": "conv_1:1_a1b2",
+  "up_to_msg_id": "728394812039481234",
+  "status": "DELIVERED" // or "READ"
+}</code></pre>
+
+<h3>2. Core REST Endpoints</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Method &amp; Path</th>
+        <th>Purpose</th>
+        <th>Auth &amp; Idempotency</th>
+        <th>Key Status / Errors</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>POST /v1/auth/otp/verify</code></td>
+        <td>Verify phone OTP, register device, issue short-lived JWT + refresh token</td>
+        <td>Public (rate-limited by IP &amp; phone)</td>
+        <td><code>200</code>, <code>401</code> invalid OTP, <code>429</code> rate limit</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/groups</code></td>
+        <td>Create group, assign members, emit system welcome event</td>
+        <td>Bearer JWT + <code>Idempotency-Key</code> header</td>
+        <td><code>201</code>, <code>400</code> &gt;512 members, <code>403</code> blocked user</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/media/presign</code></td>
+        <td>Return S3 presigned PUT URL for encrypted media blob</td>
+        <td>Bearer JWT + <code>content_sha256</code> &amp; size cap</td>
+        <td><code>200</code> (URL + <code>media_id</code>), <code>413</code> too large</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/conversations/{id}/messages</code></td>
+        <td>Keyset-paginated history fetch (<code>?before_msg_id=...&amp;limit=50</code>)</td>
+        <td>Bearer JWT + membership check</td>
+        <td><code>200</code>, <code>403</code> non-member, <code>404</code> not found</td>
+      </tr>
+      <tr>
+        <td><code>PUT /v1/keys/bundle</code></td>
+        <td>Upload E2EE identity key, signed pre-key &amp; batch of one-time pre-keys</td>
+        <td>Bearer JWT (device-scoped)</td>
+        <td><code>204</code>, <code>400</code> malformed public key</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/keys/bundle/{user_id}</code></td>
+        <td>Atomically claim one-time pre-key to initiate X3DH session</td>
+        <td>Bearer JWT</td>
+        <td><code>200</code>, <code>404</code> user not found</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION E: DATA MODEL -->
+<!-- ====================================================================== -->
+<h2 id="section-e-data-model">E. Data Model &amp; Storage Choices</h2>
+<p>No single database fits every WhatsApp workload cleanly. We use <strong>polyglot persistence</strong> aligned to access patterns:</p>
+<ul>
+  <li><strong>PostgreSQL (Strong Consistency, Relational):</strong> Users, devices, phone-number lookup, group membership, and contact/block lists. Low write volume, requires ACID transactions and foreign-key invariants.</li>
+  <li><strong>Cassandra / ScyllaDB (High Write Throughput, Wide-Column):</strong> Message storage and offline delivery inboxes. LSM-tree append-only writes crush 700K+ writes/s while range scans on clustering keys serve chat history in milliseconds.</li>
+  <li><strong>Redis Cluster (In-Memory Ephemeral State):</strong> Session registry (<code>user_id:device_id → ws_node</code>), presence TTL keys, typing indicators, and idempotency dedup cache.</li>
+  <li><strong>Object Storage (S3 / GCS) + CDN:</strong> Encrypted images, audio notes, videos, and documents with lifecycle TTL rules (e.g., auto-delete undelivered blobs after 30 days).</li>
+</ul>
+
+<pre><code>-- PostgreSQL: Users, Groups &amp; Membership (ACID relational plane)
+CREATE TABLE users (
+  user_id       BIGINT PRIMARY KEY,
+  phone_e164    VARCHAR(20) UNIQUE NOT NULL,
+  display_name  VARCHAR(100) NOT NULL,
+  avatar_url    TEXT,
+  privacy_seen  VARCHAR(16) DEFAULT 'CONTACTS',
+  created_at    TIMESTAMPTZ DEFAULT NOW()
+);
+
+CREATE TABLE group_members (
+  group_id      BIGINT NOT NULL,
+  user_id       BIGINT NOT NULL,
+  role          VARCHAR(16) NOT NULL DEFAULT 'MEMBER', -- ADMIN | MEMBER
+  joined_at     TIMESTAMPTZ DEFAULT NOW(),
+  PRIMARY KEY (group_id, user_id)
+);
+CREATE INDEX idx_group_members_user ON group_members(user_id);
+
+-- Cassandra / ScyllaDB: Time-Bucketed Messages Table
+-- Partition key includes yyyymm bucket to prevent unbounded wide partitions!
+CREATE TABLE messages_by_conversation (
+  conversation_id  TEXT,
+  bucket_yyyymm    INT,
+  msg_id           BIGINT,          -- Time-ordered Snowflake ID (64-bit)
+  sender_id        BIGINT,
+  client_msg_id    UUID,
+  e2ee_payload     BLOB,
+  media_id         TEXT,
+  msg_type         TEXT,            -- TEXT | IMAGE | VIDEO | SYSTEM
+  created_at       TIMESTAMP,
+  PRIMARY KEY ((conversation_id, bucket_yyyymm), msg_id)
+) WITH CLUSTERING ORDER BY (msg_id DESC)
+  AND default_time_to_live = 2592000; -- 30-day TTL for relay-only storage
+
+-- Cassandra: Per-User Offline Delivery Inbox (drained upon device ACK)
+CREATE TABLE pending_inbox (
+  recipient_id     BIGINT,
+  device_id        TEXT,
+  msg_id           BIGINT,
+  conversation_id  TEXT,
+  sender_id        BIGINT,
+  e2ee_payload     BLOB,
+  media_id         TEXT,
+  PRIMARY KEY ((recipient_id, device_id), msg_id)
+) WITH CLUSTERING ORDER BY (msg_id ASC);</code></pre>
+
+<p><strong>Why bucket by <code>bucket_yyyymm</code>?</strong> Without bucketing, a 5-year-old active group chat accumulates millions of rows in a single Cassandra partition, causing read latency spikes, compaction stalls, and hot-node imbalance. Time-bucketing caps partition size predictably while still enabling single-partition queries for the most recent messages.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION F: HIGH-LEVEL ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="section-f-architecture">F. High-Level Architecture</h2>
+<p>The diagram below shows the end-to-end architecture connecting clients through edge DNS/CDN and Load Balancers to horizontally scaled WebSocket Gateways, core Chat/Group/Presence/Media microservices, Redis, Kafka, Cassandra, PostgreSQL, S3, and external Push Gateways (APNs/FCM).</p>
+
+<div class="diagram-container" style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 980 510" role="img" aria-label="WhatsApp-like High-Level Architecture Diagram" style="width:100%; max-width:980px; height:auto; display:block; margin:0 auto; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:12px;">
+    <defs>
+      <marker id="wa-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+      <marker id="wa-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"></path>
+      </marker>
+    </defs>
+    <!-- Zone labels -->
+    <text x="20" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">EDGE &amp; CLIENTS</text>
+    <text x="285" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">GATEWAY LAYER</text>
+    <text x="485" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">CORE MICROSERVICES</text>
+    <text x="745" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">DATA, QUEUE &amp; EXTERNAL</text>
+
+    <!-- Clients -->
+    <rect x="20" y="65" width="120" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="80" y="90" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Sender Client</text>
+    <text x="80" y="108" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">iOS / Android / Web</text>
+
+    <rect x="20" y="175" width="120" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="80" y="200" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Recipient Client</text>
+    <text x="80" y="218" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Online or Offline</text>
+
+    <!-- DNS / CDN -->
+    <rect x="20" y="330" width="120" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="80" y="356" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">DNS / CDN Edge</text>
+    <text x="80" y="374" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Anycast + Media PoP</text>
+
+    <!-- L4 / L7 LB -->
+    <rect x="172" y="120" width="84" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="214" y="147" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">L4/L7 LB</text>
+    <text x="214" y="164" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">TLS 1.3</text>
+
+    <!-- Gateways -->
+    <rect x="285" y="65" width="160" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="365" y="90" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">WebSocket Gateways</text>
+    <text x="365" y="108" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Stateful (400–1K nodes)</text>
+
+    <rect x="285" y="168" width="160" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="365" y="193" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">API Gateway (REST)</text>
+    <text x="365" y="211" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Auth / Rate Limit</text>
+
+    <!-- Core Services -->
+    <rect x="485" y="55" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="590" y="78" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Chat &amp; Routing Service</text>
+    <text x="590" y="95" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">1:1, Receipts, Dedup, ID Gen</text>
+
+    <rect x="485" y="122" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="590" y="145" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Group Fan-out Service</text>
+    <text x="590" y="162" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Membership, Sender Keys</text>
+
+    <rect x="485" y="189" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="590" y="212" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Presence &amp; Session Svc</text>
+    <text x="590" y="229" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Heartbeats, Typing, Last Seen</text>
+
+    <rect x="485" y="256" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="590" y="279" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Media &amp; Key Server</text>
+    <text x="590" y="296" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Presigned URLs, Pre-Keys</text>
+
+    <rect x="485" y="340" width="210" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.4"/>
+    <text x="590" y="363" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Notification Dispatcher</text>
+    <text x="590" y="380" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Offline Wake-up Worker</text>
+
+    <!-- Data, MQ, Storage & External -->
+    <rect x="745" y="50" width="210" height="54" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="850" y="73" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Kafka (Message Bus)</text>
+    <text x="850" y="90" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Fan-out, Offline &amp; Push Topics</text>
+
+    <rect x="745" y="120" width="210" height="54" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="850" y="143" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Cassandra / ScyllaDB</text>
+    <text x="850" y="160" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Messages &amp; Pending Inbox</text>
+
+    <rect x="745" y="190" width="210" height="54" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="850" y="213" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Redis Cluster (Cache)</text>
+    <text x="850" y="230" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Session Map, Presence, Dedup</text>
+
+    <rect x="745" y="260" width="210" height="54" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="850" y="283" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">PostgreSQL (Primary+RR)</text>
+    <text x="850" y="300" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Users, Groups, Key Bundles</text>
+
+    <rect x="745" y="330" width="210" height="54" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="850" y="353" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Object Storage (S3/GCS)</text>
+    <text x="850" y="370" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Encrypted Media Blobs</text>
+
+    <rect x="745" y="410" width="210" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="850" y="434" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">External: APNs / FCM</text>
+    <text x="850" y="452" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Apple &amp; Google Push Gateways</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="94" x2="172" y2="140" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#wa-cyan)"/>
+    <line x1="140" y1="204" x2="172" y2="162" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#wa-cyan)"/>
+    <line x1="256" y1="140" x2="285" y2="97" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#wa-cyan)"/>
+    <line x1="256" y1="164" x2="285" y2="195" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#wa-arrow)"/>
+    <line x1="445" y1="92" x2="485" y2="81" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#wa-cyan)"/>
+    <line x1="445" y1="108" x2="485" y2="210" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <line x1="445" y1="196" x2="485" y2="148" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <line x1="445" y1="208" x2="485" y2="282" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <line x1="695" y1="78" x2="745" y2="77" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <line x1="695" y1="88" x2="745" y2="144" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <line x1="695" y1="215" x2="745" y2="215" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <line x1="695" y1="148" x2="745" y2="282" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <line x1="695" y1="286" x2="745" y2="352" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <line x1="695" y1="370" x2="745" y2="438" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#wa-arrow)"/>
+    <path d="M 850 104 L 850 120" stroke="var(--text-muted)" stroke-width="1.2"/>
+    <path d="M 745 92 Q 715 240 695 360" fill="none" stroke="var(--accent-amber)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#wa-arrow)"/>
+    <line x1="140" y1="361" x2="745" y2="361" stroke="var(--accent-purple)" stroke-width="1.3" stroke-dasharray="5 3" marker-end="url(#wa-arrow)"/>
+    <line x1="80" y1="233" x2="80" y2="330" stroke="var(--accent-purple)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#wa-arrow)"/>
+    <path d="M 745 450 L 30 450 L 30 233" fill="none" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#wa-arrow)"/>
+    <text x="380" y="468" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Push wake-up via APNs / FCM when recipient socket is offline</text>
+    <text x="410" y="352" text-anchor="middle" style="fill:var(--accent-purple); font-family:var(--font-mono); font-size:9px;">Encrypted media fetch via CDN (origin S3)</text>
+  </svg>
+</div>
+
+<h3>Interactive Flow: WebSocket Stateful Routing</h3>
+<div data-widget="anim-hld-websocket"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION G: REQUEST & DATA FLOW -->
+<!-- ====================================================================== -->
+<h2 id="section-g-flow">G. Request &amp; Data Flow (Step-by-Step Trace)</h2>
+<ol>
+  <li><strong>Connect &amp; Register:</strong> Alice opens the app → connects over TLS 1.3 WebSocket to nearest edge LB → lands on <code>WS-Gateway-17</code>. Gateway validates JWT and writes <code>session:alice:dev1 → WS-Gateway-17</code> into Redis with a 90-second TTL refreshed by heartbeats.</li>
+  <li><strong>Send &amp; Encrypt:</strong> Alice sends “Hi Bob!”. Her device encrypts the text locally using Bob’s current ratchet key, assigns <code>client_msg_id</code>, and pushes a <code>MSG_SEND</code> frame up her socket.</li>
+  <li><strong>Dedup &amp; Persist:</strong> <code>WS-Gateway-17</code> forwards to the Chat Service via internal gRPC. Chat Service checks Redis for duplicate <code>client_msg_id</code>, assigns a monotonic 64-bit Snowflake <code>server_msg_id</code>, writes to Cassandra <code>messages_by_conversation</code> and <code>pending_inbox</code> (with RF=3 quorum), and returns <code>MSG_ACK (SENT ✓)</code> to Alice.</li>
+  <li><strong>Route to Bob (Online Path):</strong> Chat Service queries Redis for Bob’s active devices → finds <code>WS-Gateway-42</code>. It forwards the frame over the internal gRPC mesh (or per-node Kafka topic) to <code>WS-Gateway-42</code>, which pushes immediately to Bob’s open WebSocket.</li>
+  <li><strong>Deliver &amp; Read Receipts:</strong> Bob’s phone decrypts the ciphertext, persists locally in SQLite, and emits <code>RECEIPT_UPDATE(DELIVERED)</code>. Server deletes that item from Bob’s <code>pending_inbox</code> and relays <strong>2 grey ticks</strong> to Alice. When Bob opens the chat thread, his app sends <code>READ</code> → Alice sees <strong>2 blue ticks</strong>.</li>
+  <li><strong>Offline Fallback Path:</strong> If Redis has no active session for Bob (or <code>WS-Gateway-42</code> fails to get a device ACK within 3 seconds), the message remains safely in <code>pending_inbox</code> and an event lands on Kafka <code>push-notifications</code>. The Notification Dispatcher calls APNs/FCM with a generic wake-up payload (“New message”). When Bob reconnects, his device sends <code>SYNC_REQ(last_msg_id)</code> and drains all queued messages in exact order.</li>
+</ol>
+
+<!-- ====================================================================== -->
+<!-- SECTION H: DEEP DIVES -->
+<!-- ====================================================================== -->
+<h2 id="section-h-deep-dives">H. Engineering Deep Dives</h2>
+
+<h3>1. Horizontal WebSocket Scaling &amp; Cross-Gateway Routing</h3>
+<p>WebSockets are stateful: if Alice is pinned to <code>WS-Gateway-17</code> and Bob is on <code>WS-Gateway-42</code>, standard stateless round-robin won’t let them talk directly. Production systems solve this with two complementary patterns:</p>
+<ul>
+  <li><strong>Session Directory + Direct gRPC Push:</strong> Gateways listen on an internal gRPC stream. Chat Service looks up <code>user_id → gw_host:port</code> in Redis and pushes straight to the target node. Lowest latency (~1–2 ms intra-AZ hop) and avoids broadcasting every message to every gateway.</li>
+  <li><strong>Consistent-Hash Partitioned Kafka Topics (for High-Fanout/Decoupling):</strong> Alternatively, each gateway consumes its own dedicated small queue/subject (e.g., NATS/Kafka/Redis PubSub channel <code>gw.{node_id}</code>). This decouples slow gateways from crashing the Chat Service under bursts.</li>
+  <li><strong>Graceful Node Deploys:</strong> On <code>SIGTERM</code>, a gateway marks itself draining, closes sockets in staggered batches over 30–60 seconds with a randomized reconnect jitter (e.g., 1–10s) so 200K clients never trigger a <strong>thundering herd</strong> onto surviving gateways.</li>
+</ul>
+
+<h3>2. Message Ordering &amp; Idempotency Without Global Locks</h3>
+<p>Wall-clock timestamps (<code>System.currentTimeMillis()</code>) drift backward during NTP adjustments and cannot guarantee order across servers. Instead, we combine:</p>
+<ul>
+  <li><strong>Snowflake IDs (64-bit):</strong> <code>41 bits timestamp | 10 bits machine/shard ID | 12 bits per-ms sequence</code>. Every message for a conversation gets a strictly k-sorted ID generated by the conversation’s sticky shard or sequence allocator.</li>
+  <li><strong>Client-Side Ordering &amp; Dedup:</strong> Retries reuse the same <code>client_msg_id</code>; server deduplicates via Redis (short TTL) + conditional insert check. On the client, messages are sorted by <code>server_msg_id</code> (falling back to local sequence until ACKed).</li>
+</ul>
+
+<h3>3. Group Chat Fan-out &amp; E2EE Sender Keys</h3>
+<p>In a 500-member group, encrypting and uploading 500 separate ciphertexts per message wastes phone CPU and mobile uplink bandwidth. Modern E2EE chat solves this via <strong>Sender Keys</strong>:</p>
+<ul>
+  <li>Each sender generates a single symmetric <em>chain key</em> for the group, encrypts it pairwise to each member’s session <em>once</em> (when joining or when membership changes), and thereafter encrypts each group message <strong>once</strong> with their Sender Key.</li>
+  <li>On the server side, the Group Fan-out Service reads membership from cache/PostgreSQL and publishes lightweight recipient pointers to Kafka so online gateways receive them in parallel without blocking the sender’s ACK.</li>
+</ul>
+
+<h3>4. Presence, Typing Indicators &amp; Broadcast Storm Prevention</h3>
+<p>If a popular user with 2,000 contacts goes online/offline repeatedly on a flaky train commute, broadcasting every flap creates 2,000 × churn notifications per second. Fix it with:</p>
+<ul>
+  <li><strong>Heartbeat Debouncing:</strong> Only flip user status to <em>offline</em> if no heartbeat arrives for 30–45 seconds (not immediately on socket close).</li>
+  <li><strong>Lazy/Pull Presence for Large Lists:</strong> Only push live presence updates for contacts whose chat screen the user <em>currently has open</em>; fetch <code>last_seen</code> lazily for the conversation list.</li>
+  <li><strong>Typing Indicators:</strong> Pure fire-and-forget ephemeral frames over Redis/WS. Never written to Kafka or Cassandra; dropped harmlessly if recipient is offline.</li>
+</ul>
+
+<h3>5. Media Storage Pipeline &amp; Encrypted Thumbnails</h3>
+<p>Never send raw image/video bytes through WebSocket gateways — they clog chat frames and ruin text P99 latency. Instead: (1) sender encrypts media locally with a random AES-256 key, (2) requests a presigned S3 PUT URL, (3) uploads the encrypted blob directly to S3, (4) sends a tiny WebSocket message containing only <code>media_id</code>, <code>aes_key</code>, <code>sha256_hash</code>, and an inline 1–2 KB blurred thumbnail so the bubble renders immediately while the full blob downloads from the nearest CDN PoP.</p>
+
+<h3>6. Conceptual E2EE (X3DH + Double Ratchet)</h3>
+<p>Clients register an Identity Key, a Signed Pre-Key, and a pool of One-Time Pre-Keys on the Key Server. When Alice messages Bob for the first time, she fetches Bob’s pre-key bundle and runs an X3DH Diffie-Hellman key agreement to derive a shared secret without Bob needing to be online. Every subsequent reply advances the <strong>Double Ratchet</strong>, yielding <em>forward secrecy</em> (compromising today’s key cannot decrypt yesterday’s messages) and <em>post-compromise security</em> (future exchanges heal automatically).</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION I: SCALABILITY -->
+<!-- ====================================================================== -->
+<h2 id="section-i-scalability">I. Scalability Strategy</h2>
+<ul>
+  <li><strong>Geo-Distributed Regions:</strong> Terminate user WebSockets at the nearest regional cluster (US, EU, APAC). Route cross-region messages over private backbone links between regional Kafka/gRPC relays for low jitter.</li>
+  <li><strong>Database Sharding:</strong> Cassandra shards automatically by consistent-hash token of <code>(conversation_id, bucket_yyyymm)</code>. PostgreSQL shards by <code>user_id</code> / <code>group_id</code> once tables cross hundreds of millions of rows.</li>
+  <li><strong>Redis Cluster Partitioning:</strong> Session registry shards cleanly by <code>user_id</code>. Keep key payloads tiny (&lt; 64 bytes) so 100M active sessions fit comfortably in ~16–24 GB distributed RAM.</li>
+  <li><strong>Stateless Autoscaling vs Stateful Draining:</strong> Chat/Group/Media services autoscale freely on CPU/RPS. WS Gateways scale on active connection count and memory, using connection-draining with jitter on scale-in.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION J: RELIABILITY -->
+<!-- ====================================================================== -->
+<h2 id="section-j-reliability">J. Reliability, Failure Modes &amp; Recovery</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Failure Scenario</th>
+        <th>Blast Radius / Risk</th>
+        <th>Detection &amp; Recovery Strategy</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>WS Gateway node crashes</strong></td>
+        <td>~100K–250K users briefly disconnect</td>
+        <td>L4 LB health check removes node; clients reconnect with exponential backoff + jitter; Redis TTL expires stale mappings; offline queue catches any missed frames.</td>
+      </tr>
+      <tr>
+        <td><strong>Redis session shard fails</strong></td>
+        <td>Routers briefly can’t find recipient’s gateway</td>
+        <td>Redis Sentinel/Cluster promotes replica in seconds. Worst-case fallback treats user as offline briefly → writes to <code>pending_inbox</code> + triggers push wake-up. Zero message loss!</td>
+      </tr>
+      <tr>
+        <td><strong>Cassandra node down</strong></td>
+        <td>Reduced replica availability in one AZ</td>
+        <td>Replication Factor 3 with <code>LOCAL_QUORUM</code> (2/3) reads/writes tolerates single-node loss without interrupting <em>Sent ✓</em> ACKs. Hinted handoff + anti-entropy repair heal node on return.</td>
+      </tr>
+      <tr>
+        <td><strong>Duplicate message on network drop</strong></td>
+        <td>User could see same bubble twice</td>
+        <td>Client reuses <code>client_msg_id</code>; server &amp; recipient both deduplicate idempotently before rendering.</td>
+      </tr>
+      <tr>
+        <td><strong>APNs/FCM outage or latency</strong></td>
+        <td>Offline wake-up notifications delayed</td>
+        <td>Kafka dead-letter/retry queue with backoff; message still sits safely in <code>pending_inbox</code> and downloads instantly when user opens the app.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION K: SECURITY -->
+<!-- ====================================================================== -->
+<h2 id="section-k-security">K. Security &amp; Privacy</h2>
+<ul>
+  <li><strong>Transport + Payload Defense in Depth:</strong> TLS 1.3 protects client↔gateway metadata and credentials; E2EE (Double Ratchet) ensures compromised servers or DB backups never reveal message text or media.</li>
+  <li><strong>Safety Numbers &amp; MITM Prevention:</strong> Clients expose verifiable QR codes / safety numbers so users can confirm out-of-band that the Key Server did not substitute a fake identity key.</li>
+  <li><strong>Authorization Checks:</strong> Every <code>MSG_SEND</code>, group edit, and history read verifies active group membership and block lists before fanning out or returning records.</li>
+  <li><strong>Spam &amp; Abuse Protection:</strong> Token-bucket rate limiting at the API/WS gateway (<a href="#/chapter/hld/rate-limiting-architecture">per-user and per-device quotas</a>), report-spam flow (client optionally attaches decrypted offending frames for human review), and metadata anomaly detection without reading E2EE content.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION L: TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="section-l-tradeoffs">L. Architectural Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Option Chosen</th>
+        <th>Alternative</th>
+        <th>Why / Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Storage Duration</strong></td>
+        <td>Relay + 30-day TTL (client owns history)</td>
+        <td>Permanent cloud history (like Slack/Discord)</td>
+        <td>Dramatically slashes server storage costs &amp; breach surface, but makes new-device history sync harder (solved via optional encrypted cloud backups).</td>
+      </tr>
+      <tr>
+        <td><strong>Transport</strong></td>
+        <td>WebSockets / Custom binary TCP</td>
+        <td>Long Polling / SSE</td>
+        <td>Long Polling wastes headers &amp; battery; SSE is server-to-client only. WebSockets give true full-duplex push at minimal overhead.</td>
+      </tr>
+      <tr>
+        <td><strong>Chat DB</strong></td>
+        <td>Cassandra / ScyllaDB (LSM)</td>
+        <td>MySQL / PostgreSQL sharded</td>
+        <td>LSM engines absorb massive write bursts and time-ordered scans natively, trading away ad-hoc SQL joins and multi-row ACID transactions.</td>
+      </tr>
+      <tr>
+        <td><strong>Group Fan-out</strong></td>
+        <td>Capped group size (512) + Kafka fan-out</td>
+        <td>Unbounded channels (millions)</td>
+        <td>Capping group size bounds worst-case fan-out and keeps E2EE Sender Keys practical; massive broadcast channels need a separate non-E2EE pub/sub architecture.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION M: INTERVIEW SUMMARY, Q&A & QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="section-m-summary">M. Interview Summary, Deep Q&amp;As &amp; Quiz</h2>
+
+<div class="card">
+  <h3 style="margin-top:0;">How to Ace This Design in 45 Minutes</h3>
+  <ol>
+    <li><strong>Clarify first (3 min):</strong> 1:1 + group size cap, online vs offline, media, read receipts, multi-device, E2EE expectations.</li>
+    <li><strong>Anchor the bottleneck (4 min):</strong> Show that <em>concurrency (100M sockets)</em>, <em>heartbeats</em>, and <em>media bandwidth</em> dominate — not raw text bytes.</li>
+    <li><strong>Draw cleanly (12 min):</strong> Separate stateful WS Gateways from stateless REST/Media plane; highlight Redis session map, Kafka fan-out, Cassandra time-buckets, S3+CDN, APNs/FCM.</li>
+    <li><strong>Go deep proactively (18 min):</strong> Cross-gateway routing, offline queue draining + 3-state receipts, Snowflake ordering + idempotency, Sender Keys E2EE, and graceful WS draining with jitter.</li>
+    <li><strong>Close with resilience (8 min):</strong> Gateway crash thundering herd, Redis failover fallback to offline inbox, and metadata privacy.</li>
+  </ol>
+</div>
+
+<h3>Senior / Staff Interview Q&amp;As</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why not put messages inside the APNs/FCM push notification payload directly when E2EE is enabled?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>APNs/FCM have strict payload caps (e.g., ~4 KB), are best-effort (can drop or reorder notifications), and do not share your client’s E2EE ratchet state. Instead, the server sends a tiny silent/generic wake-up ping; the mobile OS launches a background notification service extension that opens a short TLS connection to fetch and decrypt the real message from <code>pending_inbox</code> locally before displaying the banner.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you avoid a thundering herd when a WebSocket Gateway holding 200K connections deploys or restarts?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Never terminate all 200K sockets instantaneously! Use a 3-layer defense: (1) mark the gateway <em>draining</em> in the LB so no new connections arrive, (2) send a gentle <code>GO_AWAY</code> frame to staggered cohorts (e.g., 5% per second over 30–60s) carrying a randomized reconnect delay, and (3) enforce client-side exponential backoff with full jitter.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. How does multi-device E2EE work if a user reads a message on Web and also has a phone?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Each linked device holds its own independent identity key pair and E2EE session. When Alice sends to Bob (who has 3 devices), Alice’s sender client fans out an encrypted copy to each of Bob’s 3 device keys (and her own companion devices for “sent” sync). Read receipts are relayed to all companion devices via a dedicated sync message so badges clear everywhere.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q4. What happens if a Cassandra write succeeds but the server crashes before sending MSG_ACK back to Alice?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Alice’s client never sees the <em>Sent ✓</em> tick, so after a timeout it retries the exact same frame with the identical <code>client_msg_id</code>. The server checks idempotency (Redis cache / lookup), recognizes the message is already persisted, skips inserting a duplicate, and simply replies with the existing <code>server_msg_id</code> in <code>MSG_ACK</code>.</p>
+  </div>
+</div>
+
+<h3>Knowledge Check Quiz</h3>
+<div data-quiz-id="hld-cs-whatsapp">
+  <script type="application/json">
+    {
+      "title": "WhatsApp-like Chat Architecture Check",
+      "questions": [
+        {
+          "type": "Architecture Decision",
+          "question": "Why should binary media attachments (photos/videos) bypass WebSocket gateways and upload via presigned S3 URLs instead?",
+          "options": [
+            "WebSockets cannot transmit binary bytes.",
+            "Large uploads would saturate WS gateway memory/bandwidth and cause head-of-line delay for tiny real-time text messages.",
+            "S3 automatically performs End-to-End Encryption without client keys.",
+            "CDN PoPs only work with HTTP/1.0 polling."
+          ],
+          "answer": 1,
+          "explanation": "Separating the control/text plane (WS) from the data/media plane (S3 + CDN) protects low P99 text delivery latency and cuts media egress cost dramatically."
+        },
+        {
+          "type": "Data Modeling",
+          "question": "Why does the Cassandra messages_by_conversation table include bucket_yyyymm inside its partition key?",
+          "options": [
+            "To enable full-table SQL JOINs with PostgreSQL users.",
+            "To bound maximum partition size so long-lived active group chats do not create hot, unbounded wide partitions.",
+            "To encrypt older messages automatically.",
+            "To allow messages to bypass replication factor RF=3."
+          ],
+          "answer": 1,
+          "explanation": "Without time-bucketing, a multi-year group chat accumulates millions of rows in one partition, harming compaction, read latency, and cluster balance."
+        },
+        {
+          "type": "Security / E2EE",
+          "question": "How do E2EE group chats avoid encrypting the same message N separate times on the sender's phone for every single message?",
+          "options": [
+            "They disable encryption inside groups larger than 10 users.",
+            "They send plaintext to the server and let Kafka encrypt it once.",
+            "They use Sender Keys: distribute a per-sender symmetric chain key pairwise once, then encrypt each subsequent message once.",
+            "They store a single global shared key hardcoded in the mobile app."
+          ],
+          "answer": 2,
+          "explanation": "Sender Keys amortize pairwise asymmetric key exchange across many messages while preserving forward secrecy via a ratcheting symmetric chain."
+        },
+        {
+          "type": "Reliability",
+          "question": "If the Redis session registry loses a shard briefly while routing a 1:1 message, what is the safest fallback behavior?",
+          "options": [
+            "Drop the message immediately and ask the sender to retype it.",
+            "Persist the message in pending_inbox and emit a push wake-up event so the recipient fetches it safely upon reconnect/sync.",
+            "Broadcast the message to every single WebSocket gateway worldwide.",
+            "Block all logins globally for 10 minutes."
+          ],
+          "answer": 1,
+          "explanation": "Treating an unresolvable session as temporarily offline preserves durability and guarantees eventual delivery with zero message loss."
+        }
+      ]
+    }
+  </script>
+</div>

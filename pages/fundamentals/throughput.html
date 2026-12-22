@@ -1,0 +1,299 @@
+<!-- Fundamentals Chapter 13: Throughput -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Throughput — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>Definition:</strong> The rate of work a system completes per unit of time—requests/sec (<strong>RPS/QPS</strong>), transactions/sec (<strong>TPS</strong>), messages/sec, or bytes/sec (<strong>bandwidth</strong>).</li>
+      <li><strong>Little's Law:</strong> <code>L = λ × W</code> — average concurrency (<code>L</code>) = arrival rate (<code>λ</code>) × average latency (<code>W</code>). Use it to size thread pools, DB connections, and autoscaling limits!</li>
+      <li><strong>Goodput vs. Throughput:</strong> Raw throughput counts retries and 500s; <em>goodput</em> counts only useful, successful work completed within SLA.</li>
+      <li><strong>Core Trade-Off:</strong> Batching boosts throughput dramatically (amortizing I/O &amp; syscall overhead) but increases single-item latency—and pushing throughput past saturation triggers queueing latency cliffs.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Define throughput (RPS, TPS, bandwidth) and distinguish it cleanly from latency and <em>goodput</em>.</li>
+    <li>Apply <strong>Little's Law (<code>L = λ × W</code>)</strong> to calculate required concurrency and pool sizes accurately.</li>
+    <li>Explain the fundamental <strong>latency vs. throughput</strong> trade-off (especially around batching and saturation).</li>
+    <li>Protect peak throughput using backpressure, bounded queues, rate limiting, and horizontal partitioning.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Introduction: Measuring How Much Work Flows Through</h2>
+<div class="deep-dive-only">
+  <p>A freight airplane flies across an ocean fast (low latency) while a cargo ship crawls slowly for two weeks yet carries 200,000 tons at once (massive throughput). Neither is universally "better"—a heart transplant needs the airplane, while bulk grain shipping needs the cargo ship.</p>
+  <p><strong>Throughput</strong> measures the <em>volume of completed work per unit time</em>: API requests per second (RPS), database queries per second (QPS), payment transactions per second (TPS), or network megabytes per second (MB/s).</p>
+
+  <h2 id="beginner-explanation">Beginner Explanation</h2>
+  <p>Beginners often assume cutting latency automatically gives maximum throughput—or that buying higher throughput makes every request faster. Not always! You can serve 100,000 tiny analytics events per second smoothly by collecting 500 events together into one database insert (<em>batching</em>), which gives extraordinary throughput while making the very first event in the batch wait 200 ms before shipping.</p>
+  <p>Conversely, when traffic rushes past a system's maximum sustainable throughput (its <strong>saturation point</strong>), incoming requests don't disappear—they stack up inside queues, driving latency sky-high until timeouts and failures wipe out useful throughput (<em>goodput</em>).</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🚦 Real-World Analogy — Highway Lanes vs. Sports Car Speed</div>
+    <p>How fast one sports car crosses a bridge in 30 seconds is <strong>latency</strong>. How many cars cross that bridge every hour is <strong>throughput</strong>. Adding 4 extra parallel lanes boosts throughput 5× even though the speed limit (single-car latency) stays identical. And once too many cars cram onto the bridge at rush hour, congestion slows everyone to a crawl—total cars exiting per hour actually <em>drops</em> below optimal flow! Ramp meters (rate limiting / backpressure) preserve maximum throughput.</p>
+  </div>
+</div>
+
+<h2 id="technical-explanation"><span class="level-tag level-2">Level 2 – Technical</span> Little's Law &amp; the Latency–Throughput Curve</h2>
+<div class="deep-dive-only">
+  <p>The single most useful formula for capacity planning in distributed systems is <strong>Little's Law</strong>:</p>
+  <p style="text-align:center; font-size:1.15rem; font-weight:700;">L = λ × W</p>
+  <ul>
+    <li><strong><code>L</code> (Concurrency):</strong> Average number of requests simultaneously inside the system (active threads / sockets).</li>
+    <li><strong><code>λ</code> (Throughput / Arrival Rate):</strong> Requests arriving per second (RPS).</li>
+    <li><strong><code>W</code> (Latency):</strong> Average time each request stays inside the system (in seconds).</li>
+  </ul>
+  <p><strong>Worked Sizing Example:</strong> Suppose your Spring Boot service must sustain <code>λ = 1,000 RPS</code> and average DB-backed request time is <code>W = 0.05 s (50 ms)</code>. By Little's Law, you need at least <code>L = 1,000 × 0.05 = 50</code> concurrent worker threads across your pool just to stay even—before adding burst headroom! Now suppose a downstream slowdown pushes <code>W</code> to <code>0.5 s (500 ms)</code>: suddenly you need <strong>500 concurrent threads</strong>—and if Tomcat only has 200, effective throughput hard-caps at <code>200 / 0.5 = 400 RPS</code>, queuing the remaining 600 RPS straight into timeout failure!</p>
+
+  <h2 id="internal-working">Internal Working: Batching, Backpressure &amp; Goodput</h2>
+  <ol>
+    <li><strong>Throughput vs. Goodput:</strong> If a saturated system processes 2,000 RPS but 1,400 of them are timed-out retries or <code>503</code> errors, raw throughput is 2,000 RPS while <strong>goodput</strong> is only 600 RPS. Always optimize goodput!</li>
+    <li><strong>Batching &amp; Pipelining:</strong> Grouping 100 Kafka events or Redis commands into one network frame amortizes TCP headers, TLS framing, and disk <code>fsync</code> costs—often yielding 10×–50× higher throughput for a small bounded wait (e.g., flush every 10 ms OR 100 items).</li>
+    <li><strong>Bounded Queues &amp; Backpressure:</strong> Never use an unbounded queue (<code>new LinkedBlockingQueue&lt;&gt;()</code>) in front of slow workers—it hides overload until the JVM crashes with <code>OutOfMemoryError</code>. Bound queue capacity and apply <strong>load shedding</strong> (return fast <code>429 Too Many Requests</code> / <code>503</code>) so surviving requests stay fast and goodput remains high!</li>
+  </ol>
+</div>
+
+<h2 id="architecture-diagram">Visual Curve: Throughput vs. Latency &amp; Load Shedding Point</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 275" width="100%" role="img" aria-label="Dual chart showing throughput flattening and dropping after saturation while latency rockets exponentially, illustrating optimal operating zone and load shedding" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <rect x="12" y="12" width="796" height="251" rx="14" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+        <text x="34" y="38" fill="var(--text-muted)" font-size="12" font-weight="600">THE THROUGHPUT–LATENCY KNEE: WHY RUNNING AT 100% CAPACITY COLLAPSES GOODPUT</text>
+
+        <!-- Axes -->
+        <line x1="76" y1="212" x2="758" y2="212" stroke="var(--border-strong)" stroke-width="1.6"/>
+        <line x1="76" y1="60" x2="76" y2="212" stroke="var(--border-strong)" stroke-width="1.6"/>
+        <text x="417" y="238" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="600">Incoming Request Rate (Offered Load, λ) →</text>
+        <text x="34" y="138" text-anchor="middle" fill="var(--text-muted)" font-size="11" font-weight="600" transform="rotate(-90 34 138)">Throughput / Latency</text>
+
+        <!-- Safe zone shade -->
+        <rect x="76" y="60" width="384" height="152" fill="rgba(16,185,129,0.06)"/>
+        <rect x="460" y="60" width="298" height="152" fill="rgba(244,63,94,0.06)"/>
+
+        <!-- Goodput curve (rises linearly, plateaus, collapses) -->
+        <path d="M 76 210 L 420 92 L 500 84 Q 560 88 615 128 Q 680 176 745 198" fill="none" stroke="var(--accent-emerald)" stroke-width="2.8"/>
+
+        <!-- Latency curve (stays flat, rockets at knee) -->
+        <path d="M 76 196 L 410 190 Q 475 184 508 136 Q 545 86 588 64" fill="none" stroke="var(--accent-rose)" stroke-width="2.6" stroke-dasharray="6 3"/>
+
+        <!-- Optimal knee line -->
+        <line x1="460" y1="60" x2="460" y2="212" stroke="var(--accent-amber)" stroke-width="1.8" stroke-dasharray="4 4"/>
+        <text x="460" y="54" text-anchor="middle" fill="var(--accent-amber)" font-size="11" font-weight="700">Saturation Knee (Load Shed Here!)</text>
+
+        <!-- Labels -->
+        <text x="235" y="130" fill="var(--accent-emerald)" font-size="11.5" font-weight="700">Goodput (useful RPS)</text>
+        <text x="240" y="182" fill="var(--accent-rose)" font-size="11.5" font-weight="700">Latency stays flat</text>
+        <text x="615" y="80" fill="var(--accent-rose)" font-size="11.5" font-weight="700">Latency cliff!</text>
+        <text x="645" y="176" fill="var(--accent-emerald)" font-size="11" font-weight="700">Retry/GC thrash drops goodput</text>
+        <text x="268" y="253" text-anchor="middle" fill="var(--accent-emerald)" font-size="10.5" font-weight="600">✓ Target Operating Zone (≤65–70% peak)</text>
+        <text x="612" y="253" text-anchor="middle" fill="var(--accent-rose)" font-size="10.5" font-weight="600">✕ Queue Collapse — Apply Rate Limiting</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="real-world-examples"><span class="level-tag level-3">Level 3 – Practical</span> High-Throughput Micro-Batching With Backpressure in Java</h2>
+<div class="deep-dive-only">
+  <p>Instead of firing one DB round-trip per telemetry event, collect events into a <strong>bounded</strong> queue and flush in batches (or every few milliseconds). Reject excess events cleanly before memory exhausts:</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java</span><span>BoundedBatchWriter.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>public final class BoundedBatchWriter {
+    // Bounded queue prevents OOM when downstream DB slows down (backpressure!)
+    private final BlockingQueue&lt;Event&gt; queue = new ArrayBlockingQueue&lt;&gt;(10_000);
+    private final EventBatchRepository repo;
+
+    public BoundedBatchWriter(EventBatchRepository repo) {
+        this.repo = repo;
+    }
+
+    public boolean enqueue(Event event) {
+        // Non-blocking offer: caller sheds load (HTTP 429/503) instead of piling up forever
+        return queue.offer(event);
+    }
+
+    public int flushBatch(int maxBatchSize) {
+        List&lt;Event&gt; batch = new ArrayList&lt;&gt;(maxBatchSize);
+        queue.drainTo(batch, maxBatchSize); // One atomic drain amortized across many events!
+        if (!batch.isEmpty()) {
+            repo.bulkInsert(batch);         // 1 DB round-trip instead of maxBatchSize round-trips
+        }
+        return batch.size();
+    }
+}</code></pre>
+  </div>
+  <p>Combining <code>drainTo</code> + <code>bulkInsert</code> routinely pushes relational write throughput from 500 rows/sec to 20,000+ rows/sec, while <code>ArrayBlockingQueue</code> protects JVM heap cleanly during spikes.</p>
+</div>
+
+<h2 id="trade-offs">Comparisons: Throughput Levers &amp; Latency Impact</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Lever</th>
+        <th>Throughput Gain</th>
+        <th>Latency Effect</th>
+        <th>Typical Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Batching (e.g., Kafka linger)</strong></td>
+        <td>Very High (5×–50×)</td>
+        <td>Slightly higher per item</td>
+        <td>Logs, clickstream analytics, bulk DB writes</td>
+      </tr>
+      <tr>
+        <td><strong>Horizontal Scale-Out</strong></td>
+        <td>Linear (until shared DB)</td>
+        <td>Unchanged (or lower queue wait)</td>
+        <td>Stateless APIs behind Load Balancers</td>
+      </tr>
+      <tr>
+        <td><strong>Compression (gzip/zstd)</strong></td>
+        <td>High on bandwidth-bound links</td>
+        <td>Minor CPU cost; faster over slow WAN</td>
+        <td>JSON APIs, CDN assets, Kafka payloads</td>
+      </tr>
+      <tr>
+        <td><strong>Zero-Copy / Async I/O</strong></td>
+        <td>High concurrency per host</td>
+        <td>Lower tail contention</td>
+        <td>WebSockets, gateways, streaming media</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Using unbounded queues:</strong> <code>Executors.newFixedThreadPool()</code> uses an <em>unbounded</em> queue internally—silently absorbing spikes until OOM crashes the entire JVM with zero backpressure!</li>
+    <li><strong>Confusing RPS with Bandwidth:</strong> An API handling 5,000 RPS of 200-byte JSON (~1 MB/s) is trivial for a NIC; 5,000 RPS of 2 MB images is <strong>10 GB/s (80 Gbps)</strong> and immediately saturates network egress! Always multiply RPS × payload size.</li>
+    <li><strong>Chasing raw throughput over goodput:</strong> Disabling timeouts or allowing huge queues makes dashboards look "busy" while delivering zero timely responses to real humans.</li>
+  </ul>
+</div>
+
+<h2 id="pros-cons">Strengths &amp; Costs of Throughput Optimization</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Benefits</div>
+    <ul>
+      <li>Handles massive peak events (sales, live streams, ingestion pipelines) efficiently.</li>
+      <li>Lowers cost per request / per gigabyte processed.</li>
+      <li>Prevents runaway queue collapse when paired with load shedding.</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Costs / Trade-Offs</div>
+    <ul>
+      <li>Large batches hurt interactive latency and increase data lost if a process dies mid-buffer.</li>
+      <li>Rate limiting / shedding intentionally rejects excess low-priority calls to save core traffic.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Using Little's Law, your API expects 2,000 RPS and average request time is 40 ms. How much minimum concurrency must your fleet support?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Apply <code>L = λ × W</code>: <code>2,000 req/s × 0.04 s = 80</code> concurrent in-flight requests on average. With typical burst safety factor (say 2×–3× headroom for jitter and spikes), provision at least ~160–240 concurrent slots across your pool.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Can a change increase throughput while making single-request latency slightly worse?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Yes—<strong>batching</strong> is the classic example! Holding Kafka producer messages for <code>linger.ms=10</code> adds up to 10 ms to individual message latency, yet packs hundreds of events per TCP round-trip and disk flush, boosting cluster throughput by an order of magnitude.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is load shedding (returning fast 429/503) healthier than queuing every incoming request during an outage?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Queuing beyond capacity forces requests to sit until clients have already given up—burning server CPU and memory processing dead work (collapse of <em>goodput</em>). Fast load shedding rejects excess callers in microseconds with cheap HTTP <code>429</code>/<code>503</code> responses while keeping latency crisp and throughput maxed for the subset of users who get in.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How do you distinguish between RPS-limited and bandwidth-limited throughput in capacity estimation?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Always estimate both numbers! Multiply <code>RPS × average payload bytes × 8 bits</code> to get Mbps/Gbps. For chatty JSON APIs, CPU/DB locks saturate long before NIC speed; for video streaming, file downloads, or backup sync, outbound network egress saturates first (motivating CDNs and L4 DSR load balancers).</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="fundamentals-throughput">
+  <script type="application/json">
+    {
+      "title": "Throughput — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A service handles λ = 500 RPS with average latency W = 200 ms (0.2 s). According to Little's Law (L = λ × W), what is the average number of concurrent requests inside the service?",
+          "options": ["25", "100", "250", "1,000"],
+          "answer": 1,
+          "explanation": "L = 500 req/s × 0.2 s = 100 concurrent in-flight requests."
+        },
+        {
+          "type": "True / False",
+          "question": "Increasing batch size before flushing logs to a database generally reduces throughput while making latency faster.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. It's the exact opposite: batching amortizes network/disk overhead to INCREASE throughput, at the trade-off of slightly higher per-item wait latency."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your backend's max sustainable capacity is 1,000 RPS, yet a marketing blast drives 3,000 RPS into an unbounded in-memory queue. Soon the pod OOM-crashes and goodput drops to 0. What fixes this?",
+          "options": [
+            "Make the queue even larger.",
+            "Remove all timeouts so nobody sees an error.",
+            "Use bounded queues + rate limiting/load shedding (fast 429/503) to cap admitted traffic near capacity.",
+            "Disable health checks."
+          ],
+          "answer": 2,
+          "explanation": "Bounded queues and edge load shedding protect memory and keep goodput high for admitted requests instead of collapsing under dead queued work."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "You are designing a media download service serving 4,000 RPS of 1 MB images (~32 Gbps egress). Which bottleneck dominates throughput first?",
+          "options": [
+            "JSON integer parsing speed.",
+            "Network egress bandwidth — offload downloads to a CDN / object store (or L4 DSR).",
+            "Java String concatenation.",
+            "Primary key column width."
+          ],
+          "answer": 1,
+          "explanation": "4,000 × 1 MB = 4 GB/s ≈ 32 Gbps, saturating app-server NICs immediately unless offloaded to edge CDNs or direct object storage signed URLs."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Throughput counts completed work/sec (RPS, TPS, bandwidth); protect <strong>goodput</strong> with bounded queues, rate limiting, and load shedding.</li>
+    <li>Use <strong>Little's Law (<code>L = λ × W</code>)</strong> to size concurrency and balance batching's throughput gain against interactive latency.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Concepts:</strong> <a href="#/chapter/fundamentals/latency">Latency</a> · <a href="#/chapter/fundamentals/performance">Performance</a> · <a href="#/chapter/fundamentals/scalability">Scalability</a> · <a href="#/chapter/hld/load-balancing">Load Balancing</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> You've completed all 13 Fundamentals chapters! Jump into the flagship HLD chapter on <a href="#/chapter/hld/load-balancing">Load Balancing</a> to put scalability, availability, latency, and throughput into production practice.</p>

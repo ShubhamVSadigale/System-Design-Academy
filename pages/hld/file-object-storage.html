@@ -1,0 +1,257 @@
+<!-- Phase 6 HLD Chapter: File & Object Storage Architecture -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ File &amp; Object Storage — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Never store raw blobs in SQL DBs:</strong> Images/PDFs/videos bloat backups, kill InnoDB/PG buffer pools, and double memory costs. Store <em>bytes in Object Storage (S3/GCS/MinIO)</em> and <em>metadata in SQL/NoSQL</em>.</li>
+      <li><strong>Storage Types:</strong> Local Disk (ephemeral, single node) · NAS/NFS (shared POSIX, locks/latency limit) · DFS/HDFS (big batch append-only) · <strong>Object Storage (S3)</strong> (flat namespace, HTTP REST, immutable objects, 99.999999999% 11-nines durability via erasure coding).</li>
+      <li><strong>Presigned URLs:</strong> Backend authenticates user and signs a short-lived upload/download URL (e.g., 5 min). Browser uploads <em>straight to S3</em> — app servers never proxy gigabytes of binary bytes!</li>
+      <li><strong>Multipart Uploads:</strong> Split large videos/PDFs into 5–100 MB chunks, upload in parallel, resume failed chunks, then commit atomically.</li>
+      <li><strong>Serving &amp; Security:</strong> Keep buckets <strong>private</strong>; serve public assets via <strong>CDN (CloudFront)</strong> with Origin Access Control (OAC) and private PDFs via short-lived signed URLs + ACLs.</li>
+      <li><strong>Lifecycle Policies:</strong> Standard → Infrequent Access (30d) → Glacier Archive (90d) → Delete (365d) cuts storage bills by 70–90%.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Compare <strong>Local Disk, NAS/NFS, Distributed File Systems (HDFS/Ceph), and Object Storage (S3/GCS)</strong> for durability, scaling, and cost.</li>
+    <li>Design a clean <strong>metadata schema + object key strategy</strong> that avoids hot prefixes and filename collisions.</li>
+    <li>Implement <strong>direct-to-S3 Presigned URLs</strong> and <strong>resumable Multipart Uploads</strong> for images, PDFs, and multi-GB videos.</li>
+    <li>Architect secure <strong>ACLs, private buckets, CDN edge delivery, cross-region replication (CRR)</strong>, and automated <strong>lifecycle tiering</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Storage Models: Local vs NAS vs DFS vs Object Storage</h2>
+
+<div class="deep-dive-only">
+  <p>Every modern system handles unstructured binary files (<em>BLOBs — Binary Large Objects</em>): user avatars (images), invoices/contracts (PDFs), product catalogs, and 4K videos. Storing them on an application server's local disk fails the moment you add a second server behind a load balancer: User A uploads a photo to Server 1, refreshes the page, hits Server 2, and gets <code>404 Not Found</code>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🧥 Real-World Analogy — The Hotel Valet Coat Check</div>
+    <p>Instead of carrying a heavy winter coat (a 50 MB video) through the entire hotel restaurant (your Spring Boot API servers), you hand it to the coat check (<strong>Object Storage</strong>). The attendant gives you a tiny numbered ticket (<strong>object key / metadata row</strong>). Your database holds the tiny ticket; the warehouse safely stores the bulky coat.</p>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Storage Type</th>
+        <th>Access Interface</th>
+        <th>Scalability &amp; Durability</th>
+        <th>Best Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Local Disk / Block (EBS)</strong></td>
+        <td>POSIX file path</td>
+        <td>Single server/AZ, fast random I/O</td>
+        <td>Database files, OS, temp processing scratch</td>
+      </tr>
+      <tr>
+        <td><strong>NAS / Shared FS (EFS, NFS)</strong></td>
+        <td>Shared POSIX mount</td>
+        <td>Multi-server mount, higher cost/latency</td>
+        <td>Legacy lift-and-shift apps needing shared folders</td>
+      </tr>
+      <tr>
+        <td><strong>Distributed FS (HDFS)</strong></td>
+        <td>DFS client API</td>
+        <td>Petabyte batch clusters, large blocks (128 MB)</td>
+        <td>Big data Hadoop/Spark offline analytics</td>
+      </tr>
+      <tr>
+        <td><strong>Object Storage (S3, GCS, MinIO)</strong></td>
+        <td>HTTP REST (<code>PUT/GET</code>)</td>
+        <td>Virtually infinite, 11-nines durability, cheapest</td>
+        <td>Images, PDFs, videos, backups, data lakes, static assets</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- Interactive File Upload Flow Animation -->
+<div data-widget="anim-hld-file-upload"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Metadata Design, Presigned URLs &amp; Multipart Uploads</h2>
+
+<div class="deep-dive-only">
+  <h3>1. Separating Bytes from Metadata</h3>
+  <p>Object storage is a <strong>flat key-value store</strong> — "folders" like <code>/invoices/2026/inv-9.pdf</code> are just string prefixes in a key name, not real directory trees. You should never run SQL-like joins or <code>ORDER BY created_at</code> directly against S3. Instead, store a lightweight metadata table in PostgreSQL:</p>
+  <pre><code>CREATE TABLE files (
+  id             UUID PRIMARY KEY,
+  owner_id       UUID NOT NULL,
+  bucket         VARCHAR(64) NOT NULL,
+  object_key     VARCHAR(512) NOT NULL UNIQUE, -- e.g. "u/91f.../2026/12/uuid.pdf"
+  original_name  VARCHAR(255) NOT NULL,
+  content_type   VARCHAR(100) NOT NULL,        -- e.g. "application/pdf", "image/webp"
+  size_bytes     BIGINT NOT NULL,
+  checksum_sha256 CHAR(64) NOT NULL,
+  visibility     VARCHAR(16) NOT NULL,         -- "PRIVATE" | "PUBLIC"
+  status         VARCHAR(16) NOT NULL,         -- "PENDING" | "ACTIVE" | "DELETED"
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);</code></pre>
+  <p><strong>Key Naming Rule:</strong> Never store files using the user's raw filename (<code>resume.pdf</code> collides immediately and risks path-traversal attacks). Generate UUID keys (<code>tenantId/yyyy/mm/uuid.ext</code>) and store the original filename only in the metadata table.</p>
+
+  <h3>2. Presigned URLs (Zero App-Server Bandwidth Bottleneck)</h3>
+  <p>If 1,000 users upload 20 MB videos through your Spring Boot server, Tomcat threads stall on slow 4G mobile uploads and your server burns 20 GB of memory/network I/O. <strong>Presigned URLs solve this completely:</strong></p>
+  <ol>
+    <li>Client calls <code>POST /api/files/init</code> with filename, MIME type, and file size.</li>
+    <li>Backend authenticates user, checks quota, inserts a <code>PENDING</code> metadata row, and cryptographically signs an S3 <code>PUT</code> URL valid for <strong>5 minutes</strong> (locked to exact <code>Content-Type</code> and max size).</li>
+    <li>Browser uploads bytes <strong>directly to S3</strong> over HTTPS — your backend handles zero binary bytes!</li>
+    <li>S3 emits an <code>ObjectCreated</code> event (SQS/Kafka) or client calls <code>POST /api/files/complete</code>. Backend verifies checksum/virus scan, marks row <code>ACTIVE</code>, and triggers async workers (image thumbnails or video transcoding).</li>
+  </ol>
+
+  <h3>3. Multipart Uploads (Images vs PDFs vs Videos)</h3>
+  <p>For files under 5 MB (avatars, receipts), a single HTTP <code>PUT</code> is ideal. For <strong>200 MB PDFs or 4 GB 4K videos</strong>, a dropped Wi-Fi packet at 98% forces restarting from zero. <strong>Multipart Upload</strong> breaks the file into chunks (e.g., 10 MB parts):</p>
+  <ul>
+    <li><strong>Initiate:</strong> S3 returns an <code>uploadId</code>.</li>
+    <li><strong>Upload Parts in Parallel:</strong> Client uploads Part 1..N concurrently using presigned part URLs and records each returned <code>ETag</code>. Failed chunks retry independently (true resumable uploads!).</li>
+    <li><strong>Complete:</strong> Client sends the list of <code>(partNumber, ETag)</code> pairs; S3 concatenates them atomically on the server side.</li>
+    <li><strong>Cleanup Rule:</strong> Always configure an S3 Lifecycle Rule to abort incomplete multipart uploads after 7 days — otherwise orphaned parts silently rack up massive monthly bills!</li>
+  </ul>
+
+  <h3>Real-World Media Examples</h3>
+  <div class="grid-2">
+    <div class="card">
+      <h4 style="margin-top:0;">🖼️ Images (Avatars / E-Commerce Photos)</h4>
+      <p style="font-size:0.88rem;">Upload original via single presigned <code>PUT</code>. Async Lambda/worker strips EXIF GPS data, validates magic bytes (not just <code>.jpg</code> extension!), and generates WebP/AVIF variants (<code>thumb 150px</code>, <code>card 600px</code>, <code>full 1600px</code>). Serve immutably via CDN with <code>Cache-Control: max-age=31536000, immutable</code>.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">📄 PDFs (Invoices / Legal Contracts)</h4>
+      <p style="font-size:0.88rem;">Keep bucket strictly <strong>private</strong> with encryption at rest (SSE-KMS) and versioning enabled. Authorize every view in the backend, log audit trails, and return a 60-second signed <code>GET</code> URL with <code>Content-Disposition: attachment</code>.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">🎬 Videos (Course Lessons / Social Reels)</h4>
+      <p style="font-size:0.88rem;">Use <strong>Multipart Upload</strong> (10–25 MB parts). Async transcoding pipeline (FFmpeg / MediaConvert) creates adaptive bitrate <strong>HLS/DASH</strong> segments (360p, 720p, 1080p, 4K) plus preview thumbnails. Stream chunks via CDN using signed cookies so playback starts in &lt;1 second.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">🔒 Malware &amp; Validation Pipeline</h4>
+      <p style="font-size:0.88rem;">Land untrusted uploads in a <strong>quarantine bucket</strong> first. Run ClamAV/malware scanning and verify true file header bytes before promoting to the serving bucket. Never allow arbitrary HTML/SVG uploads to share your app's primary cookie domain (prevents stored XSS).</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="level-3-enterprise"><span class="level-tag level-3">Level 3 – Scale &amp; Cost</span> ACLs, CDN, Replication &amp; Lifecycle Policies</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>ACLs &amp; Bucket Policies:</strong> Block all public access at the bucket level by default. Prefer IAM roles, fine-grained Bucket Policies, and application-level authorization checks (RBAC/ABAC) over legacy per-object ACLs.</li>
+    <li><strong>CDN Edge Delivery:</strong> Object storage egress is expensive and has higher TTFB across continents. Put a CDN (CloudFront / Cloudflare) in front of S3 using <strong>Origin Access Control (OAC)</strong> so users hit edge PoPs 20 ms away while S3 stays private.</li>
+    <li><strong>Cross-Region Replication (CRR) &amp; Versioning:</strong> Enable <em>Object Versioning</em> to recover from accidental overwrites/deletes. Enable async <em>CRR</em> for disaster recovery (RPO of minutes) or compliance residency requirements.</li>
+    <li><strong>Storage Classes &amp; Lifecycle Policies:</strong> Automate tier transitions so cold data gets cheap automatically:</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Lifecycle Stage</th>
+        <th>Example Age</th>
+        <th>Storage Tier</th>
+        <th>Access Latency &amp; Cost Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Hot / Active</td>
+        <td>0–30 days</td>
+        <td>Standard</td>
+        <td>Milliseconds, highest $/GB — active feeds, recent PDFs</td>
+      </tr>
+      <tr>
+        <td>Warm / Infrequent</td>
+        <td>30–90 days</td>
+        <td>Infrequent Access (IA)</td>
+        <td>Milliseconds, ~45% cheaper $/GB, small retrieval fee</td>
+      </tr>
+      <tr>
+        <td>Cold Archive</td>
+        <td>90–365 days</td>
+        <td>Glacier Instant / Deep Archive</td>
+        <td>Minutes to hours to restore, ~85–95% cheaper $/GB</td>
+      </tr>
+      <tr>
+        <td>Expired</td>
+        <td>&gt; 365 days (or 7d temp)</td>
+        <td>Auto-Delete</td>
+        <td>Zero ongoing cost; cleans temp exports &amp; failed multipart chunks</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Classic Production Bug — Orphaned Blobs &amp; Dual Writes</div>
+  <p>If a user deletes a post, deleting the DB row synchronously and calling S3 <code>DeleteObject</code> inside the same request risks partial failure. Use <strong>soft-delete in SQL</strong> (<code>status = 'DELETED'</code>), then let an async background sweeper (or lifecycle rule) delete the S3 object cleanly with retries.</p>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-file-object-storage">
+  <script type="application/json">
+    {
+      "title": "File & Object Storage Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why are Presigned URLs preferred over uploading 200 MB videos directly through a Spring Boot API server?",
+          "options": [
+            "Presigned URLs automatically compress 4K video to 720p.",
+            "Clients upload bytes directly to object storage, preventing app server threads, RAM, and bandwidth from saturating.",
+            "Spring Boot cannot parse HTTPS requests over 1 MB.",
+            "Presigned URLs eliminate the need for any authentication."
+          ],
+          "answer": 1,
+          "explanation": "The backend only authenticates the user and signs a short-lived URL. Heavy binary transfer goes straight between client and S3/GCS."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the biggest cost trap when implementing Multipart Uploads without extra bucket configuration?",
+          "options": [
+            "Buckets automatically convert to SQL tables.",
+            "Orphaned parts from aborted/failed uploads remain billed forever unless a Lifecycle Rule aborts incomplete multipart uploads.",
+            "ETags expire after 10 seconds.",
+            "CDN caches reject files larger than 5 MB."
+          ],
+          "answer": 1,
+          "explanation": "Incomplete multipart uploads are invisible in normal object listings yet continue incurring storage charges. Always add an auto-abort lifecycle policy (e.g., 7 days)."
+        },
+        {
+          "type": "Scenario",
+          "question": "You store private customer tax PDFs in S3. What is the safest way to let an authenticated user download their own invoice?",
+          "options": [
+            "Make the S3 bucket public and obscure the filename.",
+            "Verify ownership in your backend API, then return a short-lived (e.g., 60s) presigned GET URL with Content-Disposition: attachment.",
+            "Email the bucket IAM secret key to the browser.",
+            "Base64-encode all PDFs inside a MySQL VARCHAR column."
+          ],
+          "answer": 1,
+          "explanation": "Private bucket + backend authorization + short-lived presigned GET URL ensures least-privilege access and full auditability."
+        },
+        {
+          "type": "True / False",
+          "question": "Object storage folders like /users/42/photos/ are real POSIX directory trees that support atomic folder renames in O(1) time.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Object storage uses a flat namespace; slashes are just prefix characters in the object key. Renaming a 'folder' requires copying and deleting every single object."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li>Keep <strong>bytes in object storage</strong>, <strong>metadata in a database</strong>, and <strong>delivery on a CDN</strong>.</li>
+    <li>Use <strong>presigned URLs</strong> for direct uploads/downloads, <strong>multipart uploads</strong> for large media, and <strong>lifecycle rules</strong> to cut cold storage costs automatically.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/hld/search-architecture">Search Architecture &amp; Elasticsearch →</a></li>
+  </ul>
+</div>

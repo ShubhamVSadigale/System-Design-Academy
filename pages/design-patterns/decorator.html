@@ -1,0 +1,518 @@
+<!-- Phase 4 Structural Pattern 4: Decorator -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Decorator Pattern — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Attach additional responsibilities to an object <strong>dynamically at runtime</strong>, providing a flexible alternative to subclassing for extending functionality.</li>
+      <li><strong>Core Problem:</strong> Combining optional features (compression, encryption, logging, buffering) via inheritance explodes into <strong>2<sup>N</sup></strong> rigid subclasses (e.g., <code>EncryptedCompressedLoggedFileSink</code>).</li>
+      <li><strong>Russian-Doll Wrapping:</strong> Every decorator <em>implements the same interface</em> (<code>DataSource</code>) AND <em>wraps a <code>DataSource</code> reference</em>, forwarding calls before/after adding its own behavior.</li>
+      <li><strong>Order Matters!</strong> <code>Encrypt(Compress(FileSink))</code> produces small encrypted bytes; <code>Compress(Encrypt(FileSink))</code> fails to compress high-entropy ciphertext!</li>
+      <li><strong>JDK &amp; Spring Examples:</strong> <code>java.io</code> streams (<code>BufferedInputStream(new GZIPInputStream(new FileInputStream(...)))</code>), <code>Collections.synchronizedList()</code>, <code>Collections.unmodifiableList()</code>, Spring <code>HttpServletRequestWrapper</code>.</li>
+      <li><strong>vs Proxy / Adapter:</strong> Decorator <em>adds stackable features</em> chosen by the client; Proxy <em>controls access</em> (auth, cache, lazy load); Adapter <em>changes the interface</em>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Replace exponential <strong>2<sup>N</sup> inheritance hierarchies</strong> with composable runtime wrapper chains.</li>
+    <li>Build a clean Java 17 <strong>DataSource</strong> decorator pipeline (Logging, Encryption, Compression) and explain why wrapping order matters.</li>
+    <li>Recognize Decorator across <code>java.io</code> streams, Notification channels, and classic Coffee ordering examples.</li>
+    <li>Distinguish Decorator accurately from Proxy, Adapter, and Composite in interviews.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> Layering Features Like Russian Dolls</h2>
+
+<p>Suppose your app writes sensitive reports to disk via a <code>DataSource</code> interface. First you only need <code>FileDataSource</code>. Next sprint, Security demands <strong>encryption</strong>. Then Platform asks for <strong>compression</strong>. Then Compliance asks for <strong>audit logging</strong>. Some customers want encryption only; some want compression + logging; others want all three.</p>
+
+<p>If you try to solve this with inheritance, three optional boolean features demand <strong>2³ = 8 subclasses</strong> (<code>EncryptedFile</code>, <code>CompressedFile</code>, <code>LoggedFile</code>, <code>EncryptedCompressedFile</code>, ...). Add two more features (caching, checksumming) and you hit <strong>32 subclasses</strong>! The <strong>Decorator Pattern</strong> replaces that explosion with tiny, single-purpose wrappers that you stack in <em>any</em> order at runtime — just like the classic Coffee example (<code>Milk(Mocha(Espresso))</code>), multi-channel Notifications (<code>Slack(Sms(EmailNotifier))</code>), or Java's own <code>BufferedInputStream</code>.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🧥 Real-World Analogy — Layering Winter Clothes</div>
+  <p>You do not buy a permanently sewn-together "T-shirt-with-Sweater-and-Raincoat" garment for rainy cold days and a separate "T-shirt-with-Sweater" for dry cold days. Instead, <strong>you are the core component</strong>, and you dynamically wrap yourself in independent layers — shirt, sweater, windbreaker, raincoat — adding or removing layers based on today's weather. Every layer keeps the same "person" interface: you can still walk and open doors.</p>
+</div>
+
+<h2 id="problem-statement">Problem Statement &amp; Before (Naive Java)</h2>
+
+<p>Encoding optional combinations in subclasses freezes choices at compile time and duplicates transformation logic across files:</p>
+
+<pre><code class="language-java">// Naive approach: 3 optional features =&gt; 2^3 = 8 rigid subclasses!
+class NaiveFileSource {
+    void write(String data) { System.out.println("Disk write: " + data); }
+}
+class EncryptedFileSource extends NaiveFileSource {
+    @Override void write(String data) { super.write("ENC(" + data + ")"); }
+}
+class CompressedFileSource extends NaiveFileSource {
+    @Override void write(String data) { super.write("GZIP(" + data + ")"); }
+}
+class EncryptedCompressedFileSource extends NaiveFileSource {
+    @Override void write(String data) {
+        // Duplicated logic &amp; locked-in order! What about LoggedEncryptedCompressedFileSource?
+        super.write("ENC(GZIP(" + data + "))");
+    }
+}</code></pre>
+
+<h2 id="understanding-pattern"><span class="level-tag level-2">Level 2 – Technical</span> Understanding the Decorator Pattern</h2>
+
+<p>Every Decorator both <strong>IS-A</strong> Component (implements <code>DataSource</code>) and <strong>HAS-A</strong> Component (wraps a <code>DataSource</code> field):</p>
+
+<ul>
+  <li><strong>Transparent Composability:</strong> Because each decorator implements the exact same interface as the wrapped object, clients can stack 1, 2, or 5 layers without changing a single line of calling code.</li>
+  <li><strong>Two-Way Transformation:</strong> On <code>write(data)</code>, outer decorators transform data on the way <em>down</em> to disk; on <code>read()</code>, inner decorators unwind and reverse the transformation on the way <em>up</em> (e.g., decompress first, then decrypt!).</li>
+  <li><strong>Why Order Is Critical:</strong> Compressing plaintext before encrypting yields high compression ratios. Encrypting first produces pseudo-random bytes that barely compress at all.</li>
+</ul>
+
+<h2 id="participants">Pattern Participants</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Java Element</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Component</strong></td>
+        <td><code>DataSource</code></td>
+        <td>Common interface (<code>write(String)</code>, <code>read()</code>) shared by core sinks and all decorators.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Component</strong></td>
+        <td><code>InMemoryFileSink</code></td>
+        <td>Base object providing the core read/write storage behavior.</td>
+      </tr>
+      <tr>
+        <td><strong>Base Decorator</strong></td>
+        <td><code>DataSourceDecorator</code></td>
+        <td>Abstract wrapper holding <code>protected final DataSource wrappee</code> and delegating by default.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Decorators</strong></td>
+        <td><code>LogDecorator</code>, <code>EncryptDecorator</code>, <code>CompressDecorator</code></td>
+        <td>Each adds one focused responsibility before/after delegating to <code>wrappee</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Decorator Pattern — Stackable DataSource Pipeline",
+      "subtitle": "Click any class to inspect how decorators implement DataSource AND wrap another DataSource",
+      "classes": [
+        {
+          "id": "ds",
+          "name": "DataSource",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+write(data: String): void", "+read(): String"],
+          "responsibility": "Component interface shared by the core sink and every wrapper layer."
+        },
+        {
+          "id": "base",
+          "name": "DataSourceDecorator",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": ["#wrappee: DataSource"],
+          "methods": ["+write(data: String): void", "+read(): String"],
+          "responsibility": "Base decorator holding the wrapped DataSource and forwarding calls."
+        },
+        {
+          "id": "sink",
+          "name": "InMemoryFileSink",
+          "layer": "entity",
+          "attributes": ["-filename: String", "-stored: String"],
+          "methods": ["+write(data: String): void", "+read(): String"],
+          "responsibility": "Concrete Component storing final transformed bytes/text."
+        },
+        {
+          "id": "log",
+          "name": "LogDecorator",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+write(data: String): void", "+read(): String"],
+          "responsibility": "Adds audit logging before writing and after reading."
+        },
+        {
+          "id": "enc",
+          "name": "EncryptDecorator",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+write(data: String): void", "+read(): String"],
+          "responsibility": "Encodes/encrypts payload on write and decodes/decrypts on read."
+        },
+        {
+          "id": "cmp",
+          "name": "CompressDecorator",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+write(data: String): void", "+read(): String"],
+          "responsibility": "Compresses payload on write and decompresses on read."
+        }
+      ],
+      "relations": [
+        { "from": "sink", "to": "ds", "type": "implements", "label": "implements" },
+        { "from": "base", "to": "ds", "type": "implements", "label": "implements" },
+        { "from": "base", "to": "ds", "type": "aggregation", "label": "wrappee" },
+        { "from": "log", "to": "base", "type": "extends", "label": "extends" },
+        { "from": "enc", "to": "base", "type": "extends", "label": "extends" },
+        { "from": "cmp", "to": "base", "type": "extends", "label": "extends" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">Execution Flow &amp; Step-by-Step Animation</h2>
+
+<p>Follow a <code>write("hi")</code> call through the Russian-doll wrapper chain from <code>LogDecorator</code> down to <code>FileSink</code>:</p>
+
+<div data-widget="anim-dp-decorator"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.util.Base64;
+import java.util.Objects;
+
+public class DecoratorPatternDemo {
+
+    // Component interface
+    interface DataSource {
+        void write(String data);
+        String read();
+    }
+
+    // Concrete Component (core sink)
+    static class InMemoryFileSink implements DataSource {
+        private final String filename;
+        private String stored = "";
+
+        InMemoryFileSink(String filename) {
+            this.filename = Objects.requireNonNull(filename);
+        }
+
+        @Override
+        public void write(String data) {
+            this.stored = data;
+            System.out.println("  [FileSink:" + filename + "] wrote " + data.length() + " chars -&gt; " + data);
+        }
+
+        @Override
+        public String read() {
+            return stored;
+        }
+    }
+
+    // Base Decorator: implements DataSource AND wraps a DataSource
+    static abstract class DataSourceDecorator implements DataSource {
+        protected final DataSource wrappee;
+
+        protected DataSourceDecorator(DataSource wrappee) {
+            this.wrappee = Objects.requireNonNull(wrappee, "wrappee must not be null");
+        }
+
+        @Override public void write(String data) { wrappee.write(data); }
+        @Override public String read() { return wrappee.read(); }
+    }
+
+    // Decorator #1: Audit Logging
+    static class LogDecorator extends DataSourceDecorator {
+        LogDecorator(DataSource wrappee) { super(wrappee); }
+
+        @Override
+        public void write(String data) {
+            System.out.println("  [LogDecorator] Audit write: payload length=" + data.length());
+            super.write(data);
+        }
+
+        @Override
+        public String read() {
+            String result = super.read();
+            System.out.println("  [LogDecorator] Audit read: payload length=" + result.length());
+            return result;
+        }
+    }
+
+    // Decorator #2: Simulated Reversible Encoding (illustrates AES-256 layer)
+    static class EncryptDecorator extends DataSourceDecorator {
+        private static final String PREFIX = "ENC:";
+        EncryptDecorator(DataSource wrappee) { super(wrappee); }
+
+        @Override
+        public void write(String data) {
+            String encoded = PREFIX + Base64.getEncoder().encodeToString(data.getBytes(StandardCharsets.UTF_8));
+            System.out.println("  [EncryptDecorator] Encrypted payload");
+            super.write(encoded);
+        }
+
+        @Override
+        public String read() {
+            String raw = super.read();
+            if (!raw.startsWith(PREFIX)) return raw;
+            byte[] decoded = Base64.getDecoder().decode(raw.substring(PREFIX.length()));
+            return new String(decoded, StandardCharsets.UTF_8);
+        }
+    }
+
+    // Decorator #3: Lightweight Run-Tag Compression wrapper (illustrates gzip layer)
+    static class CompressDecorator extends DataSourceDecorator {
+        private static final String PREFIX = "GZ[";
+        private static final String SUFFIX = "]";
+        CompressDecorator(DataSource wrappee) { super(wrappee); }
+
+        @Override
+        public void write(String data) {
+            String compressed = PREFIX + data + SUFFIX;
+            System.out.println("  [CompressDecorator] Compressed payload");
+            super.write(compressed);
+        }
+
+        @Override
+        public String read() {
+            String raw = super.read();
+            if (raw.startsWith(PREFIX) &amp;&amp; raw.endsWith(SUFFIX)) {
+                return raw.substring(PREFIX.length(), raw.length() - 1);
+            }
+            return raw;
+        }
+    }
+
+    public static void main(String[] args) {
+        // Stack decorators dynamically at runtime: Log -&gt; Encrypt -&gt; Compress -&gt; FileSink
+        DataSource pipeline = new LogDecorator(
+                new EncryptDecorator(
+                        new CompressDecorator(
+                                new InMemoryFileSink("salaries.csv")
+                        )
+                )
+        );
+
+        String secret = "alice,120000;bob,135000";
+        System.out.println("=== WRITE ===");
+        pipeline.write(secret);
+
+        System.out.println("\n=== READ ===");
+        String restored = pipeline.read();
+        System.out.println("Restored plaintext: " + restored);
+        System.out.println("Round-trip match? " + secret.equals(restored));
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code>=== WRITE ===
+  [LogDecorator] Audit write: payload length=23
+  [EncryptDecorator] Encrypted payload
+  [CompressDecorator] Compressed payload
+  [FileSink:salaries.csv] wrote 39 chars -&gt; GZ[ENC:YWxpY2UsMTIwMDAwO2JvYiwxMzUwMDA=]
+
+=== READ ===
+  [LogDecorator] Audit read: payload length=23
+Restored plaintext: alice,120000;bob,135000
+Round-trip match? true</code></pre>
+
+<h2 id="walkthrough">Code Walkthrough &amp; After vs Before Comparison</h2>
+
+<p>Notice the clean symmetry: on <code>write()</code>, calls flow <code>Log → Encrypt → Compress → FileSink</code>; on <code>read()</code>, values unwind <code>FileSink → Compress → Encrypt → Log</code>. (In production with real GZIP and AES-256, you would place <code>CompressDecorator</code> <em>outside</em> <code>EncryptDecorator</code> so plaintext is compressed <strong>before</strong> encryption!) Same exact classes — you just swap two lines in the constructor chain.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Inheritance)</th>
+        <th>After (Decorator)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Class Growth (N features)</strong></td>
+        <td><strong>2<sup>N</sup></strong> combinatorial subclasses</td>
+        <td><strong>N</strong> small focused decorators</td>
+      </tr>
+      <tr>
+        <td><strong>Feature Ordering</strong></td>
+        <td>Hardcoded at compile time</td>
+        <td>Rearranged in 2 lines at runtime</td>
+      </tr>
+      <tr>
+        <td><strong>Single Responsibility</strong></td>
+        <td>Combo classes mix encryption + gzip</td>
+        <td>Each decorator owns 1 concern</td>
+      </tr>
+      <tr>
+        <td><strong>Optional Composition</strong></td>
+        <td>Requires subclass per subset</td>
+        <td>Wrap only the layers you need</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid-principles">How Decorator Aligns with SOLID Principles</h2>
+
+<ul>
+  <li><strong>Single Responsibility Principle (SRP):</strong> Encryption, compression, and audit logging each live in their own focused class.</li>
+  <li><strong>Open/Closed Principle (OCP):</strong> Add a new capability (e.g., <code>ChecksumDecorator</code>) without touching <code>InMemoryFileSink</code> or any existing decorator.</li>
+  <li><strong>Liskov Substitution Principle (LSP):</strong> Every decorator honors the exact <code>DataSource</code> contract and is freely substitutable for the core sink.</li>
+</ul>
+
+<h2 id="real-world">Real-World Applications (JDK &amp; Spring Boot)</h2>
+
+<ul>
+  <li><strong>Java I/O Streams (<code>java.io</code>):</strong> Classic textbook Decorator — <code>new BufferedReader(new InputStreamReader(new FileInputStream("data.txt")))</code> stacks buffering and decoding cleanly.</li>
+  <li><strong>Java Collections Wrappers:</strong> <code>Collections.synchronizedList(list)</code>, <code>Collections.unmodifiableList(list)</code>, and <code>Collections.checkedList(list, String.class)</code> decorate any <code>List</code> dynamically.</li>
+  <li><strong>Notification &amp; Coffee Systems:</strong> Wrapping an <code>EmailNotifier</code> with <code>SmsDecorator</code> and <code>SlackDecorator</code>, or wrapping an <code>Espresso</code> with <code>MilkDecorator</code> and <code>CaramelDecorator</code>.</li>
+  <li><strong>Servlet &amp; HTTP Filters:</strong> <code>HttpServletRequestWrapper</code> / <code>HttpServletResponseWrapper</code> decorate HTTP requests/responses to add caching, compression, or header rewriting.</li>
+</ul>
+
+<h2 id="pros-cons">Advantages, Trade-offs &amp; When to Use / Avoid</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Pros &amp; When to Use</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Add, remove, or reorder behaviors dynamically at runtime.</li>
+      <li>Eliminates exponential subclass explosion (<strong>2<sup>N</sup> → N</strong>).</li>
+      <li>Composes cleanly with dependency injection and builder helpers.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Cons &amp; When to Avoid</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Deeply nested constructor chains can be hard to read and debug (ugly stack traces).</li>
+      <li>Wrapping breaks object identity checks (<code>wrapper == original</code> is <code>false</code>).</li>
+      <li>Order-sensitive bugs happen if callers accidentally wrap layers backward.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="related-patterns">Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/proxy"><strong>Proxy:</strong></a> Same UML shape, different intent — Proxy manages <em>access/lifecycle</em> (usually instantiated internally); Decorator adds <em>stackable behaviors</em> assembled by the client.</li>
+  <li><a href="#/chapter/design-patterns/composite"><strong>Composite:</strong></a> Holds <em>0..N children</em> to model a tree; Decorator holds <em>1 child</em> to layer behavior.</li>
+  <li><a href="#/chapter/design-patterns/adapter"><strong>Adapter:</strong></a> <em>Changes</em> the interface; Decorator <em>preserves</em> the interface.</li>
+  <li><a href="#/chapter/design-patterns/chain-of-responsibility"><strong>Chain of Responsibility:</strong></a> Handlers can short-circuit and stop propagation; Decorators normally always delegate and augment the call.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Decorator Mistakes</div>
+  <ul>
+    <li><strong>Ignoring wrapping order:</strong> Always compress <em>before</em> encrypting — encrypting first turns data into incompressible noise.</li>
+    <li><strong>Checking <code>instanceof</code> on a decorated object:</strong> Once wrapped in <code>LogDecorator</code>, checking <code>source instanceof InMemoryFileSink</code> returns <code>false</code>. Program strictly to the <code>DataSource</code> interface!</li>
+    <li><strong>Using Decorator when a single Config/Strategy suffices:</strong> Don't wrap 6 layers when simple configuration flags are clearer.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How is Decorator different from Proxy if both implement the same interface and wrap another object?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Intent and control:</strong> <strong>Decorator</strong> adds composable, stackable responsibilities chosen by the <em>caller</em> (<code>new Log(new Compress(sink))</code>). <strong>Proxy</strong> controls <em>access, lifecycle, caching, or security</em> to a real subject — often hiding the real object behind the scenes and creating or managing it lazily.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why does the order of Decorators matter in real pipelines?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Each layer transforms the input before passing it onward. For example, <code>EncryptDecorator(CompressDecorator(sink))</code> compresses structured plaintext first (great ratio) and encrypts the compact output. Reversing the order tries to compress random ciphertext, wasting CPU and increasing file size.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is Decorator preferred over inheritance for optional features like Milk, Sugar, and Whip on Coffee?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Inheritance requires a separate static subclass for every combination (2<sup>N</sup> explosion), cannot even express "double Milk" cleanly, and freezes behavior at compile time. Decorator wraps any combination — even repeating the same wrapper twice — at runtime using only N small classes.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-decorator">
+  <script type="application/json">
+    {
+      "title": "Decorator Pattern Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "You have 4 optional DataSource features (Logging, Encryption, Compression, Checksum). How many concrete classes do you need with Inheritance combinations vs Decorator?",
+          "options": [
+            "16 combinations vs 4 decorators (+ 1 core sink)",
+            "4 combinations vs 16 decorators",
+            "8 combinations vs 8 decorators",
+            "16 combinations vs 16 decorators"
+          ],
+          "answer": 0,
+          "explanation": "Decorator avoids the 2^N subclass explosion by letting callers compose N independent wrappers dynamically."
+        },
+        {
+          "type": "True / False",
+          "question": "A Decorator changes the interface of the wrapped object so clients call completely different method names.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Changing the interface is the Adapter pattern. A Decorator preserves the exact same interface as the wrapped component so layers remain interchangeable."
+        },
+        {
+          "type": "Scenario",
+          "question": "Which JDK class hierarchy is the most famous real-world example of the Decorator pattern?",
+          "options": [
+            "java.lang.StringBuilder",
+            "java.io.BufferedInputStream wrapping FileInputStream / GZIPInputStream",
+            "java.lang.Runtime.getRuntime()",
+            "java.util.Optional"
+          ],
+          "answer": 1,
+          "explanation": "java.io streams share InputStream/OutputStream contracts and stack buffering, decompression, and data reading dynamically via wrappers."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "You want both GZIP compression and AES-256 encryption on a JSON file written through DataSource decorators. Which wrapping order is correct on write()?",
+          "options": [
+            "Encrypt outer, Compress inner (encrypt first, then compress)",
+            "Compress outer, Encrypt inner (compress first, then encrypt)",
+            "Order never affects compression ratio",
+            "Both layers must be combined into a single subclass"
+          ],
+          "answer": 1,
+          "explanation": "Compressing structured JSON plaintext first achieves high space savings; encrypting first produces high-entropy bytes that cannot be compressed effectively."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">Practice Exercise</h2>
+<div class="card">
+  <p><strong>Challenge:</strong> Build a Notification pipeline using Decorator: <code>interface Notifier { void send(String msg); }</code> with core <code>EmailNotifier</code>, plus <code>SmsDecorator</code> and <code>SlackDecorator</code>. Bonus: add a <code>RetryDecorator(Notifier wrappee, int maxAttempts)</code> that retries transient <code>RuntimeException</code> failures cleanly.</p>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Decorator = Runtime Wrapper Stack:</strong> Implements the same interface and holds 1 wrapped component to layer behaviors dynamically.</li>
+    <li>Collapses <strong>2<sup>N</sup> subclass explosion</strong> down to <strong>N</strong> cohesive wrappers.</li>
+    <li>Always verify wrapping order (e.g., compress <em>before</em> encrypt) and program to the Component interface, never concrete wrapper classes.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/proxy">Proxy</a> · <a href="#/chapter/design-patterns/composite">Composite</a> · <a href="#/chapter/design-patterns/adapter">Adapter</a> · <a href="#/chapter/solid/ocp">Open/Closed Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/facade">Structural: Facade →</a></li>
+  </ul>
+</div>

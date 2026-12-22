@@ -1,0 +1,537 @@
+<!-- Flagship HLD Case Study: High-Demand Ticket Booking Platform -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Ticket Booking System — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> <strong>Zero double-booking</strong> (strict CP correctness for seat inventory) under <strong>extreme flash-sale spikes</strong> (e.g., 1M fans hitting “Buy” for 50,000 concert seats at 10:00:00 AM sharp!).</li>
+      <li><strong>Two-Tier Traffic Shield:</strong> (1) Static catalog/event pages cached heavily on <strong>CDN</strong>. (2) <strong>Virtual Waiting Room (VWR)</strong> at the edge issues signed FIFO/lottery queue tokens so only a steady, survivable rate (e.g., 2,000 users/s) enters the booking core — <em>queue-based load leveling</em>!</li>
+      <li><strong>Two-Phase Booking State Machine:</strong> <code>AVAILABLE → HELD (TTL 10 min) → BOOKED</code> (or expired back to <code>AVAILABLE</code>). Never hold a database row lock across a human typing their credit card number!</li>
+      <li><strong>Atomic Seat Locking:</strong> Use <strong>Redis Lua script / Redlock</strong> for ultra-fast temporary holds AND enforce a <strong>PostgreSQL atomic invariant</strong> (unique constraint + conditional <code>UPDATE ... WHERE status='AVAILABLE' OR hold_expires_at &lt; NOW()</code>) as the final source of truth!</li>
+      <li><strong>Payment Ambiguity:</strong> Always use <code>Idempotency-Key</code> with the PSP; if payment succeeds at second 10:02 after hold expired, refund/compensate automatically (Saga) rather than double-selling the seat.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this flagship case study, you will be able to:</p>
+  <ul>
+    <li>Design a Ticketmaster/BookMyShow-style platform that guarantees <strong>strict zero double-booking</strong> even under massive concurrent bursts.</li>
+    <li>Architect a <strong>Virtual Waiting Room &amp; Queue-Based Load Leveling</strong> layer to absorb 100× flash-sale traffic spikes without crashing the database.</li>
+    <li>Implement the <strong>two-phase seat hold pattern</strong> with TTL expiration using both Redis atomic locks and PostgreSQL conditional updates.</li>
+    <li>Handle real-world payment edge cases: delayed webhooks, double clicks, expired holds during 3DS authentication, and compensating refunds.</li>
+    <li>Explain <strong>CAP trade-offs</strong> cleanly: AP/cached for browsing catalogs, strictly <strong>CP (consistent)</strong> for seat reservation and checkout.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🎟️ Real-World Analogy — Velvet-Rope Box Office &amp; 10-Minute Sand Timer</div>
+  <p>When a blockbuster concert goes on sale, letting 100,000 fans stampede the ticket counter simultaneously shatters the glass and causes two clerks to hand out Seat A12 twice. Instead, security sets up a velvet rope outside (<strong>Virtual Waiting Room</strong>) giving everyone a numbered wristband and admitting 200 people per minute through the door. Inside, a clerk pulls Seat A12 off the peg board, flips a <strong>10-minute sand timer (TTL hold)</strong>, and points you to the cashier. If you pay before the sand runs out, your name is stamped permanently in ink (<strong>SQL COMMIT</strong>). If you walk away, the clerk puts Seat A12 right back on the board for the next fan.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION A: PROBLEM UNDERSTANDING -->
+<!-- ====================================================================== -->
+<h2 id="section-a-problem">A. Problem Understanding</h2>
+<p>A ticket booking system (concerts, sports stadiums, movies, airlines) looks deceptively simple on a quiet Tuesday afternoon — browse shows, pick seats, pay. The entire engineering challenge explodes during <strong>flash-sale spikes</strong>: a single stadium event with 50,000 seats can draw <strong>1,000,000+ concurrent buyers at the exact second tickets go live</strong>.</p>
+<p>Unlike social likes (where eventual consistency is great) or driver locations (where dropping one ping is harmless), seat inventory demands <strong>strict linearizable correctness</strong>: selling Seat A12 to two customers is a catastrophic business failure. Yet holding a database transaction open for 5–10 minutes while a user types their card details would instantly exhaust every DB connection pool.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION B: REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="section-b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Event Discovery:</strong> Browse cities, venues, shows, and event details (read-heavy, cacheable).</li>
+      <li><strong>Seat Map Availability:</strong> View interactive seat map showing <code>AVAILABLE</code>, <code>HELD</code>, and <code>BOOKED</code> states.</li>
+      <li><strong>Atomic Seat Hold (TTL):</strong> Temporarily reserve 1–6 selected seats for 10 minutes while completing checkout.</li>
+      <li><strong>Virtual Waiting Room:</strong> Queue excess traffic smoothly during high-demand drops with live position updates.</li>
+      <li><strong>Payment &amp; Ticket Issuance:</strong> Capture payment idempotently, confirm booking, generate signed QR e-ticket, send confirmation email/SMS.</li>
+      <li><strong>Auto-Release on Expiry/Cancel:</strong> Release unpaid holds automatically when TTL expires or user cancels.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Zero Double-Booking (Strict CP):</strong> Under no race condition or retry may two confirmed bookings own the same <code>(show_id, seat_id)</code>.</li>
+      <li><strong>Spike Resilience:</strong> Absorb 100× instantaneous traffic bursts cleanly via CDN + Virtual Waiting Room load leveling.</li>
+      <li><strong>Low Latency:</strong> Browse/seat map &lt; 200 ms P95; atomic seat lock attempt &lt; 100 ms P99 (post-admission).</li>
+      <li><strong>High Availability:</strong> 99.99% for browsing; graceful queuing/throttling (never 500 crashes!) during extreme drops.</li>
+      <li><strong>Auditability:</strong> Complete immutable booking &amp; payment ledger for refunds and chargeback disputes.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Explicit Scope &amp; Assumptions</h3>
+<ul>
+  <li><strong>In Scope:</strong> Seat availability, atomic seat locking, concurrent booking, TTL expiration, payment integration + Saga compensation, double-booking prevention, Virtual Waiting Room &amp; queue-based load leveling.</li>
+  <li><strong>Out of Scope:</strong> Secondary ticket resale marketplace, physical stadium turnstile hardware protocols, dynamic flight-fare airline pricing rules (GDS).</li>
+  <li><strong>Key Assumption:</strong> A single user may lock at most 6 seats per booking session; hold TTL is 10 minutes (600 seconds).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION C: CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="section-c-capacity">C. Capacity Estimation (Hypothetical Educational Estimates)</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Hypothetical Educational Estimates</div>
+  <p>These numbers are <strong>hypothetical, rounded educational estimates</strong> illustrating the massive gap between average daily load and single-event flash-sale peaks.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Formula &amp; Assumptions</th>
+        <th>Estimated Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Steady-State Daily Bookings</strong></td>
+        <td>1M tickets sold/day ÷ 86,400 sec</td>
+        <td><strong>~12 bookings/s avg</strong> (tiny!)</td>
+      </tr>
+      <tr>
+        <td><strong>Flash-Sale Spike (Single Event)</strong></td>
+        <td>500K fans refresh &amp; hit “Join/Reserve” in a 5-second window</td>
+        <td><strong>~100,000+ req/s spike!</strong></td>
+      </tr>
+      <tr>
+        <td><strong>VWR Admitted Throughput</strong></td>
+        <td>Admit steady survivable rate into booking core (e.g., 1,000–2,000 buyers/s)</td>
+        <td><strong>~2,000 active holds/s max</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Seat Map Read Traffic</strong></td>
+        <td>50K seats/stadium; if uncached JSON is 500 KB × 50K viewers/s = 25 GB/s!</td>
+        <td><strong>Compress + delta-cache!</strong> (static layout on CDN; tiny 6 KB bitset/delta for live state)</td>
+      </tr>
+      <tr>
+        <td><strong>5-Year Booking Storage</strong></td>
+        <td>1M/day × 365 × 5 yrs × 1 KB booking record</td>
+        <td><strong>~1.8 TB</strong> (easily fits PostgreSQL!)</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Design Takeaway:</strong> Notice that steady-state storage (1.8 TB in 5 years) is tiny — <em>storage is NOT the problem!</em> The two real enemies are <strong>hot-row write contention</strong> on a single <code>show_id</code> and <strong>100,000 RPS flash-sale thundering herds</strong>. Partitioning the booking core by <code>show_id</code> and shielding it behind a Virtual Waiting Room turns an impossible stampede into a boring, predictable workload.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION D: API DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="section-d-api">D. API Design (REST + Waiting Room Token)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Method &amp; Endpoint</th>
+        <th>Purpose &amp; Headers</th>
+        <th>Auth &amp; Idempotency</th>
+        <th>Key Errors</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>POST /v1/events/{show_id}/queue/join</code></td>
+        <td>Join Virtual Waiting Room; returns <code>queue_id</code> &amp; position estimate</td>
+        <td>Authenticated + Bot/CAPTCHA verified</td>
+        <td><code>429</code> bot blocked</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/events/{show_id}/queue/status</code></td>
+        <td>Poll / SSE position; when admitted returns short-lived signed <code>X-Admission-Token</code></td>
+        <td>Bearer JWT</td>
+        <td><code>200</code> waiting or admitted</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/shows/{show_id}/availability</code></td>
+        <td>Return compressed status map/bitset (static geometry fetched from CDN!)</td>
+        <td><code>X-Admission-Token</code> (for hot drops)</td>
+        <td><code>200</code>, <code>403</code> not admitted</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/shows/{show_id}/holds</code></td>
+        <td>Atomically hold <code>seat_ids[]</code> for 10 min; returns <code>booking_id</code> &amp; <code>hold_expires_at</code></td>
+        <td>JWT + <code>X-Admission-Token</code> + <code>Idempotency-Key</code></td>
+        <td><code>201</code>, <code>409 Conflict</code> seat already taken</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/bookings/{id}/confirm</code></td>
+        <td>Submit <code>payment_intent_id</code> to finalize held seats &amp; issue QR ticket</td>
+        <td>JWT + <code>Idempotency-Key</code></td>
+        <td><code>200</code>, <code>410 Gone</code> hold expired, <code>402</code> payment failed</td>
+      </tr>
+      <tr>
+        <td><code>DELETE /v1/bookings/{id}/hold</code></td>
+        <td>Release held seats explicitly so others can buy immediately</td>
+        <td>JWT (owner only)</td>
+        <td><code>204</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION E: DATA MODEL -->
+<!-- ====================================================================== -->
+<h2 id="section-e-data-model">E. Data Model &amp; Concurrency-Safe Schema</h2>
+<p>PostgreSQL is the gold-standard <strong>System of Record</strong> here because we need strong ACID transactions, row-level conditional updates, and partial unique indexes.</p>
+
+<pre><code>-- Static Venues &amp; Seats (cached forever on CDN as JSON/SVG geometry)
+CREATE TABLE venues (
+  venue_id   BIGINT PRIMARY KEY,
+  name       VARCHAR(150) NOT NULL,
+  city       VARCHAR(80) NOT NULL
+);
+
+CREATE TABLE shows (
+  show_id       BIGINT PRIMARY KEY,
+  venue_id      BIGINT NOT NULL REFERENCES venues(venue_id),
+  event_title   VARCHAR(200) NOT NULL,
+  starts_at     TIMESTAMPTZ NOT NULL,
+  sale_opens_at TIMESTAMPTZ NOT NULL,
+  status        VARCHAR(20) NOT NULL DEFAULT 'ON_SALE'
+);
+
+-- Core Inventory Table: ONE row per (show_id, seat_id)
+-- Note: Composite PK guarantees a seat can only appear ONCE per show!
+CREATE TABLE show_seats (
+  show_id         BIGINT NOT NULL,
+  seat_id         VARCHAR(20) NOT NULL,  -- e.g. 'SEC102-R4-S12'
+  price_cents     INT NOT NULL,
+  status          VARCHAR(16) NOT NULL DEFAULT 'AVAILABLE', -- AVAILABLE | HELD | BOOKED
+  held_by_booking UUID NULL,
+  hold_expires_at TIMESTAMPTZ NULL,
+  version         INT NOT NULL DEFAULT 1, -- Optimistic locking counter
+  PRIMARY KEY (show_id, seat_id)
+);
+-- Fast lookup for expired holds reaper job
+CREATE INDEX idx_show_seats_expiry ON show_seats(hold_expires_at) WHERE status = 'HELD';
+
+-- Bookings &amp; Immutable Payment State
+CREATE TABLE bookings (
+  booking_id      UUID PRIMARY KEY,
+  show_id         BIGINT NOT NULL,
+  user_id         BIGINT NOT NULL,
+  status          VARCHAR(20) NOT NULL, -- HELD | CONFIRMED | EXPIRED | CANCELLED | REFUNDED
+  total_cents     INT NOT NULL,
+  currency        CHAR(3) NOT NULL DEFAULT 'USD',
+  payment_ref     VARCHAR(120) UNIQUE,
+  idempotency_key VARCHAR(120) UNIQUE NOT NULL,
+  expires_at      TIMESTAMPTZ NOT NULL,
+  created_at      TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Atomic All-or-Nothing Hold Query (inside a single DB transaction)
+-- Guarantees ZERO double-booking even if two requests hit simultaneously!
+UPDATE show_seats
+SET status          = 'HELD',
+    held_by_booking = $booking_id,
+    hold_expires_at = NOW() + INTERVAL '10 minutes',
+    version         = version + 1
+WHERE show_id = $show_id
+  AND seat_id = ANY($seat_ids)
+  AND (status = 'AVAILABLE' OR (status = 'HELD' AND hold_expires_at &lt; NOW()));
+-- Application checks: rows_updated == seat_ids.length! Otherwise ROLLBACK and return 409 Conflict.</code></pre>
+
+<!-- ====================================================================== -->
+<!-- SECTION F: HIGH-LEVEL ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="section-f-architecture">F. High-Level Architecture</h2>
+<div class="diagram-container" style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 980 480" role="img" aria-label="High-Demand Ticket Booking Architecture Diagram" style="width:100%; max-width:980px; height:auto; display:block; margin:0 auto; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:12px;">
+    <defs>
+      <marker id="tk-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+      <marker id="tk-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"></path>
+      </marker>
+    </defs>
+    <text x="20" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">TRAFFIC SHIELD &amp; EDGE</text>
+    <text x="300" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">BOOKING CORE SERVICES</text>
+    <text x="580" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">LOCKS, DB &amp; QUEUE</text>
+    <text x="795" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">EXTERNAL &amp; STORAGE</text>
+
+    <rect x="20" y="80" width="115" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="77" y="105" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">1M Fans</text>
+    <text x="77" y="123" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Web / Mobile</text>
+
+    <rect x="20" y="205" width="115" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+    <text x="77" y="231" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">DNS + CDN + WAF</text>
+    <text x="77" y="249" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Static Maps &amp; Bots</text>
+
+    <rect x="160" y="80" width="110" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.8"/>
+    <text x="215" y="105" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:10.5px; font-weight:700;">Waiting Room</text>
+    <text x="215" y="122" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:8.6px;">Queue + Token Gate</text>
+
+    <rect x="160" y="195" width="110" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="215" y="220" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:10.5px; font-weight:700;">LB / API GW</text>
+    <text x="215" y="237" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:8.6px;">Verify Token</text>
+
+    <rect x="305" y="65" width="225" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="417" y="88" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Event &amp; Seat Map Svc</text>
+    <text x="417" y="105" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Availability Bitsets / Cache</text>
+
+    <rect x="305" y="135" width="225" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="417" y="159" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Booking &amp; Hold Svc</text>
+    <text x="417" y="177" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Atomic Lock, TTL, State FSM</text>
+
+    <rect x="305" y="210" width="225" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="417" y="233" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Payment &amp; Saga Svc</text>
+    <text x="417" y="250" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Idempotent Charge / Refund</text>
+
+    <rect x="305" y="280" width="225" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.4"/>
+    <text x="417" y="303" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Hold Expiry Reaper</text>
+    <text x="417" y="320" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Reclaims Unpaid Seats</text>
+
+    <rect x="570" y="65" width="185" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+    <text x="662" y="90" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Redis Cluster</text>
+    <text x="662" y="108" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Fast Lua Locks + Seat Cache</text>
+
+    <rect x="570" y="145" width="185" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.8"/>
+    <text x="662" y="171" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">PostgreSQL (CP)</text>
+    <text x="662" y="189" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">ACID Seat Truth + Ledger</text>
+
+    <rect x="570" y="230" width="185" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="662" y="255" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Kafka (Events)</text>
+    <text x="662" y="273" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Confirmed / Expired / Notify</text>
+
+    <rect x="795" y="65" width="165" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="877" y="90" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:10.5px; font-weight:700;">External: PSP</text>
+    <text x="877" y="108" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Stripe / Razorpay / 3DS</text>
+
+    <rect x="795" y="145" width="165" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="877" y="170" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:10.5px; font-weight:700;">S3 (E-Tickets)</text>
+    <text x="877" y="188" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Signed PDFs &amp; QR Assets</text>
+
+    <rect x="795" y="230" width="165" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="877" y="255" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:10.5px; font-weight:700;">External: Email/SMS</text>
+    <text x="877" y="273" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">SendGrid / Twilio / Push</text>
+
+    <rect x="570" y="320" width="390" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.4"/>
+    <text x="765" y="343" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Async Ticket Issuer &amp; Notification Worker</text>
+    <text x="765" y="360" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Consumes BookingConfirmed → Generates Signed QR → Sends Email/SMS</text>
+
+    <!-- Arrows -->
+    <line x1="135" y1="109" x2="160" y2="109" stroke="var(--accent-amber)" stroke-width="1.8" marker-end="url(#tk-arrow)"/>
+    <line x1="77" y1="138" x2="77" y2="205" stroke="var(--accent-purple)" stroke-width="1.5" marker-end="url(#tk-arrow)"/>
+    <line x1="215" y1="146" x2="215" y2="195" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#tk-cyan)"/>
+    <line x1="270" y1="212" x2="305" y2="95" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#tk-arrow)"/>
+    <line x1="270" y1="220" x2="305" y2="163" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#tk-cyan)"/>
+    <line x1="270" y1="230" x2="305" y2="236" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#tk-arrow)"/>
+    <line x1="530" y1="91" x2="570" y2="91" stroke="var(--accent-rose)" stroke-width="1.5" marker-end="url(#tk-arrow)"/>
+    <line x1="530" y1="155" x2="570" y2="102" stroke="var(--accent-rose)" stroke-width="1.5" marker-end="url(#tk-arrow)"/>
+    <line x1="530" y1="168" x2="570" y2="174" stroke="var(--accent-blue)" stroke-width="1.8" marker-end="url(#tk-cyan)"/>
+    <line x1="530" y1="306" x2="570" y2="190" stroke="var(--accent-amber)" stroke-width="1.4" stroke-dasharray="4 2" marker-end="url(#tk-arrow)"/>
+    <line x1="530" y1="236" x2="795" y2="98" stroke="var(--text-muted)" stroke-width="1.4" stroke-dasharray="5 3" marker-end="url(#tk-arrow)"/>
+    <line x1="530" y1="178" x2="570" y2="255" stroke="var(--accent-amber)" stroke-width="1.4" marker-end="url(#tk-arrow)"/>
+    <line x1="662" y1="288" x2="662" y2="320" stroke="var(--accent-emerald)" stroke-width="1.5" marker-end="url(#tk-arrow)"/>
+    <line x1="877" y1="320" x2="877" y2="288" stroke="var(--accent-emerald)" stroke-width="1.4" marker-end="url(#tk-arrow)"/>
+    <line x1="830" y1="320" x2="830" y2="203" stroke="var(--accent-purple)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#tk-arrow)"/>
+    <text x="490" y="425" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Queue-based load leveling: Waiting Room smooths 100K/s spike → 2K/s steady core throughput</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION G: REQUEST & DATA FLOW -->
+<!-- ====================================================================== -->
+<h2 id="section-g-flow">G. Request &amp; Data Flow (High-Demand Drop Trace)</h2>
+<ol>
+  <li><strong>Waiting Room Admission:</strong> At 10:00 AM, 500K fans hit the drop page (served statically from CDN). The Virtual Waiting Room assigns randomized/FIFO queue positions (anti-bot gate) and drains e.g. 2,000 users/sec by issuing signed HMAC <code>X-Admission-Token</code> passes (TTL 15 min).</li>
+  <li><strong>Seat Map Render:</strong> Admitted user downloads the static SVG/JSON venue geometry from CDN and fetches the tiny compressed live seat-status bitset from Redis (refreshed every 1–2s).</li>
+  <li><strong>Atomic Hold Attempt:</strong> User picks Seats A12 &amp; A13 and submits <code>POST /v1/shows/{id}/holds</code>. Booking Service executes an atomic Redis Lua check (optional fast rejection) <em>followed by</em> the PostgreSQL conditional transaction updating both rows only if <code>AVAILABLE</code> or expired. If only 1 of 2 seats succeeded, transaction rolls back completely and returns <code>409 Conflict</code>.</li>
+  <li><strong>Checkout &amp; Payment:</strong> User enters card/UPI details safely within the 10-minute timer. Payment Service creates a PSP PaymentIntent using the booking’s <code>Idempotency-Key</code>.</li>
+  <li><strong>Confirm &amp; Issue Ticket:</strong> On verified PSP webhook / sync response, Booking Service checks the booking hasn’t expired, atomically flips seats to <code>BOOKED</code>, commits booking <code>CONFIRMED</code>, invalidates seat-map cache, and emits <code>BookingConfirmed</code> to Kafka. Async workers generate the signed QR PDF in S3 and email/SMS it.</li>
+  <li><strong>Expiry Cleanup:</strong> If user abandons checkout, the Hold Expiry Reaper sweeps rows where <code>status='HELD' AND hold_expires_at &lt; NOW()</code> every 5–10 seconds, resets them to <code>AVAILABLE</code>, and updates the Redis availability map.</li>
+</ol>
+
+<!-- ====================================================================== -->
+<!-- SECTION H: DEEP DIVES -->
+<!-- ====================================================================== -->
+<h2 id="section-h-deep-dives">H. Engineering Deep Dives</h2>
+
+<h3>1. Defeating Double-Booking: Redis Lua + PostgreSQL Double Barrier</h3>
+<p>Never rely solely on a distributed Redis lock as your only correctness guard! Network partitions or GC pauses can cause lock expiration while a slow worker still thinks it owns the lock (the classic <em>Kleppmann fencing-token</em> problem). Therefore:</p>
+<ul>
+  <li><strong>Fast Front Gate (Redis Lua):</strong> Absorbs 99% of colliding taps on Seat A12 in &lt; 1 ms so PostgreSQL doesn’t even waste CPU parsing doomed transactions.</li>
+  <li><strong>Authoritative Truth (PostgreSQL ACID):</strong> Final conditional <code>UPDATE ... WHERE status='AVAILABLE' OR hold_expires_at &lt; NOW()</code> with row-level locking inside one transaction guarantees strict serializability — even if Redis completely resets mid-sale.</li>
+</ul>
+
+<h3>2. Virtual Waiting Room (Queue-Based Load Leveling)</h3>
+<p>Why do naive ticket sites crash during big drops? Because retry loops multiply load exponentially: 50K users get HTTP 503 → hit F5 → 200K req/s → full outage. A Virtual Waiting Room flips the architecture from <em>fail-under-load</em> to <em>predictable admission control</em>. Using a Redis sorted set + token counter at the edge, excess users wait cheaply on a static CDN countdown page while the booking DB cruises smoothly at 60% CPU.</p>
+
+<h3>3. The Dreaded Late-Payment Race (Hold Expired at 10:00, Bank Confirmed at 10:02)</h3>
+<p>Real 3DS/UPI bank redirects sometimes take minutes. If the seat hold expired at 10:00 and another fan legitimately booked Seat A12 at 10:01, then when the first user’s payment webhook arrives at 10:02:</p>
+<ul>
+  <li><strong>Rule:</strong> Never overwrite a <code>BOOKED</code> seat! Verify <code>hold_expires_at</code> (plus a tiny 60s silent grace window before exposing expired seats publicly).</li>
+  <li><strong>Compensating Action (Saga):</strong> If the seat is already gone, mark the late booking <code>REFUND_PENDING</code> and trigger an automatic idempotent full refund + apology notification.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION I: SCALABILITY -->
+<!-- ====================================================================== -->
+<h2 id="section-i-scalability">I. Scalability Strategy</h2>
+<ul>
+  <li><strong>Partition by <code>show_id</code>:</strong> Different concerts and movies never share seats! Route writes for hot Event X to a dedicated DB shard/connection pool so one superstar tour never degrades routine cinema bookings across the site.</li>
+  <li><strong>CDN Offload for Geometry &amp; Queue Page:</strong> 95%+ of bytes served during a flash sale are static venue layouts, CSS/JS, and waiting-room poll assets.</li>
+  <li><strong>Compact Seat-State Delta Streaming:</strong> Publish seat state flips (<code>A12:HELD</code>) over Redis/SSE or 2-second cached bitsets (6 KB for 48,000 seats!) instead of re-querying giant JSON arrays.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION J: RELIABILITY -->
+<!-- ====================================================================== -->
+<h2 id="section-j-reliability">J. Reliability, Failure Modes &amp; Recovery</h2>
+<ul>
+  <li><strong>PostgreSQL Primary Failover:</strong> Synchronous standby replica (<code>synchronous_commit = on</code>) ensures zero lost confirmed bookings (RPO = 0) during AZ failure!</li>
+  <li><strong>Redis Cluster Failure:</strong> If Redis lock cache goes down temporarily, fall back cleanly to PostgreSQL-only conditional updates (slower, lower concurrency cap via VWR throttle, still 100% double-booking proof!).</li>
+  <li><strong>Webhook Retries &amp; Reconciliation:</strong> Payment confirmation is strictly idempotent by <code>payment_ref</code>; a scheduled reconciliation job compares PSP settlement reports against DB bookings every hour to catch missed webhooks.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION K: SECURITY -->
+<!-- ====================================================================== -->
+<h2 id="section-k-security">K. Security &amp; Anti-Scalping</h2>
+<ul>
+  <li><strong>Bot &amp; Scalper Defense:</strong> WAF rate limits, proof-of-challenge/CAPTCHA before entering the Waiting Room, device fingerprinting, per-account max-seat cap (e.g., 6), and SMS OTP verification for high-demand drops.</li>
+  <li><strong>Signed Admission Tokens:</strong> Short-lived HMAC/JWT <code>X-Admission-Token</code> prevents attackers from bypassing the Waiting Room URL directly via API scripts.</li>
+  <li><strong>Tamper-Proof QR E-Tickets:</strong> Sign ticket payloads (<code>booking_id|seat_id|show_id</code>) with asymmetric Ed25519 keys so stadium scanners verify authenticity even offline.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION L: TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="section-l-tradeoffs">L. Architectural Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Option Chosen</th>
+        <th>Alternative</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Consistency Model</strong></td>
+        <td>Strict CP (PostgreSQL ACID) for booking</td>
+        <td>Eventual AP Dynamo/Cassandra</td>
+        <td>Slightly lower peak single-seat write TPS, completely eliminates catastrophic double-booking and refund messes.</td>
+      </tr>
+      <tr>
+        <td><strong>Spike Absorption</strong></td>
+        <td>Virtual Waiting Room (admission control)</td>
+        <td>Autoscaling core DB infinitely</td>
+        <td>Users wait calmly in line for a few minutes, saving 10× over-provisioning cost and preventing hot-row collapse.</td>
+      </tr>
+      <tr>
+        <td><strong>Lock Duration</strong></td>
+        <td>App-level TTL state (<code>HELD</code>)</td>
+        <td>Long SQL <code>SELECT ... FOR UPDATE</code></td>
+        <td>Long DB row locks exhaust pools and deadlock immediately; TTL state handles crashes &amp; human delays cleanly.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION M: INTERVIEW SUMMARY, Q&A & QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="section-m-summary">M. Interview Summary, Deep Q&amp;As &amp; Quiz</h2>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why can’t we just hold a PostgreSQL SELECT ... FOR UPDATE transaction open while the user enters their credit card?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Humans take 2–10 minutes to type card numbers or complete 3DS OTP checks. Holding an active DB connection and row lock that long would instantly exhaust the entire connection pool, block replication/VACUUM, and collapse the database under just a few hundred concurrent buyers. Always use a committed <strong>logical hold state with TTL</strong> instead.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. If Redis holds a lock for Seat A12, why do we still run a conditional UPDATE inside PostgreSQL?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Because Redis locks are great for speed and shedding contention, but vulnerable to GC pauses, clock skew, and failover races. Making PostgreSQL’s conditional atomic <code>UPDATE</code> (checking <code>AVAILABLE</code> or expired TTL) the final source of truth guarantees zero double-bookings even if Redis misbehaves.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. What should happen when a user’s payment succeeds 90 seconds after their 10-minute seat hold expired?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>First, keep a small silent grace buffer (e.g., 60s) before the reaper makes an expired seat publicly available. If the seat has already been claimed by someone else when the late webhook arrives, <strong>never double-book</strong> — trigger an automated compensating refund Saga and notify the user immediately.</p>
+  </div>
+</div>
+
+<h3>Knowledge Check Quiz</h3>
+<div data-quiz-id="hld-cs-ticket-booking">
+  <script type="application/json">
+    {
+      "title": "High-Demand Ticket Booking Architecture Check",
+      "questions": [
+        {
+          "type": "Scalability",
+          "question": "What is the primary architectural purpose of placing a Virtual Waiting Room in front of a flash-sale ticket booking core?",
+          "options": [
+            "To store PDF e-tickets permanently inside DNS.",
+            "To level a massive 100K/s spike into a steady, survivable admission rate so the booking DB never collapses.",
+            "To bypass payment gateway idempotency checks.",
+            "To allow users to buy unlimited seats without authentication."
+          ],
+          "answer": 1,
+          "explanation": "Queue-based load leveling prevents retry storms and hot-row lock collapse while keeping the user experience predictable and fair."
+        },
+        {
+          "type": "Correctness",
+          "question": "Which combination guarantees zero double-booking even if two concurrent buyers click Seat A12 at the exact same millisecond?",
+          "options": [
+            "Store seat status in browser localStorage.",
+            "Use an eventual-consistency cache without DB constraints.",
+            "Fast Redis Lua lock + authoritative PostgreSQL atomic conditional UPDATE inside one transaction.",
+            "Retry the HTTP POST 5 times silently."
+          ],
+          "answer": 2,
+          "explanation": "Redis sheds contention cheaply; PostgreSQL's atomic conditional update enforces strict single-owner correctness as the source of truth."
+        },
+        {
+          "type": "State Management",
+          "question": "How should temporary seat reservations during checkout be implemented?",
+          "options": [
+            "Hold an open SQL transaction lock for 10 minutes.",
+            "Commit a logical HELD state with a hold_expires_at TTL reclaimed automatically if unpaid.",
+            "Delete the seat row temporarily and re-insert it on payment.",
+            "Pause all other users' browsers."
+          ],
+          "answer": 1,
+          "explanation": "Logical TTL holds free database connections immediately while surviving crashes and gracefully reclaiming abandoned carts."
+        },
+        {
+          "type": "Reliability",
+          "question": "If a payment webhook confirms a charge after the hold expired and another buyer already confirmed that seat, what is the right action?",
+          "options": [
+            "Assign both buyers to the same seat.",
+            "Cancel the new buyer's confirmed ticket silently.",
+            "Preserve the confirmed buyer's seat and trigger an automatic idempotent refund Saga for the late payment.",
+            "Drop the webhook and ignore the charge."
+          ],
+          "answer": 2,
+          "explanation": "Never overwrite a CONFIRMED seat; compensate the late payment automatically with an auditable refund and user notification."
+        }
+      ]
+    }
+  </script>
+</div>

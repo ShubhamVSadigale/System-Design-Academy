@@ -1,0 +1,319 @@
+<!-- HLD Case Study 10: Distributed API Rate Limiter -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Distributed API Rate Limiter — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Placement:</strong> <em>Edge/CDN</em> (DDoS, coarse IP limits) + <em>API Gateway</em> (per-user, per-API-key, per-endpoint business limits) — keeping bad traffic far from microservices and databases.</li>
+      <li><strong>Core Algorithms:</strong> <em>Token Bucket</em> (allows short bursts, smooth avg rate — AWS/Stripe standard) · <em>Sliding Window Counter</em> (smooth boundary accuracy, O(1) memory) · <em>Fixed Window</em> (bursty at edges) · <em>Leaky Bucket</em> (strict smooth outflow).</li>
+      <li><strong>Race Conditions → Redis Lua Scripts:</strong> Never do separate <code>GET</code> then <code>SET/INCR</code> from app code! Execute read-check-decrement-TTL inside a single <strong>atomic Redis Lua script</strong>.</li>
+      <li><strong>Fail-Open vs Fail-Closed:</strong> <em>Fail-Open</em> (allow traffic if Redis dies) protects UX on general public APIs; <em>Fail-Closed</em> (reject traffic) protects high-risk endpoints like login/OTP/payments!</li>
+      <li><strong>Standard Response Headers:</strong> <code>429 Too Many Requests</code> + <code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code>, <code>Retry-After</code>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Decide between <strong>Edge</strong>, <strong>API Gateway</strong>, and <strong>Service-level</strong> rate limiter placement.</li>
+    <li>Compare <strong>Fixed Window</strong>, <strong>Sliding Window Log/Counter</strong>, <strong>Token Bucket</strong>, and <strong>Leaky Bucket</strong>.</li>
+    <li>Eliminate distributed read-modify-write <strong>race conditions</strong> using <strong>atomic Redis Lua scripts</strong>.</li>
+    <li>Choose defensibly between <strong>Fail-Open</strong> and <strong>Fail-Closed</strong> degradation modes during Redis outages.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🎟️ Real-World Analogy — The Arcade Token Bucket</div>
+  <p>Each player holds a bucket that can fit up to 10 tokens (<strong>burst capacity</strong>). A dispenser drops 2 fresh tokens per second (<strong>refill rate</strong>). Every API request spends 1 token. You can fire 10 rapid clicks instantly, then pace smoothly at 2/sec — and if the bucket is empty, the turnstile politely flashes <code>429 Too Many Requests</code> and tells you when the next token drops (<code>Retry-After</code>).</p>
+</div>
+
+<!-- SECTION A -->
+<h2 id="a-problem-understanding">A. Problem Understanding</h2>
+<p>A distributed API rate limiter controls how many requests a client (IP, user, API key, or tenant) may make within a time window across a fleet of stateless gateway nodes. It protects downstream databases and paid third-party APIs from accidental retry loops, noisy neighbors, credential stuffing, and DDoS bursts — while adding <strong>less than 1–2 ms</strong> of latency overhead on every single API call.</p>
+
+<!-- SECTION B -->
+<h2 id="b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Flexible Rules:</strong> Rate-limit by IP, user ID, API key, tenant tier, or route (e.g., 100 req/min on <code>POST /login</code>).</li>
+      <li><strong>HTTP Feedback:</strong> Return <code>429 Too Many Requests</code> with <code>Retry-After</code> and remaining quota headers.</li>
+      <li><strong>Dynamic Config:</strong> Update limits on the fly without restarting gateway nodes.</li>
+      <li><strong>Observability:</strong> Emit metrics/alerts for top throttled keys and rule hits.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Ultra-Low Latency:</strong> p99 decision overhead &lt; 2 ms (in-memory store on hot path).</li>
+      <li><strong>High Availability:</strong> 99.999% — a broken limiter must not take down the whole platform!</li>
+      <li><strong>Low Memory Footprint:</strong> Millions of active client keys stored compactly with automatic TTL expiry.</li>
+      <li><strong>Accuracy under Concurrency:</strong> Avoid gross over-admission caused by unsynchronized concurrent increments.</li>
+    </ul>
+  </div>
+</div>
+<p><strong>Scope &amp; Assumptions:</strong> Covers placement, algorithms, atomic Redis Lua scripts, multi-region sync trade-offs, and failure modes. Full L3/L4 BGP DDoS scrubbing is delegated to CDN/cloud edge. Section C metrics are <em>hypothetical estimates</em>.</p>
+
+<!-- SECTION C -->
+<h2 id="c-capacity-estimation">C. Capacity Estimation (Hypothetical Estimates)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Step-by-Step Formula</th><th>Result (Hypothetical)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Total API Traffic</td><td>Baseline large SaaS / marketplace gateway</td><td>100,000 req/s avg (250k/s peak)</td></tr>
+      <tr><td>Active Unique Keys / min</td><td>10M active API keys / IPs per minute</td><td>10M keys</td></tr>
+      <tr><td>Memory per Token Bucket</td><td>2 numbers (tokens, last_ts) + key overhead (~100 B)</td><td><code>10M × 100 B ≈ 1 GB RAM</code></td></tr>
+      <tr><td>Redis Shards Needed</td><td>Single Redis shard handles ~50k–100k simple ops/s → provision 6–8 shards</td><td>~8 Redis shards (~16 GB total w/ replicas)</td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Key Takeaway:</strong> Memory is tiny (~1 GB!). The scaling constraint is <strong>network round-trips and CPU ops/sec per Redis shard</strong> — which is why consistent hashing + optional local batching matters at extreme RPS.</p>
+
+<!-- SECTION D -->
+<h2 id="d-api-design">D. API Design &amp; Response Headers</h2>
+<pre><code>// HTTP 429 Too Many Requests (standard rate-limit response)
+HTTP/1.1 429 Too Many Requests
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 1734883600
+Retry-After: 12
+
+{ "error": "rate_limit_exceeded", "message": "Try again in 12 seconds." }</code></pre>
+<p>Internal check interface: <code>allow(key: string, rule_id: string, cost: int = 1) → {allowed, remaining, retry_after_sec}</code>.</p>
+
+<!-- SECTION E -->
+<h2 id="e-data-model">E. Data Model (Rules &amp; Redis Keys)</h2>
+<p>Store rule definitions in PostgreSQL/Etcd/Consul (pushed to gateway RAM cache on change). Store live counters exclusively in <strong>Redis Cluster</strong> with automatic key expiration (<code>EXPIRE</code>) so inactive keys never leak RAM.</p>
+<pre><code>-- Rule Config (YAML / DB pushed to gateway RAM)
+rules:
+  - id: login_per_ip
+    route: "POST /api/v1/login"
+    key_by: "client_ip"
+    algorithm: "token_bucket"
+    capacity: 10
+    refill_per_sec: 0.2
+    failure_mode: "fail_closed"   # protect auth from brute-force!
+
+  - id: public_catalog
+    route: "GET /api/v1/products/*"
+    key_by: "api_key"
+    algorithm: "sliding_window_counter"
+    limit: 600
+    window_sec: 60
+    failure_mode: "fail_open"     # keep store browsable if Redis blips!
+
+-- Redis Key Layout (Hash per key for Token Bucket)
+-- KEY: rl:{rule_id}:{client_key}  →  { tokens: 8.4, ts: 1734883588 }  (TTL: 2 × full_refill_sec)</code></pre>
+
+<!-- SECTION F -->
+<h2 id="f-high-level-architecture">F. High-Level Architecture</h2>
+<div style="margin:20px 0; padding:16px; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:var(--radius-md); overflow-x:auto;">
+  <svg viewBox="0 0 920 350" width="100%" style="max-width:920px; display:block; margin:0 auto; font-family:var(--font-sans);" role="img" aria-label="Distributed API Rate Limiter Architecture">
+    <defs>
+      <marker id="arr-rl" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L10,5 L0,9 z" fill="var(--text-muted)"/>
+      </marker>
+    </defs>
+    <rect x="20" y="135" width="110" height="72" rx="10" fill="var(--accent-blue-soft)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="75" y="167" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Clients</text>
+    <text x="75" y="184" text-anchor="middle" fill="var(--text-muted)" font-size="10">IP / API Key</text>
+
+    <rect x="165" y="135" width="130" height="72" rx="10" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="230" y="165" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Edge / CDN WAF</text>
+    <text x="230" y="182" text-anchor="middle" fill="var(--text-muted)" font-size="10">Coarse IP / DDoS</text>
+
+    <rect x="335" y="115" width="185" height="112" rx="10" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="427" y="148" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">API Gateway Fleet</text>
+    <text x="427" y="166" text-anchor="middle" fill="var(--text-muted)" font-size="10">Rate-Limit Middleware</text>
+    <text x="427" y="182" text-anchor="middle" fill="var(--text-muted)" font-size="10">Local Rules Cache</text>
+    <text x="427" y="200" text-anchor="middle" fill="var(--accent-purple)" font-size="9">Returns 429 or Forwards</text>
+
+    <rect x="575" y="45" width="165" height="68" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="657" y="74" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Rules Config Service</text>
+    <text x="657" y="91" text-anchor="middle" fill="var(--text-muted)" font-size="10">DB / Etcd → Push</text>
+
+    <rect x="575" y="140" width="165" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="657" y="170" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redis Cluster</text>
+    <text x="657" y="187" text-anchor="middle" fill="var(--text-muted)" font-size="10">Atomic Lua Scripts</text>
+    <text x="657" y="201" text-anchor="middle" fill="var(--text-muted)" font-size="9">Sharded by client_key</text>
+
+    <rect x="575" y="248" width="165" height="65" rx="8" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="657" y="277" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Backend Services</text>
+    <text x="657" y="294" text-anchor="middle" fill="var(--text-muted)" font-size="10">Protected Microservices</text>
+
+    <rect x="780" y="140" width="120" height="72" rx="8" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="840" y="170" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Metrics / Logs</text>
+    <text x="840" y="187" text-anchor="middle" fill="var(--text-muted)" font-size="9">429 Dashboards</text>
+
+    <!-- Arrows -->
+    <line x1="130" y1="171" x2="163" y2="171" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-rl)"/>
+    <line x1="295" y1="171" x2="333" y2="171" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-rl)"/>
+    <line x1="520" y1="135" x2="573" y2="85" stroke="var(--accent-amber)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr-rl)"/>
+    <line x1="520" y1="171" x2="573" y2="171" stroke="var(--accent-rose)" stroke-width="1.6" marker-end="url(#arr-rl)"/>
+    <line x1="520" y1="205" x2="573" y2="275" stroke="var(--accent-emerald)" stroke-width="1.5" marker-end="url(#arr-rl)"/>
+    <line x1="740" y1="176" x2="778" y2="176" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#arr-rl)"/>
+  </svg>
+</div>
+
+<!-- SECTION G -->
+<h2 id="g-request-and-data-flow">G. Request &amp; Data Flow</h2>
+<ol>
+  <li>Client request passes coarse DDoS/IP rate limiting at the <strong>Edge/CDN</strong> and arrives at any stateless <strong>API Gateway</strong> node.</li>
+  <li>Gateway matches route + tenant tier against its in-memory rule table (0 DB hops!).</li>
+  <li>Gateway invokes <code>EVALSHA</code> on the Redis Cluster shard owning <code>hash(client_key)</code>, executing the Token Bucket Lua script atomically.</li>
+  <li>If allowed, forward request to backend with <code>X-RateLimit-Remaining</code> headers. If denied, immediately return <code>429 Too Many Requests</code> + <code>Retry-After</code> without touching downstream services.</li>
+  <li>If Redis times out (e.g., &gt;5 ms timeout!), apply the rule's configured fallback policy: <strong>fail-open</strong> (allow + emit alert) or <strong>fail-closed</strong> (reject with <code>503/429</code>).</li>
+</ol>
+
+<!-- SECTION H -->
+<h2 id="h-deep-dives">H. Deep Dives</h2>
+<h3>1. Atomic Redis Lua Script (Eliminating Race Conditions)</h3>
+<p>If two gateway pods execute separate <code>GET</code> (both see <code>tokens = 1</code>) and then both execute <code>SET 0</code>, both requests slip through (lost update!). Redis executes Lua scripts single-threadedly and atomically from start to finish:</p>
+<pre><code>-- Token Bucket (KEYS[1]=key, ARGV[1]=capacity, ARGV[2]=refill_rate, ARGV[3]=now_sec, ARGV[4]=cost)
+local data = redis.call('HMGET', KEYS[1], 'tokens', 'ts')
+local cap, rate, now, cost = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3]), tonumber(ARGV[4])
+local tokens = tonumber(data[1]) or cap
+local last_ts = tonumber(data[2]) or now
+tokens = math.min(cap, tokens + math.max(0, now - last_ts) * rate)
+
+local allowed = 0
+if tokens &gt;= cost then
+  tokens = tokens - cost
+  allowed = 1
+end
+redis.call('HMSET', KEYS[1], 'tokens', tokens, 'ts', now)
+redis.call('EXPIRE', KEYS[1], math.ceil((cap / rate) * 2))
+return { allowed, math.floor(tokens) }</code></pre>
+
+<h3>2. Algorithm Comparison</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Algorithm</th><th>Memory</th><th>Boundary Burst Issue?</th><th>Best Use Case</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Fixed Window</strong></td><td>O(1)</td><td>Yes (up to 2× burst across window boundary)</td><td>Simple approximate counters</td></tr>
+      <tr><td><strong>Sliding Window Log</strong></td><td>O(req/window)</td><td>No (exact)</td><td>Strict low-volume endpoints (e.g., 5 OTPs/hr)</td></tr>
+      <tr><td><strong>Sliding Window Counter</strong></td><td>O(1)</td><td>Minimal (weighted overlap approximation)</td><td>High-RPS API quotas</td></tr>
+      <tr><td><strong>Token Bucket</strong></td><td>O(1)</td><td>Controlled intentional bursts</td><td><strong>General-purpose API standard</strong></td></tr>
+      <tr><td><strong>Leaky Bucket</strong></td><td>O(1)</td><td>Zero burst (constant smooth outflow)</td><td>Strict downstream traffic shaping</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>3. Reducing Redis Round-Trips at Extreme Scale</h3>
+<p>At 250k+ RPS, calling Redis synchronously on every request can add latency or hot-shard pressure. Use <strong>local in-memory token batching</strong> (each gateway leases e.g. 10–50 tokens per check from Redis when limits are large) or <strong>async local-counter gossip</strong> — trading slight temporary over-admission (&lt;5%) for sub-0.1 ms local speed.</p>
+
+<!-- SECTION I -->
+<h2 id="i-scalability">I. Scalability</h2>
+<ul>
+  <li><strong>Redis Cluster Sharding:</strong> Shard counters by <code>hash(client_key)</code>; use multi-region local Redis clusters (accepting regional quotas or periodic async sync) rather than crossing oceans on every API call.</li>
+  <li><strong>Rule Cache in RAM:</strong> Push rule updates via pub/sub; never query PostgreSQL on the hot request path.</li>
+</ul>
+
+<!-- SECTION J -->
+<h2 id="j-reliability">J. Reliability</h2>
+<ul>
+  <li><strong>Fail-Open vs Fail-Closed:</strong> Set strict 5 ms timeouts on Redis calls. Use <strong>fail-open</strong> for non-critical read APIs (keep product browsing online during a Redis restart) and <strong>fail-closed</strong> (or local in-memory fallback limiter!) for auth, OTP, and payment endpoints.</li>
+</ul>
+
+<!-- SECTION K -->
+<h2 id="k-security">K. Security</h2>
+<ul>
+  <li><strong>IP Spoofing Protection:</strong> Only read <code>X-Forwarded-For</code> from trusted edge proxies; otherwise attackers spoof random IPs to bypass limits.</li>
+  <li><strong>Multi-Dimensional Limits:</strong> Combine per-IP + per-account + per-API-key rules so distributed botnets attacking one user account are still blocked.</li>
+</ul>
+
+<!-- SECTION L -->
+<h2 id="l-tradeoffs">L. Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Redis Failure Policy</td><td>Fail-Open</td><td>Fail-Closed</td><td>Fail-open maximizes availability; fail-closed protects security/cost-critical endpoints.</td></tr>
+      <tr><td>Global Consistency</td><td>Exact centralized Redis</td><td>Local batching / async sync</td><td>Centralized = exact limits (+1–2 ms); local batching = ultra-fast with tiny overshoot window.</td></tr>
+      <tr><td>Placement</td><td>Edge/CDN only</td><td>API Gateway (+ Edge)</td><td>Edge stops floods cheapest; Gateway has full auth/user/tier context.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION M -->
+<h2 id="m-interview-summary">M. Interview Summary</h2>
+<p>Close crisply: <em>"Layer rate limiting at the Edge (coarse IP/DDoS) and API Gateway (per-user/tier business rules). Default to Token Bucket or Sliding Window Counter backed by Redis Cluster, executing all read-check-decrement-TTL logic inside an atomic Lua script to avoid race conditions. Enforce tight Redis timeouts with route-specific fail-open vs fail-closed policies — plus <code>429</code> and <code>Retry-After</code> headers."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why is calling Redis GET followed by Redis SET from application code broken under concurrency?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>That's a classic read-modify-write race condition. Multiple gateway nodes can read <code>tokens = 1</code> simultaneously, both decide the request is allowed, and both write <code>0</code> — letting extra requests sneak past the limit. Executing the logic in a single Redis Lua script guarantees atomic, single-threaded execution.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. Should a rate limiter fail open or fail closed if Redis goes down?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p><strong>It depends on the endpoint's risk profile.</strong> Public read/browsing APIs should generally <em>fail open</em> (with loud alerts) so a Redis outage doesn't cause a full site outage. High-risk endpoints like <code>/login</code>, <code>/send-otp</code>, and payment capture should <em>fail closed</em> (or fall back to a conservative local in-memory limiter) to block brute-force and financial abuse.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. Why use Redis <code>time</code> vs gateway server clocks inside a Token Bucket script?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Gateway servers can experience slight NTP clock skew relative to each other. Using Redis's own clock (<code>redis.call('TIME')</code>) inside the Lua script gives a single monotonic reference timestamp for all gateways sharing that shard, preventing negative elapsed-time glitches.</p>
+  </div>
+</div>
+
+<div data-quiz-id="hld-cs-api-rate-limiter">
+  <script type="application/json">
+    {
+      "title": "Distributed API Rate Limiter Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why should rate-limit token checks and decrements execute inside a Redis Lua script?",
+          "options": ["Lua compresses HTTP payloads", "Redis executes Lua scripts atomically, eliminating read-modify-write race conditions across concurrent gateway nodes", "Lua replaces TCP with UDP", "Redis cannot store integers without Lua"],
+          "answer": 1,
+          "explanation": "A Lua script runs atomically on Redis's single-threaded event loop, preventing two gateways from reading the same remaining quota and both admitting requests."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your Redis cluster becomes temporarily unreachable. Which policy makes the MOST sense for a POST /api/v1/send-otp endpoint?",
+          "options": ["Fail-open completely with unlimited traffic", "Fail-closed (or fall back to a strict local in-memory limiter) to prevent SMS cost spikes and brute-force abuse", "Disable HTTPS", "Redirect users to 301"],
+          "answer": 1,
+          "explanation": "Security and cost-sensitive endpoints like OTP/login should protect downstream abuse via fail-closed or conservative local fallback limits."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which rate-limiting algorithm intentionally permits short controlled bursts up to a bucket capacity while smoothing the average refill rate?",
+          "options": ["Token Bucket", "Sliding Window Log", "Strict Fixed Window", "Round Robin"],
+          "answer": 0,
+          "explanation": "Token Bucket accumulates unused tokens up to a max capacity, allowing brief bursts while enforcing a steady average refill rate."
+        },
+        {
+          "type": "True / False",
+          "question": "A client that exceeds its quota should receive HTTP 429 Too Many Requests along with a Retry-After header.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! 429 is the standard RFC status code for rate limiting, and Retry-After helps well-behaved clients back off cleanly."
+        }
+      ]
+    }
+  </script>
+</div>

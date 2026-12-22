@@ -1,0 +1,494 @@
+<!-- OOP Chapter: Abstract Classes -->
+
+<!-- Quick Revision Summary (shown prominently in Revision Mode) -->
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Abstract Classes — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Definition:</strong> An <code>abstract class</code> is a partially implemented blueprint you <em>cannot instantiate directly</em>. It shares common instance fields, constructors, and concrete workflow methods while forcing subclasses to fill in <code>abstract</code> blanks.</li>
+      <li><strong>Key Rules in Java:</strong> Single inheritance (<code>extends</code> one class only), can hold mutable/final state, constructors (invoked via <code>super(...)</code>), any access modifier (<code>public</code>/<code>protected</code>/<code>private</code>), and static/final methods.</li>
+      <li><strong>Interface vs Abstract Class:</strong> Use an <strong>abstract class</strong> for tightly related <em>IS-A</em> families sharing state or a fixed algorithm skeleton (Template Method). Use an <strong>interface</strong> for unrelated types sharing a <em>CAN-DO</em> capability contract or when you need multiple inheritance of type.</li>
+      <li><strong>Java 8–21 Twist:</strong> Interfaces now have <code>default</code>, <code>static</code>, and <code>private</code> methods, so "can have method bodies" is <em>no longer</em> the deciding rule. The real differentiator is <strong>instance state, constructors, and non-public members</strong>.</li>
+      <li><strong>Java 17/21 Bonus:</strong> Combine <code>sealed abstract class Shape permits Circle, Rect</code> to restrict subclassing to an explicit closed hierarchy for exhaustive <code>switch</code> expressions.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- Learning Objectives -->
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Explain why <strong>abstract classes</strong> exist and when a class should be marked <code>abstract</code> instead of concrete or an interface.</li>
+    <li>Trace JVM behavior when instantiating a concrete subclass whose <strong>abstract superclass constructor</strong> runs via <code>super(...)</code>.</li>
+    <li>Apply the full <strong>Interface vs Abstract Class decision matrix</strong> in design reviews and Spring Boot codebases.</li>
+    <li>Implement the <strong>Template Method</strong> workflow inside an abstract class using <code>final</code>, <code>protected</code>, and <code>abstract</code> hooks.</li>
+    <li>Spot common traps: calling overridable methods from an abstract constructor, overusing abstract base classes, and forgetting <code>abstract</code> vs <code>static</code>/<code>final</code> rules.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: LEVEL 1 — BEGINNER -->
+<!-- ====================================================================== -->
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why Abstract Classes Exist</h2>
+
+<div class="deep-dive-only">
+  <p>In the previous chapter on <a href="#/chapter/oop/interfaces">Interfaces</a>, you learned how to define pure capability contracts—promises about <em>what</em> a class can do without dictating its internal fields. But in real Java systems, you frequently encounter a family of closely related classes that share <strong>both identity and real working code, plus instance state</strong>. Imagine building a notification engine with <code>EmailChannel</code>, <code>SmsChannel</code>, and <code>PushChannel</code>. Every channel needs a <code>channelName</code>, a <code>maxRetries</code> counter, timestamp logging, and retry handling—yet each channel delivers the payload differently.</p>
+
+  <p>Copy-pasting that shared state and retry logic into three classes creates maintenance drift. Making a normal concrete base class <code>NotificationChannel</code> lets someone accidentally write <code>new NotificationChannel()</code> even though a generic "notification" has no idea how to send itself. Marking the class <code>abstract</code> solves both problems at once: it <strong>prevents direct instantiation</strong> while letting subclasses inherit shared fields, constructors, and helper logic.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">📄 Real-World Analogy — A Partially Filled Tax or Loan Form</div>
+    <p>Think of an official bank loan application template. Every applicant—home loan, auto loan, or education loan—shares the exact same header, legal disclaimer, customer ID field, date stamp, and signature verification flow. Those sections are already printed and enforced on the form. Yet the <em>Collateral Details</em> box is intentionally left blank because it differs per loan type.</p>
+    <p>You cannot submit the blank template itself (you cannot instantiate an <code>abstract class</code>). Instead, specialized forms (concrete subclasses) inherit the shared fields and rules, fill in the blank section (implement <code>abstract</code> methods), and become ready to process.</p>
+  </div>
+
+  <h3>Three Things an Abstract Class Gives You Immediately</h3>
+  <ul>
+    <li><strong>Shared Instance State:</strong> Fields like <code>protected final String senderId</code> or <code>private final MeterRegistry metrics</code> live in one place, initialized cleanly through a constructor.</li>
+    <li><strong>Mandatory Customization:</strong> Declaring <code>protected abstract DeliveryReceipt dispatch(Message msg);</code> makes the Java compiler refuse to compile any concrete subclass that forgets to implement delivery.</li>
+    <li><strong>Protected Skeleton Workflows:</strong> Concrete <code>final</code> methods orchestrate fixed steps (validate → dispatch → log → record metrics), guaranteeing subclasses cannot accidentally skip security checks or audit logging.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: LEVEL 2 — TECHNICAL -->
+<!-- ====================================================================== -->
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Rules, Internals &amp; Interface vs Abstract Class</h2>
+
+<div class="deep-dive-only">
+  <h3>Core Language Rules in Java 17 &amp; 21</h3>
+  <ul>
+    <li>An abstract class may contain <strong>zero or more</strong> <code>abstract</code> methods—marking a class <code>abstract</code> even without abstract methods is legal when you want to forbid standalone instantiation (common in framework base classes).</li>
+    <li>An <code>abstract</code> method cannot be combined with <code>final</code>, <code>static</code>, or <code>private</code>, because each of those prevents subclass overriding—a direct contradiction.</li>
+    <li>A subclass extending an abstract class must either implement <em>every</em> inherited abstract method or declare itself <code>abstract</code> too.</li>
+    <li><strong>Constructors exist and run!</strong> Although <code>new BaseChannel()</code> fails to compile, concrete subclasses invoke <code>super(...)</code> as the first line of their constructor so the parent's slice of heap memory is initialized safely before child logic runs.</li>
+    <li><strong>Java 17/21 Sealed Hierarchies:</strong> You can declare <code>public sealed abstract class PaymentEvent permits CardAuthorized, UpiSettled</code> so no rogue class outside your permitted set can extend it, unlocking exhaustive pattern-matching <code>switch</code> checks at compile time.</li>
+  </ul>
+
+  <h3>Internal Working — JVM Memory &amp; Dispatch Flow</h3>
+  <p>Wait—if you cannot call <code>new NotificationChannel()</code>, why does its constructor exist? When the JVM allocates <code>new EmailChannel("smtp.app.dev", 3)</code>, it allocates <strong>one single heap object</strong> containing the fields of <code>Object</code>, followed by the fields declared in <code>NotificationChannel</code>, followed by the fields declared in <code>EmailChannel</code>. Execution proceeds top-down during initialization:</p>
+  <ol>
+    <li><strong>Allocate &amp; Zero-Initialize:</strong> JVM reserves memory for the full object layout and sets all fields to defaults (<code>null</code>, <code>0</code>, <code>false</code>).</li>
+    <li><strong>Superclass Constructor First:</strong> <code>EmailChannel</code> invokes <code>super("EMAIL", 3)</code>, running <code>NotificationChannel</code>'s constructor to validate and assign <code>channelName</code> and <code>maxRetries</code>.</li>
+    <li><strong>Subclass Initialization:</strong> Control returns to <code>EmailChannel</code> to assign <code>smtpHost</code>.</li>
+    <li><strong>Dynamic Dispatch via vtable:</strong> When <code>channel.send(msg)</code> runs, the JVM executes the concrete <code>final send()</code> method on <code>NotificationChannel</code> using <code>invokevirtual</code> (or direct optimization). Inside <code>send()</code>, the call to <code>dispatch(msg)</code> looks up the runtime object's class metadata (klass pointer / vtable) and jumps straight to <code>EmailChannel.dispatch()</code>.</li>
+  </ol>
+</div>
+
+<!-- Inline SVG UML Class Diagram -->
+<div class="card" style="margin:20px 0;">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+    <strong style="font-size:0.92rem;">UML Class Diagram — Abstract Base Class + Subclasses vs Interface</strong>
+    <span class="pill pill-purple">Offline Inline SVG</span>
+  </div>
+  <svg viewBox="0 0 760 320" style="width:100%; height:auto; display:block;" role="img" aria-label="UML class diagram showing NotificationChannel abstract class extended by EmailChannel and SmsChannel, with EmailChannel implementing Retryable interface">
+    <defs>
+      <!-- Hollow triangle for extends (generalization) & implements (realization) -->
+      <marker id="abs-gen" viewBox="0 0 14 14" refX="13" refY="7" markerWidth="11" markerHeight="11" orient="auto">
+        <path d="M 1 1 L 13 7 L 1 13 Z" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+      </marker>
+      <marker id="abs-real" viewBox="0 0 14 14" refX="13" refY="7" markerWidth="11" markerHeight="11" orient="auto">
+        <path d="M 1 1 L 13 7 L 1 13 Z" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+      </marker>
+    </defs>
+
+    <!-- Abstract Class: NotificationChannel -->
+    <g transform="translate(150, 18)">
+      <rect width="270" height="126" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+      <line x1="0" y1="42" x2="270" y2="42" stroke="var(--border-strong)" stroke-width="1"/>
+      <line x1="0" y1="80" x2="270" y2="80" stroke="var(--border-strong)" stroke-width="1"/>
+      <text x="135" y="16" text-anchor="middle" fill="var(--accent-cyan)" font-size="10.5" font-family="var(--font-mono)">&laquo;abstract&raquo;</text>
+      <text x="135" y="33" text-anchor="middle" fill="var(--text-primary)" font-size="13.5" font-weight="700" font-style="italic" font-family="var(--font-sans)">NotificationChannel</text>
+      <text x="12" y="57" fill="var(--text-muted)" font-size="11" font-family="var(--font-mono)">- channelName : String</text>
+      <text x="12" y="72" fill="var(--text-muted)" font-size="11" font-family="var(--font-mono)"># maxRetries : int</text>
+      <text x="12" y="96" fill="var(--text-primary)" font-size="11" font-family="var(--font-mono)">+ send(msg) : Receipt  {final}</text>
+      <text x="12" y="114" fill="var(--accent-cyan)" font-size="11" font-style="italic" font-family="var(--font-mono)"># dispatch(msg) : boolean</text>
+    </g>
+
+    <!-- Interface: Retryable -->
+    <g transform="translate(510, 28)">
+      <rect width="215" height="96" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.8"/>
+      <line x1="0" y1="42" x2="215" y2="42" stroke="var(--border-strong)" stroke-width="1"/>
+      <text x="107.5" y="16" text-anchor="middle" fill="var(--accent-purple)" font-size="10.5" font-family="var(--font-mono)">&laquo;interface&raquo;</text>
+      <text x="107.5" y="33" text-anchor="middle" fill="var(--text-primary)" font-size="13.5" font-weight="700" font-family="var(--font-sans)">Retryable</text>
+      <text x="12" y="64" fill="var(--text-primary)" font-size="11" font-family="var(--font-mono)">+ backoffMillis(n) : long</text>
+      <text x="12" y="81" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">+ isRetryable(err) : bool</text>
+    </g>
+
+    <!-- Concrete Subclass 1: EmailChannel -->
+    <g transform="translate(40, 206)">
+      <rect width="240" height="92" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <line x1="0" y1="30" x2="240" y2="30" stroke="var(--border-strong)" stroke-width="1"/>
+      <line x1="0" y1="54" x2="240" y2="54" stroke="var(--border-strong)" stroke-width="1"/>
+      <text x="120" y="20" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700" font-family="var(--font-sans)">EmailChannel</text>
+      <text x="12" y="46" fill="var(--text-muted)" font-size="11" font-family="var(--font-mono)">- smtpHost : String</text>
+      <text x="12" y="71" fill="var(--text-primary)" font-size="11" font-family="var(--font-mono)"># dispatch(msg) : boolean</text>
+      <text x="12" y="86" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">+ backoffMillis(n) : long</text>
+    </g>
+
+    <!-- Concrete Subclass 2: SmsChannel -->
+    <g transform="translate(340, 206)">
+      <rect width="240" height="92" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <line x1="0" y1="30" x2="240" y2="30" stroke="var(--border-strong)" stroke-width="1"/>
+      <line x1="0" y1="54" x2="240" y2="54" stroke="var(--border-strong)" stroke-width="1"/>
+      <text x="120" y="20" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700" font-family="var(--font-sans)">SmsChannel</text>
+      <text x="12" y="46" fill="var(--text-muted)" font-size="11" font-family="var(--font-mono)">- carrierApiKey : String</text>
+      <text x="12" y="71" fill="var(--text-primary)" font-size="11" font-family="var(--font-mono)"># dispatch(msg) : boolean</text>
+    </g>
+
+    <!-- Extends lines (solid line + hollow triangle) -->
+    <path d="M 160 206 L 160 176 L 245 176 L 245 144" fill="none" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#abs-gen)"/>
+    <path d="M 460 206 L 460 176 L 325 176 L 325 144" fill="none" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#abs-gen)"/>
+
+    <!-- Implements line (dashed line + hollow triangle) -->
+    <path d="M 520 206 L 617 206 L 617 124" fill="none" stroke="var(--accent-purple)" stroke-width="1.6" stroke-dasharray="6 4" marker-end="url(#abs-real)"/>
+    <text x="625" y="168" fill="var(--accent-purple)" font-size="10.5" font-family="var(--font-mono)">implements</text>
+    <text x="195" y="169" fill="var(--accent-cyan)" font-size="10.5" font-family="var(--font-mono)">extends</text>
+    <text x="380" y="169" fill="var(--accent-cyan)" font-size="10.5" font-family="var(--font-mono)">extends</text>
+
+    <!-- Legend -->
+    <text x="16" y="313" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">Legend: Solid + hollow triangle = extends (IS-A partial impl) · Dashed + hollow triangle = implements (CAN-DO contract) · Italic = abstract</text>
+  </svg>
+</div>
+
+<h3>Complete Decision Matrix: Interface vs Abstract Class (Java 17/21)</h3>
+<p>This comparison table is one of the highest-frequency Java and LLD interview questions. Notice that modern Java interfaces support default/static/private methods—so focus on <strong>state, identity, constructors, and multiplicity</strong>:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Abstract Class (<code>abstract class</code>)</th>
+        <th>Interface (<code>interface</code>)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Core Relationship</strong></td>
+        <td><strong>IS-A</strong> family sharing identity &amp; partial implementation.</td>
+        <td><strong>CAN-DO</strong> capability / role contract across unrelated classes.</td>
+      </tr>
+      <tr>
+        <td><strong>Multiple Inheritance</strong></td>
+        <td>Single only (a class can <code>extends</code> at most <strong>1</strong> class).</td>
+        <td>Multiple allowed (<code>implements A, B, C</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Instance Fields (State)</strong></td>
+        <td><strong>Yes</strong> — mutable, <code>final</code>, <code>private</code>, or <code>protected</code> fields.</td>
+        <td><strong>No</strong> — constants only (implicitly <code>public static final</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Constructors</strong></td>
+        <td><strong>Yes</strong> — enforces invariants via <code>super(...)</code> during subclass creation.</td>
+        <td><strong>No</strong> — cannot hold state to initialize.</td>
+      </tr>
+      <tr>
+        <td><strong>Method Modifiers</strong></td>
+        <td><code>public</code>, <code>protected</code>, package-private, <code>private</code>, <code>final</code>, <code>static</code>, <code>abstract</code>.</td>
+        <td>Abstract/default/static methods are <code>public</code>; helper methods can be <code>private</code> (Java 9+). Cannot be <code>final</code> or <code>protected</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Template Method Lock</strong></td>
+        <td>Strong — declare skeleton <code>public final</code> so subclasses cannot bypass checks.</td>
+        <td>Weak — <code>default</code> methods can always be overridden by implementers.</td>
+      </tr>
+      <tr>
+        <td><strong>Object Methods</strong></td>
+        <td>Can override <code>equals()</code>, <code>hashCode()</code>, and <code>toString()</code>.</td>
+        <td>Cannot provide <code>default</code> implementations of <code>Object</code> methods.</td>
+      </tr>
+      <tr>
+        <td><strong>API Evolution</strong></td>
+        <td>Adding an abstract method breaks subclasses; adding concrete method is safe.</td>
+        <td>Adding a <code>default</code> method preserves binary/source compatibility (e.g., <code>List.sort</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Ideal Use Case</strong></td>
+        <td><code>AbstractJdbcTemplate</code>, <code>HttpServlet</code>, <code>NotificationChannel</code>, sealed AST nodes.</td>
+        <td><code>Comparable</code>, <code>PaymentStrategy</code>, <code>AutoCloseable</code>, Spring repositories.</td>
+      </tr>
+      <tr>
+        <td><strong>Best Practice Combination</strong></td>
+        <td colspan="2">Define the <strong>public API as an interface</strong>, then optionally offer a <strong>skeletal abstract class</strong> (e.g., <code>List</code> + <code>AbstractList</code>, <code>Map</code> + <code>AbstractMap</code>) so implementers reuse boilerplate while custom classes stay free to extend anything else!</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: LEVEL 3 — COMPLETE JAVA CODE & SPRING BOOT EXAMPLE -->
+<!-- ====================================================================== -->
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Template Method in Java 21</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>NotificationChannelDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+
+record Notification(String recipient, String body) {}
+record DeliveryReceipt(String channel, String recipient, boolean delivered, int attempts, Instant at) {}
+
+// Abstract base class locks the workflow skeleton while deferring channel mechanics
+abstract class NotificationChannel {
+    private final String channelName;
+    protected final int maxRetries;
+
+    protected NotificationChannel(String channelName, int maxRetries) {
+        if (maxRetries &lt; 1) {
+            throw new IllegalArgumentException("maxRetries must be &gt;= 1");
+        }
+        this.channelName = Objects.requireNonNull(channelName);
+        this.maxRetries = maxRetries;
+    }
+
+    // Template Method marked final so subclasses cannot skip validation or logging
+    public final DeliveryReceipt send(Notification notification) {
+        validate(notification);
+        for (int attempt = 1; attempt &lt;= maxRetries; attempt++) {
+            if (dispatch(notification, attempt)) {
+                return new DeliveryReceipt(channelName, notification.recipient(), true, attempt, Instant.now());
+            }
+        }
+        return new DeliveryReceipt(channelName, notification.recipient(), false, maxRetries, Instant.now());
+    }
+
+    // Shared concrete hook — subclasses may override if they have stricter rules
+    protected void validate(Notification notification) {
+        if (notification.recipient() == null || notification.recipient().isBlank()) {
+            throw new IllegalArgumentException("Recipient cannot be blank");
+        }
+    }
+
+    // Blank slot subclasses MUST implement
+    protected abstract boolean dispatch(Notification notification, int attempt);
+}
+
+final class EmailChannel extends NotificationChannel {
+    private final String smtpHost;
+
+    EmailChannel(String smtpHost, int maxRetries) {
+        super("EMAIL", maxRetries);
+        this.smtpHost = Objects.requireNonNull(smtpHost);
+    }
+
+    @Override
+    protected void validate(Notification notification) {
+        super.validate(notification);
+        if (!notification.recipient().contains("@")) {
+            throw new IllegalArgumentException("Invalid email: " + notification.recipient());
+        }
+    }
+
+    @Override
+    protected boolean dispatch(Notification n, int attempt) {
+        System.out.printf("  [SMTP %s] attempt %d -&gt; %s%n", smtpHost, attempt, n.recipient());
+        return true;
+    }
+}
+
+final class SmsChannel extends NotificationChannel {
+    private final String carrierId;
+
+    SmsChannel(String carrierId, int maxRetries) {
+        super("SMS", maxRetries);
+        this.carrierId = Objects.requireNonNull(carrierId);
+    }
+
+    @Override
+    protected boolean dispatch(Notification n, int attempt) {
+        System.out.printf("  [SMS %s] attempt %d -&gt; %s%n", carrierId, attempt, n.recipient());
+        // Simulate transient gateway hiccup on attempt 1
+        return attempt &gt;= 2;
+    }
+}
+
+public class NotificationChannelDemo {
+    public static void main(String[] args) {
+        List&lt;NotificationChannel&gt; channels = List.of(
+            new EmailChannel("smtp.academy.dev", 2),
+            new SmsChannel("TWILIO-IN", 3)
+        );
+        System.out.println(channels.get(0).send(new Notification("aria@dev.io", "Welcome!")));
+        System.out.println(channels.get(1).send(new Notification("+91-9800000001", "OTP: 4821")));
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output (timestamp abbreviated)</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>  [SMTP smtp.academy.dev] attempt 1 -&gt; aria@dev.io
+DeliveryReceipt[channel=EMAIL, recipient=aria@dev.io, delivered=true, attempts=1, at=2026-...]
+  [SMS TWILIO-IN] attempt 1 -&gt; +91-9800000001
+  [SMS TWILIO-IN] attempt 2 -&gt; +91-9800000001
+DeliveryReceipt[channel=SMS, recipient=+91-9800000001, delivered=true, attempts=2, at=2026-...]</code></pre>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Walkthrough &amp; Real Spring Boot Usage</h3>
+  <p>Notice how clean that separation is: <code>NotificationChannel.send()</code> guarantees validation, bounded retries, and immutable <code>DeliveryReceipt</code> creation for every channel—and marks <code>send()</code> <code>final</code> so no future subclass can bypass retries or validation. Meanwhile, <code>EmailChannel</code> refines <code>validate()</code> using <code>super.validate()</code>, and <code>SmsChannel</code> relies on the default check while transparently recovering from a transient carrier failure on attempt 2.</p>
+  <p>In <strong>Spring Boot &amp; Spring Framework</strong>, this exact <em>Interface + Skeletal Abstract Class</em> duo appears everywhere: <code>AbstractPlatformTransactionManager</code> handles transaction suspension, rollback tracking, and synchronization while <code>DataSourceTransactionManager</code> and <code>JpaTransactionManager</code> override <code>doBegin()</code>/<code>doCommit()</code>; similarly, <code>OncePerRequestFilter</code> extends <code>GenericFilterBean</code> to guarantee a servlet filter executes once per dispatch while your custom JWT filter implements only <code>doFilterInternal()</code>.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: COMMON MISTAKES & TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Common Mistakes, Pros &amp; Cons</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Top 3 Abstract Class Pitfalls in Production Java</div>
+  <ul>
+    <li><strong>Calling an overridable method from the abstract constructor:</strong> If <code>NotificationChannel()</code> calls <code>init()</code> and a subclass overrides <code>init()</code> reading <code>this.smtpHost</code>, that field is still <code>null</code> because the subclass constructor has not executed yet!</li>
+    <li><strong>Creating a "Junk Drawer" <code>BaseService</code>:</strong> Stuffing unrelated helpers (date formatting, JSON parsing, email sending) into a shared <code>AbstractBaseService</code> couples every subclass to dependencies it never uses. Favor injected collaborators instead.</li>
+    <li><strong>Consuming the single <code>extends</code> slot needlessly:</strong> If a class shares zero state and only exposes behavior, use an interface so subclasses remain free to extend another meaningful class later.</li>
+  </ul>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Advantages</h4>
+    <ul style="font-size:0.88rem; margin-bottom:0;">
+      <li>Eliminates boilerplate across tightly related classes via shared state and helpers.</li>
+      <li>Enforces invariant order via <code>final</code> Template Methods.</li>
+      <li>Protects internal hooks with <code>protected</code> and <code>private</code> visibility.</li>
+      <li>Constructors ensure required dependencies are non-null at creation time.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-rose);">✗ Disadvantages</h4>
+    <ul style="font-size:0.88rem; margin-bottom:0;">
+      <li>Java allows extending only <strong>one</strong> superclass—rigid for cross-cutting traits.</li>
+      <li>Tighter coupling than interfaces (changes in parent ripple to all children).</li>
+      <li>Harder to test in isolation without instantiating a concrete or fake subclass.</li>
+      <li>Deep hierarchies quickly become fragile—see <a href="#/chapter/oop/composition-vs-inheritance">Composition vs Inheritance</a>.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: INTERVIEW Q&A -->
+<!-- ====================================================================== -->
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Since Java 8 added default methods to interfaces, why do abstract classes still exist?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Interfaces still cannot declare mutable or per-instance <strong>fields</strong>, cannot define <strong>constructors</strong>, cannot offer <code>protected</code>/<code>final</code> methods to lock down Template Method workflows, and cannot provide default implementations for <code>Object</code> methods like <code>equals()</code>/<code>hashCode()</code>. Whenever subclasses share state or initialization invariants, an abstract class remains the right tool.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Can an abstract class have a constructor if you cannot instantiate it with new?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Yes! Constructors initialize the superclass's own fields whenever a concrete subclass is instantiated. Calling <code>new EmailChannel(...)</code> triggers <code>super(...)</code> as its first step, guaranteeing invariants (like <code>maxRetries &gt;= 1</code>) hold on the parent slice of the heap object before the child constructor executes.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why does the JDK pair interfaces with abstract classes like List + AbstractList?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>This is Effective Java's <em>skeletal implementation</em> pattern. Callers depend on the flexible <code>List</code> interface, standard subclasses extend <code>AbstractList</code> to inherit 80% of boilerplate (iterators, <code>equals</code>, <code>subList</code>), and rare classes that already extend another superclass can still implement <code>List</code> directly.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What happens if an abstract class constructor invokes an abstract method?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>It compiles, but it is a classic initialization bug: dynamic dispatch routes the call to the subclass override <em>before</em> the subclass constructor or field initializers have executed. Any subclass field referenced inside that override still holds its default zero/<code>null</code> value, leading to subtle <code>NullPointerException</code>s.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="oop-abstract-classes">
+  <script type="application/json">
+    {
+      "title": "Abstract Classes & Interface Decisions",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which capability is still EXCLUSIVE to abstract classes compared to Java 21 interfaces?",
+          "options": [
+            "Declaring concrete helper methods with bodies",
+            "Declaring mutable instance fields and constructors",
+            "Containing static utility methods",
+            "Being used as a variable reference type for polymorphism"
+          ],
+          "answer": 1,
+          "explanation": "Since Java 8/9, interfaces can have default, static, and private helper methods and serve as polymorphic types. Only abstract classes can hold instance state (fields) and constructors."
+        },
+        {
+          "type": "True / False",
+          "question": "An abstract class in Java must contain at least one abstract method in order to compile.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! You can declare a class abstract with zero abstract methods simply to prevent callers from instantiating it directly."
+        },
+        {
+          "type": "Scenario",
+          "question": "You are designing a Spring library where 4 related PDF exporters share a mutable buffer field, a required constructor argument, and a fixed header->body->footer algorithm that subclasses must not reorder. What should you choose?",
+          "options": [
+            "An interface with default methods only",
+            "An abstract class with a final template method and protected abstract body hook",
+            "A utility class with static methods",
+            "Four completely independent classes with copied header/footer logic"
+          ],
+          "answer": 1,
+          "explanation": "Shared instance state + mandatory constructor invariant + un-overridable final template skeleton is the exact sweet spot of an abstract class."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "You want unrelated classes (Invoice, VideoStream, TempFile) to support cleanup via try-with-resources while remaining free to extend their own domain base classes. Which design fits best?",
+          "options": [
+            "Make all three extend an abstract class ResourceCleaner",
+            "Define a small interface (like AutoCloseable) implemented by all three",
+            "Put a cleanup() method inside java.lang.Object",
+            "Use a static singleton registry only"
+          ],
+          "answer": 1,
+          "explanation": "Unrelated classes sharing a capability (CAN-DO) should implement an interface so each retains its single inheritance slot for its true IS-A hierarchy."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 7: SUMMARY & NEXT LESSON -->
+<!-- ====================================================================== -->
+<h2 id="summary">Summary &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li>An <strong>abstract class</strong> captures an incomplete <em>IS-A</em> family sharing instance fields, constructors, access-controlled helpers, and <code>final</code> Template Method skeletons.</li>
+    <li>Prefer pairing an <strong>interface for callers</strong> with an optional <strong>abstract skeletal base class</strong> for implementers—just like the Java Collections Framework and Spring Framework.</li>
+    <li>Use Java 17/21 <code>sealed abstract class</code> hierarchies when you want a closed set of permitted subclasses with compile-time exhaustiveness.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/interfaces">Interfaces</a> · <a href="#/chapter/oop/inheritance">Inheritance</a> · <a href="#/chapter/oop/composition-vs-inheritance">Composition vs Inheritance</a> · <a href="#/chapter/design-patterns/template-method">Template Method Pattern</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/oop/association">Association (1:1, 1:N, M:N &amp; UML Solid Lines)</a></li>
+  </ul>
+</div>

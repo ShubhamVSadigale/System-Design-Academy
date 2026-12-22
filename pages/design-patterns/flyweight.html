@@ -1,0 +1,473 @@
+<!-- Phase 4 Structural Pattern 6: Flyweight -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Flyweight Pattern — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Use <strong>sharing</strong> to support huge numbers of fine-grained objects efficiently by minimizing RAM usage.</li>
+      <li><strong>The Golden Split — Intrinsic vs Extrinsic State:</strong>
+        <ul>
+          <li><strong>Intrinsic state</strong> (shared, <em>immutable</em>, inside the Flyweight): font family, size, glyph bitmap, tree mesh/texture.</li>
+          <li><strong>Extrinsic state</strong> (unique, <em>passed in at call time</em>, never stored in the Flyweight): <code>(x, y)</code> coordinates, color highlight, rotation.</li>
+        </ul>
+      </li>
+      <li><strong>Factory Pool:</strong> A <code>GlyphFactory</code> caches flyweights in a <code>Map&lt;Key, Glyph&gt;</code> (or <code>ConcurrentHashMap</code> in multithreaded apps) using <code>computeIfAbsent()</code>.</li>
+      <li><strong>Memory Impact:</strong> 100,000 editor characters with only 60 unique glyphs drop from <strong>100,000 heavy glyph allocations</strong> to <strong>60 shared objects</strong>!</li>
+      <li><strong>JDK Examples:</strong> <code>Integer.valueOf(int)</code> caching <code>-128..127</code>, JVM <strong>String Pool</strong> (<code>String.intern()</code>), <code>Boolean.TRUE</code>/<code>FALSE</code>.</li>
+      <li><strong>Trade-off:</strong> Saves massive RAM and GC pressure at the cost of extra code complexity and passing extrinsic context into every call.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Separate <strong>intrinsic (shared, immutable)</strong> state from <strong>extrinsic (per-instance, contextual)</strong> state cleanly.</li>
+    <li>Implement a thread-safe Java 17 <strong>Flyweight Factory Pool</strong> for a text editor glyph engine and calculate real memory savings.</li>
+    <li>Recognize Flyweight in Java's <code>Integer.valueOf()</code> cache, String Pool, and game particle/forest rendering engines.</li>
+    <li>Know the exact preconditions required before Flyweight pays off (and why mutating intrinsic state is catastrophic).</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> Sharing What Repeats Across 100,000 Objects</h2>
+
+<p>Imagine building a collaborative document editor rendering a 100,000-character novel — or a forest battle game rendering 50,000 oak trees. If every single character object allocates its own heavy font metrics and bitmap array (~4 KB each), 100,000 characters consume <strong>~400 MB of RAM</strong> just to store identical copies of the letter <code>'A'</code> in Inter 14px thousands of times!</p>
+
+<p>The <strong>Flyweight Pattern</strong> splits each object into two halves: keep the heavy, repeatable <strong>intrinsic state</strong> (character, font, size, bitmap) in <em>one shared immutable object</em> inside a pool, and store only tiny, unique <strong>extrinsic state</strong> (<code>x, y</code> coordinates) externally and pass it in when drawing. Suddenly 100,000 characters share just ~60–90 <code>Glyph</code> objects in RAM.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📚 Real-World Analogy — Library Books vs Reading Bookmarks</div>
+  <p>Ten people want to read the exact same textbook at the same time in a study hall — wait, better yet: imagine a <strong>digital map</strong> showing 5,000 coffee shop pins. Instead of downloading the coffee-cup SVG icon 5,000 separate times into memory, the map loads <em>one</em> coffee-cup icon image (<strong>intrinsic state</strong>) and stamps it at 5,000 different <code>(lat, lng)</code> coordinates (<strong>extrinsic state</strong>).</p>
+</div>
+
+<h2 id="problem-statement">Problem Statement &amp; Before (Naive Java)</h2>
+
+<p>Storing heavy font/bitmap data inside every single character instance wastes heap memory and triggers frequent Garbage Collection pauses:</p>
+
+<pre><code class="language-java">// Naive approach: 100,000 characters = 100,000 duplicated font bitmaps!
+class NaiveCharacter {
+    private final char symbol;
+    private final String fontFamily; // repeated 100,000x
+    private final int fontSize;      // repeated 100,000x
+    private final byte[] glyphBitmap = new byte[4096]; // ~4 KB EACH =&gt; ~400 MB RAM!
+    private final int x, y;          // unique per character
+
+    NaiveCharacter(char symbol, String fontFamily, int fontSize, int x, int y) {
+        this.symbol = symbol;
+        this.fontFamily = fontFamily;
+        this.fontSize = fontSize;
+        this.x = x;
+        this.y = y;
+    }
+}</code></pre>
+
+<h2 id="understanding-pattern"><span class="level-tag level-2">Level 2 – Technical</span> Understanding Intrinsic vs Extrinsic State</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>State Type</th>
+        <th>Where It Lives</th>
+        <th>Mutability</th>
+        <th>Text Editor Example</th>
+        <th>Game Forest Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Intrinsic State</strong></td>
+        <td>Inside shared Flyweight object</td>
+        <td><strong>Strictly Immutable!</strong></td>
+        <td><code>symbol</code>, <code>fontFamily</code>, <code>fontSize</code>, glyph bitmap</td>
+        <td>Tree <code>species</code>, 3D mesh, bark texture</td>
+      </tr>
+      <tr>
+        <td><strong>Extrinsic State</strong></td>
+        <td>Outside (client / lightweight struct)</td>
+        <td>Varies per occurrence</td>
+        <td><code>x</code>, <code>y</code> coordinates, selection flag</td>
+        <td><code>(x, y, z)</code> position, scale, health</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p><strong>Golden Rule:</strong> A Flyweight must be <strong>immutable</strong>. Because 5,000 characters point to the exact same <code>Glyph("A", "Inter", 14)</code> instance, mutating its font size in one place would silently corrupt all 5,000 occurrences across the document!</p>
+
+<h2 id="participants">Pattern Participants</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Java Element</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Flyweight</strong></td>
+        <td><code>Glyph</code></td>
+        <td>Immutable shared object holding heavy intrinsic state and accepting extrinsic <code>(x, y)</code> in <code>draw(x, y)</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Flyweight Factory</strong></td>
+        <td><code>GlyphFactory</code></td>
+        <td>Maintains a pooled <code>Map&lt;String, Glyph&gt;</code>; returns existing instances on cache hit, creates once on miss.</td>
+      </tr>
+      <tr>
+        <td><strong>Context / Client</strong></td>
+        <td><code>EditorCanvas</code> &amp; <code>PlacedChar</code></td>
+        <td>Stores lightweight extrinsic coordinates alongside a reference to the shared <code>Glyph</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Flyweight Pattern — Text Editor Glyph Pool",
+      "subtitle": "Click any class to inspect how intrinsic state is shared inside GlyphFactory while (x, y) lives outside",
+      "classes": [
+        {
+          "id": "canvas",
+          "name": "EditorCanvas",
+          "layer": "service",
+          "attributes": ["-factory: GlyphFactory", "-chars: List<PlacedChar>"],
+          "methods": ["+addChar(symbol: char, font: String, size: int, x: int, y: int): void", "+render(): void"],
+          "responsibility": "Client placing thousands of lightweight PlacedChar records referencing pooled Glyph flyweights."
+        },
+        {
+          "id": "ctx",
+          "name": "PlacedChar",
+          "layer": "entity",
+          "attributes": ["-glyph: Glyph", "-x: int", "-y: int"],
+          "methods": ["+render(): void"],
+          "responsibility": "Lightweight context holding extrinsic (x, y) coordinates plus a shared Glyph reference."
+        },
+        {
+          "id": "factory",
+          "name": "GlyphFactory",
+          "layer": "service",
+          "attributes": ["-pool: Map<String, Glyph>"],
+          "methods": ["+getGlyph(symbol: char, font: String, size: int): Glyph", "+poolSize(): int"],
+          "responsibility": "Caches and reuses immutable Glyph instances keyed by 'symbol-font-size'."
+        },
+        {
+          "id": "fw",
+          "name": "Glyph",
+          "layer": "entity",
+          "attributes": ["-symbol: char", "-fontFamily: String", "-fontSize: int", "-bitmapBytes: byte[]"],
+          "methods": ["+draw(x: int, y: int): void"],
+          "responsibility": "Immutable Flyweight containing heavy intrinsic state shared across thousands of positions."
+        }
+      ],
+      "relations": [
+        { "from": "canvas", "to": "factory", "type": "association", "label": "requests" },
+        { "from": "canvas", "to": "ctx", "type": "composition", "label": "holds 100k" },
+        { "from": "ctx", "to": "fw", "type": "aggregation", "label": "reuses" },
+        { "from": "factory", "to": "fw", "type": "composition", "label": "pools" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">Execution Flow &amp; Step-by-Step Animation</h2>
+
+<p>See how rendering 5,000 copies of <code>'A'</code> allocates only <strong>one</strong> shared <code>Glyph</code> object in <code>GlyphFactory</code>:</p>
+
+<div data-widget="anim-dp-flyweight"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class FlyweightPatternDemo {
+
+    // Flyweight: STRICTLY IMMUTABLE intrinsic state (font + glyph bitmap)
+    static final class Glyph {
+        private final char symbol;
+        private final String fontFamily;
+        private final int fontSize;
+        private final byte[] bitmap; // Represents heavy ~4 KB rendered glyph outline
+
+        Glyph(char symbol, String fontFamily, int fontSize) {
+            this.symbol = symbol;
+            this.fontFamily = Objects.requireNonNull(fontFamily);
+            this.fontSize = fontSize;
+            this.bitmap = new byte[4096]; // Allocated ONCE per unique key!
+        }
+
+        // Extrinsic state (x, y) is passed in at render time — never stored here!
+        public void draw(int x, int y) {
+            // Draws using this.bitmap at screen position (x, y)
+            if (x &lt; 20) {
+                System.out.println("  Draw '" + symbol + "' [" + fontFamily + " " + fontSize
+                        + "px] at (" + x + ", " + y + ") via obj@" + System.identityHashCode(this));
+            }
+        }
+
+        public int intrinsicBytes() {
+            return bitmap.length;
+        }
+    }
+
+    // Flyweight Factory: thread-safe pool ensuring 1 instance per intrinsic key
+    static class GlyphFactory {
+        private final Map&lt;String, Glyph&gt; pool = new ConcurrentHashMap&lt;&gt;();
+
+        public Glyph getGlyph(char symbol, String fontFamily, int fontSize) {
+            String key = symbol + "-" + fontFamily + "-" + fontSize;
+            return pool.computeIfAbsent(key, k -&gt; new Glyph(symbol, fontFamily, fontSize));
+        }
+
+        public int poolSize() {
+            return pool.size();
+        }
+    }
+
+    // Lightweight extrinsic context (reference + x + y)
+    record PlacedChar(Glyph glyph, int x, int y) {
+        void render() {
+            glyph.draw(x, y);
+        }
+    }
+
+    public static void main(String[] args) {
+        GlyphFactory factory = new GlyphFactory();
+        List&lt;PlacedChar&gt; document = new ArrayList&lt;&gt;(10_000);
+
+        String sample = "ABRACADABRA";
+        for (int i = 0; i &lt; 10_000; i++) {
+            char ch = sample.charAt(i % sample.length());
+            Glyph shared = factory.getGlyph(ch, "Inter", 14);
+            document.add(new PlacedChar(shared, i, 20));
+        }
+
+        System.out.println("Sample render calls (notice identical obj@ identity hashes for 'A'):");
+        document.stream().limit(6).forEach(PlacedChar::render);
+
+        int uniqueGlyphs = factory.poolSize();
+        long naiveKb = 10_000L * 4;
+        long flyweightKb = uniqueGlyphs * 4L;
+        System.out.println("\nTotal characters placed: " + document.size());
+        System.out.println("Unique Glyph objects in pool: " + uniqueGlyphs);
+        System.out.println("Estimated bitmap RAM (Naive):     " + naiveKb + " KB (~" + (naiveKb / 1024) + " MB)");
+        System.out.println("Estimated bitmap RAM (Flyweight): " + flyweightKb + " KB");
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code>Sample render calls (notice identical obj@ identity hashes for 'A'):
+  Draw 'A' [Inter 14px] at (0, 20) via obj@1554547125
+  Draw 'B' [Inter 14px] at (1, 20) via obj@1950409828
+  Draw 'R' [Inter 14px] at (2, 20) via obj@1229416514
+  Draw 'A' [Inter 14px] at (3, 20) via obj@1554547125
+  Draw 'C' [Inter 14px] at (4, 20) via obj@2016447921
+  Draw 'A' [Inter 14px] at (5, 20) via obj@1554547125
+
+Total characters placed: 10000
+Unique Glyph objects in pool: 5
+Estimated bitmap RAM (Naive):     40000 KB (~39 MB)
+Estimated bitmap RAM (Flyweight): 20 KB</code></pre>
+
+<h2 id="walkthrough">Code Walkthrough &amp; After vs Before Comparison</h2>
+
+<p>Look at the identity hash codes in the output: every single <code>'A'</code> at positions 0, 3, and 5 points to the <strong>exact same heap object</strong>. Out of 10,000 placed characters from <code>"ABRACADABRA"</code>, only <strong>5 unique glyphs</strong> (<code>A, B, R, C, D</code>) are allocated — dropping bitmap memory from <strong>~39 MB down to 20 KB</strong>!</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric (10,000 Chars, 5 Unique)</th>
+        <th>Before (Naive)</th>
+        <th>After (Flyweight)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Heavy Glyph Allocations</strong></td>
+        <td>10,000 objects</td>
+        <td>5 objects (2,000× fewer!)</td>
+      </tr>
+      <tr>
+        <td><strong>Bitmap Heap Memory</strong></td>
+        <td>~39 MB</td>
+        <td>20 KB</td>
+      </tr>
+      <tr>
+        <td><strong>GC Pressure</strong></td>
+        <td>High allocation &amp; sweep overhead</td>
+        <td>Minimal — pooled &amp; reused</td>
+      </tr>
+      <tr>
+        <td><strong>Thread Safety</strong></td>
+        <td>Per-object memory waste</td>
+        <td>Immutable + <code>ConcurrentHashMap</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid-principles">How Flyweight Aligns with SOLID Principles</h2>
+
+<ul>
+  <li><strong>Single Responsibility Principle (SRP):</strong> <code>Glyph</code> owns intrinsic rendering data; <code>GlyphFactory</code> owns caching/pooling; <code>PlacedChar</code> owns position.</li>
+  <li><strong>Note on Trade-off:</strong> Flyweight is primarily a <em>performance and memory optimization</em> pattern. Only introduce it when profiling shows real RAM pressure from large counts of duplicate objects.</li>
+</ul>
+
+<h2 id="real-world">Real-World Applications (JDK &amp; Games)</h2>
+
+<ul>
+  <li><strong>Java <code>Integer.valueOf(int)</code> Cache:</strong> Caches boxed <code>Integer</code> objects for <code>-128..127</code> by default (configurable via <code>-XX:AutoBoxCacheMax</code>).</li>
+  <li><strong>JVM String Constant Pool:</strong> Identical string literals share a single interned <code>String</code> backing instance in heap memory.</li>
+  <li><strong>Game Engines (Unity/Unreal):</strong> Rendering forests, grass blades, or bullets by sharing one 3D mesh/texture across thousands of instances with unique transform matrices.</li>
+  <li><strong>Text Editors &amp; Browsers:</strong> Caching font glyphs and CSS style nodes instead of duplicating bitmaps per DOM character.</li>
+</ul>
+
+<h2 id="pros-cons">Advantages, Trade-offs &amp; When to Use / Avoid</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Pros &amp; When to Use</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Dramatic RAM and GC savings when tens of thousands of objects share identical intrinsic data.</li>
+      <li>Thread-safe by construction when intrinsic state is strictly immutable.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Cons &amp; When to Avoid</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Adds complexity (splitting state, managing factory keys, passing extrinsic parameters).</li>
+      <li>Trades <strong>RAM for CPU</strong> (map lookups and passing context on every call).</li>
+      <li><strong>Avoid</strong> if object counts are small or state is mostly unique per instance.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="related-patterns">Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/singleton"><strong>Singleton:</strong></a> One single instance globally; Flyweight maintains a <em>pool of N shared instances</em> keyed by intrinsic state (and each must be immutable).</li>
+  <li><a href="#/chapter/design-patterns/composite"><strong>Composite:</strong></a> Often shares leaf nodes using Flyweight to keep huge trees compact in memory.</li>
+  <li><a href="#/chapter/design-patterns/proxy"><strong>Proxy:</strong></a> Controls access/lazy creation of an object; Flyweight focuses on <em>sharing</em> many small immutable instances.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Flyweight Mistakes</div>
+  <ul>
+    <li><strong>Making Flyweight state mutable:</strong> One setter on a shared <code>Glyph</code> silently mutates thousands of characters across the entire document!</li>
+    <li><strong>Unbounded pool memory leaks:</strong> If extrinsic data (like user IDs or timestamps) accidentally sneaks into the cache key, the pool grows forever — causing an <code>OutOfMemoryError</code> instead of saving RAM!</li>
+    <li><strong>Premature optimization:</strong> Don't add Flyweight for 50 objects; profile heap allocations first.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why must intrinsic state in a Flyweight be immutable?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because thousands of callers share a single reference to the same Flyweight object. If any caller mutated a field inside it, every other object sharing that reference would be silently corrupted — and concurrent reads from multiple threads would cause race conditions.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How is Flyweight different from Singleton?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Singleton</strong> guarantees exactly <em>one</em> instance of a class (which may even be mutable, e.g., a connection manager). <strong>Flyweight</strong> allows <em>many</em> immutable instances — one per unique intrinsic state key — managed by a factory pool specifically to reduce memory usage.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. What happens if you accidentally put extrinsic state (like x, y coordinates) into the Flyweight cache key?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Every call becomes a cache miss, defeating reuse completely. Worse, the <code>ConcurrentHashMap</code> pool retains strong references to every unique object forever, creating a massive <strong>memory leak</strong> that is worse than not using Flyweight at all!</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-flyweight">
+  <script type="application/json">
+    {
+      "title": "Flyweight Pattern Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In a 2D forest game rendering 50,000 trees, which field is EXTRINSIC state that must NOT be stored inside the shared TreeType Flyweight?",
+          "options": [
+            "Bark texture bitmap",
+            "Species name ('Oak')",
+            "Tree (x, y) world coordinates",
+            "3D leaf mesh"
+          ],
+          "answer": 2,
+          "explanation": "World coordinates (x, y) vary for every single tree and must be stored externally and passed into draw(x, y)."
+        },
+        {
+          "type": "True / False",
+          "question": "Java's Integer.valueOf(int) uses Flyweight-style caching for values between -128 and 127 by default.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Calling Integer.valueOf(42) repeatedly returns the exact same cached Integer instance."
+        },
+        {
+          "type": "Scenario",
+          "question": "After adding a Flyweight cache, heap usage actually INCREASES under load. What is the most likely bug?",
+          "options": [
+            "The Flyweight class was marked final.",
+            "Unique per-request extrinsic data was included in the factory pool key, causing unbounded cache growth.",
+            "computeIfAbsent() was used instead of get().",
+            "The pool used too few unique glyphs."
+          ],
+          "answer": 1,
+          "explanation": "Putting high-cardinality extrinsic fields into the pool key causes cache misses and retains every instance forever."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which precondition makes the Flyweight pattern worth introducing?",
+          "options": [
+            "Your service creates 10 mutable DTOs per second.",
+            "Your app holds tens of thousands of objects sharing large identical immutable data causing real RAM pressure.",
+            "You need to translate XML to JSON.",
+            "You want to execute tasks in a LIFO undo stack."
+          ],
+          "answer": 1,
+          "explanation": "Flyweight pays off specifically when many objects share significant immutable intrinsic state and memory is constrained."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">Practice Exercise</h2>
+<div class="card">
+  <p><strong>Challenge:</strong> Implement a game <code>Forest</code> placing 50,000 trees using <code>TreeType</code> (Flyweight: <code>name</code>, <code>color</code>, <code>textureData</code>), <code>TreeFactory</code> (<code>ConcurrentHashMap</code> pool), and <code>Tree(int x, int y, TreeType type)</code>. Print the total number of trees vs unique <code>TreeType</code> objects created.</p>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Flyweight = Share What Repeats:</strong> Split immutable <em>intrinsic</em> state (pooled) from contextual <em>extrinsic</em> state (passed in).</li>
+    <li>Keep Flyweight objects <strong>strictly immutable</strong> and watch out for high-cardinality cache keys.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/singleton">Singleton</a> · <a href="#/chapter/design-patterns/composite">Composite</a> · <a href="#/chapter/design-patterns/proxy">Proxy</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/proxy">Structural: Proxy →</a></li>
+  </ul>
+</div>

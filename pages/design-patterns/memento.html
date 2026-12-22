@@ -1,0 +1,492 @@
+<!-- Phase 4 Design Patterns: Memento -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Memento — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Without violating encapsulation, capture and externalize an object's internal state so that the object can be restored to this state later.</li>
+      <li><strong>3 Classic Roles:</strong> <strong>Originator</strong> (owns state, creates &amp; restores snapshots), <strong>Memento</strong> (immutable, opaque snapshot), and <strong>Caretaker</strong> (stores history stack without peeking inside snapshots).</li>
+      <li><strong>Java Encapsulation Trick:</strong> Implement the Memento as a <code>private static record</code> nested inside the Originator (or a narrow public marker interface + private concrete class) so the Caretaker truly cannot read or mutate its fields!</li>
+      <li><strong>Memento vs. Command:</strong> <em>Command</em> stores the <em>action</em> (and inverse logic) to execute/undo; <em>Memento</em> stores the <em>state snapshot</em> itself. They frequently pair together for reliable undo.</li>
+      <li><strong>Memory Warning:</strong> Full snapshots of huge objects can eat RAM quickly — bound stack depth, use structural sharing, or capture deltas.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Capture and restore private object state cleanly using <strong>Originator</strong>, <strong>Memento</strong>, and <strong>Caretaker</strong>.</li>
+    <li>Enforce <em>true opacity</em> in Java 17 so the Caretaker cannot inspect or tamper with saved snapshots.</li>
+    <li>Bound history memory usage and explain when <strong>Memento</strong> beats (or complements) <strong>Command</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Time Travel Without Breaking Encapsulation</h2>
+
+<div class="deep-dive-only">
+  <p>Every text editor, IDE, drawing canvas, and game checkpoint needs a reliable way to say: <em>"Go back to how things looked 5 minutes ago."</em> The temptation is to add public getters and setters for every private field so an external <code>HistoryManager</code> can copy and later write them back. That immediately shatters encapsulation—now the history manager depends on every internal detail of the editor, and any future refactor breaks save/restore.</p>
+
+  <p>The <strong>Memento Pattern</strong> solves this cleanly: the <strong>Originator</strong> (the object whose state changes) creates an immutable, opaque snapshot called a <strong>Memento</strong>. It hands that snapshot to a <strong>Caretaker</strong> (such as an Undo stack) for safekeeping. The Caretaker holds and returns the Memento when requested, without ever peeking inside or modifying it. When it is time to roll back, the Originator reads its own private Memento and restores itself exactly.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">✉️ Real-World Analogy — Sealed Envelope Save Points</div>
+    <p>Imagine writing a secret diary. Before making risky edits, you seal a copy of today's page inside an <strong>opaque envelope</strong> and hand it to your trusted assistant (the <em>Caretaker</em>) saying, "Label this #1 and keep it safe." Your assistant can stack envelopes and hand back envelope #1 when asked, but cannot read or alter what is inside. Only you (the <em>Originator</em>) know how to open and restore the contents.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You are building a <code>TextEditor</code> that tracks both document content and cursor position privately. Users need multi-level checkpoints ("Save v1", "Undo back to v1"). If an external history manager reads and writes those private fields directly, it becomes tightly coupled to internal representation (for example, switching from <code>String</code> to a rope or piece-table breaks the entire history class).</p>
+</div>
+
+<h2 id="before-naive">3. Before — Exposing Private Fields to History</h2>
+
+<div class="deep-dive-only">
+  <p>Without Memento, the history manager reaches directly into the editor's internals:</p>
+  <pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.Deque;
+
+public class NaiveEditor {
+    public String content = "";      // Forced public just for backup!
+    public int cursorPosition = 0;   // Any caller can corrupt this!
+}
+
+class NaiveHistory {
+    private final Deque&lt;String&gt; savedContent = new ArrayDeque&lt;&gt;();
+    private final Deque&lt;Integer&gt; savedCursors = new ArrayDeque&lt;&gt;();
+
+    void save(NaiveEditor editor) {
+        savedContent.push(editor.content);
+        savedCursors.push(editor.cursorPosition);
+    }
+
+    void restore(NaiveEditor editor) {
+        editor.content = savedContent.pop();
+        editor.cursorPosition = savedCursors.pop();
+    }
+}</code></pre>
+  <p>Adding a third private field (like <code>fontStyle</code> or <code>selectionRange</code>) forces edits to <code>NaiveHistory</code> as well—and nothing stops callers from mutating saved history.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern — Wide vs. Narrow Interfaces</h2>
+
+<div class="deep-dive-only">
+  <p>The GoF design enforces encapsulation using <strong>two views</strong> of the Memento:</p>
+  <ul>
+    <li><strong>Narrow interface (for Caretaker):</strong> Exposes only harmless metadata like <code>label()</code> or <code>savedAt()</code> — <em>zero</em> access to internal document text or cursor offsets.</li>
+    <li><strong>Wide interface (for Originator):</strong> Accessible only inside the Originator (achieved effortlessly in Java using a <code>private static record</code> nested inside <code>TextEditor</code> implementing a public <code>Snapshot</code> marker interface!).</li>
+  </ul>
+  <p>That guarantees at <strong>compile time</strong> that the Caretaker can store, reorder, and hand back snapshots without ever reading or forging their internals.</p>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Memento (Narrow API)</strong></td>
+        <td><code>Snapshot</code> (public interface)</td>
+        <td>Opaque token held by Caretaker; exposes only optional metadata such as <code>timestamp()</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Memento (Wide API)</strong></td>
+        <td><code>TextEditor.EditorMemento</code> (<code>private static record</code>)</td>
+        <td>Immutable state copy accessible strictly to <code>TextEditor</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Originator</strong></td>
+        <td><code>TextEditor</code></td>
+        <td>Owns live mutable state; creates snapshots via <code>save()</code> and restores via <code>restore(Snapshot)</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Caretaker</strong></td>
+        <td><code>EditorHistory</code></td>
+        <td>Maintains bounded LIFO stack of <code>Snapshot</code> tokens without inspecting them.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Memento Pattern — Opaque Editor Snapshots",
+      "subtitle": "Click any class to inspect encapsulation boundaries",
+      "classes": [
+        {
+          "id": "snap",
+          "name": "Snapshot",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+savedAt(): Instant"],
+          "responsibility": "Narrow opaque contract visible to Caretaker; hides all internal state."
+        },
+        {
+          "id": "orig",
+          "name": "TextEditor",
+          "layer": "entity",
+          "attributes": ["-content: String", "-cursor: int"],
+          "methods": ["+write(text: String): void", "+save(): Snapshot", "+restore(snapshot: Snapshot): void"],
+          "responsibility": "Originator owning private state and exclusively reading/writing EditorMemento."
+        },
+        {
+          "id": "mem",
+          "name": "EditorMemento",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["-content: String", "-cursor: int", "-savedAt: Instant"],
+          "methods": ["+savedAt(): Instant"],
+          "responsibility": "Private immutable snapshot nested inside TextEditor — invisible to outside classes."
+        },
+        {
+          "id": "care",
+          "name": "EditorHistory",
+          "layer": "service",
+          "attributes": ["-undoStack: Deque&lt;Snapshot&gt;", "-maxSnapshots: int"],
+          "methods": ["+push(snapshot: Snapshot): void", "+pop(): Snapshot", "+size(): int"],
+          "responsibility": "Caretaker storing bounded history without peeking inside snapshots."
+        }
+      ],
+      "relations": [
+        { "from": "mem", "to": "snap", "type": "implements" },
+        { "from": "orig", "to": "mem", "type": "composition", "label": "creates/reads" },
+        { "from": "care", "to": "snap", "type": "aggregation", "label": "stores opaque" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Save &amp; Restore Private State</h2>
+
+<p>Step through the interactive animation below to watch <code>TextEditor</code> save an immutable snapshot of <code>"v1"</code>, suffer an accidental edit to <code>"v2 (oops)"</code>, and cleanly restore <code>"v1"</code> from <code>EditorHistory</code>.</p>
+
+<div data-widget="anim-dp-memento"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.time.Instant;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.Objects;
+
+public class MementoDemo {
+
+    // Narrow opaque interface exposed to Caretaker
+    interface Snapshot {
+        Instant savedAt();
+    }
+
+    // Originator: only class able to read/construct EditorMemento internals
+    static class TextEditor {
+        private String content = "";
+        private int cursor = 0;
+
+        void write(String text) {
+            this.content = text;
+            this.cursor = text.length();
+        }
+
+        String read() {
+            return content + " (cursor=" + cursor + ")";
+        }
+
+        // Creates an immutable, opaque snapshot
+        Snapshot save() {
+            return new EditorMemento(content, cursor, Instant.now());
+        }
+
+        // Restores internal state exclusively from its own Memento type
+        void restore(Snapshot snapshot) {
+            if (!(snapshot instanceof EditorMemento memento)) {
+                throw new IllegalArgumentException("Unsupported snapshot type");
+            }
+            this.content = memento.content();
+            this.cursor = memento.cursor();
+        }
+
+        // Private static record: truly hidden from Caretaker at compile time!
+        private record EditorMemento(String content, int cursor, Instant savedAt) implements Snapshot {
+            EditorMemento {
+                Objects.requireNonNull(content);
+                Objects.requireNonNull(savedAt);
+            }
+        }
+    }
+
+    // Caretaker: bounded history stack with zero visibility into state fields
+    static class EditorHistory {
+        private final Deque&lt;Snapshot&gt; stack = new ArrayDeque&lt;&gt;();
+        private final int maxSize;
+
+        EditorHistory(int maxSize) {
+            this.maxSize = maxSize;
+        }
+
+        void push(Snapshot snapshot) {
+            if (stack.size() == maxSize) {
+                stack.removeLast(); // Evict oldest snapshot to cap RAM usage
+            }
+            stack.push(snapshot);
+        }
+
+        Snapshot pop() {
+            if (stack.isEmpty()) {
+                throw new IllegalStateException("No snapshots available to restore");
+            }
+            return stack.pop();
+        }
+
+        int size() {
+            return stack.size();
+        }
+    }
+
+    public static void main(String[] args) {
+        TextEditor editor = new TextEditor();
+        EditorHistory history = new EditorHistory(5);
+
+        editor.write("v1");
+        history.push(editor.save());
+        System.out.println("Saved:    " + editor.read());
+
+        editor.write("v2 (oops)");
+        System.out.println("Corrupt:  " + editor.read());
+
+        editor.restore(history.pop());
+        System.out.println("Restored: " + editor.read());
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">Saved:    v1 (cursor=2)
+Corrupt:  v2 (oops) (cursor=9)
+Restored: v1 (cursor=2)</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Compile-time encapsulation in Java 17:</strong> Making <code>EditorMemento</code> a <code>private record</code> nested inside <code>TextEditor</code> guarantees that external classes can hold a <code>Snapshot</code> reference without ever seeing <code>content</code> or <code>cursor</code>.</li>
+    <li><strong>Immutability matters:</strong> Because <code>EditorMemento</code> is a Java <code>record</code> holding immutable values (<code>String</code>, <code>int</code>, <code>Instant</code>), saved snapshots can never drift as the editor keeps changing. If your Originator holds mutable collections like <code>List&lt;Item&gt;</code>, make defensive copies (<code>List.copyOf(...)</code>) inside the memento constructor!</li>
+    <li><strong>Bounded memory:</strong> <code>EditorHistory</code> accepts <code>maxSize</code> and evicts the oldest entry with <code>removeLast()</code> so long sessions never exhaust heap memory.</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Public Fields in History)</th>
+        <th>After (Memento Pattern)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Encapsulation</strong></td>
+        <td>Broken — internal fields forced public</td>
+        <td>Preserved — private nested record hides state</td>
+      </tr>
+      <tr>
+        <td><strong>Adding a new field to editor</strong></td>
+        <td>Must update history manager too</td>
+        <td>Only update <code>EditorMemento</code> inside <code>TextEditor</code></td>
+      </tr>
+      <tr>
+        <td><strong>Snapshot safety</strong></td>
+        <td>External code can mutate saved history</td>
+        <td>Immutable opaque token cannot be tampered with</td>
+      </tr>
+      <tr>
+        <td><strong>Memory bounds</strong></td>
+        <td>Unbounded parallel stacks</td>
+        <td>Bounded <code>ArrayDeque</code> evicts oldest snapshot</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Single Responsibility (SRP):</strong> <code>TextEditor</code> manages document state and snapshotting; <code>EditorHistory</code> manages retention and LIFO ordering.</li>
+  <li><strong>Open/Closed (OCP):</strong> Internal editor fields can evolve freely without modifying <code>EditorHistory</code>.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Document &amp; Graphics Editors:</strong> Checkpoints/undo history for complex lossy operations (blur filters, auto-formatting).</li>
+  <li><strong>Database Savepoints:</strong> SQL <code>SAVEPOINT sp1; ... ROLLBACK TO sp1;</code> captures an opaque transactional state token without exposing storage engine internals.</li>
+  <li><strong>Game Checkpoints:</strong> Saving player coordinates, inventory, and quest flags as immutable snapshots.</li>
+  <li><strong>Form Wizards:</strong> Restoring draft form state if a user steps back or cancels mid-edit.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Preserves strict encapsulation while supporting full state rollback.</li>
+      <li>Simplifies Originator code by offloading history bookkeeping to Caretaker.</li>
+      <li>Guarantees reliable undo even for complex, non-invertible operations.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li><strong>Memory footprint:</strong> Copying large state objects on every edit consumes RAM quickly.</li>
+      <li>Caretaker must manage snapshot lifecycle/eviction to avoid leaks.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Memento when:</strong> you need clean rollback/checkpoints without exposing private fields, especially for lossy or multi-field mutations where writing inverse math is error-prone.</li>
+  <li><strong>Avoid Memento when:</strong> each object is huge (hundreds of MB) and changes are tiny — store compact inverse <a href="#/chapter/design-patterns/command">Commands</a> (deltas) or use persistent immutable data structures with structural sharing instead.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/command">Command</a>: Often paired with Memento — Command triggers the action, and Memento saves the pre-execution snapshot so <code>undo()</code> simply restores it.</li>
+  <li><a href="#/chapter/design-patterns/prototype">Prototype</a>: If the Originator is already cloneable, a deep clone can serve as a Memento snapshot.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Shallow copies inside Memento:</strong> Storing a direct reference to a mutable <code>List</code> or <code>StringBuilder</code> means later edits silently mutate past snapshots! Always copy defensively.</li>
+    <li><strong>Exposing public getters on the Memento:</strong> Breaks the narrow interface rule and leaks private representation to the Caretaker.</li>
+    <li><strong>Unbounded snapshot stacks:</strong> Always enforce a max history limit or serialize older snapshots to disk.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How do you enforce that a Caretaker cannot read or modify a Memento in Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Expose only a narrow public interface (like <code>Snapshot</code> with optional metadata like <code>savedAt()</code>), and implement it as a <code>private static record</code> nested inside the Originator class. Outside code can pass <code>Snapshot</code> tokens around, but only the Originator can access the record fields.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you handle undo for a 500 MB image editor without running out of RAM?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Avoid full-state snapshots on every stroke. Combine strategies: cap the history stack depth, store <strong>delta patches</strong> (only changed tiles/regions) or reversible <a href="#/chapter/design-patterns/command">Commands</a>, and spill older snapshots to disk.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Memento vs. Command — when do you pick one over the other?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pick <strong>Command</strong> when edits are small and easily invertible (like inserting/deleting 5 characters). Pick <strong>Memento</strong> when the state is compact and edits are complex or lossy (like auto-formatting or applying a filter). In real editors, they are commonly combined.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-memento">
+  <script type="application/json">
+    {
+      "title": "Memento Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which Memento participant is responsible for storing snapshots without reading or altering their internal fields?",
+          "options": [
+            "Originator",
+            "Memento",
+            "Caretaker",
+            "ConcreteCommand"
+          ],
+          "answer": 2,
+          "explanation": "The Caretaker (e.g., EditorHistory) holds opaque Snapshot tokens and passes them back to the Originator for restoration."
+        },
+        {
+          "type": "True / False",
+          "question": "It is safe for a Memento to store a direct reference to the Originator's mutable ArrayList without making a defensive copy.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Future edits to the ArrayList would silently corrupt every saved snapshot."
+        },
+        {
+          "type": "Scenario",
+          "question": "You want compile-time assurance in Java 17 that EditorHistory cannot access TextEditor's saved content or cursor offset. What is the cleanest idiom?",
+          "options": [
+            "Store snapshots as public Map&lt;String, Object&gt; instances.",
+            "Expose a narrow public Snapshot interface and implement it with a private record nested inside TextEditor.",
+            "Add public getters and setters on TextEditor.",
+            "Serialize TextEditor into a public StringBuilder."
+          ],
+          "answer": 1,
+          "explanation": "A private nested record implements the opaque Snapshot contract while remaining invisible to outside classes."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which strategy prevents Memento-based undo from causing OutOfMemoryError on long editing sessions?",
+          "options": [
+            "Disable garbage collection.",
+            "Bound the Caretaker stack size and/or use delta snapshots or Command inverses for large states.",
+            "Store every snapshot in a static HashMap forever.",
+            "Make the Caretaker a Singleton."
+          ],
+          "answer": 1,
+          "explanation": "Evicting old snapshots (or storing compact deltas) keeps heap usage predictable over long sessions."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Extend <code>EditorHistory</code> to support both <strong>Undo and Redo</strong> with opaque snapshots:</p>
+  <ol>
+    <li>Add a <code>redoStack</code> inside <code>EditorHistory</code>.</li>
+    <li>When calling <code>undo(editor)</code>, save the editor's current state onto <code>redoStack</code> before restoring the popped undo snapshot.</li>
+    <li>Clear <code>redoStack</code> whenever a brand-new checkpoint is saved.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Memento</strong> captures and restores private state safely via <strong>Originator</strong>, opaque immutable <strong>Memento</strong>, and <strong>Caretaker</strong>.</li>
+    <li>In Java 17, pair a narrow public <code>Snapshot</code> interface with a <code>private record</code> nested inside the Originator for true compile-time opacity.</li>
+    <li>Always copy mutable fields defensively and bound history size to avoid memory bloat.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/command">Command</a> · <a href="#/chapter/design-patterns/prototype">Prototype</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/observer">Behavioral: Observer →</a></li>
+  </ul>
+</div>

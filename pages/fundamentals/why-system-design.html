@@ -1,0 +1,324 @@
+<!-- Fundamentals Chapter 2: Why Do We Need System Design? -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Why System Design? — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>Why Systems Fail Without Design:</strong> Single points of failure, shared database lock contention, unbounded queues, missing timeouts, cascading retries, and runaway cloud costs.</li>
+      <li><strong>Growth Inflection Points:</strong> 100 users (1 box) → 10K (DB indexes + backups) → 100K (stateless pool + LB + cache) → 1M+ (read replicas + queues + sharding) → 10M+ (multi-region + cell architecture).</li>
+      <li><strong>Business Impact:</strong> Downtime loses revenue &amp; trust; high tail latency kills conversion; poor modularity freezes feature velocity; unarchitected scaling blows up infrastructure bills.</li>
+      <li><strong>Key Mental Model:</strong> Hardware always fails, traffic is never uniform (flash sales &amp; spikes), and complexity compounds faster than code volume.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Explain the concrete failure modes that break undesigned applications as user count and data grow.</li>
+    <li>Quantify the business cost of latency, downtime, poor data integrity, and operational toil.</li>
+    <li>Trace how a single-server architecture hits distinct bottlenecks at 1K, 100K, and 10M users.</li>
+    <li>Recognize when <em>lack</em> of system design—not just too little code—is the real root cause of slow engineering velocity.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Introduction: The Hidden Cost of "Just Ship It"</h2>
+<div class="deep-dive-only">
+  <p>Almost every catastrophic software outage starts with an app that worked perfectly in staging. A developer writes a clean feature, tests it with 50 database rows and 2 browser tabs, sees sub-20 ms responses, and deploys. Three months later, a marketing email hits 200,000 inboxes. Within ninety seconds, the database CPU pins at 100%, checkout times out, customers retry frantically, payments double-charge, and the entire platform collapses.</p>
+  <p>We need system design because <strong>scale changes the physics of software</strong>. Problems that are completely invisible at 10 requests per second—missing database indexes, memory leaks, lock contention, slow external APIs, single points of failure—turn into existential incidents at 1,000 requests per second.</p>
+
+  <h2 id="beginner-explanation">Beginner Explanation</h2>
+  <p>Think about why a bicycle cannot simply be stretched into a commercial airliner. The materials, brakes, navigation instruments, and backup engines all have to change because the forces and consequences of failure are orders of magnitude larger. Software behaves the same way. System design prepares you for four unavoidable realities of real-world production:</p>
+  <ul>
+    <li><strong>Traffic arrives in bursts:</strong> Users rarely spread smoothly across 24 hours; flash sales, breaking news, and Monday-morning logins create 5×–50× spikes.</li>
+    <li><strong>Everything fails eventually:</strong> Disks corrupt, VMs reboot, DNS misconfigures, and third-party gateways go dark.</li>
+    <li><strong>Data grows faster than CPU:</strong> Queries that scan 1,000 rows in 2 ms take 20 seconds when a table reaches 100 million rows.</li>
+    <li><strong>Teams grow alongside code:</strong> Without clear boundaries, 40 engineers stepping on one tangled schema paralyze delivery.</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🚆 Real-World Analogy — Railway Booking During Festival Rush</div>
+    <p>Imagine a small town railway counter selling 30 tickets a day with one clerk and one paper ledger. On a normal Tuesday, no special design is needed. Now open bookings for Diwali travel at 10:00 AM sharp: 500,000 passengers try to book the same 1,200 seats simultaneously.</p>
+    <p>Without system design—separate read/search counters, atomic seat-locking queues, waiting lists, rate-limiting turnstiles, and backup power—two travelers receive the same berth, the paper ledger tears under pressure, and frustrated passengers clog the lobby blocking even ticket cancellations. System design is what lets millions book safely without double-selling a single seat.</p>
+  </div>
+</div>
+
+<h2 id="technical-explanation"><span class="level-tag level-2">Level 2 – Technical</span> Four Forces That Make System Design Mandatory</h2>
+<div class="deep-dive-only">
+  <p>From a Principal Engineer's perspective, skipping system design creates compounding technical debt across four measurable axes:</p>
+  <ol>
+    <li><strong>Non-Linear Resource Saturation (Queueing Theory):</strong> As CPU or DB connection pool utilization passes ~70–80%, wait times do not rise linearly—they shoot up exponentially. Doubling load from 45% to 90% utilization can turn a 30 ms response into a 4-second timeout.</li>
+    <li><strong>Failure Amplification (Cascading Outages):</strong> One slow downstream dependency exhausts upstream worker threads. When clients time out and blindly retry 3×, incoming load multiplies by 4×, pinning the recovering service down in a <em>retry storm</em>.</li>
+    <li><strong>Data Corruption &amp; Inconsistency:</strong> Race conditions ("check-then-act" inventory updates without locking or atomic conditional SQL) quietly oversell stock or lose ledger entries—far more expensive to repair than temporary downtime.</li>
+    <li><strong>Cost &amp; Velocity Decay:</strong> Bricking over an unindexed O(N) query by buying a 16× larger cloud instance wastes tens of thousands of dollars per month, while tightly coupled schemas turn a 2-day feature into a 3-week migration.</li>
+  </ol>
+
+  <h2 id="internal-working">Internal Working: How a Single-Box App Collapses Under Load</h2>
+  <p>Watch the exact domino chain that unfolds during an unplanned spike on an undesigned e-commerce stack:</p>
+  <ol>
+    <li>A promotional banner drives traffic from 80 RPS to 1,200 RPS within 15 seconds.</li>
+    <li>An unindexed <code>SELECT * FROM orders WHERE user_id = ?</code> switches from 4 ms to 900 ms as concurrent table scans thrash disk I/O and buffer cache.</li>
+    <li>Tomcat's 200 worker threads sit blocked waiting for HikariCP's 20 database connections, exhausting the request queue.</li>
+    <li>Health checks time out; the orchestrator assumes the server is dead, kills it, and restarts a cold instance—pushing 100% of load onto remaining peers (<em>thundering herd</em>).</li>
+    <li>Users refresh repeatedly, amplifying the storm until ops manually sheds traffic or upgrades the database emergency-style.</li>
+  </ol>
+</div>
+
+<h2 id="architecture-diagram">Visual Progression: What Breaks First as Scale Grows</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 270" width="100%" role="img" aria-label="Growth inflection points from 100 users to 10 million users and what system design introduces at each stage" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <defs>
+          <marker id="wsd-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+          </marker>
+        </defs>
+        <rect x="12" y="12" width="796" height="246" rx="14" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+        <text x="32" y="38" fill="var(--text-muted)" font-size="12" font-weight="600">SCALE INFLECTION STAGES — EACH ORDER OF MAGNITUDE UNLOCKS A NEW BOTTLENECK</text>
+
+        <!-- Stage 1 -->
+        <rect x="30" y="64" width="170" height="162" rx="10" fill="rgba(6,182,212,0.11)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+        <text x="115" y="90" text-anchor="middle" fill="var(--accent-cyan)" font-size="12" font-weight="700">100 – 1K Users</text>
+        <text x="115" y="112" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Single Server + DB</text>
+        <line x1="48" y1="126" x2="182" y2="126" stroke="var(--border-strong)"/>
+        <text x="44" y="148" fill="var(--text-muted)" font-size="11">• Risk: Single point</text>
+        <text x="52" y="164" fill="var(--text-muted)" font-size="11">of failure, no backup</text>
+        <text x="44" y="186" fill="var(--text-primary)" font-size="11" font-weight="600">Add: Automated backups,</text>
+        <text x="44" y="202" fill="var(--text-primary)" font-size="11" font-weight="600">indexes, basic alerts</text>
+
+        <!-- Stage 2 -->
+        <rect x="226" y="64" width="170" height="162" rx="10" fill="rgba(16,185,129,0.11)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+        <text x="311" y="90" text-anchor="middle" fill="var(--accent-emerald)" font-size="12" font-weight="700">10K – 100K Users</text>
+        <text x="311" y="112" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">CPU &amp; Read Bottleneck</text>
+        <line x1="244" y1="126" x2="378" y2="126" stroke="var(--border-strong)"/>
+        <text x="240" y="148" fill="var(--text-muted)" font-size="11">• Risk: App downtime,</text>
+        <text x="248" y="164" fill="var(--text-muted)" font-size="11">repeated hot queries</text>
+        <text x="240" y="186" fill="var(--text-primary)" font-size="11" font-weight="600">Add: Load balancer,</text>
+        <text x="240" y="202" fill="var(--text-primary)" font-size="11" font-weight="600">stateless pool, Redis</text>
+
+        <!-- Stage 3 -->
+        <rect x="422" y="64" width="170" height="162" rx="10" fill="rgba(245,158,11,0.11)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+        <text x="507" y="90" text-anchor="middle" fill="var(--accent-amber)" font-size="12" font-weight="700">1M+ Users</text>
+        <text x="507" y="112" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">DB Write &amp; Spike Wall</text>
+        <line x1="440" y1="126" x2="574" y2="126" stroke="var(--border-strong)"/>
+        <text x="436" y="148" fill="var(--text-muted)" font-size="11">• Risk: Connection</text>
+        <text x="444" y="164" fill="var(--text-muted)" font-size="11">exhaustion, slow jobs</text>
+        <text x="436" y="186" fill="var(--text-primary)" font-size="11" font-weight="600">Add: Read replicas, CDN,</text>
+        <text x="436" y="202" fill="var(--text-primary)" font-size="11" font-weight="600">queues, DB partitioning</text>
+
+        <!-- Stage 4 -->
+        <rect x="618" y="64" width="172" height="162" rx="10" fill="rgba(168,85,247,0.12)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+        <text x="704" y="90" text-anchor="middle" fill="var(--accent-purple)" font-size="12" font-weight="700">10M+ Users</text>
+        <text x="704" y="112" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Global &amp; Blast Radius</text>
+        <line x1="636" y1="126" x2="772" y2="126" stroke="var(--border-strong)"/>
+        <text x="632" y="148" fill="var(--text-muted)" font-size="11">• Risk: Region outage,</text>
+        <text x="640" y="164" fill="var(--text-muted)" font-size="11">cross-ocean latency</text>
+        <text x="632" y="186" fill="var(--text-primary)" font-size="11" font-weight="600">Add: Sharding, cells,</text>
+        <text x="632" y="202" fill="var(--text-primary)" font-size="11" font-weight="600">multi-region failover</text>
+
+        <line x1="200" y1="145" x2="222" y2="145" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#wsd-arr)"/>
+        <line x1="396" y1="145" x2="418" y2="145" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#wsd-arr)"/>
+        <line x1="592" y1="145" x2="614" y2="145" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#wsd-arr)"/>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="real-world-examples"><span class="level-tag level-3">Level 3 – Practical</span> Real-World Example: Preventing Double-Booking Race Conditions</h2>
+<div class="deep-dive-only">
+  <p>Consider a classic bug in undesigned ticket or inventory systems: two concurrent requests read <code>available_seats = 1</code>, both pass the Java <code>if (seats &gt; 0)</code> check, and both decrement—selling the exact same seat twice. System design pushes the invariant down to an atomic conditional update inside the database.</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java</span><span>SeatReservationRepository.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>public interface TrainScheduleRepository extends JpaRepository&lt;TrainSchedule, Long&gt; {
+
+    // Atomic conditional update: DB row lock guarantees only ONE thread wins the last seat
+    @Modifying
+    @Query("""
+        UPDATE TrainSchedule t
+           SET t.availableSeats = t.availableSeats - :count
+         WHERE t.id = :scheduleId
+           AND t.availableSeats &gt;= :count
+        """)
+    int tryReserveSeats(@Param("scheduleId") Long scheduleId, @Param("count") int count);
+}
+
+// Service usage:
+// int updated = repo.tryReserveSeats(scheduleId, 1);
+// if (updated == 0) throw new SoldOutException("No seats left");</code></pre>
+  </div>
+  <p>No distributed lock required, no extra round-trip race window, and guaranteed correctness even across 40 horizontally scaled Spring Boot pods sharing one PostgreSQL primary.</p>
+</div>
+
+<h2 id="trade-offs">Comparisons: Undesigned Growth vs. Intentional Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Ad-Hoc / Reactive Growth</th>
+        <th>Intentional System Design</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Traffic Spike (10×)</strong></td>
+        <td>Threads exhaust, DB locks, manual panic restarts</td>
+        <td>Rate limits, caching, autoscaling &amp; queues absorb surge</td>
+      </tr>
+      <tr>
+        <td><strong>Hardware Failure</strong></td>
+        <td>100% outage until replacement box boots &amp; restores</td>
+        <td>Health checks evict dead node; replica takes over automatically</td>
+      </tr>
+      <tr>
+        <td><strong>Cloud Spend</strong></td>
+        <td>Over-provisioned giant primary DB masking slow queries</td>
+        <td>Targeted indexes, caching &amp; elastic right-sized fleets</td>
+      </tr>
+      <tr>
+        <td><strong>Release Velocity</strong></td>
+        <td>Risky Friday deployments; fear of breaking hidden coupling</td>
+        <td>Canary rollouts, clear contracts, fast automated rollbacks</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes When Justifying System Design</div>
+  <ul>
+    <li><strong>Solving imaginary hyperscale:</strong> Copy-pasting Netflix-style 50-service meshes for an internal app serving 200 employees hurts more than it helps.</li>
+    <li><strong>Treating hardware upgrades as architecture:</strong> Vertical scaling buys breathing room, never fault tolerance or linear write scaling.</li>
+    <li><strong>Skipping failure testing:</strong> An unverified backup or untested failover script usually fails on the exact day you desperately need it.</li>
+  </ul>
+</div>
+
+<h2 id="pros-cons">Advantages &amp; Disadvantages of Investing Early in Design</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Benefits of Designing Ahead</div>
+    <ul>
+      <li>Protects revenue and customer trust by preventing avoidable outages.</li>
+      <li>Eliminates silent data corruption and duplicate financial charges.</li>
+      <li>Lowers infrastructure cost per user through efficient bottlenecks removal.</li>
+      <li>Accelerates onboarding and team autonomy via clean boundaries.</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Costs If Done Poorly</div>
+    <ul>
+      <li>Gold-plating simple apps wastes engineering sprints.</li>
+      <li>Rigid architectures lock in premature assumptions before user feedback arrives.</li>
+      <li>Complex tooling increases cognitive load and on-call alert fatigue.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why do systems degrade suddenly at 85% utilization instead of slowing down smoothly?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Queueing theory shows that expected wait time scales roughly with <code>u / (1 − u)</code> where <code>u</code> is utilization. Moving from 20% to 40% barely nudges latency, but moving from 80% to 95% multiplies queue wait time by nearly <strong>5×</strong>—and random bursts push utilization briefly past 100%, growing queues unboundedly until timeouts cascade.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Can't we avoid learning system design by simply buying bigger cloud servers forever?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>No—for three reasons. First, physical hardware has a hard ceiling (CPU cores, memory bandwidth, disk IOPS) and costs climb super-linearly near the top end. Second, a single giant machine is still a <strong>single point of failure</strong>—a kernel panic takes down 100% of users. Third, a bigger server cannot fix the speed of light for users across another continent.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is silent data corruption considered worse than a 10-minute outage?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A 10-minute outage is immediately visible, triggers alerts, stops once fixed, and leaves intact records. Silent corruption—such as double-sold seats, lost ledger entries, or overwritten profiles—propagates into backups, analytics, and invoices for days or weeks before discovery, requiring painful forensic reconciliation and permanently damaging user trust.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How do you know when it's time to evolve from a single-server design to distributed components?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Let telemetry and uptime SLAs drive evolution: add redundancy the day downtime costs real money or trust; add caching/read replicas when measured DB read CPU stays above ~60–70% or P95 latency violates your target; add message queues when slow non-critical work blocks user threads or bursty writes overwhelm the DB; shard only when vertical DB scaling + read offloading are exhausted.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="fundamentals-why-system-design">
+  <script type="application/json">
+    {
+      "title": "Why System Design? — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "According to basic queueing behavior, what happens to request wait time as a server's utilization climbs from 80% to 95%?",
+          "options": [
+            "It increases by exactly 15%.",
+            "It stays constant until CPU hits 100%.",
+            "It spikes sharply (nearly 5× higher wait time) as queues build during micro-bursts.",
+            "It drops because the CPU cache stays warmer."
+          ],
+          "answer": 2,
+          "explanation": "Wait time follows a steep curve proportional to u/(1−u). Leaving headroom (e.g., operating ≤65–70% peak utilization) prevents sudden latency cliffs."
+        },
+        {
+          "type": "True / False",
+          "question": "Upgrading a single server from 8 cores to 128 cores eliminates its single point of failure.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Vertical scaling boosts capacity but leaves 100% of traffic dependent on one host, OS kernel, and power supply. Eliminating SPOFs requires redundancy across independent nodes."
+        },
+        {
+          "type": "Scenario",
+          "question": "Two concurrent HTTP requests read stock = 1 in Java, both check if (stock > 0), and both save an order, overselling the last item. Which fix eliminates the race cleanly?",
+          "options": [
+            "Run the Java check inside a private helper method.",
+            "Use an atomic conditional SQL update (WHERE available_seats >= :count) inside a DB transaction.",
+            "Add a 200 ms Thread.sleep before checking stock.",
+            "Buy a larger load balancer."
+          ],
+          "answer": 1,
+          "explanation": "Application-level check-then-act fails across concurrent threads and pods. Pushing the predicate into an atomic conditional UPDATE lets the database serialize conflicting updates safely."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "A flash-sale website experiences 20× normal traffic for 10 minutes each Friday. Which combination best prevents a cascading collapse?",
+          "options": [
+            "Remove request timeouts so no user gets an error.",
+            "Set clients to automatically retry every failed request 10 times.",
+            "Cache read-heavy catalog pages, shed excess traffic with rate limiting, and keep non-critical jobs on async queues.",
+            "Run full table scans inside synchronous health checks."
+          ],
+          "answer": 2,
+          "explanation": "Caching absorbs read load, rate limiting protects core capacity from saturation, and async queues isolate slow work from checkout threads. Blind retries and missing timeouts amplify outages."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Scale changes system physics: queueing cliffs, burst spikes, partial failures, and concurrency races stay hidden until real load arrives.</li>
+    <li>Good system design protects four business outcomes: uptime, correctness, latency/user conversion, and engineering velocity/cost.</li>
+    <li>Evolve deliberately using real metrics—start simple, eliminate single points of failure early, and reserve heavy complexity for proven bottlenecks.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Concepts:</strong> <a href="#/chapter/fundamentals/what-is-system-design">What Is System Design?</a> · <a href="#/chapter/fundamentals/scalability">Scalability</a> · <a href="#/chapter/fundamentals/availability">Availability</a> · <a href="#/chapter/fundamentals/reliability">Reliability</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Move on to <a href="#/chapter/fundamentals/dev-vs-design">Software Development vs System Design</a> to sharpen the exact mindset shift from coding features to architecting systems.</p>

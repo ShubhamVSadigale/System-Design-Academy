@@ -1,0 +1,333 @@
+<!-- LLD Fundamentals Chapter 10: Association in LLD -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Association in LLD — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>LLD Focus:</strong> Beyond basic solid lines (see <a href="#/chapter/oop/association">OOP Association</a>), LLD interviews grade <em>directionality choices</em>, <em>unbounded collection traps</em>, <em>ID-reference decoupling across aggregates</em>, and <em>promoting M:N links into Association Classes</em>.</li>
+      <li><strong>Promote Every Attribute-Bearing M:N Link:</strong> <code>Doctor *──* Patient</code> becomes <code>Appointment</code>; <code>Show *──* Seat</code> becomes <code>ShowSeat</code>; <code>Student *──* Course</code> becomes <code>Enrollment</code>; <code>User *──* Expense</code> becomes <code>ExpenseSplit</code>!</li>
+      <li><strong>Default to Unidirectional + Repository Queries:</strong> Store <code>Order → customerId</code> instead of holding <code>List&lt;Order&gt;</code> of 50,000 rows on <code>Customer</code>.</li>
+      <li><strong>Bidirectional Rule:</strong> Only add back-references when hot-path navigation demands it—and always wrap synchronization inside one helper method to avoid half-wired graphs or Jackson recursion loops.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Decide between <strong>direct object reference</strong> versus <strong>ID-only reference</strong> when modeling associations across LLD aggregates.</li>
+    <li>Spot M:N links that must be promoted into first-class <strong>Association Classes</strong> across real interview case studies.</li>
+    <li>Prevent memory blowups, circular JSON recursion, and half-synced bidirectional state in Java 17 &amp; Spring Data JPA.</li>
+    <li>Read and validate multiplicities (<code>1</code>, <code>0..1</code>, <code>1..*</code>, <code>*</code>) directly against domain invariants.</li>
+  </ul>
+</div>
+
+<h2 id="assoc-lld-intro"><span class="level-tag level-1">Level 1 – Beginner</span> Associations That Scale Beyond Toy Demos</h2>
+<div class="deep-dive-only">
+  <p>In <a href="#/chapter/oop/association">OOP: Association</a>, you mastered UML solid lines, arrows, and 1:1 / 1:N / M:N notation. In an LLD interview, however, interviewers test <em>where associations break in real systems</em>. Linking <code>User</code> directly to <code>List&lt;Order&gt;</code> looks harmless with 2 sample orders—until a power user places 40,000 orders and every login hydrates megabytes of objects.</p>
+  <p>Likewise, linking <code>Passenger *──* Flight</code> directly leaves nowhere to put seat number, fare class, baggage allowance, or check-in status. Great LLD treats associations as intentional architectural boundaries rather than mindless pointers.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🎟️ Real-World Analogy — Concert Tickets vs. Memorizing Every Fan</div>
+    <p>A stadium artist does not memorize the name, seat, and receipt of all 60,000 concertgoers inside their personal notebook! Instead, each <strong>Ticket</strong> (an association class) references one <code>ConcertId</code>, one <code>FanId</code>, a seat, a price paid, and a scanned timestamp. Anyone needing the guest list queries the ticket ledger paginated—keeping both <code>Artist</code> and <code>Fan</code> lean and independent.</p>
+  </div>
+</div>
+
+<h2 id="assoc-patterns"><span class="level-tag level-2">Level 2 – Technical</span> Three High-Signal LLD Association Patterns</h2>
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Pattern 1 — Association Class Promotion (M:N → Two 1:N Links):</strong> Whenever an M:N link has attributes, state transitions, uniqueness rules, or audit timestamps, promote it to a first-class domain entity. Examples across our case studies:
+      <ul>
+        <li><a href="#/chapter/lld-cases/airline-reservation">Airline Reservation</a>: <code>Passenger *──* FlightInstance</code> → <code>Booking</code> / <code>BoardingPass</code> (PNR, seat, fare).</li>
+        <li><a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking</a>: <code>Show *──* Seat</code> → <code>ShowSeat</code> (price, hold status, lockedBy).</li>
+        <li><a href="#/chapter/lld-cases/splitwise">Splitwise</a>: <code>Expense *──* User</code> → <code>ExpenseSplit</code> (owedAmount, settled flag).</li>
+      </ul>
+    </li>
+    <li><strong>Pattern 2 — Reference by ID Across Aggregate Boundaries (DDD Rule):</strong> Inside a single consistency boundary, holding object references is convenient. Across separate aggregates (like <code>Order</code> referencing <code>Customer</code> or <code>Product</code>), prefer <strong>immutable IDs</strong> (<code>CustomerId customerId</code>) rather than loading full live object graphs! This breaks cyclic dependencies, keeps locks narrow, and maps naturally if an aggregate later moves into its own service.</li>
+    <li><strong>Pattern 3 — Unidirectional + Indexed Query Over Giant In-Memory Lists:</strong> Never store unbounded collections like <code>Celebrity.followers</code> or <code>Customer.orders</code> on an entity. Keep the pointer on the "many" side (<code>Follow(followerId, followeeId)</code> or <code>Order.customerId</code>) and paginate via a repository method.</li>
+  </ul>
+</div>
+
+<h2 id="assoc-lld-diagram">Visual Architecture: Direct M:N vs. Promoted Association Class &amp; ID Refs</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 264" width="100%" role="img" aria-label="Diagram comparing naive M:N Show to Seat link against promoted ShowSeat association class with ID references and booking attributes" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <defs>
+          <marker id="al-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+          </marker>
+        </defs>
+        <rect x="14" y="14" width="792" height="236" rx="14" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.6"/>
+        <text x="34" y="39" fill="var(--accent-cyan)" font-size="11.5" font-weight="700">LLD REFACTOR: NAIVE M:N POINTERS → ASSOCIATION CLASS WITH INDEPENDENT LIFECYCLE</text>
+
+        <!-- Naive Top Row -->
+        <rect x="34" y="56" width="752" height="58" rx="9" fill="rgba(244,63,94,0.08)" stroke="var(--accent-rose)" stroke-width="1.4" stroke-dasharray="5 4"/>
+        <text x="50" y="75" fill="var(--accent-rose)" font-size="9.6" font-weight="700">✗ NAIVE M:N (WHERE DO PRICE, LOCK TTL &amp; STATUS LIVE?)</text>
+        <rect x="120" y="81" width="150" height="26" rx="5" fill="var(--bg-surface-2)" stroke="var(--border-strong)"/>
+        <text x="195" y="98" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="600">Show</text>
+        <line x1="270" y1="94" x2="548" y2="94" stroke="var(--accent-rose)" stroke-width="1.6"/>
+        <text x="282" y="89" fill="var(--text-muted)" font-size="9.5">*</text>
+        <text x="536" y="89" fill="var(--text-muted)" font-size="9.5">*</text>
+        <text x="410" y="89" text-anchor="middle" fill="var(--accent-rose)" font-size="9.3">unbounded cyclic lists!</text>
+        <rect x="548" y="81" width="150" height="26" rx="5" fill="var(--bg-surface-2)" stroke="var(--border-strong)"/>
+        <text x="623" y="98" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="600">Seat</text>
+
+        <!-- Clean Bottom Row -->
+        <rect x="34" y="130" width="752" height="104" rx="9" fill="rgba(16,185,129,0.09)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+        <text x="50" y="149" fill="var(--accent-emerald)" font-size="9.6" font-weight="700">✓ PROMOTED ASSOCIATION CLASS (TWO CLEAN 1:N LINKS + UNIDIRECTIONAL ID REFS)</text>
+
+        <rect x="54" y="162" width="156" height="58" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+        <text x="132" y="185" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Show</text>
+        <text x="132" y="203" text-anchor="middle" fill="var(--text-muted)" font-size="9.3">showId, startsAt</text>
+
+        <rect x="294" y="156" width="232" height="70" rx="8" fill="rgba(168,85,247,0.14)" stroke="var(--accent-purple)" stroke-width="1.8"/>
+        <text x="410" y="176" text-anchor="middle" fill="var(--accent-purple)" font-size="11" font-weight="700">ShowSeat (Assoc Class)</text>
+        <text x="410" y="194" text-anchor="middle" fill="var(--text-primary)" font-size="9.5">showId, seatId  (UNIQUE pair)</text>
+        <text x="410" y="210" text-anchor="middle" fill="var(--text-muted)" font-size="9.3">price, status, heldUntil</text>
+
+        <rect x="610" y="162" width="156" height="58" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+        <text x="688" y="185" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Seat</text>
+        <text x="688" y="203" text-anchor="middle" fill="var(--text-muted)" font-size="9.3">seatId, row, tier</text>
+
+        <line x1="294" y1="191" x2="214" y2="191" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#al-arr)"/>
+        <text x="224" y="183" fill="var(--text-primary)" font-size="9.5">1</text>
+        <text x="278" y="183" fill="var(--text-primary)" font-size="9.5">*</text>
+
+        <line x1="526" y1="191" x2="606" y2="191" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#al-arr)"/>
+        <text x="536" y="183" fill="var(--text-primary)" font-size="9.5">*</text>
+        <text x="590" y="183" fill="var(--text-primary)" font-size="9.5">1</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="java-example"><span class="level-tag level-3">Level 3 – Practical</span> Java 17 Example: Movie Booking Association Class + ID Refs</h2>
+<div class="deep-dive-only">
+  <p>Observe how <code>ShowSeat</code> eliminates bidirectional cycles completely while capturing per-show price, hold TTL, and unique-pair identity in crisp Java 17:</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java 17</span><span>ShowSeatAssociation.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+
+public enum SeatBookingStatus { AVAILABLE, HELD, BOOKED }
+
+// Composite key enforces uniqueness invariant for (showId, seatId)
+public record ShowSeatKey(String showId, String seatId) {
+    public ShowSeatKey {
+        Objects.requireNonNull(showId);
+        Objects.requireNonNull(seatId);
+    }
+}
+
+// Association Class replacing M:N Show *---* Seat
+// References Show &amp; Seat by ID (keeps aggregates decoupled &amp; JSON cycle-free!)
+public final class ShowSeat {
+    private final ShowSeatKey key;
+    private final BigDecimal price;
+    private SeatBookingStatus status = SeatBookingStatus.AVAILABLE;
+    private String heldByUserId;
+    private Instant heldUntil;
+
+    public ShowSeat(ShowSeatKey key, BigDecimal price) {
+        this.key = Objects.requireNonNull(key);
+        this.price = Objects.requireNonNull(price);
+    }
+
+    public synchronized boolean tryHold(String userId, Instant now, Instant expiresAt) {
+        releaseIfExpired(now);
+        if (status != SeatBookingStatus.AVAILABLE) {
+            return false;
+        }
+        this.status = SeatBookingStatus.HELD;
+        this.heldByUserId = Objects.requireNonNull(userId);
+        this.heldUntil = Objects.requireNonNull(expiresAt);
+        return true;
+    }
+
+    public synchronized void confirm(String userId, Instant now) {
+        releaseIfExpired(now);
+        if (status != SeatBookingStatus.HELD || !userId.equals(heldByUserId)) {
+            throw new IllegalStateException("Seat " + key + " is not actively held by " + userId);
+        }
+        this.status = SeatBookingStatus.BOOKED;
+        this.heldUntil = null;
+    }
+
+    private void releaseIfExpired(Instant now) {
+        if (status == SeatBookingStatus.HELD &amp;&amp; heldUntil != null &amp;&amp; !now.isBefore(heldUntil)) {
+            this.status = SeatBookingStatus.AVAILABLE;
+            this.heldByUserId = null;
+            this.heldUntil = null;
+        }
+    }
+
+    public ShowSeatKey key() { return key; }
+    public BigDecimal price() { return price; }
+    public synchronized SeatBookingStatus status() { return status; }
+}
+
+// Repository query replaces storing 500 ShowSeats inside Show or Seat objects
+public interface ShowSeatRepository {
+    List&lt;ShowSeat&gt; findByShowId(String showId);
+    List&lt;ShowSeat&gt; findAvailableByShowId(String showId);
+}</code></pre>
+  </div>
+  <p>Look how cleanly that maps to <a href="#/chapter/database-design/db-fundamentals">Database Keys &amp; Relationships</a>: table <code>show_seats</code> has a composite primary/unique key <code>(show_id, seat_id)</code>, a version column for optimistic concurrency in multi-pod HLD, and zero cyclic ORM loading traps!</p>
+</div>
+
+<h2 id="comparison-table">Comparison: Direct Object Ref vs. ID Ref vs. Association Class</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Approach</th>
+        <th>Best Fit</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Direct Unidirectional Ref</strong></td>
+        <td>Small in-aggregate graphs (<code>OrderItem → Money</code>)</td>
+        <td>Convenient navigation, minimal boilerplate</td>
+      </tr>
+      <tr>
+        <td><strong>ID-Only Reference</strong></td>
+        <td>Across aggregates / future microservices (<code>Order → customerId</code>)</td>
+        <td>Breaks cycles &amp; locks; requires repo lookup for details</td>
+      </tr>
+      <tr>
+        <td><strong>Bidirectional Ref</strong></td>
+        <td>Rare tightly-coupled in-memory trees needing both-way traversal</td>
+        <td>Must sync both ends + exclude from JSON/<code>equals</code></td>
+      </tr>
+      <tr>
+        <td><strong>Association Class</strong></td>
+        <td>M:N links holding price, grade, seat, lock TTL, or timestamps</td>
+        <td>One extra class—massive clarity &amp; schema fidelity</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="common-mistakes"><span class="level-tag level-4">Level 4 – Trade-offs</span> Association Mistakes in LLD Interviews</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Association Traps</div>
+  <ul>
+    <li><strong>Hidden bidirectional debt:</strong> Drawing double-ended arrows everywhere on UML when only one direction is queried during checkout—forcing unnecessary sync helpers and cycle risk.</li>
+    <li><strong>Unbounded <code>List&lt;Booking&gt;</code> on <code>User</code>:</strong> Blows up memory in real apps; keep <code>Booking → userId</code> and expose <code>findByUserId(userId, page)</code>.</li>
+    <li><strong>Forgetting uniqueness on join entities:</strong> Allowing duplicate <code>Enrollment(studentId, courseId)</code> or duplicate <code>ShowSeat(showId, seatId)</code> rows creates double-booking bugs!</li>
+    <li><strong>Stuffing link attributes onto either peer:</strong> Putting <code>grade</code> on <code>Student</code> or <code>bookingPrice</code> on <code>Seat</code> breaks immediately when a student takes 5 courses or a seat hosts 4 shows daily.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does Domain-Driven Design recommend referencing other aggregates by ID?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>ID references keep transactional boundaries sharp, prevent lazy-loading cascades that pull half the database into memory, eliminate cyclic dependencies between packages, and make splitting a modular monolith into microservices dramatically easier later.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Name four LLD case studies where an Association Class is mandatory.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>1. Movie Booking (<code>ShowSeat</code> linking Show &amp; Seat with price/lock). 2. Splitwise (<code>ExpenseSplit</code> linking Expense &amp; User with owed share). 3. Hospital/Clinic (<code>Appointment</code> linking Doctor &amp; Patient with slot/notes). 4. E-Commerce (<code>OrderLine</code> linking Order &amp; Product with qty/snapshot price).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you protect an in-memory bidirectional association if both directions are truly required?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Designate one owning side with a single public mutation helper (e.g., <code>team.assignMember(member)</code>) that updates both the list and a package-private setter on the inverse side atomically, return <code>List.copyOf()</code> from getters, and exclude back-references from <code>toString()</code>, <code>equals()</code>, and API DTOs.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. In Hotel Booking, why is Room *──* Reservation modeled carefully with date ranges?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A single room hosts hundreds of reservations over time, and one booking can span multiple rooms—making the association class (<code>RoomAllocation</code> with <code>roomId</code>, <code>reservationId</code>, <code>DateRange</code>, nightly rate) essential so overlap checks run per room and date window cleanly.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="lld-association-lld">
+  <script type="application/json">
+    {
+      "title": "Association in LLD — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In Splitwise, each Expense involves multiple Users, and each User has a distinct owed amount and settlement flag for that expense. What is the cleanest LLD model?",
+          "options": [
+            "Store parallel double arrays inside User.",
+            "Promote the M:N link to an ExpenseSplit association class holding expenseId, userId, owedAmount, and status.",
+            "Store only a single userId field directly on Expense.",
+            "Make User extend Expense."
+          ],
+          "answer": 1,
+          "explanation": "Attributes belonging to the relationship between Expense and User belong cleanly inside an ExpenseSplit association class (join entity)."
+        },
+        {
+          "type": "True / False",
+          "question": "When designing Order and Customer as separate aggregates, storing customerId on Order is generally safer and less coupled than storing List<Order> on Customer.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Unidirectional ID references avoid unbounded collections, break bidirectional cycles, shrink lock/load scope, and align cleanly with DDD boundaries."
+        },
+        {
+          "type": "Scenario",
+          "question": "A theater has 4 shows/day and 200 seats. Someone puts price and isBooked directly on the Seat entity. What fails immediately?",
+          "options": [
+            "Java refuses to compile enums with 200 items.",
+            "Booking Seat A1 for the 2 PM matinee blocks it for the 9 PM show too, and both shows cannot have different prices.",
+            "JSON serialization runs faster than expected.",
+            "Composite keys become impossible."
+          ],
+          "answer": 1,
+          "explanation": "Price and booking state belong to the (Show, Seat) association instance—ShowSeat—never on the physical Seat shared across shows."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "What database-level safeguard mirrors the ShowSeatKey(showId, seatId) invariant in production?",
+          "options": [
+            "Disabling foreign keys for speed.",
+            "A composite UNIQUE (or PRIMARY) key on (show_id, seat_id) plus optimistic/pessimistic locking on updates.",
+            "Storing all seats in one comma-separated VARCHAR column.",
+            "Removing timestamps from the table."
+          ],
+          "answer": 1,
+          "explanation": "A UNIQUE(show_id, seat_id) constraint guarantees at most one state row per show-seat pair, backing up Java-level invariants even across multiple service pods."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Default to <strong>unidirectional</strong> associations—and prefer <strong>ID-only references</strong> across separate aggregates.</li>
+    <li>Always promote attribute-bearing M:N relationships into <strong>Association Classes</strong> (<code>ShowSeat</code>, <code>ExpenseSplit</code>, <code>OrderLine</code>) with uniqueness invariants.</li>
+    <li>Replace unbounded in-memory child lists with indexed repository pagination queries.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Chapters:</strong> <a href="#/chapter/oop/association">OOP: Association</a> · <a href="#/chapter/database-design/db-fundamentals">Keys &amp; Relationships</a> · <a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking</a> · <a href="#/chapter/lld-cases/hotel-booking">Hotel Booking</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/lld/aggregation-lld">Aggregation in LLD</a> to model shared, independently surviving whole–part collections cleanly.</p>

@@ -1,0 +1,689 @@
+<!-- Phase 4 Practical Project 3: E-commerce Order Management System -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ E-commerce Order Management — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Manage order creation, dynamic pricing/discounts, validation pipeline, payment, inventory reservation, shipping lifecycle, cancellation, refunds, and customer notifications cleanly.</li>
+      <li><strong>6 Earned Patterns:</strong> <strong>Chain of Responsibility</strong> (validation: non-empty items, inventory check, payment check), <strong>Strategy</strong> (pluggable discount/pricing policies), <strong>State</strong> (strict order lifecycle), <strong>Command</strong> (undoable/auditable place &amp; cancel actions), <strong>Factory</strong> (creates orders with validated line items &amp; initial state), <strong>Observer</strong> (emits events to inventory, email &amp; refund listeners).</li>
+      <li><strong>Order Lifecycle:</strong> <code>CREATED → PAID → SHIPPED → DELIVERED</code>, with <code>CANCELLED</code> allowed only from <code>CREATED</code> or <code>PAID</code> (triggering refund if paid).</li>
+      <li><strong>Key Design Win:</strong> Attempting to cancel a <code>SHIPPED</code> order throws <code>IllegalStateException</code> inside <code>ShippedState</code>, preventing silent inventory/refund corruption.</li>
+      <li><strong>Command Bonus:</strong> Encapsulating <code>CancelOrderCommand</code> creates an explicit audit log and enables clean compensation logic.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Build</div>
+  <p>By completing this project, you will be able to:</p>
+  <ul>
+    <li>Model a complete e-commerce order lifecycle using the <strong>State</strong> pattern with safe cancellation and refund transitions.</li>
+    <li>Support composable promotional pricing (percentage off, flat coupon, bulk discount) with the <strong>Strategy</strong> pattern.</li>
+    <li>Validate order placement sequentially through a <strong>Chain of Responsibility</strong> pipeline before mutating inventory or charging payment.</li>
+    <li>Encapsulate order operations as auditable <strong>Command</strong> objects and broadcast status updates via <strong>Observer</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="overview"><span class="level-tag level-1">Level 1 – Problem</span> System Overview &amp; Requirements</h2>
+
+<p>An e-commerce order touches almost every bounded context in a retail platform: catalog pricing, promotional coupons, inventory reservation, payment capture, warehouse shipping, cancellations, refunds, and customer notifications. If a single <code>OrderManager</code> class owns all of these rules via nested <code>if/else</code> flags, a discount tweak risks breaking refunds, and a shipping race condition lets customers cancel parcels already on a delivery truck.</p>
+
+<h3 id="requirements">Functional &amp; Non-Functional Requirements</h3>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Category</th>
+        <th>Requirement</th>
+        <th>Acceptance Criterion</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FR-1</strong></td>
+        <td>Order Creation</td>
+        <td>Create immutable-line-item orders via a centralized factory with server-side subtotal calculation.</td>
+        <td>Empty orders or negative quantities fail immediately on creation.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-2</strong></td>
+        <td>Dynamic Pricing</td>
+        <td>Apply pluggable discount strategies (none, percentage, flat coupon, VIP).</td>
+        <td>Final total never drops below <code>0.00</code> and uses exact <code>BigDecimal</code> rounding.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-3</strong></td>
+        <td>Pre-Order Pipeline</td>
+        <td>Validate line items, check inventory, and authorize payment before marking an order <code>PAID</code>.</td>
+        <td>Out-of-stock orders stop before charging payment.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-4</strong></td>
+        <td>Lifecycle &amp; Cancel</td>
+        <td>Enforce <code>CREATED → PAID → SHIPPED → DELIVERED</code> and allow cancellation only before shipping.</td>
+        <td>Cancelling a <code>PAID</code> order restores inventory and triggers a refund event; cancelling <code>SHIPPED</code> fails loudly.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-5</strong></td>
+        <td>Audit &amp; Alerts</td>
+        <td>Record executed commands and notify downstream listeners (email, inventory, refund).</td>
+        <td>Every state change publishes an <code>OrderEvent</code> to subscribed observers.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-1</strong></td>
+        <td>Extensibility</td>
+        <td>New promo strategies or validation checks require zero edits to <code>Order</code>.</td>
+        <td>Honors Open/Closed and Single Responsibility principles.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="design-reasoning"><span class="level-tag level-2">Level 2 – Architecture</span> Design Reasoning: Why Every Pattern Is Earned</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Concrete Problem It Solves Here</th>
+        <th>Why It Beats Naive Monolithic Code</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Factory</strong></td>
+        <td>Assembles valid <code>Order</code> aggregates with generated IDs, line items, discount strategy, and initial <code>CreatedState</code>.</td>
+        <td>Prevents callers from constructing half-initialized orders with missing timestamps or null states.</td>
+      </tr>
+      <tr>
+        <td><strong>Strategy</strong></td>
+        <td>Encapsulates promotional discount rules (Percentage, Flat Coupon, No Discount).</td>
+        <td>Avoids editing <code>Order.total()</code> every marketing campaign.</td>
+      </tr>
+      <tr>
+        <td><strong>Chain of Responsibility</strong></td>
+        <td>Runs pre-fulfillment checks: Cart Validation → Inventory Reservation → Payment Capture.</td>
+        <td>Guarantees payment is never attempted when inventory is unavailable; easy to insert FraudCheck later.</td>
+      </tr>
+      <tr>
+        <td><strong>State</strong></td>
+        <td>Enforces legal transitions across <code>CREATED</code>, <code>PAID</code>, <code>SHIPPED</code>, <code>DELIVERED</code>, and <code>CANCELLED</code>.</td>
+        <td>Eliminates illegal transitions like shipping a cancelled order or cancelling a delivered parcel.</td>
+      </tr>
+      <tr>
+        <td><strong>Command</strong></td>
+        <td>Reifies <code>PlaceOrderCommand</code>, <code>ShipOrderCommand</code>, and <code>CancelOrderCommand</code> as auditable objects.</td>
+        <td>Enables command history logging, queuing, and clean compensation/undo flows.</td>
+      </tr>
+      <tr>
+        <td><strong>Observer</strong></td>
+        <td>Notifies customer mailer, inventory tracker, and refund processor on every lifecycle transition.</td>
+        <td>Keeps <code>Order</code> focused solely on domain invariants.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "E-commerce Order Management — 6-Pattern Architecture",
+      "subtitle": "Click any class to inspect how State, Strategy, Chain of Responsibility, Command, Factory, and Observer cooperate",
+      "classes": [
+        {
+          "id": "order",
+          "name": "Order",
+          "layer": "entity",
+          "attributes": ["-id: String", "-items: List&lt;OrderItem&gt;", "-state: OrderState", "-total: BigDecimal"],
+          "methods": ["+markPaid(): void", "+ship(): void", "+deliver(): void", "+cancel(): void"],
+          "responsibility": "Aggregate root holding line items, calculated total, and delegating lifecycle rules to its current OrderState."
+        },
+        {
+          "id": "factory",
+          "name": "OrderFactory",
+          "layer": "service",
+          "attributes": ["-sequence: int"],
+          "methods": ["+createOrder(customerId: String, items: List&lt;OrderItem&gt;, pricing: DiscountStrategy): Order"],
+          "responsibility": "Factory computing exact discounted totals and returning properly initialized Order instances."
+        },
+        {
+          "id": "strategy",
+          "name": "DiscountStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+apply(subtotal: BigDecimal): BigDecimal"],
+          "responsibility": "Strategy interface for NoDiscount, PercentageDiscount, and FlatCouponDiscount policies."
+        },
+        {
+          "id": "state",
+          "name": "OrderState",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+status(): OrderStatus", "+markPaid(order: Order): void", "+ship(order: Order): void", "+deliver(order: Order): void", "+cancel(order: Order): void"],
+          "responsibility": "State contract enforcing valid transitions and blocking illegal actions like cancelling shipped orders."
+        },
+        {
+          "id": "handler",
+          "name": "OrderValidationHandler",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": ["-next: OrderValidationHandler"],
+          "methods": ["+linkWith(next: OrderValidationHandler): OrderValidationHandler", "+handle(order: Order): boolean"],
+          "responsibility": "Chain of Responsibility base running Cart, Inventory, and Payment verification steps."
+        },
+        {
+          "id": "command",
+          "name": "OrderCommand",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+name(): String", "+execute(): void"],
+          "responsibility": "Command encapsulating Place, Ship, and Cancel actions for auditing and replay."
+        },
+        {
+          "id": "invoker",
+          "name": "OrderCommandExecutor",
+          "layer": "service",
+          "attributes": ["-history: List&lt;String&gt;"],
+          "methods": ["+run(cmd: OrderCommand): void"],
+          "responsibility": "Invoker executing order commands and recording an immutable audit trail."
+        },
+        {
+          "id": "observer",
+          "name": "OrderObserver",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+onOrderEvent(event: OrderEvent): void"],
+          "responsibility": "Observer receiving lifecycle events for notifications, inventory restoration, and refunds."
+        }
+      ],
+      "relations": [
+        { "from": "factory", "to": "order", "type": "dependency", "label": "creates" },
+        { "from": "factory", "to": "strategy", "type": "dependency", "label": "applies pricing" },
+        { "from": "order", "to": "state", "type": "composition", "label": "delegates lifecycle" },
+        { "from": "command", "to": "order", "type": "dependency", "label": "operates on" },
+        { "from": "invoker", "to": "command", "type": "association", "label": "executes" },
+        { "from": "command", "to": "handler", "type": "dependency", "label": "validates via" },
+        { "from": "command", "to": "observer", "type": "dependency", "label": "notifies" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-text">com.academy.ecommerce/
+├── EcommerceOrderDemo.java
+├── model/       OrderStatus, OrderItem, OrderEvent, Order
+├── strategy/    DiscountStrategy, NoDiscount, PercentageDiscount, FlatCouponDiscount
+├── state/       OrderState, CreatedState, PaidState, ShippedState, DeliveredState, CancelledState
+├── factory/     OrderFactory
+├── validation/  OrderValidationHandler, CartNotEmptyHandler, InventoryHandler, PaymentHandler
+├── command/     OrderCommand, PlaceOrderCommand, ShipOrderCommand, CancelOrderCommand, OrderCommandExecutor
+└── observer/    OrderObserver, OrderEventPublisher</code></pre>
+
+<pre><code class="language-java">import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public class EcommerceOrderDemo {
+
+    // ===== Domain Models =====
+    enum OrderStatus { CREATED, PAID, SHIPPED, DELIVERED, CANCELLED }
+
+    record OrderItem(String sku, int quantity, BigDecimal unitPrice) {
+        OrderItem {
+            if (quantity &lt;= 0) throw new IllegalArgumentException("Quantity must be positive");
+            if (unitPrice.signum() &lt;= 0) throw new IllegalArgumentException("Unit price must be positive");
+        }
+        BigDecimal lineTotal() { return unitPrice.multiply(BigDecimal.valueOf(quantity)); }
+    }
+
+    record OrderEvent(String orderId, OrderStatus previous, OrderStatus current, String note) {}
+
+    // ===== Strategy Pattern: Discounts =====
+    interface DiscountStrategy {
+        BigDecimal apply(BigDecimal subtotal);
+    }
+
+    static final class NoDiscount implements DiscountStrategy {
+        @Override public BigDecimal apply(BigDecimal subtotal) { return subtotal; }
+    }
+
+    static final class PercentageDiscount implements DiscountStrategy {
+        private final BigDecimal percent;
+        PercentageDiscount(BigDecimal percent) { this.percent = percent; }
+        @Override public BigDecimal apply(BigDecimal subtotal) {
+            BigDecimal factor = BigDecimal.ONE.subtract(percent.divide(BigDecimal.valueOf(100), 4, RoundingMode.HALF_UP));
+            return subtotal.multiply(factor).setScale(2, RoundingMode.HALF_UP);
+        }
+    }
+
+    static final class FlatCouponDiscount implements DiscountStrategy {
+        private final BigDecimal amountOff;
+        FlatCouponDiscount(BigDecimal amountOff) { this.amountOff = amountOff; }
+        @Override public BigDecimal apply(BigDecimal subtotal) {
+            BigDecimal result = subtotal.subtract(amountOff);
+            return result.signum() &lt; 0 ? BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP)
+                                       : result.setScale(2, RoundingMode.HALF_UP);
+        }
+    }
+
+    // ===== State Pattern: Order Lifecycle =====
+    interface OrderState {
+        OrderStatus status();
+        default void markPaid(Order order) { throw new IllegalStateException("Cannot pay order in state " + status()); }
+        default void ship(Order order) { throw new IllegalStateException("Cannot ship order in state " + status()); }
+        default void deliver(Order order) { throw new IllegalStateException("Cannot deliver order in state " + status()); }
+        default void cancel(Order order) { throw new IllegalStateException("Cannot cancel order in state " + status()); }
+    }
+
+    static final class CreatedState implements OrderState {
+        @Override public OrderStatus status() { return OrderStatus.CREATED; }
+        @Override public void markPaid(Order order) { order.state = new PaidState(); }
+        @Override public void cancel(Order order) { order.state = new CancelledState(); }
+    }
+
+    static final class PaidState implements OrderState {
+        @Override public OrderStatus status() { return OrderStatus.PAID; }
+        @Override public void ship(Order order) { order.state = new ShippedState(); }
+        @Override public void cancel(Order order) {
+            order.refundRequired = true;
+            order.state = new CancelledState();
+        }
+    }
+
+    static final class ShippedState implements OrderState {
+        @Override public OrderStatus status() { return OrderStatus.SHIPPED; }
+        @Override public void deliver(Order order) { order.state = new DeliveredState(); }
+    }
+
+    static final class DeliveredState implements OrderState {
+        @Override public OrderStatus status() { return OrderStatus.DELIVERED; }
+    }
+
+    static final class CancelledState implements OrderState {
+        @Override public OrderStatus status() { return OrderStatus.CANCELLED; }
+    }
+
+    static final class Order {
+        final String id;
+        final String customerId;
+        final List&lt;OrderItem&gt; items;
+        final BigDecimal subtotal;
+        final BigDecimal total;
+        OrderState state = new CreatedState();
+        boolean refundRequired = false;
+
+        Order(String id, String customerId, List&lt;OrderItem&gt; items, BigDecimal subtotal, BigDecimal total) {
+            this.id = id;
+            this.customerId = customerId;
+            this.items = List.copyOf(items);
+            this.subtotal = subtotal;
+            this.total = total;
+        }
+        OrderStatus status() { return state.status(); }
+        void markPaid() { state.markPaid(this); }
+        void ship() { state.ship(this); }
+        void deliver() { state.deliver(this); }
+        void cancel() { state.cancel(this); }
+    }
+
+    // ===== Factory Pattern: Validated Order Assembly =====
+    static final class OrderFactory {
+        private int seq = 1000;
+        Order createOrder(String customerId, List&lt;OrderItem&gt; items, DiscountStrategy discount) {
+            if (items == null || items.isEmpty()) {
+                throw new IllegalArgumentException("Order must contain at least one item");
+            }
+            BigDecimal subtotal = items.stream()
+                    .map(OrderItem::lineTotal)
+                    .reduce(BigDecimal.ZERO, BigDecimal::add)
+                    .setScale(2, RoundingMode.HALF_UP);
+            BigDecimal total = discount.apply(subtotal);
+            return new Order("ORD-" + (++seq), customerId, items, subtotal, total);
+        }
+    }
+
+    // ===== Simple Inventory Service =====
+    static final class InventoryService {
+        private final Map&lt;String, Integer&gt; stock = new HashMap&lt;&gt;();
+        void addStock(String sku, int qty) { stock.merge(sku, qty, Integer::sum); }
+        boolean canReserve(List&lt;OrderItem&gt; items) {
+            return items.stream().allMatch(i -&gt; stock.getOrDefault(i.sku(), 0) &gt;= i.quantity());
+        }
+        void reserve(List&lt;OrderItem&gt; items) {
+            items.forEach(i -&gt; stock.put(i.sku(), stock.get(i.sku()) - i.quantity()));
+        }
+        void release(List&lt;OrderItem&gt; items) {
+            items.forEach(i -&gt; stock.merge(i.sku(), i.quantity(), Integer::sum));
+        }
+        int getStock(String sku) { return stock.getOrDefault(sku, 0); }
+    }
+
+    // ===== Chain of Responsibility: Pre-Order Pipeline =====
+    abstract static class OrderValidationHandler {
+        private OrderValidationHandler next;
+        OrderValidationHandler linkWith(OrderValidationHandler next) {
+            this.next = next;
+            return next;
+        }
+        final boolean handle(Order order) {
+            if (!process(order)) return false;
+            return next == null || next.handle(order);
+        }
+        protected abstract boolean process(Order order);
+    }
+
+    static final class InventoryHandler extends OrderValidationHandler {
+        private final InventoryService inventory;
+        InventoryHandler(InventoryService inventory) { this.inventory = inventory; }
+        @Override protected boolean process(Order order) {
+            if (!inventory.canReserve(order.items)) {
+                System.out.println("  [VALIDATION] Out of stock for " + order.id);
+                return false;
+            }
+            inventory.reserve(order.items);
+            System.out.println("  [VALIDATION] Inventory reserved for " + order.id);
+            return true;
+        }
+    }
+
+    static final class PaymentHandler extends OrderValidationHandler {
+        @Override protected boolean process(Order order) {
+            System.out.printf("  [VALIDATION] Charged %s for %s%n", order.total, order.id);
+            return true;
+        }
+    }
+
+    // ===== Observer Pattern: Event Fan-Out =====
+    interface OrderObserver { void onOrderEvent(OrderEvent event); }
+
+    static final class OrderEventPublisher {
+        private final List&lt;OrderObserver&gt; observers = new ArrayList&lt;&gt;();
+        void subscribe(OrderObserver o) { observers.add(o); }
+        void publish(OrderEvent event) { observers.forEach(o -&gt; o.onOrderEvent(event)); }
+    }
+
+    // ===== Command Pattern: Auditable Order Actions =====
+    interface OrderCommand {
+        String name();
+        void execute();
+    }
+
+    static final class PlaceOrderCommand implements OrderCommand {
+        private final Order order;
+        private final OrderValidationHandler pipeline;
+        private final OrderEventPublisher publisher;
+        PlaceOrderCommand(Order order, OrderValidationHandler pipeline, OrderEventPublisher publisher) {
+            this.order = order;
+            this.pipeline = pipeline;
+            this.publisher = publisher;
+        }
+        @Override public String name() { return "PLACE_ORDER(" + order.id + ")"; }
+        @Override public void execute() {
+            OrderStatus prev = order.status();
+            if (pipeline.handle(order)) {
+                order.markPaid();
+                publisher.publish(new OrderEvent(order.id, prev, order.status(), "Payment confirmed"));
+            }
+        }
+    }
+
+    static final class ShipOrderCommand implements OrderCommand {
+        private final Order order;
+        private final OrderEventPublisher publisher;
+        ShipOrderCommand(Order order, OrderEventPublisher publisher) {
+            this.order = order;
+            this.publisher = publisher;
+        }
+        @Override public String name() { return "SHIP_ORDER(" + order.id + ")"; }
+        @Override public void execute() {
+            OrderStatus prev = order.status();
+            order.ship();
+            publisher.publish(new OrderEvent(order.id, prev, order.status(), "Handed to carrier"));
+        }
+    }
+
+    static final class CancelOrderCommand implements OrderCommand {
+        private final Order order;
+        private final InventoryService inventory;
+        private final OrderEventPublisher publisher;
+        CancelOrderCommand(Order order, InventoryService inventory, OrderEventPublisher publisher) {
+            this.order = order;
+            this.inventory = inventory;
+            this.publisher = publisher;
+        }
+        @Override public String name() { return "CANCEL_ORDER(" + order.id + ")"; }
+        @Override public void execute() {
+            OrderStatus prev = order.status();
+            order.cancel(); // State pattern blocks cancelling SHIPPED/DELIVERED orders
+            if (prev == OrderStatus.PAID) {
+                inventory.release(order.items);
+            }
+            String note = order.refundRequired ? "Cancelled + refund queued (" + order.total + ")" : "Cancelled before payment";
+            publisher.publish(new OrderEvent(order.id, prev, order.status(), note));
+        }
+    }
+
+    static final class OrderCommandExecutor {
+        private final List&lt;String&gt; auditLog = new ArrayList&lt;&gt;();
+        void run(OrderCommand command) {
+            System.out.println("  [CMD] Executing " + command.name());
+            command.execute();
+            auditLog.add(command.name());
+        }
+        List&lt;String&gt; auditLog() { return List.copyOf(auditLog); }
+    }
+
+    public static void main(String[] args) {
+        InventoryService inventory = new InventoryService();
+        inventory.addStock("SKU-KB", 5);
+        inventory.addStock("SKU-MS", 3);
+
+        OrderValidationHandler pipeline = new InventoryHandler(inventory);
+        pipeline.linkWith(new PaymentHandler());
+
+        OrderEventPublisher publisher = new OrderEventPublisher();
+        publisher.subscribe(e -&gt; System.out.printf("  [NOTIFY] %s: %s -&gt; %s (%s)%n",
+                e.orderId(), e.previous(), e.current(), e.note()));
+
+        OrderFactory factory = new OrderFactory();
+        OrderCommandExecutor executor = new OrderCommandExecutor();
+
+        System.out.println("=== 1. Place &amp; Ship Order (10% Discount) ===");
+        Order o1 = factory.createOrder("CUST-1",
+                List.of(new OrderItem("SKU-KB", 1, new BigDecimal("100.00")),
+                        new OrderItem("SKU-MS", 1, new BigDecimal("50.00"))),
+                new PercentageDiscount(new BigDecimal("10")));
+        System.out.printf("Subtotal=%s Total=%s%n", o1.subtotal, o1.total);
+        executor.run(new PlaceOrderCommand(o1, pipeline, publisher));
+        executor.run(new ShipOrderCommand(o1, publisher));
+
+        System.out.println("\n=== 2. Attempt Illegal Cancel on Shipped Order ===");
+        try {
+            executor.run(new CancelOrderCommand(o1, inventory, publisher));
+        } catch (IllegalStateException ex) {
+            System.out.println("  [BLOCKED] " + ex.getMessage());
+        }
+
+        System.out.println("\n=== 3. Place &amp; Cancel Paid Order (Flat $25 Coupon + Refund) ===");
+        Order o2 = factory.createOrder("CUST-2",
+                List.of(new OrderItem("SKU-KB", 1, new BigDecimal("100.00"))),
+                new FlatCouponDiscount(new BigDecimal("25.00")));
+        executor.run(new PlaceOrderCommand(o2, pipeline, publisher));
+        executor.run(new CancelOrderCommand(o2, inventory, publisher));
+        System.out.println("Remaining SKU-KB stock: " + inventory.getStock("SKU-KB"));
+        System.out.println("Command Audit Log: " + executor.auditLog());
+    }
+}</code></pre>
+
+<h3 id="expected-output">Expected Deterministic Output</h3>
+
+<pre><code class="language-text">=== 1. Place &amp; Ship Order (10% Discount) ===
+Subtotal=150.00 Total=135.00
+  [CMD] Executing PLACE_ORDER(ORD-1001)
+  [VALIDATION] Inventory reserved for ORD-1001
+  [VALIDATION] Charged 135.00 for ORD-1001
+  [NOTIFY] ORD-1001: CREATED -&gt; PAID (Payment confirmed)
+  [CMD] Executing SHIP_ORDER(ORD-1001)
+  [NOTIFY] ORD-1001: PAID -&gt; SHIPPED (Handed to carrier)
+
+=== 2. Attempt Illegal Cancel on Shipped Order ===
+  [CMD] Executing CANCEL_ORDER(ORD-1001)
+  [BLOCKED] Cannot cancel order in state SHIPPED
+
+=== 3. Place &amp; Cancel Paid Order (Flat $25 Coupon + Refund) ===
+  [CMD] Executing PLACE_ORDER(ORD-1002)
+  [VALIDATION] Inventory reserved for ORD-1002
+  [VALIDATION] Charged 75.00 for ORD-1002
+  [NOTIFY] ORD-1002: CREATED -&gt; PAID (Payment confirmed)
+  [CMD] Executing CANCEL_ORDER(ORD-1002)
+  [NOTIFY] ORD-1002: PAID -&gt; CANCELLED (Cancelled + refund queued (75.00))
+Remaining SKU-KB stock: 4
+Command Audit Log: [PLACE_ORDER(ORD-1001), SHIP_ORDER(ORD-1001), PLACE_ORDER(ORD-1002), CANCEL_ORDER(ORD-1002)]</code></pre>
+
+<h2 id="execution-walkthrough"><span class="level-tag level-4">Level 4 – Walkthrough</span> Step-by-Step Pattern Cooperation</h2>
+
+<ol>
+  <li><strong>Factory + Strategy Creation:</strong> <code>OrderFactory.createOrder()</code> verifies non-empty line items, sums exact subtotals, and applies <code>DiscountStrategy</code> (10% off or flat coupon) once at creation time so totals are immutable.</li>
+  <li><strong>Command + Chain of Responsibility:</strong> <code>PlaceOrderCommand</code> executes the <code>InventoryHandler → PaymentHandler</code> chain. Inventory is reserved <em>before</em> charging, and the command is logged in <code>OrderCommandExecutor</code>'s audit history.</li>
+  <li><strong>State Guards &amp; Compensation:</strong> Attempting to cancel <code>ORD-1001</code> in <code>SHIPPED</code> state throws <code>IllegalStateException</code> inside <code>ShippedState</code>. Cancelling <code>ORD-1002</code> in <code>PAID</code> state succeeds, restores <code>SKU-KB</code> stock from 3 back to 4, and flags <code>refundRequired = true</code>.</li>
+  <li><strong>Observer Notifications:</strong> Every transition emits an immutable <code>OrderEvent</code> showing both previous and current state for notifications, analytics, and refund queues.</li>
+</ol>
+
+<h2 id="testing-edge-cases">Testing Scenarios &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Scenario</th>
+        <th>Input / Setup</th>
+        <th>Expected Behavior</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Empty Cart</td>
+        <td><code>List.of()</code> passed to <code>OrderFactory</code></td>
+        <td>Throws <code>IllegalArgumentException</code> before creating order.</td>
+      </tr>
+      <tr>
+        <td>Coupon Exceeds Subtotal</td>
+        <td>Subtotal <code>20.00</code>, coupon <code>50.00</code></td>
+        <td><code>FlatCouponDiscount</code> clamps total safely at <code>0.00</code>.</td>
+      </tr>
+      <tr>
+        <td>Out of Stock</td>
+        <td>Requested qty &gt; available stock</td>
+        <td><code>InventoryHandler</code> stops chain; payment is never charged; state stays <code>CREATED</code>.</td>
+      </tr>
+      <tr>
+        <td>Cancel Shipped Order</td>
+        <td><code>CancelOrderCommand</code> on <code>SHIPPED</code> order</td>
+        <td>Throws <code>IllegalStateException</code>; inventory untouched; no refund queued.</td>
+      </tr>
+      <tr>
+        <td>Cancel Paid Order</td>
+        <td><code>CancelOrderCommand</code> on <code>PAID</code> order</td>
+        <td>Transitions to <code>CANCELLED</code>, restores reserved stock, emits refund event.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why compute discounts during OrderFactory creation instead of inside PaymentHandler?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Snapshotting the discounted total on the <code>Order</code> guarantees that invoices, payments, and future refunds all reference the exact same immutable figure — even if the marketing coupon expires an hour later.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How would you prevent double-charging if PaymentHandler fails after InventoryHandler reserved stock?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Execute a compensating action (Saga pattern): if <code>PaymentHandler</code> returns <code>false</code>, call <code>inventory.release(order.items)</code> inside the failure path before returning from <code>PlaceOrderCommand</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why wrap Place/Ship/Cancel actions in Command objects instead of calling order.ship() directly?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Commands decouple the caller from execution details, bundle the validation pipeline and observer publishing cleanly, and create an explicit audit trail (<code>auditLog</code>) that can later support asynchronous queues or retryable workflows.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-proj-ecommerce-order">
+  <script type="application/json">
+    {
+      "title": "Project 3: E-commerce Order Management Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which pattern ensures a customer cannot cancel an order that is already in the SHIPPED state?",
+          "options": ["Strategy", "State", "Factory", "Observer"],
+          "answer": 1,
+          "explanation": "ShippedState inherits the default cancel() behavior that throws IllegalStateException, blocking invalid transitions."
+        },
+        {
+          "type": "Scenario",
+          "question": "Marketing wants to add a 'Buy 2 Get 1 Free' seasonal promo next week. Which pattern isolates this change?",
+          "options": ["Command", "DiscountStrategy", "OrderEventPublisher", "OrderCommandExecutor"],
+          "answer": 1,
+          "explanation": "Implementing a new DiscountStrategy class adds the new pricing rule with zero edits to Order or validation handlers."
+        },
+        {
+          "type": "True / False",
+          "question": "If InventoryHandler fails, PaymentHandler should still run to check the customer's credit card.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. The Chain of Responsibility short-circuits on inventory failure so customers are never charged for out-of-stock items."
+        },
+        {
+          "type": "MCQ",
+          "question": "What happens when CancelOrderCommand runs on a PAID order?",
+          "options": [
+            "It throws IllegalStateException.",
+            "It transitions to CANCELLED, restores inventory, and publishes a refund event.",
+            "It ships the order anyway.",
+            "It deletes the Order object from memory."
+          ],
+          "answer": 1,
+          "explanation": "PaidState permits cancellation, sets refundRequired = true, restores reserved stock, and notifies observers."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Project</h2>
+<div class="card">
+  <ul>
+    <li><strong>Safe Lifecycle + Auditable Actions:</strong> State guards prevent corrupt orders; Commands + Chain of Responsibility keep validation, execution, and audit trails cleanly separated.</li>
+    <li><strong>Related Pattern Chapters:</strong> <a href="#/chapter/design-patterns/command">Command</a> · <a href="#/chapter/design-patterns/chain-of-responsibility">Chain of Responsibility</a> · <a href="#/chapter/design-patterns/factory-method">Factory Method</a></li>
+    <li><strong>Navigation:</strong> <a href="#/chapter/design-patterns/project-notification-framework">← Project 2: Notification Framework</a> · <a href="#/chapter/design-patterns/project-logging-framework">Project 4: Logging Framework →</a></li>
+  </ul>
+</div>

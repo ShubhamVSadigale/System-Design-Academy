@@ -1,0 +1,339 @@
+<!-- HLD Case Study 4: E-commerce Platform (Amazon / Flipkart-like) -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ E-commerce Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Read vs Write Split:</strong> Product browsing &amp; search are 95%+ of traffic (CDN + Redis + Elasticsearch/OpenSearch). Checkout &amp; inventory require <em>strong consistency</em> (no overselling!).</li>
+      <li><strong>Catalog Data:</strong> Product attributes are sparse/variable (shoes vs laptops) → Document DB (MongoDB/DynamoDB) + CDC to Elasticsearch for faceted search.</li>
+      <li><strong>Cart:</strong> Fast KV store (Redis/DynamoDB) with guest-to-user merge on login. Never reserve inventory simply because an item is in a cart!</li>
+      <li><strong>Inventory Reservation:</strong> Two-phase reserve-then-confirm with TTL (e.g., 10 min hold during checkout) using atomic conditional SQL update or Lua Redis pre-gate.</li>
+      <li><strong>Flash-Sale Protection:</strong> Edge queue / virtual waiting room + Redis atomic decrement (hot-SKU sharding into N buckets) + async order writer workers to protect PostgreSQL.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Select polyglot storage across <strong>Catalog (Document)</strong>, <strong>Search (OpenSearch)</strong>, <strong>Cart (Redis/KV)</strong>, and <strong>Orders/Inventory (SQL)</strong>.</li>
+    <li>Design a <strong>Checkout Saga</strong> with TTL inventory reservations, idempotency, and compensating releases.</li>
+    <li>Prevent <strong>overselling</strong> and survive <strong>flash-sale thundering herds</strong> on a single hot SKU.</li>
+    <li>Trace full-text faceted search indexing via <strong>CDC (Change Data Capture)</strong> without dual writes.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🛒 Real-World Analogy — The Department Store Checkout</div>
+  <p>Putting a sweater in your shopping basket doesn't lock it away from everyone else until you reach the register (<strong>Cart ≠ Reservation</strong>). When you step up to pay during a Black Friday doorbuster, a velvet rope (<strong>virtual waiting room</strong>) paces shoppers, the cashier checks the exact stock count, puts a 10-minute hold ticket on the box (<strong>TTL reservation</strong>), charges your card, and prints a receipt (<strong>order commit</strong>).</p>
+</div>
+
+<!-- SECTION A -->
+<h2 id="a-problem-understanding">A. Problem Understanding</h2>
+<p>An Amazon-scale e-commerce platform manages millions of heterogeneous products (from books to refrigerators), serves instant faceted search and product detail pages, maintains persistent shopping carts, prevents overselling under concurrent checkouts, orchestrates payments and fulfillment, and absorbs extreme flash-sale traffic spikes (100× normal load on a single SKU).</p>
+
+<!-- SECTION B -->
+<h2 id="b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Product Catalog &amp; Search:</strong> Browse categories, view rich product pages (images, variants, seller offers), and run full-text faceted search (brand, price, rating).</li>
+      <li><strong>Shopping Cart:</strong> Add/update/remove items across devices; persist guest carts and merge on login.</li>
+      <li><strong>Inventory Reservation:</strong> Hold stock briefly during checkout and release automatically if payment fails/times out.</li>
+      <li><strong>Checkout &amp; Order Saga:</strong> Recompute authoritative price/tax/shipping, charge payment, confirm order, trigger fulfillment/notifications.</li>
+      <li><strong>Order History:</strong> View past orders, invoices, and shipment status.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Low Latency:</strong> Search &amp; PDP p99 &lt; 200 ms; checkout p99 &lt; 800 ms (excluding external PSP).</li>
+      <li><strong>Strong Consistency for Inventory/Orders:</strong> Zero overselling (negative available stock forbidden) and zero double-charging.</li>
+      <li><strong>Eventual Consistency for Search/Catalog:</strong> New products or price changes may take 5–30s to appear in search indexes.</li>
+      <li><strong>High Availability:</strong> 99.99% for browsing and checkout; graceful degradation if recommendations fail.</li>
+    </ul>
+  </div>
+</div>
+<p><strong>Scope &amp; Assumptions:</strong> Focuses on catalog, search, cart, inventory, checkout saga, and flash-sale defense. Warehouse robotics, ads auctioning, and return logistics are out of scope. Section C figures are <em>hypothetical estimates</em>.</p>
+
+<!-- SECTION C -->
+<h2 id="c-capacity-estimation">C. Capacity Estimation (Hypothetical Estimates)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Step-by-Step Formula</th><th>Result (Hypothetical)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Daily Active Users (DAU)</td><td>Baseline large marketplace</td><td>50M DAU</td></tr>
+      <tr><td>Orders / day</td><td>~4% conversion rate: <code>50M × 0.04</code></td><td>2M orders/day (~23 avg/s)</td></tr>
+      <tr><td>Peak / Flash-Sale Checkout</td><td>Big sale day 10× avg + burst spike</td><td>~5,000–20,000 checkout attempts/s</td></tr>
+      <tr><td>Browse / Search QPS</td><td>~100:1 read-to-order ratio → <code>2M × 100 / 86,400</code></td><td>~2,300 avg / ~15k peak QPS</td></tr>
+      <tr><td>Product Catalog Size</td><td>50M SKUs × ~10 KB JSON metadata + reviews</td><td>~500 GB text metadata</td></tr>
+      <tr><td>Product Media (CDN/S3)</td><td>50M SKUs × 5 images × 200 KB avg</td><td>~50 TB images (CDN-cached!)</td></tr>
+      <tr><td>Order Storage (5 yrs)</td><td><code>2M × 365 × 5 = 3.65B orders × ~2 KB</code></td><td>~7.3 TB raw (~22 TB replicated)</td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Key Takeaway:</strong> Normal catalog storage is small (500 GB), and average order writes are tiny (~23/s). All architectural complexity concentrates on <strong>search latency/faceting</strong>, <strong>zero-oversell inventory correctness</strong>, and <strong>hot-SKU flash-sale contention</strong>.</p>
+
+<!-- SECTION D -->
+<h2 id="d-api-design">D. API Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Endpoint</th><th>Method</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/api/v1/search?q=&amp;category=&amp;min_price=&amp;sort=</code></td><td><code>GET</code></td><td>Faceted full-text search returning paginated SKU summaries and filter buckets.</td></tr>
+      <tr><td><code>/api/v1/products/{sku}</code></td><td><code>GET</code></td><td>Rich product detail page (cached in CDN/Redis) with live stock badge.</td></tr>
+      <tr><td><code>/api/v1/cart/items</code></td><td><code>POST / PATCH / DELETE</code></td><td>Mutate user/guest cart items (revalidates SKU existence).</td></tr>
+      <tr><td><code>/api/v1/checkout/orders</code></td><td><code>POST</code></td><td>Requires <code>Idempotency-Key</code>. Reserves inventory, charges payment, confirms order.</td></tr>
+      <tr><td><code>/api/v1/orders/{order_id}</code></td><td><code>GET</code></td><td>Fetch order status, line items, payment state, and shipment tracking.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION E -->
+<h2 id="e-data-model">E. Data Model (Schema, DB Choice &amp; Indexes)</h2>
+<p><strong>Polyglot Persistence:</strong> MongoDB/DynamoDB stores flexible product specs (avoiding massive sparse SQL tables); Elasticsearch/OpenSearch powers inverted-index faceted search; Redis/DynamoDB stores ephemeral carts; PostgreSQL stores ACID inventory, reservations, and orders.</p>
+<pre><code>-- Strong-consistency Inventory (PostgreSQL)
+CREATE TABLE inventory (
+  sku_id         VARCHAR(32) PRIMARY KEY,
+  available_qty  INT NOT NULL CHECK (available_qty &gt;= 0),
+  reserved_qty   INT NOT NULL CHECK (reserved_qty &gt;= 0),
+  version        INT NOT NULL DEFAULT 1,
+  updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- TTL Stock Reservations
+CREATE TABLE inventory_reservations (
+  reservation_id UUID PRIMARY KEY,
+  order_id       UUID NOT NULL,
+  sku_id         VARCHAR(32) NOT NULL REFERENCES inventory(sku_id),
+  qty            INT NOT NULL CHECK (qty &gt; 0),
+  status         VARCHAR(16) NOT NULL, -- HELD, CONFIRMED, RELEASED
+  expires_at     TIMESTAMPTZ NOT NULL,
+  UNIQUE (order_id, sku_id)
+);
+CREATE INDEX idx_res_expiring ON inventory_reservations (expires_at) WHERE status = 'HELD';
+
+-- Orders (Idempotent + Outbox-backed)
+CREATE TABLE orders (
+  order_id         UUID PRIMARY KEY,
+  idempotency_key  VARCHAR(64) UNIQUE NOT NULL,
+  user_id          UUID NOT NULL,
+  status           VARCHAR(24) NOT NULL, -- PENDING, CONFIRMED, CANCELLED, SHIPPED
+  total_cents      BIGINT NOT NULL,
+  currency         CHAR(3) NOT NULL,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);</code></pre>
+
+<!-- SECTION F -->
+<h2 id="f-high-level-architecture">F. High-Level Architecture</h2>
+<div style="margin:20px 0; padding:16px; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:var(--radius-md); overflow-x:auto;">
+  <svg viewBox="0 0 920 390" width="100%" style="max-width:920px; display:block; margin:0 auto; font-family:var(--font-sans);" role="img" aria-label="E-commerce Platform High-Level Architecture">
+    <defs>
+      <marker id="arr-ec" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L10,5 L0,9 z" fill="var(--text-muted)"/>
+      </marker>
+    </defs>
+    <rect x="20" y="150" width="105" height="72" rx="10" fill="var(--accent-blue-soft)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="72" y="182" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Web / Mobile</text>
+    <text x="72" y="199" text-anchor="middle" fill="var(--text-muted)" font-size="10">Shoppers</text>
+
+    <rect x="160" y="150" width="120" height="72" rx="10" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="220" y="179" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">CDN / Gateway</text>
+    <text x="220" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="10">WAF · Waiting Room</text>
+
+    <rect x="325" y="25" width="160" height="62" rx="8" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="405" y="52" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Catalog Service</text>
+    <text x="405" y="69" text-anchor="middle" fill="var(--text-muted)" font-size="10">PDP · Media URLs</text>
+
+    <rect x="325" y="108" width="160" height="62" rx="8" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="405" y="135" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Search Service</text>
+    <text x="405" y="152" text-anchor="middle" fill="var(--text-muted)" font-size="10">Facets · Autocomplete</text>
+
+    <rect x="325" y="191" width="160" height="62" rx="8" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="405" y="218" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Cart Service</text>
+    <text x="405" y="235" text-anchor="middle" fill="var(--text-muted)" font-size="10">Guest Merge · TTL</text>
+
+    <rect x="325" y="274" width="160" height="72" rx="8" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="405" y="303" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Checkout Saga</text>
+    <text x="405" y="320" text-anchor="middle" fill="var(--text-muted)" font-size="10">Idempotent · Reserve</text>
+    <text x="405" y="334" text-anchor="middle" fill="var(--text-muted)" font-size="9">Price Check + Pay</text>
+
+    <!-- Data Layer -->
+    <rect x="540" y="25" width="165" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="622" y="52" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Document DB + S3</text>
+    <text x="622" y="69" text-anchor="middle" fill="var(--text-muted)" font-size="10">Mongo / DynamoDB</text>
+
+    <rect x="540" y="108" width="165" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="622" y="135" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">OpenSearch</text>
+    <text x="622" y="152" text-anchor="middle" fill="var(--text-muted)" font-size="10">Inverted Index + CDC</text>
+
+    <rect x="540" y="191" width="165" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="622" y="218" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redis Cluster</text>
+    <text x="622" y="235" text-anchor="middle" fill="var(--text-muted)" font-size="10">Cart · Flash-Sale Gate</text>
+
+    <rect x="540" y="274" width="165" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="622" y="303" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Postgres (ACID)</text>
+    <text x="622" y="320" text-anchor="middle" fill="var(--text-muted)" font-size="10">Orders · Inventory</text>
+    <text x="622" y="334" text-anchor="middle" fill="var(--text-muted)" font-size="9">Outbox Table</text>
+
+    <rect x="745" y="191" width="150" height="62" rx="8" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="820" y="218" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Kafka Event Bus</text>
+    <text x="820" y="235" text-anchor="middle" fill="var(--text-muted)" font-size="10">CDC · Fulfillment · Email</text>
+
+    <rect x="745" y="274" width="150" height="72" rx="8" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="820" y="303" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Payment Gateway</text>
+    <text x="820" y="320" text-anchor="middle" fill="var(--text-muted)" font-size="10">Auth · Capture · Refund</text>
+
+    <!-- Arrows -->
+    <line x1="125" y1="186" x2="158" y2="186" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="280" y1="162" x2="323" y2="60" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="280" y1="175" x2="323" y2="140" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="280" y1="194" x2="323" y2="220" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="280" y1="212" x2="323" y2="305" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="485" y1="56" x2="538" y2="56" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="485" y1="139" x2="538" y2="139" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="485" y1="222" x2="538" y2="222" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="485" y1="310" x2="538" y2="310" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="622" y1="87" x2="622" y2="106" stroke="var(--accent-amber)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr-ec)"/>
+    <line x1="705" y1="310" x2="743" y2="310" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-ec)"/>
+    <line x1="705" y1="285" x2="743" y2="232" stroke="var(--accent-amber)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr-ec)"/>
+    <line x1="485" y1="295" x2="538" y2="238" stroke="var(--text-muted)" stroke-width="1.2" marker-end="url(#arr-ec)"/>
+  </svg>
+</div>
+
+<!-- SECTION G -->
+<h2 id="g-request-and-data-flow">G. Request &amp; Data Flow</h2>
+<ol>
+  <li><strong>Search Sync (Async CDC):</strong> Seller updates a product price in Catalog DB → Debezium/CDC streams change to Kafka → Indexer updates OpenSearch and invalidates Redis/CDN cache keys. Avoids fragile dual writes.</li>
+  <li><strong>Checkout Saga:</strong> Client sends <code>POST /checkout/orders</code> with <code>Idempotency-Key</code> → (1) Re-fetch authoritative prices/promos from Catalog; (2) Atomically reserve inventory (<code>UPDATE inventory SET available_qty = available_qty - :q, reserved_qty = reserved_qty + :q WHERE sku_id = :s AND available_qty &gt;= :q</code>) and insert 10-min TTL row; (3) Charge payment via <a href="#/chapter/case-studies/payment-gateway">Payment Gateway</a>; (4) On success, mark reservation <code>CONFIRMED</code>, decrement <code>reserved_qty</code>, write Outbox event for shipping/notifications; (5) On failure or expiry reaper, mark reservation <code>RELEASED</code> and restore <code>available_qty</code>.</li>
+</ol>
+
+<!-- SECTION H -->
+<h2 id="h-deep-dives">H. Deep Dives</h2>
+<h3>1. Flash-Sale Protection (100,000 Users, 500 Phones)</h3>
+<p>Sending 100k concurrent <code>UPDATE inventory</code> statements straight to PostgreSQL will stall the entire database on row-level lock queues. Apply <strong>4 layered shields</strong>:</p>
+<ol>
+  <li><strong>Static Page Offload:</strong> Serve the flash-sale product page 100% from CDN.</li>
+  <li><strong>Virtual Waiting Room / Token Gate:</strong> Issue rate-paced admission tokens so only ~2k requests/s enter checkout at a time.</li>
+  <li><strong>Redis Atomic Pre-Gate (Lua):</strong> Load exact stock into Redis ahead of sale; an atomic Lua script checks &amp; decrements stock in microseconds. Once Redis hits 0, immediately return <code>Sold Out</code> without ever touching Postgres!</li>
+  <li><strong>Kafka Order Smoothing:</strong> Winning requests enqueue to Kafka and drain at a steady rate that Postgres comfortably commits.</li>
+</ol>
+
+<h3>2. CDC vs Dual Writes for Search Consistency</h3>
+<p>Writing to MongoDB and Elasticsearch directly from application code risks silent drift if one write succeeds and the other times out. Using <strong>CDC (Debezium) + Kafka</strong> guarantees every committed catalog mutation eventually reaches OpenSearch in order.</p>
+
+<!-- SECTION I -->
+<h2 id="i-scalability">I. Scalability</h2>
+<ul>
+  <li><strong>Read Replicas + CDN:</strong> Product images live on S3 + CDN; product metadata sits in multi-tier Redis cache.</li>
+  <li><strong>Hot-SKU Inventory Bucketing:</strong> For ultra-popular SKUs, split stock into 16 sub-buckets (<code>sku_id:0..15</code>) to eliminate single-row lock contention on DB/Redis, rebalancing when a bucket empties.</li>
+</ul>
+
+<!-- SECTION J -->
+<h2 id="j-reliability">J. Reliability</h2>
+<ul>
+  <li><strong>Reservation Reaper:</strong> Background job scans <code>idx_res_expiring</code> every 30s to reclaim abandoned checkouts whose payment never completed.</li>
+  <li><strong>Outbox Pattern:</strong> Ensures shipping/email events are never lost even if Kafka blips immediately after order commit.</li>
+</ul>
+
+<!-- SECTION K -->
+<h2 id="k-security">K. Security</h2>
+<ul>
+  <li><strong>Zero Client Trust:</strong> Always recalculate item prices, discounts, tax, and shipping server-side at checkout.</li>
+  <li><strong>Bot Mitigation:</strong> CAPTCHA/proof-of-humanity, per-account purchase caps (max 1–2 units per flash sale), and device fingerprinting against scalpers.</li>
+</ul>
+
+<!-- SECTION L -->
+<h2 id="l-tradeoffs">L. Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>When to Deduct Stock</td><td>On Add-to-Cart</td><td>On Checkout (TTL Hold)</td><td>Cart locking allows griefers to lock all stock without paying; checkout TTL hold protects real buyers.</td></tr>
+      <tr><td>Search Consistency</td><td>Sync Dual Write</td><td>Async CDC → OpenSearch</td><td>CDC trades a few seconds of lag for zero drift and decoupled write reliability.</td></tr>
+      <tr><td>Flash-Sale Serialization</td><td>DB Row Lock</td><td>Redis Lua + Waiting Room</td><td>Extra complexity only needed on hot SKUs, but prevents total checkout outage during drops.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION M -->
+<h2 id="m-interview-summary">M. Interview Summary</h2>
+<p>Summarize crisply: <em>"Browsing and search scale with CDN, Redis, Document DB, and CDC-fed OpenSearch. Carts live in fast KV storage without locking inventory. Checkout uses an idempotent Saga over PostgreSQL with conditional atomic TTL reservations — and flash sales add a waiting room, Redis Lua pre-gate, and Kafka smoothing so a single hot SKU never melts the database."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why shouldn't you decrement inventory when a user clicks "Add to Cart"?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Most carts are abandoned. Reserving stock on add-to-cart lets idle shoppers (or malicious bots) lock out 100% of inventory without ever attempting to pay. Instead, reserve inventory only when checkout begins, backed by a strict 10-minute TTL expiry reaper.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you guarantee zero overselling when 1,000 users click "Buy" on the last 1 item?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Execute an atomic conditional update inside a DB transaction: <code>UPDATE inventory SET available_qty = available_qty - 1, reserved_qty = reserved_qty + 1 WHERE sku_id = ? AND available_qty &gt;= 1</code>, reinforced with a <code>CHECK (available_qty &gt;= 0)</code> constraint. Only one transaction updates 1 row; the other 999 see 0 affected rows and receive "Out of Stock".</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. What happens if payment succeeds right as the 10-minute inventory reservation expires?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>The reservation state machine prevents double-selling: the reaper checks <code>WHERE status = 'HELD' AND expires_at &lt; NOW()</code> and sets status to <code>RELEASED</code>. If the payment webhook arrives afterward and finds the reservation is no longer <code>HELD</code>, it attempts a fresh atomic reservation; if stock is gone, it automatically issues a full refund and notifies the buyer.</p>
+  </div>
+</div>
+
+<div data-quiz-id="hld-cs-ecommerce">
+  <script type="application/json">
+    {
+      "title": "E-commerce Platform Architecture Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which data store is best suited for faceted full-text product search (brand, price range, rating, keywords)?",
+          "options": ["PostgreSQL orders table", "Elasticsearch / OpenSearch", "Redis Pub/Sub", "S3 object storage"],
+          "answer": 1,
+          "explanation": "Elasticsearch/OpenSearch uses inverted indexes and column-like doc values specifically engineered for fast multi-facet filtering and relevance-ranked full-text search."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "How should you keep the product search index synchronized with catalog database updates without risking dual-write inconsistency?",
+          "options": ["Write to MongoDB and OpenSearch inside a try/catch", "Stream database changes via CDC (e.g., Debezium) through Kafka into OpenSearch", "Run a manual SQL dump once a month", "Disable product edits completely"],
+          "answer": 1,
+          "explanation": "CDC captures committed database writes reliably and streams them asynchronously via Kafka, eliminating silent drift between the source of truth and search index."
+        },
+        {
+          "type": "Scenario",
+          "question": "During a flash sale, 100,000 users compete for 500 phones simultaneously. Which pattern best protects PostgreSQL from row-lock collapse?",
+          "options": ["Increase DB connection pool to 50,000", "Virtual waiting room + Redis Lua atomic stock pre-gate + Kafka order smoothing", "Remove CHECK (available_qty >= 0)", "Switch checkout to GET requests"],
+          "answer": 1,
+          "explanation": "Rejection at the Redis Lua layer stops 99,500 losing requests from ever reaching Postgres, while waiting room pacing and Kafka keep committed writes smooth."
+        },
+        {
+          "type": "True / False",
+          "question": "You should trust the cart total and discount amount sent by the client browser during checkout to save a database lookup.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Clients can tamper with request payloads. Checkout must always recompute authoritative prices, discounts, tax, and shipping server-side."
+        }
+      ]
+    }
+  </script>
+</div>

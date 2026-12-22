@@ -1,0 +1,401 @@
+<!-- Phase 3 LLD Fundamentals Chapter 16: Encapsulation & Abstraction in LLD -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Encapsulation &amp; Abstraction in LLD — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Abstraction (Design Boundary):</strong> Exposes <strong>what</strong> a subsystem promises (<code>SeatReservationPort.holdSeats(...)</code>) while hiding volatile mechanics (Redis Lua scripts, lock striping, SQL retries).</li>
+      <li><strong>Encapsulation (State Guardian):</strong> Locks down <strong>how</strong> internal state evolves so <strong>invalid states are unrepresentable</strong> (seat cannot be double-booked, wallet balance never negative, money currencies always match).</li>
+      <li><strong>Anti-Pattern — Anemic Domain Model:</strong> Putting <code>public getStatus()/setStatus()</code> on entities and scattering locking/validation across 5 services destroys encapsulation and invites race conditions.</li>
+      <li><strong>Tell, Don't Ask:</strong> Call <code>seatInventory.hold(seats, userId, ttl)</code> instead of reading <code>seat.getState()</code>, checking an <code>if</code>, and calling <code>seat.setState(HELD)</code> outside the lock!</li>
+      <li><strong>Concurrency Rule:</strong> Encapsulate the lock/mutex <em>right inside the owning class</em> so callers can never forget to acquire it.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Separate <strong>Encapsulation</strong> (invariant &amp; lock protection) from <strong>Abstraction</strong> (stable domain contract) in real LLD systems.</li>
+    <li>Replace anemic getter/setter entities with <strong>rich, invariant-enforcing Java 17 domain models</strong> and value objects (<code>Money</code>).</li>
+    <li>Hide volatile concurrency, TTL expiry, and provider mechanics behind clean ports like <code>SeatReservationPort</code>.</li>
+    <li>Avoid both <strong>leaky abstractions</strong> (exposing Redis/JDBC details in method signatures) and <strong>over-abstraction</strong> (useless pass-through layers).</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Beyond "Private Fields + Getters/Setters"</h2>
+
+<div class="deep-dive-only">
+  <p>Many candidates treat <a href="#/chapter/oop/encapsulation">OOP Encapsulation</a> as a mechanical ritual: make every field <code>private</code>, hit IDE <em>Generate Getters &amp; Setters</em>, and move on. Senior interviewers spot that immediately as a <strong>zero-encapsulation trap</strong>! If every field has a public setter, any class anywhere can write <code>seat.setStatus(BOOKED)</code> while another thread writes <code>seat.setOwner("user-2")</code> — double-booking the exact same concert seat.</p>
+
+  <p>In LLD system modeling, <strong>Encapsulation</strong> and <a href="#/chapter/oop/abstraction">Abstraction</a> work as a two-layer shield: <strong>Abstraction</strong> draws the clean, intention-revealing boundary that callers talk to (<em>"hold seats A1 and A2 for 5 minutes"</em>), while <strong>Encapsulation</strong> enforces every invariant, state guard, and thread-safety lock strictly inside that boundary so callers cannot break it even by accident.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🏧 Real-World Analogy — The Bank ATM Slot vs the Steel Vault</div>
+    <p>The touchscreen and card slot are the <strong>Abstraction</strong>: simple actions (<em>Withdraw</em>, <em>Check Balance</em>) hiding cash drums, network encryption, and bank ledgers. The locked steel safe, dual sensors, and tamper alarm inside are <strong>Encapsulation</strong>: even if a customer clicks wildly, they cannot reach inside and subtract ₹500 while skipping the balance check.</p>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Protecting Invariants, Locks &amp; Volatile Mechanics</h2>
+
+<div class="deep-dive-only">
+  <h3>1. Three High-Value Things to Encapsulate in LLD Interviews</h3>
+  <ul>
+    <li><strong>State Transitions (FSM Guards):</strong> Never let callers set <code>booking.setStatus(CONFIRMED)</code> freely. Expose <code>booking.confirm(paymentId)</code> which verifies the current state is <code>HELD</code> and the TTL has not expired.</li>
+    <li><strong>Concurrency &amp; Check-Then-Act Atomicity:</strong> In <a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking</a>, reading <code>isAvailable()</code> in one service and calling <code>markHeld()</code> in another creates a classic race condition. Encapsulate the <code>ReentrantLock</code> (or DB conditional update) inside <code>SeatInventory</code> so check-and-hold happens atomically under one method!</li>
+    <li><strong>Value-Object Invariants:</strong> Wrapping raw <code>double amount</code> leaks rounding bugs and currency mismatches. A Java 17 <code>record Money(long minorUnits, Currency currency)</code> guarantees exact integer math and refuses adding <code>INR + USD</code>.</li>
+  </ul>
+
+  <h3>2. Designing Honest, Leak-Free Abstractions</h3>
+  <p>Watch out for <strong>leaky abstractions</strong> where infrastructure leaks straight into domain interfaces:</p>
+  <ul>
+    <li><strong>Leaky:</strong> <code>JedisLockResponse acquireRedisSetNx(String redisKey, int pxSeconds)</code> — every caller now knows you use Redis!</li>
+    <li><strong>Clean:</strong> <code>Optional&lt;SeatLockReceipt&gt; tryHold(ShowId show, List&lt;SeatId&gt; seats, UserId user, Duration ttl)</code> — works identically whether backed by an in-memory <code>ReentrantLock</code> in a machine-coding round or Redis/PostgreSQL in production.</li>
+  </ul>
+</div>
+
+<h2 id="diagram-encap-abstraction">Two-Layer Shield Diagram: Abstraction Outside, Encapsulation Inside</h2>
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 780 250" role="img" aria-label="Diagram showing external callers interacting through SeatReservationPort abstraction while encapsulation locks private seat map, clock, and ReentrantLock inside">
+    <defs>
+      <marker id="ea-lld-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="ea-lld-block" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-rose)"/>
+      </marker>
+    </defs>
+
+    <!-- Callers -->
+    <g transform="translate(22,84)">
+      <rect width="142" height="82" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.6"/>
+      <text x="71" y="29" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">BookingController</text>
+      <text x="71" y="48" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">REST / Thread Pool</text>
+      <text x="71" y="65" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8.6">only sees contract</text>
+    </g>
+
+    <!-- Outer Abstraction Layer -->
+    <rect x="210" y="20" width="546" height="210" rx="14" fill="rgba(34,211,238,0.05)" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="483" y="42" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">ABSTRACTION ("WHAT"): SeatReservationPort Interface</text>
+
+    <!-- Contract pill -->
+    <rect x="234" y="88" width="184" height="74" rx="8" fill="var(--bg-canvas)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="326" y="114" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.5" font-weight="700">«interface»</text>
+    <text x="326" y="131" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">tryHold(seats, user, ttl)</text>
+    <text x="326" y="148" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">confirm(lockId)</text>
+
+    <!-- Inner Encapsulation Box -->
+    <rect x="462" y="58" width="272" height="154" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2" stroke-dasharray="5 3"/>
+    <text x="598" y="79" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.8" font-weight="700">ENCAPSULATION ("HOW &amp; INVARIANTS")</text>
+
+    <rect x="482" y="92" width="232" height="32" rx="5" fill="var(--bg-canvas)" stroke="var(--accent-purple)"/>
+    <text x="598" y="112" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.2">private final ReentrantLock lock</text>
+
+    <rect x="482" y="132" width="232" height="32" rx="5" fill="var(--bg-canvas)" stroke="var(--border-strong)"/>
+    <text x="598" y="152" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.2">private Map&lt;String, SeatSlot&gt; seats</text>
+
+    <rect x="482" y="172" width="232" height="28" rx="5" fill="var(--bg-canvas)" stroke="var(--accent-amber)"/>
+    <text x="598" y="190" text-anchor="middle" fill="var(--accent-amber)" font-family="var(--font-mono)" font-size="8.8">Invariant: 0 double-bookings + TTL</text>
+
+    <!-- Arrows -->
+    <line x1="164" y1="125" x2="232" y2="125" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#ea-lld-arrow)"/>
+    <line x1="418" y1="125" x2="460" y2="125" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#ea-lld-arrow)"/>
+
+    <!-- Blocked bypass arrow -->
+    <path d="M 93 166 Q 310 238 598 214" fill="none" stroke="var(--accent-rose)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#ea-lld-block)"/>
+    <text x="348" y="223" text-anchor="middle" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="8.8">✕ Blocked: cannot touch SeatSlot or skip lock</text>
+  </svg>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Rich Encapsulated Seat Inventory &amp; Money Value Object</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>EncapsulationAbstractionDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.time.*;
+import java.util.*;
+import java.util.concurrent.locks.ReentrantLock;
+
+// Encapsulated immutable Value Object — impossible to mix INR + USD or go negative!
+record Money(long minorUnits, Currency currency) {
+    Money {
+        Objects.requireNonNull(currency, "currency required");
+        if (minorUnits &lt; 0) throw new IllegalArgumentException("Money cannot be negative");
+    }
+
+    Money plus(Money other) {
+        if (!currency.equals(other.currency)) {
+            throw new IllegalArgumentException("Currency mismatch: " + currency + " vs " + other.currency);
+        }
+        return new Money(minorUnits + other.minorUnits, currency);
+    }
+}
+
+record SeatLockReceipt(String lockId, Set&lt;String&gt; seatIds, Instant expiresAt) {}
+
+// ABSTRACTION: hides locking, expiry math, and storage engine completely!
+interface SeatReservationPort {
+    Optional&lt;SeatLockReceipt&gt; tryHold(Set&lt;String&gt; seatIds, String userId, Duration ttl);
+    boolean confirmHold(String lockId, String userId);
+}
+
+// ENCAPSULATION: private lock + private state + invariant checks all stay together!
+final class InMemorySeatInventory implements SeatReservationPort {
+    private enum SeatState { AVAILABLE, HELD, BOOKED }
+
+    private static final class SeatSlot {
+        SeatState state = SeatState.AVAILABLE;
+        String lockId;
+        String holderId;
+        Instant expiresAt;
+
+        boolean isFreeAt(Instant now) {
+            return state == SeatState.AVAILABLE
+                || (state == SeatState.HELD &amp;&amp; expiresAt != null &amp;&amp; !now.isBefore(expiresAt));
+        }
+    }
+
+    private final ReentrantLock lock = new ReentrantLock();
+    private final Map&lt;String, SeatSlot&gt; slots = new HashMap&lt;&gt;();
+    private final Clock clock;
+
+    InMemorySeatInventory(Collection&lt;String&gt; seatIds, Clock clock) {
+        this.clock = Objects.requireNonNull(clock);
+        for (String id : seatIds) {
+            slots.put(id, new SeatSlot());
+        }
+    }
+
+    @Override
+    public Optional&lt;SeatLockReceipt&gt; tryHold(Set&lt;String&gt; seatIds, String userId, Duration ttl) {
+        if (seatIds.isEmpty() || ttl.isNegative() || ttl.isZero()) {
+            throw new IllegalArgumentException("Non-empty seats and positive TTL required");
+        }
+        lock.lock();
+        try {
+            Instant now = clock.instant();
+            // Atomic all-or-nothing check before mutating ANY seat
+            for (String id : seatIds) {
+                SeatSlot slot = slots.get(id);
+                if (slot == null || !slot.isFreeAt(now)) {
+                    return Optional.empty();
+                }
+            }
+            String lockId = UUID.randomUUID().toString();
+            Instant expiry = now.plus(ttl);
+            for (String id : seatIds) {
+                SeatSlot slot = slots.get(id);
+                slot.state = SeatState.HELD;
+                slot.lockId = lockId;
+                slot.holderId = userId;
+                slot.expiresAt = expiry;
+            }
+            return Optional.of(new SeatLockReceipt(lockId, Set.copyOf(seatIds), expiry));
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Override
+    public boolean confirmHold(String lockId, String userId) {
+        lock.lock();
+        try {
+            Instant now = clock.instant();
+            List&lt;SeatSlot&gt; matching = slots.values().stream()
+                .filter(s -&gt; lockId.equals(s.lockId) &amp;&amp; userId.equals(s.holderId))
+                .toList();
+            if (matching.isEmpty()) return false;
+            boolean anyExpired = matching.stream()
+                .anyMatch(s -&gt; s.state != SeatState.HELD || !now.isBefore(s.expiresAt));
+            if (anyExpired) return false;
+            for (SeatSlot s : matching) {
+                s.state = SeatState.BOOKED;
+                s.expiresAt = null;
+            }
+            return true;
+        } finally {
+            lock.unlock();
+        }
+    }
+}
+
+public class EncapsulationAbstractionDemo {
+    public static void main(String[] args) {
+        Clock clock = Clock.fixed(Instant.parse("2026-06-01T18:00:00Z"), ZoneOffset.UTC);
+        SeatReservationPort seats = new InMemorySeatInventory(List.of("A1", "A2"), clock);
+
+        var r1 = seats.tryHold(Set.of("A1", "A2"), "alice", Duration.ofMinutes(5));
+        var r2 = seats.tryHold(Set.of("A2"), "bob", Duration.ofMinutes(5));
+
+        System.out.println("Alice hold succeeded: " + r1.isPresent());
+        System.out.println("Bob double-book blocked: " + r2.isEmpty());
+        System.out.println("Alice confirmed: " + seats.confirmHold(r1.get().lockId(), "alice"));
+
+        Money ticket = new Money(35000, Currency.getInstance("INR"));
+        Money fee = new Money(4500, Currency.getInstance("INR"));
+        System.out.println("Total paise: " + ticket.plus(fee).minorUnits());
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>Alice hold succeeded: true
+Bob double-book blocked: true
+Alice confirmed: true
+Total paise: 39500</code></pre>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Modeling Depth Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Style</th>
+        <th>Where Invariants Live</th>
+        <th>Concurrency Safety</th>
+        <th>LLD Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Anemic Model (Getters/Setters)</strong></td>
+        <td>Scattered across caller services</td>
+        <td>Poor — easy to forget lock</td>
+        <td>Fine only for pure wire DTOs/records</td>
+      </tr>
+      <tr>
+        <td><strong>Encapsulated Rich Domain</strong></td>
+        <td>Inside owning entity / aggregate</td>
+        <td>Strong — lock owned with state</td>
+        <td>Best default for core business rules</td>
+      </tr>
+      <tr>
+        <td><strong>Clean Port Abstraction</strong></td>
+        <td>Behind stable domain interface</td>
+        <td>Swappable (RAM → Redis → SQL)</td>
+        <td>Ideal for volatile I/O or multi-backend seams</td>
+      </tr>
+      <tr>
+        <td><strong>Over-Abstracted Pass-Through</strong></td>
+        <td>Spread across 4 empty wrappers</td>
+        <td>Same, harder to trace</td>
+        <td>Avoid — hurts readability without hiding real change</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes in LLD Interviews</div>
+  <ul>
+    <li><strong>Exposing setters on sensitive entities:</strong> <code>wallet.setBalance(double)</code> invites overdrafts and floating-point drift — expose <code>debit(Money)</code> / <code>credit(Money)</code> instead!</li>
+    <li><strong>Returning <code>Map</code> of raw strings as your API:</strong> Returning <code>Map&lt;String, Object&gt;</code> hides your domain model behind magic keys instead of honest typed records like <code>SeatLockReceipt</code>.</li>
+    <li><strong>Checking locks outside the class:</strong> Asking callers to remember <em>"always synchronize on inventory before calling hold()"</em> leaks concurrency mechanics and guarantees a race bug later.</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Answers</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Give one concrete LLD interview example differentiating Encapsulation from Abstraction.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In <a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking</a>, <code>SeatReservationPort.tryHold(seats, user, ttl)</code> is <strong>Abstraction</strong> — callers only know they are asking to hold seats without caring whether locking happens in JVM memory, Redis, or PostgreSQL. Making <code>SeatSlot</code>, <code>lock</code>, and expiry validation <code>private</code> inside <code>InMemorySeatInventory</code> is <strong>Encapsulation</strong> — preventing callers from skipping locks or creating double bookings.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Are DTOs and Java records supposed to be rich encapsulated classes too?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Boundary DTOs (JSON request/response payloads) intentionally stay simple data carriers — though compact constructors in Java 17 <code>record</code>s still guard basic validity (non-null, positive amounts). Reserve rich behavioral encapsulation for <strong>core domain entities and value objects</strong> (like <code>Order</code>, <code>Wallet</code>, <code>SeatInventory</code>, <code>Money</code>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. What makes an abstraction "leaky," and how do you fix it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When storage or vendor specifics leak into method names, parameters, or exceptions — like throwing <code>SQLException</code> or <code>JedisConnectionException</code> directly out of a domain interface. Translate vendor errors into domain-level outcomes or exceptions (e.g., <code>Optional.empty()</code>, <code>PaymentOutcome.Declined</code>) at the adapter boundary.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="lld-encapsulation-abstraction-lld">
+  <script type="application/json">
+    {
+      "title": "Encapsulation & Abstraction in LLD Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which design best illustrates 'Tell, Don't Ask' encapsulation in a Ticket Booking LLD?",
+          "options": [
+            "if (seat.getStatus() == AVAILABLE) { seat.setStatus(HELD); seat.setUser(id); }",
+            "seatInventory.tryHold(Set.of(\"A1\"), userId, Duration.ofMinutes(5))",
+            "seat.getInternalMap().put(\"A1\", \"HELD\")",
+            "public volatile String seatStatus;"
+          ],
+          "answer": 1,
+          "explanation": "tryHold() performs validation, lock acquisition, and state transition atomically inside the owner instead of letting callers run racy check-then-act externally."
+        },
+        {
+          "type": "True / False",
+          "question": "Making all fields private and generating public getters and setters for every single field gives strong domain encapsulation.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Unrestricted public setters still let external code violate invariants (like negative balances or invalid status jumps)."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your PaymentGateway interface declares `StripeChargeResponse executeStripeIntent(String stripeToken)` even though you plan to add Razorpay next quarter. What problem is this?",
+          "options": [
+            "Perfect abstraction",
+            "Leaky abstraction coupling domain callers to Stripe-specific types",
+            "Excessive immutability",
+            "Missing inheritance hierarchy"
+          ],
+          "answer": 1,
+          "explanation": "Vendor types leaked straight into the abstraction contract, forcing changes across every caller when adding Razorpay."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why should a Java 17 Money value object store `long minorUnits` (e.g., paise/cents) + `Currency` rather than `double amount`?",
+          "options": [
+            "double cannot be passed to constructors",
+            "Encapsulating exact integer minor units + currency prevents binary floating-point rounding bugs and accidental INR + USD addition",
+            "long uses zero memory on the JVM heap",
+            "Currency enforces thread locking automatically"
+          ],
+          "answer": 1,
+          "explanation": "Binary floating-point introduces errors like 0.1 + 0.2 = 0.30000000000000004, and checking Currency inside plus() makes mixed-currency math impossible."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Abstraction</strong> hides volatile mechanics (Redis, Stripe, SQL) behind stable domain contracts; <strong>Encapsulation</strong> locks state transitions, invariants, and mutexes inside the owning object.</li>
+    <li>Kill anemic getter/setter domains by adopting <strong>Tell, Don't Ask</strong> and immutable value objects (<code>Money</code>).</li>
+    <li>Translate vendor-specific errors and types at the adapter wall so abstractions never leak.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/encapsulation">OOP Encapsulation</a> · <a href="#/chapter/oop/abstraction">OOP Abstraction</a> · <a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking</a> · <a href="#/chapter/lld-cases/payment-processing">Payment Processing</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/lld/interfaces-vs-abstract-lld">Interfaces vs Abstract Classes in LLD</a></li>
+  </ul>
+</div>

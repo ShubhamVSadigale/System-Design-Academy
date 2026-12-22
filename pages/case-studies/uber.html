@@ -1,0 +1,541 @@
+<!-- Flagship HLD Case Study: Uber-like Ride Booking & Dispatch Platform -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Uber-like Dispatch — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Ultra-high-frequency <strong>ephemeral location updates</strong> (drivers ping every 3–5s) + fast <strong>spatial nearest-neighbor matching</strong> + strictly serialized <strong>driver offer &amp; trip FSM</strong> (a driver cannot accept two rides at once!).</li>
+      <li><strong>Geospatial Index:</strong> <strong>H3 hexagonal grid</strong> (or Geohash / QuadTree). Hexagons have uniform neighbor distances (unlike square grids/geohashes where diagonals are √2 farther!). Keep active driver locations in <strong>sharded in-memory RAM / Redis</strong> keyed by cell ID.</li>
+      <li><strong>Location Write Path:</strong> Driver GPS → WebSocket/gRPC → Location Ingestion Service → update ephemeral <code>cell_id → {driver_id: lat,lng,ts}</code> in Redis/Memory + async stream to Kafka for ETA/surge/trip history.</li>
+      <li><strong>Matching Flow:</strong> Rider requests ride → Trip Service queries rider’s H3 cell + k-ring neighbors → Routing/ETA Service ranks candidates by <em>real road ETA</em> (not straight-line distance!) → atomic lock/offer to top driver (15s timeout) → fallback to next driver on reject/timeout.</li>
+      <li><strong>Surge Pricing:</strong> Periodic windowed aggregation (Flink/Kafka) per H3 cell comparing <code>supply</code> vs <code>demand</code> ratio; apply multiplier cap &amp; lock upfront fare quote TTL (e.g., 2–3 min) before rider confirms.</li>
+      <li><strong>Double-Assignment Guard:</strong> Optimistic/atomic conditional state transition (<code>SET driver:{id}:state = 'OFFERED' NX EX 20</code> or SQL CAS) prevents two concurrent riders from matching the same driver.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this flagship case study, you will be able to:</p>
+  <ul>
+    <li>Design a real-time ride-hailing platform sustaining <strong>hundreds of thousands of GPS location writes per second</strong>.</li>
+    <li>Compare <strong>Geohash, QuadTree, and Uber H3 hexagonal indexing</strong> and explain why <em>road-network ETA</em> beats straight-line proximity.</li>
+    <li>Architect a fault-tolerant <strong>matching &amp; dispatch engine</strong> with atomic driver locking, offer timeouts, and strict trip finite state machines (FSM).</li>
+    <li>Design real-time <strong>dynamic surge pricing</strong>, WebSocket live tracking, payment settlement, and safe cancellation flows.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🚕 Real-World Analogy — Honeycomb Air-Traffic Dispatch Board</div>
+  <p>Imagine dividing a city map into interlocking honeycomb tiles (<strong>H3 Hexagons</strong>) on a giant glowing glass board. Every moving taxi calls in its tile number every 4 seconds so dispatchers erase its old dot and place a fresh dot in memory (<strong>no stone tablets / SQL disk writes for transient pings!</strong>). When a passenger waves from tile #42, the dispatcher checks tile #42 and its 6 adjacent rings, checks actual street traffic times (<strong>ETA Service</strong>), locks the best cab on the radio for 15 seconds (<strong>atomic offer lock</strong>), and updates the passenger’s live radar screen over a direct walkie-talkie (<strong>WebSocket</strong>).</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION A: PROBLEM UNDERSTANDING -->
+<!-- ====================================================================== -->
+<h2 id="section-a-problem">A. Problem Understanding</h2>
+<p>An Uber-like ride-hailing system combines three demanding distributed-systems challenges simultaneously: (1) <strong>write-heavy geospatial telemetry</strong> from millions of moving vehicles updating coordinates every few seconds, (2) <strong>low-latency spatial + graph matching</strong> that pairs a rider with the driver having the shortest real-world driving ETA, and (3) <strong>strongly consistent trip/booking state transitions</strong> where double-assigning a driver or double-charging a rider destroys trust.</p>
+<p>Unlike social feeds where reads dwarf writes 100:1, driver location ingestion is heavily <strong>write-dominated</strong> and mostly <strong>ephemeral</strong> — nobody needs to query where a parked driver was 3 hours ago on the hot dispatch path.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION B: REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="section-b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Driver Location Telemetry:</strong> Available and on-trip drivers send GPS pings every 3–5 seconds.</li>
+      <li><strong>Nearby Drivers &amp; Fare Estimate:</strong> Show nearby cars and upfront ETA/fare quote (including surge multiplier).</li>
+      <li><strong>Ride Request &amp; Dispatch:</strong> Match rider to optimal driver, send 15s offer, handle accept/reject/timeout cascade.</li>
+      <li><strong>Live Tracking:</strong> Push real-time driver location &amp; trip milestones (<code>ARRIVED</code>, <code>STARTED</code>, <code>COMPLETED</code>) via WebSocket.</li>
+      <li><strong>Cancellations &amp; Payments:</strong> Rider/driver cancel rules (with optional fees) and automatic idempotent payment capture on completion.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Low Matching Latency:</strong> Dispatch search + ETA ranking &lt; 500 ms P99; location ingestion ACK &lt; 50 ms.</li>
+      <li><strong>Zero Double-Assignment:</strong> Strictly one active trip or offer per driver at any moment (strong consistency on state locks).</li>
+      <li><strong>High Availability:</strong> 99.99% availability partitioned by city/region so an outage in one city doesn’t halt global rides.</li>
+      <li><strong>Location Freshness:</strong> Ephemeral driver positions expire automatically if no ping arrives in 15–20 seconds.</li>
+      <li><strong>Payment Durability:</strong> Double-entry ledger + idempotency keys ensure zero lost or duplicate charges.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Explicit Scope &amp; Assumptions</h3>
+<ul>
+  <li><strong>In Scope:</strong> Rider/driver apps, location ingestion, geospatial indexing (Geohash/H3/QuadTree), dispatch matching, trip FSM, surge pricing, real-time WS updates, payments, cancellations.</li>
+  <li><strong>Out of Scope:</strong> Carpooling/shared route optimization (UberPool), food/grocery delivery logistics, map-tile satellite rendering pipeline, autonomous fleet routing.</li>
+  <li><strong>Key Assumption:</strong> City-level data sharding is natural because riders in Tokyo never match drivers in London.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION C: CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="section-c-capacity">C. Capacity Estimation (Hypothetical Educational Estimates)</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Hypothetical Educational Estimates</div>
+  <p>These numbers are <strong>hypothetical, rounded educational estimates</strong> constructed to teach capacity planning for a ride-dispatch platform.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Formula &amp; Assumptions</th>
+        <th>Estimated Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Active Drivers (Peak)</strong></td>
+        <td>Assume 1M concurrent online drivers globally (avg + on-trip)</td>
+        <td><strong>1M online drivers</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Location Ingestion QPS</strong></td>
+        <td>1M drivers × 1 ping every 4 seconds → 1M ÷ 4</td>
+        <td><strong>~250K GPS writes/s</strong> (peak 500K/s)</td>
+      </tr>
+      <tr>
+        <td><strong>Location Payload Size</strong></td>
+        <td><code>driver_id (8B) + lat/lng (16B) + heading/speed/ts (16B) + status/meta (24B)</code></td>
+        <td><strong>~64 bytes / ping</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Hot RAM Footprint (Live Drivers)</strong></td>
+        <td>1M drivers × ~256 bytes (incl. Redis/index overhead)</td>
+        <td><strong>~256 MB!</strong> (fits trivially in RAM per cluster!)</td>
+      </tr>
+      <tr>
+        <td><strong>Daily Rides</strong></td>
+        <td>Assume 20M completed rides/day ÷ 86,400 (peak 3×)</td>
+        <td><strong>~230 avg · ~700 peak rides/s</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Historical GPS Storage / Day</strong></td>
+        <td>250K/s × 86,400s × 64B (if storing on-trip breadcrumbs only, ~20–30%)</td>
+        <td><strong>~1.4 TB/day raw</strong> (~400 GB/day on-trip)</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Design Takeaway:</strong> Notice the dramatic contrast! <em>1M live driver locations fit in under 1 GB of RAM</em>, while <em>250K–500K writes/s</em> would completely crush a disk-backed SQL table with frequent spatial index rebuilds. Keep live locations purely in <strong>sharded in-memory geospatial indexes</strong> and stream only trip breadcrumbs asynchronously to cold/time-series storage!</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION D: API DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="section-d-api">D. API Design (REST + WebSocket Telemetry)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Channel / Endpoint</th>
+        <th>Purpose</th>
+        <th>Auth &amp; Idempotency</th>
+        <th>Key Errors</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>WSS /v1/ws/driver</code></td>
+        <td>Inbound <code>LOC_UPDATE</code> pings every 4s; outbound <code>RIDE_OFFER</code> pushes</td>
+        <td>Bearer JWT (device-scoped)</td>
+        <td>Heartbeat timeout / reconnect</td>
+      </tr>
+      <tr>
+        <td><code>WSS /v1/ws/rider</code></td>
+        <td>Outbound live driver lat/lng, ETA &amp; trip FSM milestone pushes</td>
+        <td>Bearer JWT</td>
+        <td>Fallback GET poll if WS drops</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/rides/estimate</code></td>
+        <td>Return upfront fare quote, surge multiplier, <code>quote_id</code> (TTL 2 min)</td>
+        <td>Bearer JWT</td>
+        <td><code>400</code> out of service area</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/rides</code></td>
+        <td>Request ride using locked <code>quote_id</code> &amp; payment method</td>
+        <td>Bearer JWT + <code>Idempotency-Key</code></td>
+        <td><code>409</code> active ride exists, <code>410</code> quote expired</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/rides/{id}/accept</code></td>
+        <td>Driver accepts exclusive offer (atomic CAS check on <code>offer_token</code>)</td>
+        <td>Bearer JWT + atomic lock</td>
+        <td><code>409</code> offer expired / already taken</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/rides/{id}/cancel</code></td>
+        <td>Cancel ride by rider/driver; computes fee based on FSM state &amp; elapsed time</td>
+        <td>Bearer JWT + <code>Idempotency-Key</code></td>
+        <td><code>409</code> trip already completed</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION E: DATA MODEL -->
+<!-- ====================================================================== -->
+<h2 id="section-e-data-model">E. Data Model &amp; Storage Choices</h2>
+<pre><code>-- PostgreSQL (Strongly Consistent, Sharded by city_id): Trips &amp; Lifecycle
+CREATE TABLE trips (
+  trip_id          UUID PRIMARY KEY,
+  city_id          VARCHAR(16) NOT NULL,
+  rider_id         BIGINT NOT NULL,
+  driver_id        BIGINT NULL,
+  state            VARCHAR(24) NOT NULL, -- REQUESTED | MATCHING | ACCEPTED | ARRIVED | IN_PROGRESS | COMPLETED | CANCELLED
+  pickup_lat       DOUBLE PRECISION NOT NULL,
+  pickup_lng       DOUBLE PRECISION NOT NULL,
+  dropoff_lat      DOUBLE PRECISION NOT NULL,
+  dropoff_lng      DOUBLE PRECISION NOT NULL,
+  quote_id         UUID NOT NULL,
+  surge_multiplier NUMERIC(4,2) DEFAULT 1.00,
+  fare_cents       INT,
+  currency         CHAR(3) DEFAULT 'USD',
+  version          INT NOT NULL DEFAULT 1, -- Optimistic locking for FSM transitions
+  created_at       TIMESTAMPTZ DEFAULT NOW(),
+  updated_at       TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX idx_trips_rider ON trips(rider_id, created_at DESC);
+CREATE INDEX idx_trips_driver_active ON trips(driver_id) WHERE state IN ('ACCEPTED','ARRIVED','IN_PROGRESS');
+
+-- Redis / In-Memory Geospatial Grid (City-Sharded)
+-- H3 cell index (resolution ~8, ≈0.7 km²): set of available drivers
+--   HSET  cell:{city}:{h3_res8}   driver_id   "lat,lng,heading,ts_ms"
+--   KEY   driver:state:{driver_id} -&gt; "AVAILABLE" | "OFFERED:{trip_id}" | "ON_TRIP:{trip_id}" (EX 20s for pings)
+--   KEY   surge:{city}:{h3_res7}   -&gt; 1.40 (TTL 60s, computed by Flink window)
+
+-- Time-Series / Wide-Column (Cassandra / TimescaleDB): Trip Breadcrumbs (for receipts &amp; disputes)
+--   PK: (trip_id), Clustering: (ts_ms ASC) -&gt; (lat, lng, speed)</code></pre>
+
+<!-- ====================================================================== -->
+<!-- SECTION F: HIGH-LEVEL ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="section-f-architecture">F. High-Level Architecture</h2>
+<div class="diagram-container" style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 980 490" role="img" aria-label="Uber-like High-Level Architecture Diagram" style="width:100%; max-width:980px; height:auto; display:block; margin:0 auto; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:12px;">
+    <defs>
+      <marker id="ub-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+      <marker id="ub-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"></path>
+      </marker>
+    </defs>
+    <text x="20" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">APPS &amp; EDGE</text>
+    <text x="275" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">DISPATCH &amp; REAL-TIME</text>
+    <text x="530" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">SPATIAL, ETA &amp; PRICING</text>
+    <text x="770" y="26" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">DATA, MQ &amp; EXTERNAL</text>
+
+    <rect x="20" y="65" width="120" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="80" y="90" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Rider App</text>
+    <text x="80" y="108" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">REST + WS Live</text>
+
+    <rect x="20" y="160" width="120" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+    <text x="80" y="185" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Driver App</text>
+    <text x="80" y="203" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">GPS ping / 4s</text>
+
+    <rect x="20" y="295" width="120" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="80" y="320" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">DNS / CDN</text>
+    <text x="80" y="338" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Map Tiles &amp; Edge</text>
+
+    <rect x="165" y="112" width="82" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="206" y="140" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">LB + WS</text>
+    <text x="206" y="157" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Gateway</text>
+
+    <rect x="275" y="55" width="205" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="377" y="78" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Location Ingest Svc</text>
+    <text x="377" y="95" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">250–500K GPS pings/s</text>
+
+    <rect x="275" y="122" width="205" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="377" y="145" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Trip &amp; Dispatch Svc</text>
+    <text x="377" y="162" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">FSM, Matching, Offer Lock</text>
+
+    <rect x="275" y="189" width="205" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="377" y="212" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Pricing &amp; Surge Svc</text>
+    <text x="377" y="229" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Upfront Quote + Multiplier</text>
+
+    <rect x="275" y="256" width="205" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="377" y="279" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Payment &amp; Billing Svc</text>
+    <text x="377" y="296" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Ledger, Refunds, Cancel Fees</text>
+
+    <rect x="530" y="55" width="195" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+    <text x="627" y="80" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Geo Index (H3/RAM)</text>
+    <text x="627" y="98" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Cell → Drivers + Locks</text>
+
+    <rect x="530" y="130" width="195" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="627" y="155" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Routing &amp; ETA Svc</text>
+    <text x="627" y="173" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Road Graph + Live Traffic</text>
+
+    <rect x="530" y="205" width="195" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="627" y="230" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Kafka + Flink</text>
+    <text x="627" y="248" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Supply/Demand Surge Window</text>
+
+    <rect x="770" y="55" width="190" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="865" y="80" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Sharded PostgreSQL</text>
+    <text x="865" y="98" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Trips, Users, Ledger</text>
+
+    <rect x="770" y="132" width="190" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="865" y="157" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Cassandra / TSDB</text>
+    <text x="865" y="175" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Trip GPS Breadcrumbs</text>
+
+    <rect x="770" y="209" width="190" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="865" y="234" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Redis Cluster</text>
+    <text x="865" y="252" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">WS Sessions, Quotes, Cache</text>
+
+    <rect x="770" y="295" width="190" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="865" y="321" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">External Providers</text>
+    <text x="865" y="339" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">PSP (Stripe), SMS, Maps, Push</text>
+
+    <rect x="770" y="378" width="190" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.4"/>
+    <text x="865" y="408" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:10.5px; font-weight:700;">S3 (Receipts / ML Logs)</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="94" x2="165" y2="132" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#ub-cyan)"/>
+    <line x1="140" y1="189" x2="165" y2="156" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#ub-cyan)"/>
+    <line x1="247" y1="130" x2="275" y2="85" stroke="var(--accent-emerald)" stroke-width="1.6" marker-end="url(#ub-arrow)"/>
+    <line x1="247" y1="146" x2="275" y2="148" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#ub-cyan)"/>
+    <line x1="247" y1="162" x2="275" y2="215" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#ub-arrow)"/>
+    <line x1="480" y1="81" x2="530" y2="81" stroke="var(--accent-rose)" stroke-width="1.6" marker-end="url(#ub-arrow)"/>
+    <line x1="480" y1="140" x2="530" y2="92" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#ub-cyan)"/>
+    <line x1="480" y1="152" x2="530" y2="158" stroke="var(--accent-purple)" stroke-width="1.5" marker-end="url(#ub-arrow)"/>
+    <line x1="480" y1="215" x2="530" y2="232" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#ub-arrow)"/>
+    <line x1="480" y1="90" x2="530" y2="220" stroke="var(--accent-amber)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ub-arrow)"/>
+    <line x1="725" y1="232" x2="770" y2="162" stroke="var(--accent-emerald)" stroke-width="1.4" marker-end="url(#ub-arrow)"/>
+    <line x1="480" y1="150" x2="770" y2="86" stroke="var(--accent-blue)" stroke-width="1.3" stroke-dasharray="4 2" marker-end="url(#ub-arrow)"/>
+    <line x1="480" y1="282" x2="770" y2="325" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#ub-arrow)"/>
+    <line x1="480" y1="274" x2="770" y2="100" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ub-arrow)"/>
+    <line x1="480" y1="222" x2="770" y2="238" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#ub-arrow)"/>
+    <text x="490" y="468" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">City-sharded architecture: each metro operates as an isolated fault domain for high availability</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION G: REQUEST & DATA FLOW -->
+<!-- ====================================================================== -->
+<h2 id="section-g-flow">G. Request &amp; Data Flow (Ride Lifecycle Trace)</h2>
+<ol>
+  <li><strong>Location Update:</strong> Online driver app sends GPS ping over WebSocket every 4s. Location Service converts <code>(lat, lng)</code> → H3 cell, moves driver from old cell to new cell if changed, refreshes TTL in memory, and publishes telemetry onto Kafka.</li>
+  <li><strong>Quote &amp; Request:</strong> Rider requests fare quote → Pricing Service checks Routing/ETA duration + current H3 cell surge multiplier → returns signed <code>quote_id</code> cached for 2 minutes. Rider confirms → Trip Service inserts <code>state=MATCHING</code> in PostgreSQL.</li>
+  <li><strong>Spatial Match &amp; ETA Rank:</strong> Dispatch queries H3 cell + concentric k-ring (e.g., 1–2 rings ≈ 1–3 km) for <code>AVAILABLE</code> drivers, caps to ~20 nearest, and calls Routing/ETA Service to rank by actual driving ETA (accounting for rivers, one-way streets, and traffic!).</li>
+  <li><strong>Atomic Offer &amp; Timeout Loop:</strong> Dispatch atomically sets <code>driver:state = OFFERED:{trip_id}</code> with 20s TTL and pushes <code>RIDE_OFFER</code> to the top driver’s WebSocket. If accepted within 15s, Trip transitions via optimistic CAS to <code>ACCEPTED</code> and broadcasts live ETA to rider. If declined/timed out, lock releases and Dispatch offers the next candidate.</li>
+  <li><strong>Trip Execution &amp; Settlement:</strong> Driver arrives (<code>ARRIVED</code>) → starts ride (<code>IN_PROGRESS</code>) → live pings relay directly to rider WS + TSDB breadcrumb log → driver completes trip (<code>COMPLETED</code>) → Payment Service captures fare idempotently via PSP and emails receipt.</li>
+</ol>
+
+<!-- ====================================================================== -->
+<!-- SECTION H: DEEP DIVES -->
+<!-- ====================================================================== -->
+<h2 id="section-h-deep-dives">H. Engineering Deep Dives</h2>
+
+<h3>1. Geospatial Indexing: Geohash vs QuadTree vs H3 Hexagons</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Index</th>
+        <th>Shape &amp; Properties</th>
+        <th>Pros</th>
+        <th>Cons / Gotchas</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Geohash</strong></td>
+        <td>Recursive rectangle grid encoded as Base32 string</td>
+        <td>Simple prefix lookup (<code>LIKE '9q8y%'</code>), easy to store in Redis/DB</td>
+        <td>Boundary edge cases + rectangles stretch near poles; diagonal neighbors are √2× farther than edge neighbors.</td>
+      </tr>
+      <tr>
+        <td><strong>QuadTree</strong></td>
+        <td>Adaptive tree splitting dense cells into 4 quadrants</td>
+        <td>Great for uneven density (dense downtown vs sparse suburbs)</td>
+        <td>Rebalancing on rapid moving vehicles adds locking overhead in distributed clusters.</td>
+      </tr>
+      <tr>
+        <td><strong>H3 (Hexagons)</strong></td>
+        <td>Hierarchical spherical hexagonal grid (Uber open-source)</td>
+        <td>All 6 neighbors share equidistant center-to-center spacing; awesome for smoothing surge &amp; radius rings!</td>
+        <td>Slight approximation when subdividing parent→child hexes (solved via minor aperture-7 math library).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>2. Why Straight-Line Distance Fails in Real Dispatch</h3>
+<p>A driver 300 meters away across a river, highway median, or airport terminal loop might take <strong>14 minutes</strong> to reach the pickup, whereas a driver 1.2 km up the same one-way avenue takes <strong>2 minutes</strong>. Always use the geospatial index only as a <em>fast coarse filter</em> (top 20 candidates), then rank with a <strong>road-graph Routing/ETA Service</strong>.</p>
+
+<h3>3. Strict Trip Finite State Machine (FSM) &amp; Double-Assignment Prevention</h3>
+<p>All transitions are validated against an allow-list using PostgreSQL optimistic locking (<code>UPDATE trips SET state = 'ACCEPTED', driver_id = ?, version = version + 1 WHERE trip_id = ? AND state = 'MATCHING' AND version = ?</code>). Meanwhile, Redis <code>SET driver:lock:{id} {trip_id} NX EX 20</code> prevents two dispatch workers from ever offering the same driver simultaneously.</p>
+
+<h3>4. Surge Pricing &amp; Supply/Demand Windows</h3>
+<p>Kafka events feed Flink tumbling/sliding windows (e.g., 1-minute updates) per H3 resolution-7 cell computing <code>demand = ride_requests + app_opens_looking_for_fare</code> and <code>supply = available_drivers</code>. Smooth across neighboring hexes to avoid jarring “cross the street and pay 2× less” price cliffs, apply regulatory caps, and honor the quoted <code>quote_id</code> price for 2–3 minutes even if surge spikes right as the rider taps Confirm.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION I: SCALABILITY -->
+<!-- ====================================================================== -->
+<h2 id="section-i-scalability">I. Scalability Strategy</h2>
+<ul>
+  <li><strong>Geographic Cell Sharding:</strong> Route each metro area to an independent cell/shard cluster (<code>us-west</code>, <code>eu-central</code>, <code>ap-south</code>). Zero cross-city joins during matching keeps P99 fast and isolates blast radius.</li>
+  <li><strong>Batched / Throttled Updates:</strong> When a driver is moving straight at constant speed on a highway, drop redundant pings or batch 100ms updates into Redis pipelines.</li>
+  <li><strong>Read Replicas for History:</strong> Past trip receipts, driver earnings, and tax summaries read strictly from PostgreSQL replicas — never competing with live dispatch writes.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION J: RELIABILITY -->
+<!-- ====================================================================== -->
+<h2 id="section-j-reliability">J. Reliability, Failure Modes &amp; Recovery</h2>
+<ul>
+  <li><strong>Location Index Node Crash:</strong> Because drivers ping every 4 seconds, a brand-new standby Redis/Geo node rebuilds <strong>99% of active city state in under 10 seconds</strong> simply by absorbing live pings — no heavy snapshot recovery needed!</li>
+  <li><strong>Payment Timeout / Ambiguity:</strong> Never assume a timed-out PSP call failed. Persist an immutable payment intent with <code>Idempotency-Key</code>, reconcile via async webhooks + nightly ledger check, and never trap the driver’s app from accepting the next ride while a card capture retries.</li>
+  <li><strong>Ghost Drivers (Dead Battery / Tunnel):</strong> 15–20s TTL keys automatically evict silent drivers from dispatch pools so riders don’t wait endlessly for unreachable phones.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION K: SECURITY -->
+<!-- ====================================================================== -->
+<h2 id="section-k-security">K. Security &amp; Fraud Prevention</h2>
+<ul>
+  <li><strong>Masked Contact &amp; Location Privacy:</strong> Phone calls/SMS proxy through virtual numbers (Twilio-like); hide rider home address precision after trip completion.</li>
+  <li><strong>GPS Spoofing Detection:</strong> Flag impossible teleport jumps (&gt; 200 km/h deltas) or rooted mock-location headers to protect surge pricing and incentive programs.</li>
+  <li><strong>Strict Ownership ACLs:</strong> Only the assigned rider/driver on a trip may subscribe to that trip’s live WS tracking stream.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION L: TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="section-l-tradeoffs">L. Architectural Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Option Chosen</th>
+        <th>Alternative</th>
+        <th>Trade-off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Driver Location Store</strong></td>
+        <td>Ephemeral RAM / Redis H3 Index</td>
+        <td>Disk-backed SQL PostGIS</td>
+        <td>Handles 500K writes/s in sub-ms latency; loses live snapshot on crash, which self-heals in ~5–10s from fresh driver pings.</td>
+      </tr>
+      <tr>
+        <td><strong>Offer Strategy</strong></td>
+        <td>Exclusive sequential lock (1 driver at a time)</td>
+        <td>Broadcast offer to 5 drivers (race)</td>
+        <td>Avoids angry drivers losing races and double-booking bugs; slightly slower worst-case match if 2 drivers ignore in a row.</td>
+      </tr>
+      <tr>
+        <td><strong>Pricing</strong></td>
+        <td>Upfront locked quote (2 min TTL)</td>
+        <td>Surprise post-trip meter</td>
+        <td>Far better rider trust and conversion, requiring small buffer risk if traffic spikes wildly mid-trip.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION M: INTERVIEW SUMMARY, Q&A & QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="section-m-summary">M. Interview Summary, Deep Q&amp;As &amp; Quiz</h2>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. If a Redis geo shard crashes mid-rush-hour, how fast can you recover without losing rides?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Active trips live durably in PostgreSQL, so ongoing rides are unaffected. For matching, drivers transmit GPS pings every 3–5 seconds — promoting a replica or starting a warm empty geo shard refills the live city map automatically within ~10 seconds without complex disk replay.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. Why does Uber prefer H3 hexagons over square Geohash grids?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>In a square grid, diagonal neighbors are √2 (~1.41×) farther from the center than horizontal/vertical neighbors, distorting radius searches and surge boundaries. In a hexagonal grid (H3), every one of the 6 adjacent cells has the exact same center-to-center distance, producing smoother dispatch rings and pricing maps.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. How do you guarantee two riders can’t be matched to the exact same driver simultaneously?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Use an atomic conditional lock in Redis (<code>SET driver:lock:{id} {trip_id} NX EX 20</code>) before sending an offer, combined with a database-level partial unique index / optimistic version check when committing <code>state='ACCEPTED'</code>. Only the winning request can ever transition the trip and driver state.</p>
+  </div>
+</div>
+
+<h3>Knowledge Check Quiz</h3>
+<div data-quiz-id="hld-cs-uber">
+  <script type="application/json">
+    {
+      "title": "Uber-like Dispatch Architecture Check",
+      "questions": [
+        {
+          "type": "Geospatial",
+          "question": "Why should dispatch rank top geospatial candidates using a Routing/ETA Service instead of straight-line (Haversine) distance?",
+          "options": [
+            "Straight-line distance cannot be computed in Java.",
+            "Rivers, one-way streets, highways, and live traffic mean the closest car as-the-crow-flies may take much longer to arrive.",
+            "Routing services eliminate the need for GPS pings.",
+            "H3 only supports driving directions."
+          ],
+          "answer": 1,
+          "explanation": "Use H3/Geohash as a fast coarse spatial filter (top ~20 nearby drivers), then rank by real road-network ETA."
+        },
+        {
+          "type": "Storage",
+          "question": "Why are live driver coordinates stored in sharded in-memory structures (RAM/Redis) instead of updated directly in PostgreSQL?",
+          "options": [
+            "PostgreSQL cannot store latitude and longitude numbers.",
+            "250K–500K ephemeral writes/sec would saturate disk/B-Tree indexes, while 1M live drivers fit in well under 1 GB of RAM.",
+            "Redis automatically renders map tiles for phones.",
+            "PostgreSQL lacks primary keys."
+          ],
+          "answer": 1,
+          "explanation": "Ephemeral telemetry self-heals from live pings every few seconds; RAM handles 500K writes/s effortlessly while trip breadcrumbs stream asynchronously to TSDB/Cassandra."
+        },
+        {
+          "type": "Concurrency",
+          "question": "Which pattern prevents two concurrent dispatch workers from offering the exact same driver to two different riders?",
+          "options": [
+            "Retry HTTP GET three times.",
+            "Atomic lock acquisition (e.g., SET NX EX) on driver state + optimistic CAS transition in the trips DB.",
+            "Disable WebSockets during rush hour.",
+            "Round-robin DNS."
+          ],
+          "answer": 1,
+          "explanation": "Atomic conditional locks serialize offers per driver while optimistic DB constraints protect against double-acceptance races."
+        },
+        {
+          "type": "Pricing",
+          "question": "How should surge pricing handle a rider who receives a 1.0x fare quote right before a sudden 1.8x surge spike?",
+          "options": [
+            "Silently charge 1.8x at the end of the ride.",
+            "Issue a signed quote_id with a short TTL (e.g., 2–3 min) and honor that quoted price if confirmed before expiry.",
+            "Block the rider from requesting rides for 1 hour.",
+            "Disable surge pricing globally."
+          ],
+          "answer": 1,
+          "explanation": "Locked short-TTL upfront quotes preserve trust and avoid bait-and-switch pricing while keeping risk tightly bounded."
+        }
+      ]
+    }
+  </script>
+</div>

@@ -1,0 +1,373 @@
+<!-- Phase 6 HLD Core Chapter: Client-Server & Service Communication -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Client-Server Communication — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Tiering:</strong> 2-Tier (Client → DB, tight coupling) · <strong>3-Tier</strong> (Presentation → App/Business → Data, web default) · N-Tier (adds Edge/CDN, API Gateway, Cache, Queue, Search).</li>
+      <li><strong>Deployment Styles:</strong> Monolith (1 deployable, simple ACID) · Modular Monolith (1 deployable, strict module seams — best Day-1 choice!) · Microservices (independent deploys/scales, distributed complexity).</li>
+      <li><strong>Sync vs Async:</strong> Sync Request-Response blocks caller until reply (fast UX, coupled availability). Async Event-Driven emits to broker/queue (decoupled, absorbs spikes, eventual consistency).</li>
+      <li><strong>Real-Time Push Ladder:</strong> Short Polling (wasteful) → Long Polling (holds open HTTP) → <strong>SSE</strong> (server→client HTTP stream, auto-reconnect, AI tokens/feeds) → <strong>WebSockets</strong> (full-duplex TCP, chat/gaming/collab).</li>
+      <li><strong>API Styles:</strong> <strong>REST</strong> (public APIs, HTTP caching, JSON) · <strong>GraphQL</strong> (flexible client-driven queries, avoid over/under-fetching) · <strong>gRPC</strong> (HTTP/2 + Protobuf, ultra-fast internal microservice RPC + streaming).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Compare <strong>2-tier, 3-tier, and N-tier</strong> topologies and decide between <strong>monolith, modular monolith, and microservices</strong>.</li>
+    <li>Choose intentionally between <strong>synchronous request-response</strong> and <strong>asynchronous event-driven</strong> communication.</li>
+    <li>Pick the right real-time transport: <strong>short polling, long polling, Server-Sent Events (SSE), or WebSockets</strong>.</li>
+    <li>Select among <strong>REST, GraphQL, and gRPC</strong> for external vs internal APIs with concrete Java/Spring Boot examples.</li>
+    <li>Trace a <strong>complete end-to-end request lifecycle</strong> from browser click to database commit and back.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: INTERACTIVE 3-TIER ANIMATION WIDGET -->
+<!-- ====================================================================== -->
+<h2 id="three-tier-widget"><span class="level-tag level-1">Interactive Lab</span> Animated Multi-Tier Request Flow</h2>
+<p>Step through how requests traverse presentation, application, caching, and data tiers — and observe how offloading work decouples slow dependencies.</p>
+
+<div data-widget="anim-hld-three-tier"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: TIERED ARCHITECTURE & DEPLOYMENT STYLES -->
+<!-- ====================================================================== -->
+<h2 id="tiers-and-styles"><span class="level-tag level-1">Level 1 – Foundations</span> 2-Tier, 3-Tier, N-Tier &amp; Architecture Styles</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>2-Tier (Client → Database):</strong> Desktop app or thin client connects directly to SQL DB. Simple for internal LAN tools, terrible for public internet: exposes DB credentials/schema, zero central business logic enforcement, and weak connection pooling.</li>
+    <li><strong>3-Tier (Presentation → Application → Data):</strong> The classic backbone of modern software. UI/browser talks to stateless API servers over HTTP/TLS; API servers enforce auth, validation, and business rules; database stores persistent state in a private subnet.</li>
+    <li><strong>N-Tier (Production Distributed Web):</strong> Expands 3-tier with specialized horizontal layers: CDN, WAF, Load Balancer, API Gateway, BFF, Cache (Redis), Message Broker (Kafka/SQS), Search (Elasticsearch), Object Storage (S3), and Analytics warehouses.</li>
+  </ul>
+
+  <h3>Monolith vs Modular Monolith vs Microservices</h3>
+  <p>Before splitting a system into network hops, remember the <strong>First Law of Distributed Objects: don't distribute unless you have to.</strong></p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Style</th>
+        <th>Structure</th>
+        <th>Best For</th>
+        <th>Primary Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Classic Monolith</strong></td>
+        <td>Single repo, single deployable, shared DB tables with few module boundaries.</td>
+        <td>Early MVPs, tiny teams (1–5 devs), validating product-market fit.</td>
+        <td>Fast start, easy ACID; eventually slows down as coupling grows ("big ball of mud").</td>
+      </tr>
+      <tr>
+        <td><strong>Modular Monolith</strong></td>
+        <td>Single deployable, but strict internal package boundaries (Orders, Billing, Auth) with explicit interfaces.</td>
+        <td><strong>Default best choice</strong> for most growing products (5–40 devs).</td>
+        <td>In-process speed + clean extraction path later, without distributed tracing/network tax.</td>
+      </tr>
+      <tr>
+        <td><strong>Microservices</strong></td>
+        <td>Independently deployable services, each owning its own database/schema, communicating over REST/gRPC/events.</td>
+        <td>Large orgs (50+ devs), independent scaling hot spots, polyglot runtimes, strict fault isolation.</td>
+        <td>Autonomous teams &amp; scaling vs network latency, partial failures, Sagas, and ops overhead.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: SYNC VS ASYNC & EVENT-DRIVEN -->
+<!-- ====================================================================== -->
+<h2 id="sync-vs-async"><span class="level-tag level-2">Level 2 – Patterns</span> Sync vs Async · Request-Response vs Event-Driven</h2>
+
+<div class="deep-dive-only">
+  <div class="grid-2">
+    <div class="card">
+      <h4 style="margin-top:0;">Synchronous (Request–Response)</h4>
+      <p style="font-size:0.88rem;">Caller sends a request and <strong>blocks/waits</strong> for the response before continuing (e.g., <code>POST /auth/login</code>, <code>GET /balance</code>).</p>
+      <ul style="font-size:0.86rem;">
+        <li><strong>Pros:</strong> Immediate user feedback, simpler debugging, straight-line error handling.</li>
+        <li><strong>Cons:</strong> Temporal coupling — if downstream slows down, caller threads pile up and cascade into outage.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">Asynchronous (Event-Driven / Queue)</h4>
+      <p style="font-size:0.88rem;">Producer publishes an event (e.g., <code>OrderPlaced</code>) to Kafka/RabbitMQ/SQS and returns <code>202 Accepted</code> immediately; consumers process independently.</p>
+      <ul style="font-size:0.86rem;">
+        <li><strong>Pros:</strong> Loose coupling, absorbs traffic spikes ("shock absorber"), multiple independent consumers, easy replay.</li>
+        <li><strong>Cons:</strong> Eventual consistency, duplicate delivery (consumers <strong>must be idempotent</strong>), harder end-to-end tracing.</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: REAL-TIME TRANSPORT COMPARISON -->
+<!-- ====================================================================== -->
+<h2 id="realtime-protocols"><span class="level-tag level-2">Level 2 – Real-Time</span> Polling, Long Polling, SSE &amp; WebSockets</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>Direction</th>
+        <th>Protocol</th>
+        <th>Overhead &amp; Scaling</th>
+        <th>Best Use Cases</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Short Polling</strong></td>
+        <td>Client pulls every N s</td>
+        <td>HTTP/1.1–2</td>
+        <td>Wastes requests when idle; trivial stateless scaling.</td>
+        <td>Low-frequency dashboards, quick prototypes (30–60s interval).</td>
+      </tr>
+      <tr>
+        <td><strong>Long Polling</strong></td>
+        <td>Client pulls; server holds until event or timeout</td>
+        <td>HTTP/1.1–2</td>
+        <td>Holds open request slots; reconnect header churn after each event.</td>
+        <td>Legacy firewalls, simple notification fallback when WS/SSE unavailable.</td>
+      </tr>
+      <tr>
+        <td><strong>Server-Sent Events (SSE)</strong></td>
+        <td><strong>Server → Client</strong> (1-way stream)</td>
+        <td>Standard HTTP (<code>text/event-stream</code>)</td>
+        <td>Built-in browser auto-reconnect + <code>Last-Event-ID</code>; firewall-friendly; text/UTF-8 only.</td>
+        <td>LLM token streaming, live sports scores, stock tickers, order status feeds.</td>
+      </tr>
+      <tr>
+        <td><strong>WebSockets</strong></td>
+        <td><strong>Bidirectional</strong> (Full-duplex)</td>
+        <td><code>ws://</code> / <code>wss://</code> (HTTP Upgrade → TCP)</td>
+        <td>Tiny 2–14 byte frame header; stateful TCP connections need Redis Pub/Sub or sticky LB to fan out across servers.</td>
+        <td>Chat (WhatsApp/Slack), multiplayer games, collaborative editors, live trading.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: REST vs GRAPHQL vs gRPC -->
+<!-- ====================================================================== -->
+<h2 id="api-styles"><span class="level-tag level-2">Level 2 – APIs</span> REST vs GraphQL vs gRPC</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Criterion</th>
+        <th>REST</th>
+        <th>GraphQL</th>
+        <th>gRPC</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Format / Transport</strong></td>
+        <td>JSON over HTTP/1.1 or HTTP/2</td>
+        <td>JSON query/response over single HTTP POST</td>
+        <td><strong>Protobuf binary</strong> over HTTP/2 (multiplexed)</td>
+      </tr>
+      <tr>
+        <td><strong>Key Strength</strong></td>
+        <td>Universal, human-readable, leverages native HTTP caching (CDN, ETag, Cache-Control)</td>
+        <td>Clients fetch <em>exact</em> nested fields in 1 round trip — fixes mobile over/under-fetching</td>
+        <td>5–10× smaller payloads, strict typed contract, native bidirectional streaming</td>
+      </tr>
+      <tr>
+        <td><strong>Main Weakness</strong></td>
+        <td>Multiple round trips or bloated payloads for rich screens</td>
+        <td>Harder HTTP caching; N+1 resolver bugs; query-depth DoS risk</td>
+        <td>Poor direct browser support (needs gRPC-Web/Envoy); L4 LB skew on HTTP/2</td>
+      </tr>
+      <tr>
+        <td><strong>Sweet Spot</strong></td>
+        <td>Public APIs, external partners, simple CRUD</td>
+        <td>BFF / mobile &amp; web aggregation across many domain services</td>
+        <td><strong>Internal microservice-to-microservice</strong> low-latency calls</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Java / Spring Boot Examples (REST vs SSE vs gRPC Contract)</h3>
+  <pre><code class="language-java">// 1. REST endpoint (public, cacheable, stateless)
+@RestController
+@RequestMapping("/api/v1/orders")
+public class OrderController {
+
+    private final OrderService orderService;
+    private final ApplicationEventPublisher events;
+
+    @PostMapping
+    public ResponseEntity&lt;OrderResponse&gt; createOrder(
+            @RequestHeader("Idempotency-Key") String key,
+            @RequestBody CreateOrderRequest req) {
+        OrderResponse created = orderService.place(key, req);
+        // Decouple slow side effects (email, analytics, loyalty) via async event
+        events.publishEvent(new OrderPlacedEvent(created.id(), created.userId()));
+        return ResponseEntity.status(HttpStatus.ACCEPTED).body(created);
+    }
+
+    // 2. SSE endpoint (one-way real-time order status stream over plain HTTP)
+    @GetMapping(value = "/{id}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamStatus(@PathVariable String id) {
+        SseEmitter emitter = new SseEmitter(60_000L);
+        orderService.registerStatusListener(id, emitter);
+        return emitter;
+    }
+}</code></pre>
+
+  <pre><code class="language-protobuf">// 3. gRPC contract (internal high-speed microservice RPC over HTTP/2)
+syntax = "proto3";
+package inventory.v1;
+
+service InventoryService {
+  rpc ReserveStock (ReserveRequest) returns (ReserveResponse);
+}
+
+message ReserveRequest {
+  string sku = 1;
+  int32 quantity = 2;
+  string order_id = 3;
+}
+
+message ReserveResponse {
+  bool reserved = 1;
+  int32 remaining = 2;
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: COMPLETE END-TO-END REQUEST LIFECYCLE -->
+<!-- ====================================================================== -->
+<h2 id="request-lifecycle"><span class="level-tag level-3">Level 3 – Deep Trace</span> Complete End-to-End Request Lifecycle</h2>
+
+<div class="deep-dive-only">
+  <p>What actually happens in the ~60 ms after a user taps "Open Order #42" in a mobile app?</p>
+  <ol>
+    <li><strong>DNS Resolution (~5–30 ms, cached):</strong> OS/browser resolves <code>api.shop.com</code> via stub resolver → recursive resolver → authoritative GeoDNS/Anycast IP.</li>
+    <li><strong>TCP + TLS 1.3 Handshake (~1–2 RTT, reused via keep-alive):</strong> Establishes encrypted channel (QUIC/HTTP/3 merges this even faster over UDP).</li>
+    <li><strong>Edge / CDN / WAF (~1–5 ms):</strong> Blocks malicious payloads; serves cached static/public GETs straight from the edge PoP without touching origin.</li>
+    <li><strong>Load Balancer &amp; API Gateway (~2–5 ms):</strong> Terminates TLS, validates JWT, enforces rate limit, routes <code>/api/v1/orders/42</code> to a healthy Order Service instance.</li>
+    <li><strong>Application Service Logic (~1–5 ms):</strong> Reads auth context, checks L2 Redis cache first (cache hit = ~1 ms return!). On miss, queries DB via pooled connection (HikariCP).</li>
+    <li><strong>Database Read / Write (~2–15 ms):</strong> Indexed lookup (or ACID commit + WAL flush for writes), populates Redis cache with TTL.</li>
+    <li><strong>Response Serialization &amp; Async Side Effects:</strong> Compresses JSON (gzip/Brotli), streams response back up the hop chain; publishes analytics/notification event asynchronously so the user never waits.</li>
+  </ol>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Production Gotcha — WebSocket Fan-Out Across Multiple Nodes</div>
+  <p>If Alice connects her WebSocket to <code>Chat-Server-1</code> and Bob connects to <code>Chat-Server-2</code>, calling <code>server1.send(bobId, msg)</code> fails silently because Bob's TCP socket lives in Server-2's RAM. Always place a lightweight pub/sub backbone (Redis Pub/Sub, NATS, or Kafka) or a session-directory router between gateway nodes so messages hop across servers reliably.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 7: INTERVIEW Q&A ACCORDION -->
+<!-- ====================================================================== -->
+<h2 id="interview-qa">Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. You are streaming AI-generated tokens from backend to browser. Should you pick WebSockets or SSE?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Server-Sent Events (SSE)</strong> is almost always better here. Token streaming is strictly one-way (server → client) after the user submits a prompt via HTTP POST. SSE rides on standard HTTP/2 (multiplexed, proxy/firewall-friendly), automatically reconnects, and needs zero WebSocket upgrade handshake or custom heartbeat logic. Pick WebSockets only when you need true low-latency <em>bidirectional</em> streaming (voice, gaming, chat typing indicators).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why do companies expose REST/GraphQL externally while running gRPC internally?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Externally, REST/GraphQL are universally supported by browsers, third-party developers, curl, and HTTP CDNs. Internally, microservices talk thousands of times per user request — gRPC's compact Protobuf binary serialization, HTTP/2 multiplexing, strict code-generated contracts, and deadlines slash CPU serialization cost and tail latency.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why should most startups begin with a Modular Monolith instead of Microservices?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Microservices multiply operational complexity (CI/CD pipelines, distributed tracing, contract versioning, partial failures, eventual consistency) and lock in domain boundaries before you truly understand the business. A <strong>modular monolith</strong> gives you fast local debugging, ACID transactions, and one deployment — while keeping clean package seams so a hot module can be cleanly extracted into its own service when scale or team size actually demands it.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 8: KNOWLEDGE CHECK QUIZ (4 QUESTIONS) -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-client-server-communication">
+  <script type="application/json">
+    {
+      "title": "Client-Server & Service Communication",
+      "questions": [
+        {
+          "type": "Scenario",
+          "question": "You are building a live cricket scoreboard web app where millions of spectators only receive score updates and never send real-time frames back. Which transport is simplest and most firewall-friendly?",
+          "options": ["Raw UDP", "Server-Sent Events (SSE)", "Short polling every 100 ms", "gRPC bidi stream from browser"],
+          "answer": 1,
+          "explanation": "SSE works over standard HTTP/2, handles one-way server→client push cleanly, auto-reconnects, and caches/proxies cleanly through standard edge infrastructure."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which combination BEST fits high-QPS internal microservice-to-microservice communication with strict schemas and low serialization overhead?",
+          "options": ["REST + XML", "GraphQL over HTTP/1.1", "gRPC (Protobuf over HTTP/2)", "Short polling JSON"],
+          "answer": 2,
+          "explanation": "gRPC uses compact binary Protobuf payloads, strict typed contracts, deadlines, and multiplexed HTTP/2 streams — ideal for internal RPCs."
+        },
+        {
+          "type": "True / False",
+          "question": "Moving a checkout email notification from a synchronous HTTP call to an asynchronous Kafka/SQS event guarantees that a user will never receive a duplicate email.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Most distributed brokers provide at-least-once delivery. Consumers must be idempotent (e.g., dedupe by eventId/notificationKey) to prevent duplicates."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "A mobile app dashboard currently makes 7 separate REST calls on launch to assemble user profile, cart count, notifications, and promos. Which pattern best solves this cleanly?",
+          "options": [
+            "Connect the mobile app directly to PostgreSQL (2-tier).",
+            "Introduce a Backend-for-Frontend (BFF) or GraphQL aggregation layer.",
+            "Switch all traffic to UDP.",
+            "Increase DNS TTL to 7 days."
+          ],
+          "answer": 1,
+          "explanation": "A BFF or GraphQL gateway aggregates multiple backend responses server-side over fast internal links and returns a single trimmed payload to the mobile client."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 9: SUMMARY & NAVIGATION -->
+<!-- ====================================================================== -->
+<h2 id="summary">Key Takeaways &amp; Next Chapter</h2>
+<div class="card">
+  <ul>
+    <li>Start simple (<strong>Modular Monolith / 3-Tier</strong>); introduce distributed hops (microservices, queues, brokers) only to solve measured bottlenecks or org scaling needs.</li>
+    <li>Use <strong>sync</strong> for user-blocking answers, <strong>async events</strong> for slow side effects and spike absorption, <strong>SSE</strong> for 1-way push, and <strong>WebSockets</strong> for 2-way real-time state.</li>
+    <li>Pair <strong>REST/GraphQL at the edge</strong> with <strong>gRPC inside the cluster</strong> for the best blend of compatibility and speed.</li>
+    <li><strong>Previous Lesson:</strong> <a href="#/chapter/hld/approach-estimation">← 18-Step Approach &amp; Estimation</a></li>
+    <li><strong>Next Lesson →</strong> Continue to <a href="#/chapter/hld/load-balancing">Load Balancing (L4/L7, DSR, Consistent Hashing &amp; P2C)</a>.</li>
+  </ul>
+</div>

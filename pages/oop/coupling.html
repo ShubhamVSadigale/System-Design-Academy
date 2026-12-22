@@ -1,0 +1,372 @@
+<!-- OOP Chapter: Coupling -->
+
+<!-- Quick Revision Summary (shown prominently in Revision Mode) -->
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Coupling — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Definition:</strong> Coupling measures the <strong>degree of interdependence between modules/classes</strong>—if changing Class B forces you to edit, recompile, or retest Class A, they are coupled.</li>
+      <li><strong>Goal:</strong> <strong>Loose (Low) Coupling</strong>, never zero coupling (a system with zero connections cannot do work!). Isolate change so blast radius stays small.</li>
+      <li><strong>5 Classic Types (Worst → Best):</strong> <strong>Content</strong> (mutating internals) → <strong>Common</strong> (shared mutable global state) → <strong>Control</strong> (passing flag booleans to dictate branch flow) → <strong>Stamp</strong> (passing a huge object when only 1 field is needed) → <strong>Data</strong> (passing only minimal needed primitives/records).</li>
+      <li><strong>Note on Zero-Cost Fix:</strong> Depend on <strong>interfaces</strong>, inject collaborators via constructors, avoid <code>new ConcreteImpl()</code> inside services, and pass focused DTOs rather than entire domain graphs.</li>
+      <li><strong>Golden Pair:</strong> Always aim for <strong>Low Coupling + High Cohesion</strong> (see next chapter).</li>
+    </ul>
+  </div>
+</div>
+
+<!-- Learning Objectives -->
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Explain <strong>coupling and blast radius</strong>—and contrast tight vs loose coupling via the interactive animation below.</li>
+    <li>Classify all <strong>5 classic types of coupling</strong> (Content, Common, Control, Stamp, Data) from worst to cleanest with concrete Java examples.</li>
+    <li>Decouple Spring Boot services using <strong>interfaces, constructor Dependency Injection, and minimal DTO contracts</strong>.</li>
+    <li>Distinguish healthy necessary coupling from accidental architectural rigidity (and spot over-abstraction traps).</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: LEVEL 1 — BEGINNER -->
+<!-- ====================================================================== -->
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why Tight Coupling Kills Agility</h2>
+
+<div class="deep-dive-only">
+  <p>Have you ever edited a tiny 3-line helper in a backend codebase and suddenly had to modify 14 unrelated files just to make tests pass again? That pain is <strong>high (tight) coupling</strong>. Coupling measures how tightly one class or module is wired to the internal details of another.</p>
+
+  <p>Remember: <em>zero coupling</em> is impossible in useful software—modules must talk to collaborate. The engineering goal is <strong>low (loose) coupling</strong>: modules communicate strictly through small, stable, well-defined contracts (interfaces or immutable DTOs) so replacing or upgrading one piece leaves its neighbors completely untouched.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🔌 Real-World Analogy — Hard-Wired Appliances vs Wall Outlets</div>
+    <p>Imagine if your toaster, lamp, and laptop were soldered directly into the copper wiring inside your kitchen wall. Upgrading the toaster would require shutting off house power and calling an electrician to rip open drywall—that is <strong>tight coupling</strong>.</p>
+    <p>Instead, homes standardize a <strong>wall outlet contract (an interface)</strong>: 230V/120V, fixed pin shape. You can swap a toaster for a kettle or plug in a new laptop in one second without touching the wiring behind the wall. In Java, that wall outlet is an <code>interface</code>, and plugging in an appliance is Dependency Injection.</p>
+  </div>
+</div>
+
+<!-- MANDATORY Interactive Widget -->
+<div data-widget="anim-coupling"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: LEVEL 2 — TECHNICAL -->
+<!-- ====================================================================== -->
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> High vs Low Coupling &amp; the 5 Types of Coupling</h2>
+
+<div class="deep-dive-only">
+  <h3>Internal Mechanics — Compile-Time, Behavioral &amp; Temporal Coupling</h3>
+  <p>In Java/JVM architectures, coupling hides across three dimensions:</p>
+  <ul>
+    <li><strong>Source / Compile-Time Coupling:</strong> Class A imports concrete Class B directly (<code>new MySqlOrderRepo()</code>) and breaks whenever B moves packages, adds constructor arguments, or changes return types.</li>
+    <li><strong>Behavioral / Schema Coupling:</strong> Class A assumes exact error codes, sort ordering, or mutable side effects from B—even when behind an interface! (Breaking these assumptions violates <a href="#/chapter/solid/lsp">LSP</a>.)</li>
+    <li><strong>Temporal Coupling:</strong> Class A crashes unless you remember to call <code>b.init()</code> before <code>b.connect()</code> before <code>b.send()</code> in the exact right order. Good constructors eliminate temporal coupling by making invalid uninitialized objects unrepresentable.</li>
+  </ul>
+</div>
+
+<h3>Classic Coupling Spectrum (Worst → Best)</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Type of Coupling</th>
+        <th>Severity</th>
+        <th>How It Happens in Java</th>
+        <th>Why It Hurts &amp; How to Fix</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Content Coupling</strong></td>
+        <td><span class="pill pill-rose">Worst</span></td>
+        <td>Class A directly reads/mutates Class B's internal fields (public fields, reflection hacks, or package leaks).</td>
+        <td>Breaks encapsulation completely; B cannot change field representation safely. <strong>Fix:</strong> private fields + behavior methods.</td>
+      </tr>
+      <tr>
+        <td><strong>2. Common Coupling</strong></td>
+        <td><span class="pill pill-rose">Very High</span></td>
+        <td>Multiple classes read/write shared mutable global state (<code>public static Map</code>, mutable singletons, shared DB tables across services).</td>
+        <td>Spooky action at a distance &amp; race conditions; tests pollute each other. <strong>Fix:</strong> pass explicit immutable state or isolate ownership.</td>
+      </tr>
+      <tr>
+        <td><strong>3. Control Coupling</strong></td>
+        <td><span class="pill pill-amber">Medium-High</span></td>
+        <td>Caller passes a flag telling the callee <em>how</em> to branch internally: <code>send(msg, true, false)</code> (<code>isUrgent</code>, <code>skipAudit</code>).</td>
+        <td>Caller knows callee's internal branching logic! <strong>Fix:</strong> split into explicit methods (<code>sendImmediate</code>, <code>sendStandard</code>) or Strategy polymorphism.</td>
+      </tr>
+      <tr>
+        <td><strong>4. Stamp Coupling</strong></td>
+        <td><span class="pill pill-cyan">Moderate</span></td>
+        <td>Passing an entire fat <code>UserEntity</code> (30 fields + JPA proxies) to <code>welcomeEmail(UserEntity u)</code> when it only reads <code>email</code> and <code>firstName</code>.</td>
+        <td>Harder to test &amp; couples email logic to unrelated User schema changes. <strong>Fix:</strong> pass a tiny <code>record Recipient(String email, String name)</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>5. Data Coupling</strong></td>
+        <td><span class="pill pill-emerald">Best (Lowest)</span></td>
+        <td>Modules exchange <em>only</em> the minimal clean data values they actually need: <code>calculateTax(long cents, String region)</code>.</td>
+        <td>Trivial to reason about, unit test, cache, and evolve independently.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- Inline SVG Diagram: Blast Radius / Tight vs Loose -->
+<div class="card" style="margin:20px 0;">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+    <strong style="font-size:0.92rem;">Architecture Diagram — Direct Concrete Fan-Out vs Interface Seam</strong>
+    <span class="pill pill-purple">Offline Inline SVG</span>
+  </div>
+  <svg viewBox="0 0 760 220" style="width:100%; height:auto; display:block;" role="img" aria-label="Comparison diagram showing tightly coupled OrderService wired to MySql, Stripe, and Smtp directly versus loosely coupled OrderService depending on Repository, PaymentGateway, and Notifier interfaces">
+    <!-- LEFT: Tightly Coupled -->
+    <rect x="14" y="14" width="352" height="192" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5" stroke-dasharray="5 3"/>
+    <text x="190" y="36" text-anchor="middle" fill="var(--accent-rose)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">HIGH COUPLING (Hard-Wired Concretes)</text>
+    <rect x="34" y="88" width="124" height="58" rx="6" fill="var(--bg-elevated)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+    <text x="96" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-sans)">OrderService</text>
+    <text x="96" y="131" text-anchor="middle" fill="var(--accent-rose)" font-size="9.5" font-family="var(--font-mono)">new ...() inside</text>
+
+    <line x1="158" y1="100" x2="218" y2="66" stroke="var(--accent-rose)" stroke-width="1.8"/>
+    <line x1="158" y1="117" x2="218" y2="117" stroke="var(--accent-rose)" stroke-width="1.8"/>
+    <line x1="158" y1="134" x2="218" y2="168" stroke="var(--accent-rose)" stroke-width="1.8"/>
+
+    <rect x="218" y="48" width="130" height="36" rx="6" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.3"/>
+    <text x="283" y="70" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-family="var(--font-mono)">MySqlClient</text>
+    <rect x="218" y="99" width="130" height="36" rx="6" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.3"/>
+    <text x="283" y="121" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-family="var(--font-mono)">StripeSdk</text>
+    <rect x="218" y="150" width="130" height="36" rx="6" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.3"/>
+    <text x="283" y="172" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-family="var(--font-mono)">SmtpMailer</text>
+
+    <!-- RIGHT: Loosely Coupled -->
+    <rect x="394" y="14" width="352" height="192" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="570" y="36" text-anchor="middle" fill="var(--accent-emerald)" font-size="11.5" font-weight="700" font-family="var(--font-mono)">LOW COUPLING (Interfaces + Constructor DI)</text>
+    <rect x="410" y="88" width="114" height="58" rx="6" fill="var(--bg-elevated)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+    <text x="467" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700" font-family="var(--font-sans)">OrderService</text>
+    <text x="467" y="131" text-anchor="middle" fill="var(--accent-emerald)" font-size="9.5" font-family="var(--font-mono)">Pure Policy</text>
+
+    <!-- Seam bar -->
+    <line x1="560" y1="48" x2="560" y2="188" stroke="var(--accent-cyan)" stroke-width="2" stroke-dasharray="4 3"/>
+    <line x1="524" y1="100" x2="560" y2="66" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <line x1="524" y1="117" x2="560" y2="117" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <line x1="524" y1="134" x2="560" y2="168" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+
+    <rect x="572" y="48" width="156" height="36" rx="6" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.3"/>
+    <text x="650" y="64" text-anchor="middle" fill="var(--accent-cyan)" font-size="9" font-family="var(--font-mono)">&laquo;interface&raquo;</text>
+    <text x="650" y="77" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">OrderRepository</text>
+
+    <rect x="572" y="99" width="156" height="36" rx="6" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.3"/>
+    <text x="650" y="115" text-anchor="middle" fill="var(--accent-cyan)" font-size="9" font-family="var(--font-mono)">&laquo;interface&raquo;</text>
+    <text x="650" y="128" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">PaymentGateway</text>
+
+    <rect x="572" y="150" width="156" height="36" rx="6" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.3"/>
+    <text x="650" y="166" text-anchor="middle" fill="var(--accent-cyan)" font-size="9" font-family="var(--font-mono)">&laquo;interface&raquo;</text>
+    <text x="650" y="179" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">OrderNotifier</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: LEVEL 3 — BEFORE/AFTER JAVA REFACTOR -->
+<!-- ====================================================================== -->
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Decoupling a Checkout Service in Java</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>CouplingRefactorDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.util.HashMap;
+import java.util.Map;
+import java.util.Objects;
+
+record OrderDto(String id, String customerEmail, long cents) {}
+
+// Clean interface boundaries achieve low (data) coupling
+interface OrderRepository { void save(OrderDto order); }
+interface PaymentGateway { String charge(String orderId, long cents); }
+interface OrderNotifier { void notifyPaid(String email, String txnId); }
+
+// AFTER: Loosely coupled — swap Postgres, Stripe, or fakes with ZERO edits here
+final class CheckoutService {
+    private final OrderRepository repo;
+    private final PaymentGateway payments;
+    private final OrderNotifier notifier;
+
+    CheckoutService(OrderRepository repo, PaymentGateway payments, OrderNotifier notifier) {
+        this.repo = Objects.requireNonNull(repo);
+        this.payments = Objects.requireNonNull(payments);
+        this.notifier = Objects.requireNonNull(notifier);
+    }
+
+    public String checkout(OrderDto order) {
+        String txnId = payments.charge(order.id(), order.cents()); // minimal data params!
+        repo.save(order);
+        notifier.notifyPaid(order.customerEmail(), txnId);
+        return txnId;
+    }
+}
+
+public class CouplingRefactorDemo {
+    public static void main(String[] args) {
+        Map&lt;String, OrderDto&gt; inMemoryDb = new HashMap&lt;&gt;();
+        CheckoutService service = new CheckoutService(
+            order -&gt; inMemoryDb.put(order.id(), order),
+            (id, cents) -&gt; "TXN-" + id + "-" + cents,
+            (email, txn) -&gt; System.out.println("  [Mail] Sent " + txn + " to " + email)
+        );
+
+        String txn = service.checkout(new OrderDto("ORD-77", "kiran@dev.io", 4999));
+        System.out.println("Result: " + txn + " | DB count: " + inMemoryDb.size());
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>  [Mail] Sent TXN-ORD-77-4999 to kiran@dev.io
+Result: TXN-ORD-77-4999 | DB count: 1</code></pre>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Spring Boot Perspective</h3>
+  <p>Spring Boot promotes loose coupling via <strong>constructor injection</strong> (never field <code>@Autowired</code>, which hides dependencies and blocks plain JUnit instantiation). Notice how cleanly <code>CheckoutService</code> ran above with zero Spring context, zero database container, and zero network—in under 5 milliseconds! In distributed systems, message queues (Kafka/RabbitMQ) push decoupling one step further by eliminating <em>temporal coupling</em> across services too.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: COMMON MISTAKES & TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Common Mistakes, Pros &amp; Cons</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Coupling Pitfalls</div>
+  <ul>
+    <li><strong>Premature "Interface for Everything" Noise:</strong> Creating <code>IUserDto</code> or <code>UserMapperInterface</code> when there is only ever one pure value class adds indirection without reducing meaningful risk—decouple at <em>architectural seams</em> (I/O, databases, third-party APIs, varying business rules).</li>
+    <li><strong>Hidden Common Coupling via Static Caches:</strong> A global <code>AppConfig.CURRENT_TENANT</code> mutable static turns every unit test into a flaky ordering nightmare.</li>
+    <li><strong>Flag-Driven Control Coupling:</strong> Methods like <code>processOrder(order, false, true, false)</code> leak internal branching outward and grow unreadable fast.</li>
+  </ul>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Loose Coupling Wins</h4>
+    <ul style="font-size:0.88rem; margin-bottom:0;">
+      <li>Small blast radius—changes stay localized to one module.</li>
+      <li>Blazing-fast isolated unit tests using simple lambdas or fakes.</li>
+      <li>Parallel team velocity: teams work behind stable interface contracts.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-rose);">✗ Over-Decoupling Costs</h4>
+    <ul style="font-size:0.88rem; margin-bottom:0;">
+      <li>Extra interfaces and DTOs make "Go to Definition" jump one extra hop.</li>
+      <li>Excessive indirection in trivial CRUD modules slows onboarding.</li>
+      <li>Wrongly split boundaries create chatty networks or duplicated mapping code.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: INTERVIEW Q&A -->
+<!-- ====================================================================== -->
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Compare Stamp Coupling and Data Coupling with a concrete Spring Boot example.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Passing an entire <code>@Entity User</code> (with password hash, roles, addresses, JPA lazy proxies) to <code>sendReceipt(User user, Invoice inv)</code> is <strong>Stamp Coupling</strong>—it hands over 30 fields when only <code>email</code> and <code>name</code> are needed. Changing the method to <code>sendReceipt(String email, String name, String invoiceId)</code> (or a tiny record) achieves clean <strong>Data Coupling</strong>.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why is Common Coupling considered dangerous in backend services?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In Common Coupling, multiple classes share mutable global state (like a <code>public static HashMap</code> or a shared database table mutated by two separate microservices). Any module can corrupt state unexpectedly, thread races explode, and unit tests interfere with each other unpredictably.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Does putting an interface in front of a class always guarantee low coupling?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>No! If the interface leaks implementation details—like throwing <code>SQLException</code> or returning a Hibernate <code>ResultSet</code> or Stripe SDK exception—callers remain tightly coupled to the underlying technology despite the interface keyword. Keep contracts phrased in <strong>domain terms</strong> (see <a href="#/chapter/solid/dip">DIP</a>).</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="oop-coupling">
+  <script type="application/json">
+    {
+      "title": "Coupling & Decoupling Mastery Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A caller invokes generateReport(data, true, false) where boolean flags choose whether to export CSV vs PDF and skip headers. Which type of coupling is this?",
+          "options": [
+            "Data Coupling",
+            "Stamp Coupling",
+            "Control Coupling",
+            "Content Coupling"
+          ],
+          "answer": 2,
+          "explanation": "Passing flags that dictate the callee's internal control flow (if/else branches) is Control Coupling—cleanly solved with separate methods or Strategy interfaces."
+        },
+        {
+          "type": "True / False",
+          "question": "The ultimate goal of clean OOP architecture is to achieve zero coupling across every class in the application.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Classes must collaborate to accomplish work, so zero coupling is impossible. The goal is LOW (loose) coupling through minimal, stable contracts."
+        },
+        {
+          "type": "Scenario",
+          "question": "Two classes read and mutate the same public static Map<String, Object> globalContext to communicate during checkout. Which type of coupling is this?",
+          "options": [
+            "Common Coupling",
+            "Data Coupling",
+            "Stamp Coupling",
+            "Temporal Coupling only"
+          ],
+          "answer": 0,
+          "explanation": "Sharing mutable global state across modules is Common Coupling—one of the riskiest forms because hidden mutations cause subtle bugs and race conditions."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your OrderService executes new MySqlOrderRepo() directly inside its constructor, making unit tests require a live MySQL instance. What single refactor gives the biggest win?",
+          "options": [
+            "Make MySqlOrderRepo fields public static",
+            "Inject an OrderRepository interface through OrderService's constructor (DI)",
+            "Wrap new MySqlOrderRepo() inside a static helper method",
+            "Increase Tomcat's thread pool size"
+          ],
+          "answer": 1,
+          "explanation": "Constructor-injecting an abstraction decouples business logic from MySQL, letting production wire MySQL/Postgres and tests pass an instant in-memory fake."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 7: SUMMARY & NEXT LESSON -->
+<!-- ====================================================================== -->
+<h2 id="summary">Summary &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Coupling</strong> measures interdependence and blast radius when a dependency changes.</li>
+    <li>Climb down from <em>Content / Common / Control / Stamp</em> coupling toward clean <strong>Data Coupling</strong> and stable interface seams.</li>
+    <li>Use constructor DI in Java/Spring Boot—and never leak SDK/SQL types through domain interfaces.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/cohesion">Cohesion</a> · <a href="#/chapter/oop/dependency">Dependency</a> · <a href="#/chapter/solid/dip">Dependency Inversion (DIP)</a> · <a href="#/chapter/fundamentals/maintainability">Maintainability</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/oop/cohesion">Cohesion (High vs Low, LCOM Intuition &amp; Pairing with Coupling)</a></li>
+  </ul>
+</div>

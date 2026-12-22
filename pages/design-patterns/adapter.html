@@ -1,0 +1,500 @@
+<!-- Phase 4 Structural Pattern 1: Adapter -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Adapter Pattern — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Convert the interface of a class into another interface clients expect, letting classes with incompatible interfaces collaborate.</li>
+      <li><strong>Core Problem:</strong> You need to integrate a third-party SDK, legacy service, or mismatched DTO without rewriting your domain code or modifying the external class.</li>
+      <li><strong>Object vs Class Adapter:</strong> <em>Object Adapter</em> uses <strong>composition</strong> (wraps an adaptee reference — preferred in Java, supports wrapping subclasses). <em>Class Adapter</em> uses <strong>inheritance</strong> (<code>extends Adaptee implements Target</code> — limited by Java's single class inheritance).</li>
+      <li><strong>JDK &amp; Spring Examples:</strong> <code>Arrays.asList()</code>, <code>Collections.list()</code>, <code>InputStreamReader</code> (byte stream → char <code>Reader</code>), Spring MVC <code>HandlerAdapter</code>.</li>
+      <li><strong>Key Trade-off:</strong> Cleanly decouples domain logic from external churn and honors SRP/OCP, at the cost of extra wrapper classes and minor indirection.</li>
+      <li><strong>vs Facade / Bridge / Decorator:</strong> Adapter <em>retrofits incompatible</em> interfaces after the fact; Facade <em>simplifies</em> a multi-class subsystem; Bridge <em>separates two change axes upfront</em>; Decorator <em>enhances behavior</em> while keeping the same interface.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain when to apply the <strong>Adapter</strong> pattern to isolate third-party SDKs and legacy APIs from clean domain code.</li>
+    <li>Contrast <strong>Object Adapter</strong> (composition) vs <strong>Class Adapter</strong> (inheritance) in Java 17 and justify why Object Adapter is almost always preferred.</li>
+    <li>Implement a production-grade Java 17 Adapter translating currency units, DTO formats, and error codes cleanly.</li>
+    <li>Distinguish Adapter accurately from Facade, Bridge, Decorator, and Proxy in senior architecture interviews.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> Bridging Incompatible Interfaces Without Rewrites</h2>
+
+<p>Real-world Java systems rarely live in a vacuum. Your core checkout engine speaks clean domain language — <code>PaymentGateway.charge(orderId, BigDecimal amountUsd)</code> — while a newly acquired partner bank exposes a ten-year-old XML SDK whose method is <code>postTxnCents(String xmlPayload)</code> returning numeric status codes like <code>"00"</code> or <code>"51"</code>. You cannot edit the bank's JAR file, and you definitely should not scatter XML string-building and cents conversion across twenty controllers.</p>
+
+<p>The <strong>Adapter Pattern</strong> (also known as <em>Wrapper</em>) solves this mismatch by placing a small translator object between your application's <strong>Target</strong> interface and the incompatible <strong>Adaptee</strong>. Your domain talks exclusively to the Target interface, completely unaware that a legacy XML library or third-party REST client is doing the actual work behind the scenes.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🔌 Real-World Analogy — The International Travel Power Adapter</div>
+  <p>You travel from the US to Europe with a laptop charger that has flat prongs. European wall outlets only accept round pins. You do not rewire the hotel wall or saw off your charger's prongs — you snap a compact <strong>travel power adapter</strong> between them. The adapter changes neither the laptop nor the wall outlet; it simply <em>translates the interface</em> so two incompatible standards cooperate safely.</p>
+</div>
+
+<h2 id="problem-statement">Problem Statement &amp; Before (Naive Java)</h2>
+
+<p>Suppose your e-commerce checkout supports Stripe through a clean interface, and now Finance mandates integrating <code>LegacyBankXMLSdk</code>. A naive implementation leaks the external SDK's contract directly into <code>PaymentService</code>, forcing conditional branches, unit conversions, and XML formatting inside business logic:</p>
+
+<pre><code class="language-java">// Naive approach: domain service tightly coupled to incompatible third-party SDK
+public class LegacyBankXMLSdk {
+    public String postTxnCents(String xmlPayload) {
+        // Simulates legacy bank returning "00" for success, "51" for insufficient funds
+        System.out.println("  [LegacyBankXMLSdk] Posting XML: " + xmlPayload);
+        return "00";
+    }
+}
+
+public class NaivePaymentService {
+    private final LegacyBankXMLSdk legacySdk = new LegacyBankXMLSdk();
+
+    public boolean processOrder(String orderId, java.math.BigDecimal amountUsd, String provider) {
+        if ("LEGACY_BANK".equals(provider)) {
+            // Domain code polluted with unit conversion, XML strings &amp; vendor status codes!
+            long cents = amountUsd.multiply(new java.math.BigDecimal("100")).longValueExact();
+            String xml = "&lt;txn&gt;&lt;order&gt;" + orderId + "&lt;/order&gt;&lt;cents&gt;" + cents + "&lt;/cents&gt;&lt;/txn&gt;";
+            String code = legacySdk.postTxnCents(xml);
+            return "00".equals(code);
+        }
+        throw new IllegalArgumentException("Unsupported provider: " + provider);
+    }
+}</code></pre>
+
+<p>This design breaks immediately when a second bank or regional wallet arrives: every SDK quirk spreads into <code>NaivePaymentService</code>, unit testing requires faking XML payloads, and swapping vendors becomes a risky refactor.</p>
+
+<h2 id="understanding-pattern"><span class="level-tag level-2">Level 2 – Technical</span> Understanding the Adapter Pattern</h2>
+
+<p>Adapter introduces a dedicated translator class that <strong>implements the Target interface</strong> your client expects and <strong>delegates to the Adaptee</strong> after converting parameters, units, protocols, or return types. In GoF literature, Adapter comes in two flavors:</p>
+
+<ul>
+  <li><strong>Object Adapter (Composition — Recommended):</strong> Holds a <code>private final Adaptee</code> field and implements <code>Target</code>. Works even if <code>Adaptee</code> is <code>final</code>, can wrap any subclass of <code>Adaptee</code>, and allows injecting mocks cleanly during unit tests.</li>
+  <li><strong>Class Adapter (Inheritance — Rarely Used in Java):</strong> Extends <code>Adaptee</code> and implements <code>Target</code>. Because Java forbids multiple class inheritance, this breaks if <code>Target</code> is an abstract class rather than an interface, or if <code>Adaptee</code> is declared <code>final</code>. It also exposes <code>Adaptee</code>'s raw public methods on the adapter object, leaking abstraction boundaries.</li>
+</ul>
+
+<h2 id="participants">Pattern Participants</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Java Element</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td><code>PaymentService</code></td>
+        <td>Depends solely on the domain <code>PaymentGateway</code> interface; never imports external SDK types.</td>
+      </tr>
+      <tr>
+        <td><strong>Target</strong></td>
+        <td><code>PaymentGateway</code></td>
+        <td>The clean contract expected by the application (<code>charge(orderId, BigDecimal)</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Adaptee</strong></td>
+        <td><code>LegacyBankXMLSdk</code></td>
+        <td>The existing or third-party class with an incompatible API (<code>postTxnCents(String xml)</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Adapter</strong></td>
+        <td><code>LegacyBankAdapter</code></td>
+        <td>Implements <code>PaymentGateway</code>, wraps <code>LegacyBankXMLSdk</code>, and translates inputs, outputs, and errors.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Adapter Pattern (Object Adapter) — Payment Gateway Integration",
+      "subtitle": "Click any class to inspect its attributes, methods, and how the adapter decouples PaymentService from LegacyBankXMLSdk",
+      "classes": [
+        {
+          "id": "target",
+          "name": "PaymentGateway",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+charge(orderId: String, amountUsd: BigDecimal): PaymentResult"],
+          "responsibility": "Target interface defining the clean domain payment contract expected by PaymentService."
+        },
+        {
+          "id": "client",
+          "name": "PaymentService",
+          "layer": "service",
+          "attributes": ["-gateway: PaymentGateway"],
+          "methods": ["+pay(orderId: String, amountUsd: BigDecimal): PaymentResult"],
+          "responsibility": "Client orchestrating checkout without knowing which underlying bank or XML SDK executes the charge."
+        },
+        {
+          "id": "adapter",
+          "name": "LegacyBankAdapter",
+          "layer": "entity",
+          "attributes": ["-legacySdk: LegacyBankXMLSdk"],
+          "methods": ["+charge(orderId: String, amountUsd: BigDecimal): PaymentResult", "-toXml(orderId: String, cents: long): String", "-mapResponse(code: String): PaymentResult"],
+          "responsibility": "Object Adapter converting dollars to cents, building XML payloads, and mapping vendor status codes to PaymentResult."
+        },
+        {
+          "id": "adaptee",
+          "name": "LegacyBankXMLSdk",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+postTxnCents(xmlPayload: String): String"],
+          "responsibility": "Incompatible third-party/legacy SDK that cannot be modified directly."
+        },
+        {
+          "id": "result",
+          "name": "PaymentResult",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["APPROVED", "DECLINED", "ERROR"],
+          "methods": [],
+          "responsibility": "Canonical domain outcome insulating callers from vendor-specific string codes like '00' or '51'."
+        }
+      ],
+      "relations": [
+        { "from": "client", "to": "target", "type": "association", "label": "uses" },
+        { "from": "adapter", "to": "target", "type": "implements", "label": "implements" },
+        { "from": "adapter", "to": "adaptee", "type": "composition", "label": "wraps" },
+        { "from": "target", "to": "result", "type": "dependency", "label": "returns" },
+        { "from": "client", "to": "result", "type": "dependency", "label": "reads" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">Execution Flow &amp; Step-by-Step Animation</h2>
+
+<p>Trace how a clean domain call passes through <code>LegacyBankAdapter</code>, gets converted from dollars to cents plus XML, invokes the untouched legacy SDK, and returns a canonical result:</p>
+
+<div data-widget="anim-dp-adapter"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<p>Below is a self-contained Java 17 example demonstrating both the recommended <strong>Object Adapter</strong> for <code>LegacyBankXMLSdk</code> and a second adapter for a hypothetical modern <code>StripeRestClient</code>, proving how easily the domain swaps implementations:</p>
+
+<pre><code class="language-java">import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Objects;
+
+public class AdapterPatternDemo {
+
+    // Canonical domain result (shields callers from "00" vs "succeeded")
+    enum PaymentResult {
+        APPROVED, DECLINED, ERROR
+    }
+
+    // Target interface expected by our application
+    interface PaymentGateway {
+        PaymentResult charge(String orderId, BigDecimal amountUsd);
+    }
+
+    // Adaptee #1: Legacy XML bank SDK we cannot modify
+    static final class LegacyBankXMLSdk {
+        public String postTxnCents(String xmlPayload) {
+            System.out.println("  [LegacyBankXMLSdk] POST " + xmlPayload);
+            return xmlPayload.contains("&lt;cents&gt;0&lt;/cents&gt;") ? "51" : "00";
+        }
+    }
+
+    // Adaptee #2: Modern third-party client with incompatible signature
+    static final class StripeRestClient {
+        public record StripeResponse(boolean ok, String id) {}
+
+        public StripeResponse createCharge(double amount, String currency, String reference) {
+            System.out.println("  [StripeRestClient] charge " + amount + " " + currency + " ref=" + reference);
+            return new StripeResponse(amount &gt; 0, "ch_9f82a");
+        }
+    }
+
+    // Object Adapter for LegacyBankXMLSdk (Composition)
+    static class LegacyBankAdapter implements PaymentGateway {
+        private final LegacyBankXMLSdk sdk;
+
+        LegacyBankAdapter(LegacyBankXMLSdk sdk) {
+            this.sdk = Objects.requireNonNull(sdk, "sdk must not be null");
+        }
+
+        @Override
+        public PaymentResult charge(String orderId, BigDecimal amountUsd) {
+            long cents = amountUsd
+                    .setScale(2, RoundingMode.HALF_UP)
+                    .movePointRight(2)
+                    .longValueExact();
+            String xml = "&lt;txn&gt;&lt;order&gt;" + escapeXml(orderId) + "&lt;/order&gt;&lt;cents&gt;" + cents + "&lt;/cents&gt;&lt;/txn&gt;";
+            String code = sdk.postTxnCents(xml);
+            return switch (code) {
+                case "00" -&gt; PaymentResult.APPROVED;
+                case "51" -&gt; PaymentResult.DECLINED;
+                default -&gt; PaymentResult.ERROR;
+            };
+        }
+
+        private String escapeXml(String s) {
+            return s.replace("&amp;", "&amp;amp;")
+                    .replace("&lt;", "&amp;lt;")
+                    .replace("&gt;", "&amp;gt;");
+        }
+    }
+
+    // Object Adapter for StripeRestClient
+    static class StripeAdapter implements PaymentGateway {
+        private final StripeRestClient client;
+
+        StripeAdapter(StripeRestClient client) {
+            this.client = Objects.requireNonNull(client, "client must not be null");
+        }
+
+        @Override
+        public PaymentResult charge(String orderId, BigDecimal amountUsd) {
+            StripeRestClient.StripeResponse res = client.createCharge(
+                    amountUsd.doubleValue(), "USD", orderId);
+            return res.ok() ? PaymentResult.APPROVED : PaymentResult.DECLINED;
+        }
+    }
+
+    // Client: clean domain service depending ONLY on PaymentGateway
+    static class PaymentService {
+        private final PaymentGateway gateway;
+
+        PaymentService(PaymentGateway gateway) {
+            this.gateway = Objects.requireNonNull(gateway, "gateway must not be null");
+        }
+
+        public void pay(String orderId, BigDecimal amountUsd) {
+            System.out.println("Charging order " + orderId + " for USD " + amountUsd);
+            PaymentResult result = gateway.charge(orderId, amountUsd);
+            System.out.println("Result: " + result);
+        }
+    }
+
+    public static void main(String[] args) {
+        PaymentService legacyService = new PaymentService(new LegacyBankAdapter(new LegacyBankXMLSdk()));
+        legacyService.pay("ORD-101", new BigDecimal("25.00"));
+        legacyService.pay("ORD-102", new BigDecimal("0.00"));
+
+        PaymentService stripeService = new PaymentService(new StripeAdapter(new StripeRestClient()));
+        stripeService.pay("ORD-103", new BigDecimal("49.95"));
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code>Charging order ORD-101 for USD 25.00
+  [LegacyBankXMLSdk] POST &lt;txn&gt;&lt;order&gt;ORD-101&lt;/order&gt;&lt;cents&gt;2500&lt;/cents&gt;&lt;/txn&gt;
+Result: APPROVED
+Charging order ORD-102 for USD 0.00
+  [LegacyBankXMLSdk] POST &lt;txn&gt;&lt;order&gt;ORD-102&lt;/order&gt;&lt;cents&gt;0&lt;/cents&gt;&lt;/txn&gt;
+Result: DECLINED
+Charging order ORD-103 for USD 49.95
+  [StripeRestClient] charge 49.95 USD ref=ORD-103
+Result: APPROVED</code></pre>
+
+<h2 id="walkthrough">Code Walkthrough &amp; After vs Before Comparison</h2>
+
+<ol>
+  <li><strong>Canonical Domain Contract:</strong> <code>PaymentGateway</code> and <code>PaymentResult</code> express business intent using exact <code>BigDecimal</code> money rather than raw floats or magic strings.</li>
+  <li><strong>Encapsulated Translation:</strong> <code>LegacyBankAdapter</code> handles XML escaping, rounding to cents with <code>RoundingMode.HALF_UP</code>, and Java 17 <code>switch</code> mapping from vendor codes to domain enums. Notice that <code>LegacyBankXMLSdk</code> is even <code>final</code> — an Object Adapter wraps it effortlessly where a Class Adapter could not even compile!</li>
+  <li><strong>Zero Leakage:</strong> <code>PaymentService</code> takes <code>PaymentGateway</code> via constructor injection, making switching providers or passing a stub in JUnit trivial.</li>
+</ol>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Naive Coupling)</th>
+        <th>After (Object Adapter)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Domain Cleanliness</strong></td>
+        <td>XML tags &amp; cent math leak into business service.</td>
+        <td>Business service speaks pure domain types.</td>
+      </tr>
+      <tr>
+        <td><strong>Adding a New Bank</strong></td>
+        <td>Edit <code>if/else</code> chain inside <code>PaymentService</code>.</td>
+        <td>Add one new adapter class; zero edits to client.</td>
+      </tr>
+      <tr>
+        <td><strong>Unit Testability</strong></td>
+        <td>Requires real/mocked XML SDK responses.</td>
+        <td>Mock <code>PaymentGateway</code> interface directly.</td>
+      </tr>
+      <tr>
+        <td><strong>Vendor Upgrade Impact</strong></td>
+        <td>Ripples across every caller in the codebase.</td>
+        <td>Contained inside the single adapter file.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid-principles">How Adapter Aligns with SOLID Principles</h2>
+
+<ul>
+  <li><strong>Single Responsibility Principle (SRP):</strong> Interface/data conversion logic is isolated in the adapter instead of cluttering core business logic.</li>
+  <li><strong>Open/Closed Principle (OCP):</strong> New third-party providers are added by writing new adapter classes without modifying existing client code.</li>
+  <li><strong>Dependency Inversion Principle (DIP):</strong> High-level <code>PaymentService</code> depends on the <code>PaymentGateway</code> abstraction, not low-level vendor SDKs.</li>
+</ul>
+
+<h2 id="real-world">Real-World Applications (JDK &amp; Spring Boot)</h2>
+
+<ul>
+  <li><strong>Java JDK <code>java.io.InputStreamReader</code> &amp; <code>OutputStreamWriter</code>:</strong> Adapt byte-oriented streams (<code>InputStream</code>/<code>OutputStream</code>) to character-oriented <code>Reader</code>/<code>Writer</code> APIs.</li>
+  <li><strong>Java JDK <code>Arrays.asList()</code> &amp; <code>Collections.list()</code>:</strong> Adapt arrays and legacy <code>Enumeration</code> objects to the standard <code>List</code> interface.</li>
+  <li><strong>Spring MVC <code>HandlerAdapter</code>:</strong> Allows <code>DispatcherServlet</code> to invoke completely different handler types (<code>@RequestMapping</code> methods, legacy <code>Controller</code> beans, functional <code>RouterFunction</code> handlers) through one uniform <code>handle()</code> contract.</li>
+  <li><strong>Hexagonal / Ports &amp; Adapters Architecture:</strong> Every outbound adapter (JPA repository, Kafka producer, Stripe client) implements a domain port interface, turning Adapter into a system-level boundary pattern.</li>
+</ul>
+
+<h2 id="pros-cons">Advantages, Trade-offs &amp; When to Use / Avoid</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Pros &amp; When to Use</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Integrates legacy systems or third-party SDKs whose source code you cannot edit.</li>
+      <li>Forms an <strong>Anti-Corruption Layer (ACL)</strong> protecting your domain model from vendor schema churn.</li>
+      <li>Enables parallel development: code against the Target interface while waiting for the real SDK.</li>
+      <li>Allows unit testing domain workflows independently of external formats.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Cons &amp; When to Avoid</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Increases total class count and introduces one extra layer of indirection.</li>
+      <li><strong>Avoid</strong> if you own both classes and can refactor the interface directly — simpler is better.</li>
+      <li><strong>Avoid</strong> using Adapter to hide a broken subsystem workflow involving many classes; reach for <strong>Facade</strong> instead.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="related-patterns">Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/bridge"><strong>Bridge:</strong></a> Designed <em>upfront</em> to let abstraction and implementation vary independently; Adapter is applied <em>retroactively</em> to make existing incompatible classes work together.</li>
+  <li><a href="#/chapter/design-patterns/facade"><strong>Facade:</strong></a> Defines a brand-new simplified interface over an entire subsystem, whereas Adapter wraps an object to match an <em>existing</em> target interface.</li>
+  <li><a href="#/chapter/design-patterns/decorator"><strong>Decorator:</strong></a> Keeps the <em>same</em> interface and adds layered behavior dynamically; Adapter <em>changes</em> the interface.</li>
+  <li><a href="#/chapter/design-patterns/proxy"><strong>Proxy:</strong></a> Keeps the <em>same</em> interface to control access (auth, lazy load, caching).</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Adapter Mistakes</div>
+  <ul>
+    <li><strong>Leaking vendor exceptions:</strong> Letting <code>LegacyXmlException</code> escape the adapter forces callers to know about the SDK anyway — translate exceptions into domain exceptions inside the adapter.</li>
+    <li><strong>Overusing Class Adapter in Java:</strong> Extending an adaptee ties you to a single concrete superclass, fails on <code>final</code> classes, and leaks the adaptee's unrelated public methods.</li>
+    <li><strong>Adding business rules inside the adapter:</strong> Keep the adapter focused on <em>translation</em> (mapping types, units, errors), not fraud checks or discount calculations.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is Object Adapter preferred over Class Adapter in Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Object Adapter uses composition</strong>, so it works even when the adaptee is <code>final</code> (common in third-party SDKs), allows adapting an adaptee <em>and all its subclasses</em>, supports mocking via constructor injection, and hides the adaptee's raw public API. Java's single class inheritance severely restricts Class Adapters.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do Adapter and Facade differ if both wrap existing code?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Intent and cardinality differ:</strong> Adapter typically wraps <em>one</em> incompatible class to conform to an <em>existing</em> interface your client already expects. Facade defines a <em>new, higher-level simplified</em> interface over an entire multi-class subsystem (e.g., Inventory + Payment + Shipping + Email) to reduce coupling.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does the Adapter pattern act as an Anti-Corruption Layer in microservices?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When consuming an external bounded context with messy DTOs, legacy IDs, or inconsistent enums, placing an adapter at the service boundary translates external payloads into clean internal domain objects. If the external team renames fields or swaps JSON schemas, only the adapter changes.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-adapter">
+  <script type="application/json">
+    {
+      "title": "Adapter Pattern Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which GoF design problem does the Adapter pattern directly solve?",
+          "options": [
+            "Creating families of related regional objects without specifying concrete classes.",
+            "Allowing two classes with incompatible interfaces to collaborate without modifying their source code.",
+            "Sharing intrinsic immutable state across 100,000 objects to reduce RAM usage.",
+            "Restricting a class to exactly one instance across the JVM."
+          ],
+          "answer": 1,
+          "explanation": "Adapter wraps an incompatible class (Adaptee) and exposes the interface (Target) that the client already expects."
+        },
+        {
+          "type": "True / False",
+          "question": "In Java, a Class Adapter can wrap a third-party SDK class declared as 'public final class LegacyBankXMLSdk'.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Class Adapters rely on inheritance ('extends'), which cannot subclass a final class. An Object Adapter using composition handles final classes effortlessly."
+        },
+        {
+          "type": "Scenario",
+          "question": "Spring's DispatcherServlet invokes both @RestController methods and legacy Controller interface beans through a single handle() contract. Which pattern is HandlerAdapter?",
+          "options": [
+            "Flyweight",
+            "Adapter",
+            "Singleton",
+            "Composite"
+          ],
+          "answer": 1,
+          "explanation": "HandlerAdapter translates diverse handler execution signatures into the uniform interface expected by DispatcherServlet."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your legacy XML payment SDK throws a vendor-specific XmlGatewayTimeoutException. What should LegacyBankAdapter do?",
+          "options": [
+            "Let XmlGatewayTimeoutException propagate straight to the REST controller.",
+            "Catch and swallow it silently, returning APPROVED.",
+            "Catch it inside the adapter and translate it into a domain exception like PaymentTimeoutException.",
+            "Declare 'throws Exception' on every method in PaymentGateway."
+          ],
+          "answer": 2,
+          "explanation": "Translating vendor exceptions into domain exceptions keeps the abstraction leak-free so callers never depend on the legacy SDK."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">Practice Exercise</h2>
+<div class="card">
+  <p><strong>Challenge:</strong> Your logging library expects <code>interface AppLogger { void log(String level, String message); }</code>. You adopt a legacy audit library with <code>class LegacyAuditWriter { void writeEntry(int severityCode, long epochMillis, String text); }</code> where severity codes are <code>1=INFO, 2=WARN, 3=ERROR</code>. Implement an <strong>Object Adapter</strong> <code>LegacyAuditAdapter</code> using an injected <code>java.time.Clock</code> so timestamps are deterministic in unit tests.</p>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Adapter = Interface Translator:</strong> Wraps an incompatible class to match the contract your client already expects.</li>
+    <li><strong>Prefer Object Adapter (composition)</strong> in Java over Class Adapter (inheritance) for flexibility, mocking, and support for <code>final</code> classes.</li>
+    <li>Keep translation logic (units, DTOs, exceptions) strictly inside the adapter so domain services stay pure and testable.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/bridge">Bridge</a> · <a href="#/chapter/design-patterns/facade">Facade</a> · <a href="#/chapter/design-patterns/decorator">Decorator</a> · <a href="#/chapter/design-patterns/proxy">Proxy</a> · <a href="#/chapter/solid/dip">Dependency Inversion Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/bridge">Structural: Bridge →</a></li>
+  </ul>
+</div>

@@ -1,0 +1,1069 @@
+<!-- LLD Beginner Case Study 3: Vending Machine -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Vending Machine LLD — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Pattern:</strong> <strong>State Pattern FSM</strong> — <code>VendingState</code> interface with 4 concrete states: <code>IdleState</code>, <code>HasMoneyState</code>, <code>DispensingState</code>, <code>OutOfStockState</code>. Zero giant <code>if/else</code> switch pyramids!</li>
+      <li><strong>Inventory Separation:</strong> <code>Inventory</code> maps shelf codes (<code>A1</code>, <code>B2</code>) to <code>Shelf</code> holding a <code>Product</code> + <code>quantity</code>.</li>
+      <li><strong>Change Safety:</strong> Keep <code>insertedCoins</code> separate from committed <code>CashInventory</code> until exact change is verified! If change cannot be formed (e.g., ₹5 needed with zero ₹5 coins), abort cleanly with zero stock loss and full refund intact.</li>
+      <li><strong>Invalid Transition Guards:</strong> Selecting while <code>IDLE</code>, inserting coins while <code>DISPENSING</code> or <code>OUT_OF_STOCK</code>, or refunding with ₹0 balance throws <code>InvalidStateException</code> immediately.</li>
+      <li><strong>Canonical Coins Note:</strong> Greedy change (₹20 → ₹10 → ₹5) is optimal for canonical denominations; mention DP/backtracking for arbitrary coins in interviews!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Implement the textbook <strong>Gang of Four State Pattern</strong> cleanly in Java 17 to eliminate sprawling <code>if (state == ...)</code> chains.</li>
+    <li>Design safe <strong>two-stage cash handling</strong> separating uncommitted <code>insertedCoins</code> from the machine's <code>CashInventory</code> drawer.</li>
+    <li>Guard every invalid user action explicitly in every FSM state and handle <strong>out-of-stock</strong> vs <strong>insufficient-change</strong> failures cleanly.</li>
+    <li>Experiment directly with the live interactive Vending Machine simulator and trace every state transition in Java 17.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p>A <strong>Vending Machine</strong> is a classic finite state machine (FSM) problem: the exact same button press (for example, <em>"Select A1"</em> or <em>"Insert ₹10"</em>) behaves completely differently depending on the machine's current state. Pressing <code>A1</code> while <code>IDLE</code> must warn the user to insert coins; pressing <code>A1</code> with ₹30 inserted must validate stock, verify exact change, dispense Cola, return ₹5, and transition cleanly back to <code>IDLE</code> (or <code>OUT_OF_STOCK</code> if the machine just emptied).</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Subway Turnstile Rules</div>
+  <p>A vending machine acts like a smart subway turnstile: it refuses to spin when locked (<code>IDLE</code>), unlocks when you tap a valid fare (<code>HAS_MONEY</code>), blocks a second person from inserting coins mid-rotation (<code>DISPENSING</code>), and shuts the gate with a red banner when out of service (<code>OUT_OF_STOCK</code>). Each mode defines its own exact rules without mixing logic together.</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Guarantee deterministic, tamper-proof transactions where <strong>money, stock, and state never drift out of sync</strong> — never dispensing without full payment and never swallowing coins when exact change is unavailable.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Customer:</strong> Inserts coins, selects product shelf code, cancels/refunds, collects item and change.</li>
+      <li><strong>Operator / Technician:</strong> Restocks product shelves and refills coin denominations inside the cash drawer.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>Insert Coin(s):</strong> Accept supported denominations (<code>₹5</code>, <code>₹10</code>, <code>₹20</code>), accumulate balance, and transition <code>IDLE → HAS_MONEY</code>.</li>
+  <li><strong>Select Product:</strong> Validate stock and balance, compute exact change preview, dispense product and coins, decrement shelf stock, and transition to <code>IDLE</code> or <code>OUT_OF_STOCK</code>.</li>
+  <li><strong>Refund / Cancel:</strong> Return the exact uncommitted coins the customer inserted and reset <code>HAS_MONEY → IDLE</code>.</li>
+  <li><strong>Restock Shelf / Add Float:</strong> Operator replenishes sold-out shelves (<code>OUT_OF_STOCK → IDLE</code>) and adds coin reserves.</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Support multiple products mapped to shelf codes (<code>A1</code>, <code>B2</code>, <code>C3</code>) with price and integer quantity.</li>
+      <li>Accept coin denominations <code>FIVE (5)</code>, <code>TEN (10)</code>, and <code>TWENTY (20)</code>.</li>
+      <li>Allow multiple coin insertions before product selection.</li>
+      <li>Validate sufficient balance, item stock, and <strong>exact change availability</strong> before dispensing.</li>
+      <li>Support full cancellation / refund returning the exact coins inserted (not arbitrary substitutes).</li>
+      <li>Automatically enter <code>OUT_OF_STOCK</code> when the final unit across all shelves is dispensed.</li>
+      <li>Support operator <code>restock(code, qty)</code> transitioning back from <code>OUT_OF_STOCK → IDLE</code>.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Zero Conditional Spaghetti:</strong> Behavior is delegated strictly to <code>VendingState</code> implementations (no big <code>switch(state)</code>).</li>
+      <li><strong>Atomicity on Failure:</strong> Insufficient change or empty shelf never mutates inventory or loses customer coins.</li>
+      <li><strong>Strict Invalid-Transition Guards:</strong> Every illegal action throws <code>InvalidStateException</code> with a clear message.</li>
+      <li><strong>Integer Currency Safety:</strong> Prices and coin values use integer rupee units (zero floating-point rounding bugs).</li>
+      <li><strong>Thread Safety Note:</strong> Operations on a physical machine synchronize via <code>synchronized</code> on <code>VendingMachine</code> (one user interaction at a time).</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions</h3>
+<ul>
+  <li>Single physical machine dispensing <strong>one product per transaction</strong> (shopping-cart multi-item dispense is an extension).</li>
+  <li>Prices are integer multiples of the smallest coin (<code>₹5</code>); physical bill acceptors and NFC/UPI readers are out of scope.</li>
+  <li><code>DispensingState</code> executes synchronously in our Java service to keep execution deterministic (physical spiral-motor timing is modeled asynchronously in the UI simulator below).</li>
+</ul>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Question</th><th>Why It Matters</th><th>Our Decision</th></tr></thead>
+    <tbody>
+      <tr><td>What denominations does the machine accept and return?</td><td>Determines coin enum and whether greedy change calculation is optimal.</td><td><code>₹5</code>, <code>₹10</code>, <code>₹20</code> — canonical denominations where greedy descending order is optimal.</td></tr>
+      <tr><td>What happens if the machine cannot form exact change?</td><td>Prevents short-changing the user or losing their product/coins silently.</td><td>Reject purchase with <code>InsufficientChangeException</code>; keep coins in <code>insertedCoins</code> so user can pick exact-price item or refund.</td></tr>
+      <tr><td>When user cancels, should they get back their exact inserted coins?</td><td>Decides whether inserted coins merge into the main drawer immediately or wait until purchase.</td><td>Keep <code>insertedCoins</code> separate until sale commits — refund always returns exact inserted coins!</td></tr>
+      <tr><td>Can a user buy a different item if their chosen shelf is empty?</td><td>Determines whether selecting an empty shelf wipes the transaction or stays in <code>HAS_MONEY</code>.</td><td>Stay in <code>HAS_MONEY</code>; throw <code>ProductOutOfStockException</code> so user can choose another shelf or refund.</td></tr>
+      <tr><td>Should the machine enter <code>OUT_OF_STOCK</code> when one item hits 0, or all items hit 0?</td><td>Defines the global FSM vs per-shelf availability check.</td><td>Per-shelf <code>0</code> is guarded in <code>HasMoneyState</code>; global <code>OUT_OF_STOCK</code> triggers when <em>all</em> shelves reach 0.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Type</th><th>Kind</th><th>Why It Exists &amp; Responsibilities</th></tr></thead>
+    <tbody>
+      <tr><td><code>Coin</code></td><td>Enum</td><td>Supported currency values (<code>FIVE(5)</code>, <code>TEN(10)</code>, <code>TWENTY(20)</code>).</td></tr>
+      <tr><td><code>StateName</code></td><td>Enum</td><td>Readable state identifier (<code>IDLE</code>, <code>HAS_MONEY</code>, <code>DISPENSING</code>, <code>OUT_OF_STOCK</code>).</td></tr>
+      <tr><td><code>Product</code></td><td>Record</td><td>Immutable item metadata (name, integer price in INR).</td></tr>
+      <tr><td><code>Shelf</code></td><td>Entity</td><td>Pairs a slot code (<code>A1</code>) with a <code>Product</code> and mutable stock count (<code>decrement</code>, <code>restock</code>).</td></tr>
+      <tr><td><code>Inventory</code></td><td>Entity</td><td>Owns all shelves, handles stock lookup, availability checks, and <code>isAllEmpty()</code>.</td></tr>
+      <tr><td><code>CashInventory</code></td><td>Entity</td><td>Manages drawer coin counts, non-mutating change planning (<code>planChange</code>), add/deduct operations.</td></tr>
+      <tr><td><code>DispenseResult</code></td><td>Record</td><td>Immutable outcome returning dispensed <code>Product</code>, shelf code, and exact change coin map.</td></tr>
+      <tr><td><code>VendingState</code></td><td>Interface</td><td>Uniform contract for <code>insertCoin</code>, <code>selectProduct</code>, <code>refund</code>, <code>dispense</code>, <code>restock</code>.</td></tr>
+      <tr><td><code>IdleState</code>, <code>HasMoneyState</code>, <code>DispensingState</code>, <code>OutOfStockState</code></td><td>State Classes</td><td>Each encapsulates valid transitions and explicit invalid-action guards for one FSM state.</td></tr>
+      <tr><td><code>VendingMachine</code></td><td>Context</td><td>Holds current <code>VendingState</code>, <code>Inventory</code>, <code>CashInventory</code>, and uncommitted <code>insertedCoins</code>; delegates every call to current state.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Class Design &amp; Reasoning</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Class / Interface</th><th>Key Attributes</th><th>Key Methods</th><th>Design Reasoning</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>VendingState</code></td>
+        <td>Stateless interface (default helpers or explicit overrides)</td>
+        <td><code>name()</code>, <code>insertCoin(m, c)</code>, <code>selectProduct(m, code)</code>, <code>refund(m)</code>, <code>dispense(m, code, change)</code>, <code>restock(m, code, qty)</code></td>
+        <td>Every state must explicitly handle or reject every action — impossible to forget a transition at compile time!</td>
+      </tr>
+      <tr>
+        <td><code>CashInventory</code></td>
+        <td><code>counts: EnumMap&lt;Coin, Integer&gt;</code></td>
+        <td><code>add(c, n)</code>, <code>addAll(map)</code>, <code>deductAll(map)</code>, <code>planChange(amount, extraCoins)</code></td>
+        <td>Non-mutating <code>planChange</code> reads drawer + uncommitted coins together before mutating anything — atomic rollback-free safety!</td>
+      </tr>
+      <tr>
+        <td><code>VendingMachine</code></td>
+        <td><code>inventory</code>, <code>cashInventory</code>, <code>insertedCoins: EnumMap</code>, <code>currentState</code>, pre-instantiated singleton-per-machine state objects</td>
+        <td><code>insertCoin</code>, <code>selectProduct</code>, <code>refund</code>, <code>restock</code> + package-friendly state helpers</td>
+        <td>Zero garbage allocation per transition because the 4 stateless state instances are reused safely across transitions.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram &amp; Live Simulator</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Vending Machine — State Pattern UML Class Diagram",
+      "subtitle": "Click any class to inspect how VendingMachine delegates every action to its active VendingState",
+      "classes": [
+        {
+          "id": "state",
+          "name": "VendingState",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ name(): StateName", "+ insertCoin(m, coin)", "+ selectProduct(m, code): DispenseResult", "+ refund(m): Map<Coin, Integer>", "+ dispense(m, code, change): DispenseResult", "+ restock(m, code, qty)"],
+          "responsibility": "State Pattern contract encapsulating behavior and guards for one FSM state.",
+          "notes": "Eliminates giant switch(state) blocks inside VendingMachine."
+        },
+        {
+          "id": "idle",
+          "name": "IdleState",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ insertCoin(m, coin)", "+ restock(m, code, qty)", "+ selectProduct() [throws]", "+ refund() [throws]"],
+          "responsibility": "Accepts first coin to enter HAS_MONEY or operator restock; blocks select/refund.",
+          "notes": "Stateless — safe to reuse across transitions."
+        },
+        {
+          "id": "hasmoney",
+          "name": "HasMoneyState",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ insertCoin(m, coin)", "+ selectProduct(m, code)", "+ refund(m)"],
+          "responsibility": "Accumulates coins, verifies stock/balance/exact change, triggers DispensingState or exact refund.",
+          "notes": "Leaves insertedCoins untouched on out-of-stock or insufficient-change errors."
+        },
+        {
+          "id": "dispensing",
+          "name": "DispensingState",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ dispense(m, code, change)", "+ insertCoin() [throws]", "+ refund() [throws]"],
+          "responsibility": "Decrements stock, deducts change coins, clears inserted balance, enters IDLE or OUT_OF_STOCK.",
+          "notes": "Strictly blocks user tampering while spiral motor rotates."
+        },
+        {
+          "id": "oos",
+          "name": "OutOfStockState",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ restock(m, code, qty)", "+ insertCoin() [throws]", "+ selectProduct() [throws]"],
+          "responsibility": "Rejects all customer actions when total machine inventory hits zero until restocked.",
+          "notes": "Automatically exits back to IDLE once any shelf receives stock > 0."
+        },
+        {
+          "id": "machine",
+          "name": "VendingMachine",
+          "layer": "service",
+          "attributes": ["- inventory: Inventory", "- cashInventory: CashInventory", "- insertedCoins: EnumMap<Coin, Integer>", "- currentState: VendingState"],
+          "methods": ["+ insertCoin(coin)", "+ selectProduct(code): DispenseResult", "+ refund(): Map<Coin, Integer>", "+ restock(code, qty)", "+ getStateName(): StateName"],
+          "responsibility": "FSM Context holding inventory, cash drawer, uncommitted coins, and delegating to currentState.",
+          "notes": "Synchronized public methods serialize physical panel interactions."
+        },
+        {
+          "id": "inv",
+          "name": "Inventory",
+          "layer": "entity",
+          "attributes": ["- shelves: Map<String, Shelf>"],
+          "methods": ["+ getShelf(code): Shelf", "+ isAllOutOfStock(): boolean", "+ restock(code, qty)"],
+          "responsibility": "Tracks all numbered product shelves and checks global sold-out status.",
+          "notes": "Owns Shelf lifecycle (composition)."
+        },
+        {
+          "id": "shelf",
+          "name": "Shelf",
+          "layer": "entity",
+          "attributes": ["- code: String", "- product: Product", "- quantity: int"],
+          "methods": ["+ decrement()", "+ addQuantity(qty)", "+ hasStock(): boolean"],
+          "responsibility": "Tracks stock count for a single slot code and Product.",
+          "notes": "Guards against negative inventory quantities."
+        },
+        {
+          "id": "cash",
+          "name": "CashInventory",
+          "layer": "entity",
+          "attributes": ["- counts: EnumMap<Coin, Integer>"],
+          "methods": ["+ addAll(coins)", "+ deductAll(coins)", "+ planChange(amt, extra): Optional<Map>"],
+          "responsibility": "Drawer coin accounting and non-mutating exact-change planner.",
+          "notes": "Separating planChange from deductAll prevents partial mutation bugs."
+        },
+        {
+          "id": "coin",
+          "name": "Coin / Product",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["FIVE(5), TEN(10), TWENTY(20)", "Product(name, price)"],
+          "methods": ["+ getValue(): int"],
+          "responsibility": "Value types representing accepted currency and immutable catalog items.",
+          "notes": "Integer rupee values eliminate floating-point bugs."
+        }
+      ],
+      "relations": [
+        { "from": "idle", "to": "state", "type": "implements" },
+        { "from": "hasmoney", "to": "state", "type": "implements" },
+        { "from": "dispensing", "to": "state", "type": "implements" },
+        { "from": "oos", "to": "state", "type": "implements" },
+        { "from": "machine", "to": "state", "type": "association", "label": "delegates to", "mult": "1" },
+        { "from": "machine", "to": "inv", "type": "composition", "label": "owns", "mult": "1" },
+        { "from": "machine", "to": "cash", "type": "composition", "label": "owns", "mult": "1" },
+        { "from": "inv", "to": "shelf", "type": "composition", "label": "contains", "mult": "1..*" },
+        { "from": "cash", "to": "coin", "type": "association", "label": "counts" },
+        { "from": "shelf", "to": "coin", "type": "association", "label": "holds Product" }
+      ]
+    }
+  </script>
+</div>
+
+<h3>Try the Live Vending Machine State Simulator</h3>
+<p>Try clicking <strong>Select A1</strong> while <code>IDLE</code>, buying sold-out <strong>C3 Water</strong>, refunding coins, and emptying all shelves to watch the machine transition straight into <strong>OUT_OF_STOCK</strong>.</p>
+
+<div data-widget="sim-vending-machine"></div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram — Coin Insert → Exact-Change Check → Dispense</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 840 315" role="img" aria-label="Vending Machine Purchase Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="vm-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="vm-ret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#10b981" stroke-width="1.6"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="11" font-weight="700" text-anchor="middle">
+      <rect x="24" y="14" width="90" height="32" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+      <text x="69" y="34" fill="var(--text-primary)">Customer</text>
+      <line x1="69" y1="46" x2="69" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="160" y="14" width="122" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="221" y="34" fill="var(--text-primary)">VendingMachine</text>
+      <line x1="221" y1="46" x2="221" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="330" y="14" width="118" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="389" y="34" fill="var(--text-primary)">HasMoneyState</text>
+      <line x1="389" y1="46" x2="389" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="498" y="14" width="132" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="564" y="34" fill="var(--text-primary)">Cash / Inventory</text>
+      <line x1="564" y1="46" x2="564" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="682" y="14" width="130" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="1.4"></rect>
+      <text x="747" y="34" fill="var(--text-primary)">DispensingState</text>
+      <line x1="747" y1="46" x2="747" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="9.3">
+      <line x1="69" y1="78" x2="217" y2="78" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#vm-arr)"></line>
+      <text x="143" y="72" text-anchor="middle" fill="#22d3ee">1. selectProduct("A1")</text>
+
+      <line x1="221" y1="108" x2="385" y2="108" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#vm-arr)"></line>
+      <text x="303" y="102" text-anchor="middle" fill="var(--text-secondary)">2. delegate(this, "A1")</text>
+
+      <line x1="389" y1="140" x2="560" y2="140" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#vm-arr)"></line>
+      <text x="475" y="134" text-anchor="middle" fill="var(--text-secondary)">3. check stock + planChange(5, inserted)</text>
+
+      <line x1="564" y1="166" x2="393" y2="166" stroke="#10b981" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#vm-ret)"></line>
+      <text x="475" y="160" text-anchor="middle" fill="#10b981">4. Optional({FIVE=1})</text>
+
+      <line x1="389" y1="198" x2="743" y2="198" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#vm-arr)"></line>
+      <text x="566" y="192" text-anchor="middle" fill="var(--text-secondary)">5. commitCoins → setState(DISPENSING) → dispense()</text>
+
+      <line x1="747" y1="230" x2="568" y2="230" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#vm-arr)"></line>
+      <text x="657" y="224" text-anchor="middle" fill="var(--text-secondary)">6. decrement A1, deduct {FIVE=1}</text>
+
+      <line x1="747" y1="260" x2="225" y2="260" stroke="#10b981" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#vm-ret)"></line>
+      <text x="486" y="254" text-anchor="middle" fill="#10b981">7. setState(IDLE or OUT_OF_STOCK)</text>
+
+      <line x1="221" y1="286" x2="73" y2="286" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#vm-ret)"></line>
+      <text x="143" y="280" text-anchor="middle" fill="#10b981">8. DispenseResult(Cola, {FIVE=1})</text>
+    </g>
+  </svg>
+</div>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> State Diagram &amp; Transition Table</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 820 190" role="img" aria-label="Vending Machine Finite State Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="vm-st-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#8b5cf6" stroke-width="1.8"></path>
+      </marker>
+    </defs>
+
+    <!-- Start dot -->
+    <circle cx="32" cy="92" r="8" fill="#8b5cf6"></circle>
+    <line x1="40" y1="92" x2="86" y2="92" stroke="#8b5cf6" stroke-width="2" marker-end="url(#vm-st-arr)"></line>
+
+    <!-- States -->
+    <rect x="90" y="64" width="128" height="56" rx="12" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="2"></rect>
+    <text x="154" y="96" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">IDLE</text>
+
+    <rect x="292" y="64" width="142" height="56" rx="12" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="2"></rect>
+    <text x="363" y="96" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">HAS_MONEY</text>
+
+    <rect x="506" y="64" width="136" height="56" rx="12" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="2"></rect>
+    <text x="574" y="96" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11.5" font-weight="700">DISPENSING</text>
+
+    <rect x="678" y="64" width="132" height="56" rx="12" fill="var(--bg-surface-2)" stroke="#f43f5e" stroke-width="2"></rect>
+    <text x="744" y="96" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="11" font-weight="700">OUT_OF_STOCK</text>
+
+    <!-- Forward Transitions -->
+    <line x1="218" y1="84" x2="288" y2="84" stroke="#8b5cf6" stroke-width="1.8" marker-end="url(#vm-st-arr)"></line>
+    <text x="253" y="76" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="8.6">insertCoin</text>
+
+    <line x1="434" y1="92" x2="502" y2="92" stroke="#8b5cf6" stroke-width="1.8" marker-end="url(#vm-st-arr)"></line>
+    <text x="468" y="83" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="8.3">select [ok]</text>
+
+    <line x1="642" y1="92" x2="674" y2="92" stroke="#8b5cf6" stroke-width="1.8" marker-end="url(#vm-st-arr)"></line>
+    <text x="658" y="77" text-anchor="middle" fill="#f43f5e" font-family="var(--font-mono)" font-size="7.8">all=0</text>
+
+    <!-- Refund arc -->
+    <path d="M 330 120 Q 254 156 178 122" fill="none" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#vm-st-arr)"></path>
+    <text x="254" y="152" text-anchor="middle" fill="#f59e0b" font-family="var(--font-mono)" font-size="8.8">refund() [returns exact coins]</text>
+
+    <!-- Dispensing back to IDLE -->
+    <path d="M 574 64 Q 364 12 154 62" fill="none" stroke="#10b981" stroke-width="1.6" marker-end="url(#vm-st-arr)"></path>
+    <text x="364" y="27" text-anchor="middle" fill="#10b981" font-family="var(--font-mono)" font-size="8.8">done [stock remaining &gt; 0]</text>
+
+    <!-- Restock back to IDLE -->
+    <path d="M 744 120 Q 448 186 154 122" fill="none" stroke="#22d3ee" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#vm-st-arr)"></path>
+    <text x="448" y="176" text-anchor="middle" fill="#22d3ee" font-family="var(--font-mono)" font-size="8.8">restock(code, qty &gt; 0)</text>
+  </svg>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Current State</th><th><code>insertCoin</code></th><th><code>selectProduct</code></th><th><code>refund</code></th><th><code>restock</code></th></tr></thead>
+    <tbody>
+      <tr><td><strong><code>IDLE</code></strong></td><td>Accept → <code>HAS_MONEY</code></td><td>Throws <code>InvalidStateException</code></td><td>Throws <code>InvalidStateException</code></td><td>Adds stock, stays <code>IDLE</code></td></tr>
+      <tr><td><strong><code>HAS_MONEY</code></strong></td><td>Adds coin, stays <code>HAS_MONEY</code></td><td>Validates &amp; → <code>DISPENSING</code></td><td>Returns exact coins → <code>IDLE</code></td><td>Throws <code>InvalidStateException</code></td></tr>
+      <tr><td><strong><code>DISPENSING</code></strong></td><td>Throws <code>InvalidStateException</code></td><td>Throws <code>InvalidStateException</code></td><td>Throws <code>InvalidStateException</code></td><td>Throws <code>InvalidStateException</code></td></tr>
+      <tr><td><strong><code>OUT_OF_STOCK</code></strong></td><td>Throws <code>InvalidStateException</code></td><td>Throws <code>InvalidStateException</code></td><td>Throws <code>InvalidStateException</code></td><td>Adds stock → <code>IDLE</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="vm-model">1. Model &amp; Exceptions</button>
+    <button type="button" class="tab-btn" data-tab="vm-states">2. State Interface &amp; 4 States</button>
+    <button type="button" class="tab-btn" data-tab="vm-context">3. VendingMachine Context</button>
+    <button type="button" class="tab-btn" data-tab="vm-demo">4. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="vm-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>com.sda.vending.model &amp; exception</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.vending.model;
+
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+
+public enum Coin {
+    TWENTY(20),
+    TEN(10),
+    FIVE(5);
+
+    private final int value;
+
+    Coin(int value) {
+        this.value = value;
+    }
+
+    public int getValue() {
+        return value;
+    }
+}
+
+public enum StateName { IDLE, HAS_MONEY, DISPENSING, OUT_OF_STOCK }
+
+public record Product(String name, int price) {
+    public Product {
+        if (name == null || name.isBlank()) throw new IllegalArgumentException("Product name blank");
+        if (price &lt;= 0) throw new IllegalArgumentException("Price must be positive");
+    }
+}
+
+public record DispenseResult(String code, Product product, Map&lt;Coin, Integer&gt; changeReturned) {}
+
+public class Shelf {
+    private final String code;
+    private final Product product;
+    private int quantity;
+
+    public Shelf(String code, Product product, int quantity) {
+        this.code = Objects.requireNonNull(code);
+        this.product = Objects.requireNonNull(product);
+        if (quantity &lt; 0) throw new IllegalArgumentException("Negative quantity");
+        this.quantity = quantity;
+    }
+
+    public boolean hasStock() { return quantity &gt; 0; }
+    public void decrement() {
+        if (quantity &lt;= 0) throw new IllegalStateException("Shelf empty: " + code);
+        quantity--;
+    }
+    public void addQuantity(int qty) {
+        if (qty &lt;= 0) throw new IllegalArgumentException("Restock qty must be positive");
+        quantity += qty;
+    }
+    public String getCode() { return code; }
+    public Product getProduct() { return product; }
+    public int getQuantity() { return quantity; }
+}
+
+public class Inventory {
+    private final Map&lt;String, Shelf&gt; shelves = new LinkedHashMap&lt;&gt;();
+
+    public void addShelf(Shelf shelf) { shelves.put(shelf.getCode(), shelf); }
+
+    public Shelf getShelf(String code) {
+        Shelf shelf = shelves.get(code);
+        if (shelf == null) throw new IllegalArgumentException("Unknown shelf code: " + code);
+        return shelf;
+    }
+
+    public boolean isAllOutOfStock() {
+        return shelves.values().stream().noneMatch(Shelf::hasStock);
+    }
+
+    public void restock(String code, int qty) {
+        getShelf(code).addQuantity(qty);
+    }
+}
+
+public class CashInventory {
+    private final EnumMap&lt;Coin, Integer&gt; counts = new EnumMap&lt;&gt;(Coin.class);
+
+    public CashInventory() {
+        for (Coin c : Coin.values()) counts.put(c, 0);
+    }
+
+    public void add(Coin coin, int qty) {
+        if (qty &lt; 0) throw new IllegalArgumentException("Negative coin qty");
+        counts.merge(coin, qty, Integer::sum);
+    }
+
+    public void addAll(Map&lt;Coin, Integer&gt; coins) {
+        coins.forEach(this::add);
+    }
+
+    public void deductAll(Map&lt;Coin, Integer&gt; coins) {
+        for (Map.Entry&lt;Coin, Integer&gt; e : coins.entrySet()) {
+            int rem = counts.getOrDefault(e.getKey(), 0) - e.getValue();
+            if (rem &lt; 0) throw new IllegalStateException("Insufficient coin: " + e.getKey());
+            counts.put(e.getKey(), rem);
+        }
+    }
+
+    // Non-mutating greedy check across drawer + uncommitted inserted coins
+    public Optional&lt;Map&lt;Coin, Integer&gt;&gt; planChange(int amount, Map&lt;Coin, Integer&gt; extraCoins) {
+        if (amount == 0) return Optional.of(Map.of());
+        EnumMap&lt;Coin, Integer&gt; change = new EnumMap&lt;&gt;(Coin.class);
+        int remaining = amount;
+        for (Coin coin : List.of(Coin.TWENTY, Coin.TEN, Coin.FIVE)) {
+            int available = counts.getOrDefault(coin, 0) + extraCoins.getOrDefault(coin, 0);
+            int use = Math.min(remaining / coin.getValue(), available);
+            if (use &gt; 0) {
+                change.put(coin, use);
+                remaining -= use * coin.getValue();
+            }
+        }
+        return remaining == 0 ? Optional.of(change) : Optional.empty();
+    }
+
+    public Map&lt;Coin, Integer&gt; snapshot() {
+        return new EnumMap&lt;&gt;(counts);
+    }
+}
+
+// --- package com.sda.vending.exception ---
+public class InvalidStateException extends RuntimeException {
+    public InvalidStateException(String msg) { super(msg); }
+}
+
+public class ProductOutOfStockException extends RuntimeException {
+    public ProductOutOfStockException(String msg) { super(msg); }
+}
+
+public class InsufficientBalanceException extends RuntimeException {
+    public InsufficientBalanceException(String msg) { super(msg); }
+}
+
+public class InsufficientChangeException extends RuntimeException {
+    public InsufficientChangeException(String msg) { super(msg); }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="vm-states">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>state/* — VendingState + 4 Concrete States</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.vending.state;
+
+import com.sda.vending.exception.*;
+import com.sda.vending.model.*;
+import com.sda.vending.VendingMachine;
+
+import java.util.Map;
+
+public interface VendingState {
+    StateName name();
+    void insertCoin(VendingMachine machine, Coin coin);
+    DispenseResult selectProduct(VendingMachine machine, String code);
+    Map&lt;Coin, Integer&gt; refund(VendingMachine machine);
+    DispenseResult dispense(VendingMachine machine, String code, Map&lt;Coin, Integer&gt; change);
+    void restock(VendingMachine machine, String code, int qty);
+}
+
+public class IdleState implements VendingState {
+    @Override public StateName name() { return StateName.IDLE; }
+
+    @Override
+    public void insertCoin(VendingMachine machine, Coin coin) {
+        machine.recordInsertedCoin(coin);
+        machine.setState(machine.hasMoneyState());
+    }
+
+    @Override
+    public DispenseResult selectProduct(VendingMachine machine, String code) {
+        throw new InvalidStateException("Insert coins before selecting " + code);
+    }
+
+    @Override
+    public Map&lt;Coin, Integer&gt; refund(VendingMachine machine) {
+        throw new InvalidStateException("No coins to refund in IDLE state");
+    }
+
+    @Override
+    public DispenseResult dispense(VendingMachine machine, String code, Map&lt;Coin, Integer&gt; change) {
+        throw new InvalidStateException("Cannot dispense from IDLE state");
+    }
+
+    @Override
+    public void restock(VendingMachine machine, String code, int qty) {
+        machine.getInventory().restock(code, qty);
+    }
+}
+
+public class HasMoneyState implements VendingState {
+    @Override public StateName name() { return StateName.HAS_MONEY; }
+
+    @Override
+    public void insertCoin(VendingMachine machine, Coin coin) {
+        machine.recordInsertedCoin(coin);
+    }
+
+    @Override
+    public DispenseResult selectProduct(VendingMachine machine, String code) {
+        Shelf shelf = machine.getInventory().getShelf(code);
+        if (!shelf.hasStock()) {
+            throw new ProductOutOfStockException("Shelf " + code + " (" + shelf.getProduct().name() + ") is out of stock");
+        }
+        int price = shelf.getProduct().price();
+        int balance = machine.getCurrentBalance();
+        if (balance &lt; price) {
+            throw new InsufficientBalanceException("Need INR " + (price - balance) + " more for " + shelf.getProduct().name());
+        }
+
+        int changeAmount = balance - price;
+        Map&lt;Coin, Integer&gt; changePlan = machine.getCashInventory()
+                .planChange(changeAmount, machine.getInsertedCoinsView())
+                .orElseThrow(() -&gt; new InsufficientChangeException(
+                        "Cannot dispense exact change for INR " + changeAmount));
+
+        // Commit coins and move into DISPENSING strictly AFTER all checks pass
+        machine.commitInsertedCoinsToDrawer();
+        machine.setState(machine.dispensingState());
+        return machine.getCurrentState().dispense(machine, code, changePlan);
+    }
+
+    @Override
+    public Map&lt;Coin, Integer&gt; refund(VendingMachine machine) {
+        Map&lt;Coin, Integer&gt; refunded = machine.drainInsertedCoins();
+        machine.setState(machine.idleState());
+        return refunded;
+    }
+
+    @Override
+    public DispenseResult dispense(VendingMachine machine, String code, Map&lt;Coin, Integer&gt; change) {
+        throw new InvalidStateException("Select a product before dispensing");
+    }
+
+    @Override
+    public void restock(VendingMachine machine, String code, int qty) {
+        throw new InvalidStateException("Cannot restock during active customer session");
+    }
+}
+
+public class DispensingState implements VendingState {
+    @Override public StateName name() { return StateName.DISPENSING; }
+
+    @Override
+    public void insertCoin(VendingMachine machine, Coin coin) {
+        throw new InvalidStateException("Cannot insert coins while dispensing");
+    }
+
+    @Override
+    public DispenseResult selectProduct(VendingMachine machine, String code) {
+        throw new InvalidStateException("Already dispensing a product");
+    }
+
+    @Override
+    public Map&lt;Coin, Integer&gt; refund(VendingMachine machine) {
+        throw new InvalidStateException("Cannot refund while dispensing");
+    }
+
+    @Override
+    public DispenseResult dispense(VendingMachine machine, String code, Map&lt;Coin, Integer&gt; change) {
+        Shelf shelf = machine.getInventory().getShelf(code);
+        shelf.decrement();
+        machine.getCashInventory().deductAll(change);
+
+        boolean soldOut = machine.getInventory().isAllOutOfStock();
+        machine.setState(soldOut ? machine.outOfStockState() : machine.idleState());
+        return new DispenseResult(code, shelf.getProduct(), change);
+    }
+
+    @Override
+    public void restock(VendingMachine machine, String code, int qty) {
+        throw new InvalidStateException("Cannot restock while dispensing");
+    }
+}
+
+public class OutOfStockState implements VendingState {
+    @Override public StateName name() { return StateName.OUT_OF_STOCK; }
+
+    @Override
+    public void insertCoin(VendingMachine machine, Coin coin) {
+        throw new InvalidStateException("Machine is OUT_OF_STOCK; coins rejected");
+    }
+
+    @Override
+    public DispenseResult selectProduct(VendingMachine machine, String code) {
+        throw new InvalidStateException("Machine is OUT_OF_STOCK");
+    }
+
+    @Override
+    public Map&lt;Coin, Integer&gt; refund(VendingMachine machine) {
+        throw new InvalidStateException("No coins held in OUT_OF_STOCK state");
+    }
+
+    @Override
+    public DispenseResult dispense(VendingMachine machine, String code, Map&lt;Coin, Integer&gt; change) {
+        throw new InvalidStateException("Machine is OUT_OF_STOCK");
+    }
+
+    @Override
+    public void restock(VendingMachine machine, String code, int qty) {
+        machine.getInventory().restock(code, qty);
+        if (!machine.getInventory().isAllOutOfStock()) {
+            machine.setState(machine.idleState());
+        }
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="vm-context">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>VendingMachine.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.vending;
+
+import com.sda.vending.model.*;
+import com.sda.vending.state.*;
+
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.Map;
+import java.util.Objects;
+
+public class VendingMachine {
+    private final VendingState idleState = new IdleState();
+    private final VendingState hasMoneyState = new HasMoneyState();
+    private final VendingState dispensingState = new DispensingState();
+    private final VendingState outOfStockState = new OutOfStockState();
+
+    private final Inventory inventory;
+    private final CashInventory cashInventory;
+    private final EnumMap&lt;Coin, Integer&gt; insertedCoins = new EnumMap&lt;&gt;(Coin.class);
+    private VendingState currentState;
+
+    public VendingMachine(Inventory inventory, CashInventory cashInventory) {
+        this.inventory = Objects.requireNonNull(inventory);
+        this.cashInventory = Objects.requireNonNull(cashInventory);
+        this.currentState = inventory.isAllOutOfStock() ? outOfStockState : idleState;
+    }
+
+    public synchronized void insertCoin(Coin coin) {
+        currentState.insertCoin(this, Objects.requireNonNull(coin));
+    }
+
+    public synchronized DispenseResult selectProduct(String code) {
+        return currentState.selectProduct(this, Objects.requireNonNull(code));
+    }
+
+    public synchronized Map&lt;Coin, Integer&gt; refund() {
+        return currentState.refund(this);
+    }
+
+    public synchronized void restock(String code, int qty) {
+        currentState.restock(this, Objects.requireNonNull(code), qty);
+    }
+
+    public synchronized StateName getStateName() { return currentState.name(); }
+    public synchronized int getCurrentBalance() {
+        return insertedCoins.entrySet().stream()
+                .mapToInt(e -&gt; e.getKey().getValue() * e.getValue())
+                .sum();
+    }
+
+    public Inventory getInventory() { return inventory; }
+    public CashInventory getCashInventory() { return cashInventory; }
+    public VendingState getCurrentState() { return currentState; }
+    public void setState(VendingState next) { this.currentState = Objects.requireNonNull(next); }
+
+    public VendingState idleState() { return idleState; }
+    public VendingState hasMoneyState() { return hasMoneyState; }
+    public VendingState dispensingState() { return dispensingState; }
+    public VendingState outOfStockState() { return outOfStockState; }
+
+    public void recordInsertedCoin(Coin coin) {
+        insertedCoins.merge(coin, 1, Integer::sum);
+    }
+
+    public Map&lt;Coin, Integer&gt; getInsertedCoinsView() {
+        return Collections.unmodifiableMap(insertedCoins);
+    }
+
+    public void commitInsertedCoinsToDrawer() {
+        cashInventory.addAll(insertedCoins);
+        insertedCoins.clear();
+    }
+
+    public Map&lt;Coin, Integer&gt; drainInsertedCoins() {
+        EnumMap&lt;Coin, Integer&gt; copy = new EnumMap&lt;&gt;(insertedCoins);
+        insertedCoins.clear();
+        return copy;
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="vm-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>VendingMachineDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.vending;
+
+import com.sda.vending.exception.*;
+import com.sda.vending.model.*;
+
+import java.util.Map;
+
+public class VendingMachineDemo {
+    public static void main(String[] args) {
+        Inventory inv = new Inventory();
+        inv.addShelf(new Shelf("A1", new Product("Cola", 25), 2));
+        inv.addShelf(new Shelf("B2", new Product("Chips", 15), 1));
+        inv.addShelf(new Shelf("C3", new Product("Water", 10), 0));
+
+        CashInventory cash = new CashInventory();
+        cash.add(Coin.TWENTY, 1);
+        cash.add(Coin.TEN, 1);
+        cash.add(Coin.FIVE, 1);
+
+        VendingMachine vm = new VendingMachine(inv, cash);
+        System.out.println("Start state: " + vm.getStateName());
+
+        try {
+            vm.selectProduct("A1");
+        } catch (InvalidStateException e) {
+            System.out.println("IDLE guard: " + e.getMessage());
+        }
+
+        vm.insertCoin(Coin.TEN);
+        vm.insertCoin(Coin.TWENTY);
+        System.out.println("Inserted 30 -&gt; state=" + vm.getStateName() + ", balance=" + vm.getCurrentBalance());
+
+        try {
+            vm.selectProduct("C3");
+        } catch (ProductOutOfStockException e) {
+            System.out.println("Shelf guard: " + e.getMessage() + " (state=" + vm.getStateName() + ")");
+        }
+
+        DispenseResult r1 = vm.selectProduct("A1");
+        System.out.println("Dispensed " + r1.product().name() + " | change=" + r1.changeReturned()
+                + " | state=" + vm.getStateName());
+
+        vm.insertCoin(Coin.TWENTY);
+        try {
+            vm.selectProduct("B2"); // needs INR 5 change, zero FIVE coins left!
+        } catch (InsufficientChangeException e) {
+            System.out.println("Change guard: " + e.getMessage() + " (balance=" + vm.getCurrentBalance() + ")");
+        }
+
+        Map&lt;Coin, Integer&gt; refunded = vm.refund();
+        System.out.println("Refunded: " + refunded + " | state=" + vm.getStateName());
+
+        vm.insertCoin(Coin.TEN);
+        vm.insertCoin(Coin.FIVE);
+        DispenseResult r2 = vm.selectProduct("B2");
+        System.out.println("Dispensed " + r2.product().name() + " | change=" + r2.changeReturned()
+                + " | state=" + vm.getStateName());
+
+        vm.insertCoin(Coin.TWENTY);
+        vm.insertCoin(Coin.FIVE);
+        DispenseResult r3 = vm.selectProduct("A1");
+        System.out.println("Dispensed " + r3.product().name() + " | change=" + r3.changeReturned()
+                + " | state=" + vm.getStateName());
+
+        try {
+            vm.insertCoin(Coin.TEN);
+        } catch (InvalidStateException e) {
+            System.out.println("OOS guard: " + e.getMessage());
+        }
+
+        vm.restock("C3", 3);
+        System.out.println("Restocked C3 -&gt; state=" + vm.getStateName());
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>Start state: IDLE
+IDLE guard: Insert coins before selecting A1
+Inserted 30 -&gt; state=HAS_MONEY, balance=30
+Shelf guard: Shelf C3 (Water) is out of stock (state=HAS_MONEY)
+Dispensed Cola | change={FIVE=1} | state=IDLE
+Change guard: Cannot dispense exact change for INR 5 (balance=20)
+Refunded: {TWENTY=1} | state=IDLE
+Dispensed Chips | change={} | state=IDLE
+Dispensed Cola | change={} | state=OUT_OF_STOCK
+OOS guard: Machine is OUT_OF_STOCK; coins rejected
+Restocked C3 -&gt; state=IDLE</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong>Zero-Loss Change Rejection:</strong> After Cola #1 uses the sole <code>₹5</code> coin (drawer holds <code>{TWENTY=2, TEN=2, FIVE=0}</code>), the user inserts <code>₹20</code> for <code>B2</code> (<code>₹15</code>). <code>planChange(5, {TWENTY=1})</code> returns <code>Optional.empty()</code> <em>before</em> <code>commitInsertedCoinsToDrawer()</code> runs. The exception fires, stock stays <code>1</code>, drawer stays untouched, and <code>refund()</code> returns the exact <code>{TWENTY=1}</code>!</li>
+  <li><strong>Auto-Transition to Sold Out:</strong> Buying the final unit of <code>A1</code> drops shelves to <code>{A1=0, B2=0, C3=0}</code>. Inside <code>DispensingState.dispense()</code>, <code>isAllOutOfStock()</code> evaluates to <code>true</code> and flips the context directly to <code>OutOfStockState</code>.</li>
+  <li><strong>Operator Recovery:</strong> Calling <code>restock("C3", 3)</code> while <code>OUT_OF_STOCK</code> adds 3 units and immediately transitions the machine back to <code>IDLE</code>.</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<ul>
+  <li><strong><a href="#/chapter/solid/srp">SRP</a>:</strong> <code>Inventory</code> owns shelves, <code>CashInventory</code> owns coin math, and each <code>VendingState</code> owns transitions for one lifecycle state.</li>
+  <li><strong><a href="#/chapter/solid/ocp">OCP</a>:</strong> Adding a new <code>MAINTENANCE</code> state requires one new class implementing <code>VendingState</code> — zero edits to existing state classes!</li>
+  <li><strong><a href="#/chapter/solid/lsp">LSP</a>:</strong> Every <code>VendingState</code> respects the contract safely and communicates rejected operations via explicit domain exceptions.</li>
+  <li><strong><a href="#/chapter/solid/dip">DIP</a>:</strong> <code>VendingMachine</code> depends only on the <code>VendingState</code> abstraction rather than concrete state internals.</li>
+</ul>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used</h2>
+
+<ul>
+  <li><strong>State Pattern (<a href="#/chapter/design-patterns/state">deep dive</a>):</strong> The textbook sweet spot — 4 distinct behavioral states where identical events mean completely different things.</li>
+  <li><strong>Not Forced — Chain of Responsibility:</strong> Greedy coin selection inside <code>CashInventory</code> fits cleanly in 12 lines; full CoR shines more clearly in multi-tier ATM dispensers (see the next chapter!).</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility</h2>
+
+<ul>
+  <li><strong>Maintenance Mode:</strong> Add <code>MaintenanceState implements VendingState</code> permitting only <code>restock()</code> and cash-drawer refills while rejecting coins.</li>
+  <li><strong>Arbitrary Coin Change (DP/Backtracking):</strong> Inject a <code>ChangeMakingStrategy</code> into <code>CashInventory</code> so non-canonical coins (like <code>{1, 3, 4}</code>) use bounded dynamic programming instead of greedy.</li>
+  <li><strong>Cashless UPI / Card Rail:</strong> Add a <code>PaymentMethod</code> strategy bypassing <code>planChange</code> when change equals <code>0</code> on digital payments.</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Scenario</th><th>Setup / Input</th><th>Expected Outcome</th></tr></thead>
+    <tbody>
+      <tr><td>Select before paying</td><td><code>selectProduct("A1")</code> in <code>IDLE</code></td><td>Throws <code>InvalidStateException</code></td></tr>
+      <tr><td>Underpaid purchase</td><td>Insert ₹10, select <code>A1</code> (₹25)</td><td>Throws <code>InsufficientBalanceException</code>; keeps ₹10 in <code>HAS_MONEY</code></td></tr>
+      <tr><td>Exact payment</td><td>Insert ₹10 + ₹5, select <code>B2</code> (₹15)</td><td>Dispenses item with empty change map <code>{}</code></td></tr>
+      <tr><td>Empty shelf</td><td>Select <code>C3</code> (qty 0) with ₹30 inserted</td><td>Throws <code>ProductOutOfStockException</code>; balance preserved</td></tr>
+      <tr><td>Exact change impossible</td><td>Drawer lacks ₹5; insert ₹20 for ₹15 item</td><td>Throws <code>InsufficientChangeException</code>; exact coin refundable</td></tr>
+      <tr><td>Start empty machine</td><td>Construct machine with all qty = 0</td><td>Initial state is <code>OUT_OF_STOCK</code> (not <code>IDLE</code>!)</td></tr>
+      <tr><td>Buy using newly inserted coin as change</td><td>Drawer empty, user inserts 20 + 5, buys 20? Wait: user inserts 10+10+5? Handled because <code>planChange</code> checks <code>drawer + inserted</code>!</td><td>Returns change safely from combined pool</td></tr>
+      <tr><td>Tamper while dispensing</td><td>Call <code>insertCoin</code> or <code>refund</code> inside <code>DispensingState</code></td><td>Throws <code>InvalidStateException</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why keep insertedCoins separate from CashInventory until DispensingState commits?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Two wins: (1) <strong>Exact refund guarantee</strong> — if a user inserts a ₹20 coin and hits cancel, they get that exact ₹20 back instead of four ₹5 coins draining the drawer; (2) <strong>Zero partial rollback bugs</strong> — when <code>InsufficientChangeException</code> fires, the machine drawer was never mutated at all.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. When does greedy coin change FAIL — and how do you fix it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Greedy fails on non-canonical denominations or constrained coin counts! Example: coins <code>{25:1, 10:3, 5:0}</code> making change for <code>30</code> — greedy picks <code>25</code> first, gets stuck with remainder <code>5</code>, and wrongly fails even though <code>10+10+10 = 30</code> works! Fix it with <strong>bounded backtracking / dynamic programming</strong> over remaining counts when greedy returns empty.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. State Pattern vs Strategy Pattern — aren't their UML diagrams almost identical?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Structurally yes, semantically very different! In <strong>Strategy</strong>, the caller chooses and swaps independent algorithms (e.g., Hourly vs Flat pricing) that don't know about each other. In <strong>State</strong>, objects represent stages of a lifecycle that <strong>transition the context from one state to another</strong> (<code>IdleState → HasMoneyState → DispensingState</code>) according to FSM rules.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. In real vending hardware, what if the spiral motor jams AFTER deducting coins?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Infrared drop sensors at the pickup bin confirm delivery! Wrap dispensing in a sensor timeout callback: if no drop is detected within 3 seconds, <strong>roll back</strong> the sale by refunding the full item price, flagging the shelf <code>JAMMED</code>, and keeping inventory accurate.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-vending-machine">
+  <script type="application/json">
+    {
+      "title": "Vending Machine State Pattern Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which GoF design pattern cleanly eliminates large switch(state) blocks in VendingMachine?",
+          "options": ["Singleton Pattern", "State Pattern", "Flyweight Pattern", "Builder Pattern"],
+          "answer": 1,
+          "explanation": "The State Pattern encapsulates behavior and transition guards for each lifecycle stage in its own class implementing VendingState."
+        },
+        {
+          "type": "True / False",
+          "question": "Greedy descending coin change always finds a valid solution for every denomination set and coin count.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! With {25:1, 10:3} and target 30, greedy grabs 25 and fails with remainder 5, missing the valid solution 10+10+10. Bounded DP/backtracking solves the general case."
+        },
+        {
+          "type": "Scenario",
+          "question": "A machine holds 1 Cola (Rs 25) and 0 of everything else. A customer buys that last Cola. Which state must DispensingState transition to?",
+          "options": ["HAS_MONEY", "IDLE", "OUT_OF_STOCK", "DISPENSING"],
+          "answer": 2,
+          "explanation": "Because inventory.isAllOutOfStock() is now true, DispensingState transitions directly to OUT_OF_STOCK so new coins are rejected until restocked."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why does HasMoneyState call CashInventory.planChange() BEFORE moving coins into CashInventory or switching to DispensingState?",
+          "options": [
+            "To reduce JVM stack depth.",
+            "To keep failure atomic: if exact change is impossible, neither shelf stock nor drawer counts are mutated and customer coins remain refundable.",
+            "Because EnumMap cannot store zeroes.",
+            "To avoid writing an OutOfStockState class."
+          ],
+          "answer": 1,
+          "explanation": "Validating change non-destructively before committing state guarantees zero lost coins and zero inventory drift on failure."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Case Study</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> <code>VendingMachine</code> delegates every action to its active <code>VendingState</code> (<code>Idle</code>, <code>HasMoney</code>, <code>Dispensing</code>, <code>OutOfStock</code>); <code>Inventory</code> separates shelves from products; <code>CashInventory</code> verifies exact change non-destructively before committing coins.</li>
+    <li><strong>Key Takeaway:</strong> Never mix uncommitted customer funds with committed vault funds before every invariant check passes!</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/state">State Pattern</a> · <a href="#/chapter/uml/state-diagrams">UML State Diagrams</a> · <a href="#/chapter/solid/ocp">Open/Closed Principle</a></li>
+    <li><strong>Next Beginner Case Study:</strong> <a href="#/chapter/lld-cases/atm">ATM Machine (State + Chain of Responsibility) →</a></li>
+  </ul>
+</div>

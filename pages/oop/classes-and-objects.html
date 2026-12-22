@@ -1,0 +1,390 @@
+<!-- Phase 2 OOP Chapter: Classes and Objects -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Classes and Objects — 2-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Class:</strong> Compile-time blueprint defining state (fields) and behavior (methods). Loaded once per ClassLoader into JVM <strong>Metaspace</strong>; occupies no instance heap memory until instantiated.</li>
+      <li><strong>Object:</strong> Runtime instance allocated on the JVM <strong>Heap</strong> with <code>new</code> (plus object header: Mark Word + Klass pointer). Local reference variables live on the thread's <strong>Stack</strong> and store pointers to the Heap.</li>
+      <li><strong>Identity vs Equality:</strong> <code>==</code> compares reference addresses (or primitive values). <code>equals()</code> compares logical content — always override <code>equals()</code> and <code>hashCode()</code> together.</li>
+      <li><strong>Three Pillars of an Object:</strong> <em>State</em> (fields), <em>Behavior</em> (methods), and <em>Identity</em> (unique heap address / domain ID).</li>
+      <li><strong>Garbage Collection:</strong> When no live stack/static GC root references a heap object, it becomes eligible for GC automatically — no manual <code>free()</code>.</li>
+      <li><strong>Spring Boot Note:</strong> Controllers/Services are singleton beans shared by many threads (keep them <em>stateless</em>!); Entities/DTOs/Records are per-request heap objects holding domain data.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives</div>
+  <ul>
+    <li>Differentiate a <strong>class</strong> (blueprint) from an <strong>object</strong> (runtime instance) and identify state, behavior, and identity.</li>
+    <li>Trace exactly where references, primitives, instance fields, static fields, and class metadata live inside the <strong>JVM Stack, Heap, and Metaspace</strong>.</li>
+    <li>Distinguish reference equality (<code>==</code>) from logical equality (<code>equals()</code> / <code>hashCode()</code>) and spot aliasing bugs.</li>
+    <li>Model collaborating domain objects cleanly in modern Java 17/21 and understand how Spring Boot manages bean vs DTO lifecycles.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> From Blueprint to Living Object</h2>
+
+<div class="deep-dive-only">
+  <p>Procedural software passes raw arrays and numbers through piles of disconnected functions. As a backend grows from ten endpoints to hundreds of services, keeping track of which function is allowed to mutate which variable becomes fragile. <strong>Object-Oriented Programming (OOP)</strong> flips that model: you group related data and the operations that act on that data into self-contained units called <strong>objects</strong>, designed from reusable templates called <strong>classes</strong>.</p>
+
+  <p>A <strong>class</strong> is a user-defined blueprint describing <em>what properties an entity has</em> (fields/attributes) and <em>what actions it can perform</em> (methods). An <strong>object</strong> is a concrete runtime instance created from that class using the <code>new</code> keyword. You write the <code>Order</code> class once, and at runtime your e-commerce JVM may hold 50,000 independent <code>Order</code> objects in memory — each with its own order ID, line items, and status.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">&#127968; Real-World Analogy — The House Blueprint</div>
+    <p>An architect draws one CAD blueprint for a 3-bedroom house: wall dimensions, plumbing layout, and garage door. You cannot sleep inside a blueprint, and changing paint color in House #12 does not repaint House #13. The <strong>blueprint is the class</strong>; every physical home built on a street lot is an <strong>object</strong> with its own address (memory reference), furniture (state), and working doors/locks (behavior).</p>
+  </div>
+
+  <h3>Three Defining Traits of Every Object</h3>
+  <div class="grid-2">
+    <div class="card">
+      <h4 style="margin-top:0;">State (Fields)</h4>
+      <p style="font-size:0.88rem;">Data stored inside the instance on the Heap — e.g., <code>orderId</code>, <code>items</code>, <code>status</code>. Two objects of the same class usually hold different field values.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">Behavior (Methods)</h4>
+      <p style="font-size:0.88rem;">Operations the object responds to — e.g., <code>addItem()</code>, <code>calculateTotal()</code>, <code>markPaid()</code>. Methods enforce rules on the object's own state.</p>
+    </div>
+  </div>
+  <p>The third trait is <strong>Identity</strong>: even if two <code>Order</code> objects hold identical field values, they occupy distinct locations in the heap unless a reference variable explicitly points to the same instance.</p>
+</div>
+
+<div data-widget="anim-oop-message-passing"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> JVM Memory Layout: Stack vs Heap vs Metaspace</h2>
+
+<div class="deep-dive-only">
+  <p>Senior Java engineers never think of variables as "magic boxes holding objects." Inside the HotSpot JVM, executing <code>Order order = new Order("ORD-101");</code> splits work across <strong>three distinct memory regions</strong>:</p>
+  <ol>
+    <li><strong>Metaspace (Class Metadata):</strong> When the ClassLoader first loads <code>Order.class</code>, bytecode, method tables, field descriptors, and <code>static</code> metadata are stored once per class definition. Creating a million <code>Order</code> instances does <em>not</em> duplicate method bytecode a million times.</li>
+    <li><strong>Thread Stack (Frames &amp; References):</strong> Each thread gets its own private stack. Calling <code>main()</code> or a controller method pushes a <em>stack frame</em> containing local primitive values (like <code>int qty = 2</code>) and <strong>object references</strong> (fixed 32-bit compressed oops or 64-bit pointers like <code>0x7FA2</code>) pointing into the Heap. Stack frames pop automatically when the method returns.</li>
+    <li><strong>Heap (Object Instances):</strong> Shared across all threads and managed by the Garbage Collector (G1/ZGC). The <code>new Order(...)</code> expression allocates an object containing an <em>Object Header</em> (Mark Word for locks/hash/GC age + Klass Pointer back to Metaspace), followed by its instance fields.</li>
+  </ol>
+
+  <h3>Aliasing, Pass-by-Value &amp; Identity vs Equality</h3>
+  <p>Java is <strong>strictly pass-by-value</strong> — even for objects! When you pass <code>order</code> to a method, Java copies the <em>reference value</em> (<code>0x7FA2</code>) into the callee's stack frame. Both references point to the <em>same</em> heap object (aliasing), so calling <code>param.markPaid()</code> mutates the shared object, whereas reassigning <code>param = new Order(...)</code> only overwrites the local stack copy and leaves the caller's variable untouched.</p>
+  <p>For the same reason, <code>a == b</code> checks whether two stack references hold the exact same heap address, while <code>a.equals(b)</code> checks logical equivalence (if overridden). By default, <code>Object.equals()</code> falls back to <code>==</code> — a frequent source of bugs in collections like <code>HashSet</code> and <code>HashMap</code>.</p>
+</div>
+
+<figure style="margin:24px 0;">
+  <div class="lab-canvas">
+    <svg viewBox="0 0 760 285" role="img" aria-label="JVM Stack, Heap, and Metaspace layout plus UML Class diagram for Order and OrderItem">
+      <defs>
+        <marker id="cao-ref-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+        </marker>
+        <marker id="cao-meta-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-purple)"/>
+        </marker>
+      </defs>
+      <!-- Stack -->
+      <rect x="16" y="18" width="206" height="248" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+      <text x="119" y="42" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-sans)" font-size="13" font-weight="700">JVM Thread Stack</text>
+      <text x="119" y="58" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">Frame: main()</text>
+      <rect x="30" y="74" width="178" height="44" rx="6" fill="var(--bg-canvas)" stroke="var(--border-strong)"/>
+      <text x="42" y="93" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10.5">int qty = 2</text>
+      <text x="42" y="109" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">primitive value on stack</text>
+      <rect x="30" y="130" width="178" height="44" rx="6" fill="var(--bg-canvas)" stroke="var(--accent-cyan)"/>
+      <text x="42" y="149" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10.5">Order o1 = 0x7FA2</text>
+      <text x="42" y="165" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9">reference pointer</text>
+      <rect x="30" y="186" width="178" height="44" rx="6" fill="var(--bg-canvas)" stroke="var(--accent-emerald)"/>
+      <text x="42" y="205" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10.5">Order o2 = 0x8BC4</text>
+      <text x="42" y="221" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">o1 == o2 is false!</text>
+      <text x="119" y="252" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-sans)" font-size="10">LIFO · Thread-private</text>
+
+      <!-- Heap -->
+      <rect x="258" y="18" width="276" height="248" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <text x="396" y="42" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-sans)" font-size="13" font-weight="700">JVM Heap (Shared · GC)</text>
+      <rect x="278" y="66" width="236" height="84" rx="8" fill="var(--bg-canvas)" stroke="var(--accent-cyan)" stroke-width="1.4"/>
+      <text x="290" y="86" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">Order @ 0x7FA2</text>
+      <line x1="278" y1="94" x2="514" y2="94" stroke="var(--border-subtle)"/>
+      <text x="290" y="111" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">Header: MarkWord | KlassPtr</text>
+      <text x="290" y="126" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">id = "ORD-101"</text>
+      <text x="290" y="141" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">status = PAID | items = [..]</text>
+
+      <rect x="278" y="166" width="236" height="84" rx="8" fill="var(--bg-canvas)" stroke="var(--accent-emerald)" stroke-width="1.4"/>
+      <text x="290" y="186" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">Order @ 0x8BC4</text>
+      <line x1="278" y1="194" x2="514" y2="194" stroke="var(--border-subtle)"/>
+      <text x="290" y="211" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">Header: MarkWord | KlassPtr</text>
+      <text x="290" y="226" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">id = "ORD-101"</text>
+      <text x="290" y="241" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="10">o1.equals(o2) is true</text>
+
+      <!-- Metaspace (UML Blueprint) -->
+      <rect x="568" y="18" width="176" height="248" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+      <text x="656" y="42" text-anchor="middle" fill="var(--accent-purple)" font-family="var(--font-sans)" font-size="13" font-weight="700">Metaspace (UML)</text>
+      <rect x="582" y="66" width="148" height="176" rx="6" fill="var(--bg-canvas)" stroke="var(--accent-purple)" stroke-width="1.3"/>
+      <text x="656" y="85" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">Order</text>
+      <line x1="582" y1="94" x2="730" y2="94" stroke="var(--border-strong)"/>
+      <text x="590" y="111" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.2">- orderId : String</text>
+      <text x="590" y="126" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.2">- status : Status</text>
+      <text x="590" y="141" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.2">- items : List</text>
+      <line x1="582" y1="152" x2="730" y2="152" stroke="var(--border-strong)"/>
+      <text x="590" y="169" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.2">+ addItem(OrderItem)</text>
+      <text x="590" y="184" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.2">+ calculateTotal()</text>
+      <text x="590" y="199" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.2">+ markPaid(String)</text>
+      <text x="590" y="214" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.2">+ equals(Object)</text>
+      <text x="590" y="229" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.6">Loaded once per class</text>
+
+      <!-- Reference Arrows -->
+      <path d="M 208 152 C 238 152, 240 108, 276 108" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#cao-ref-arrow)"/>
+      <path d="M 208 208 L 276 208" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#cao-ref-arrow)"/>
+      <path d="M 514 108 C 546 108, 548 118, 580 118" fill="none" stroke="var(--accent-purple)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#cao-meta-arrow)"/>
+      <path d="M 514 208 C 546 208, 548 140, 580 140" fill="none" stroke="var(--accent-purple)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#cao-meta-arrow)"/>
+    </svg>
+  </div>
+  <figcaption style="text-align:center; font-size:0.8rem; color:var(--text-muted); margin-top:8px;">Stack frames hold primitives and heap pointers; Heap holds instance state and Klass pointers; Metaspace stores the shared Order class blueprint.</figcaption>
+</figure>
+
+<h2 id="java-example"><span class="level-tag level-3">Level 3 – Practical</span> Complete Java 17/21 Example &amp; Execution Walkthrough</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>ClassesAndObjectsDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+public class ClassesAndObjectsDemo {
+
+    // Immutable value object (Java 17+ record)
+    record OrderItem(String sku, int qty, BigDecimal unitPrice) {
+        OrderItem {
+            if (qty &lt;= 0) throw new IllegalArgumentException("qty must be &gt; 0");
+            Objects.requireNonNull(unitPrice, "unitPrice required");
+        }
+        BigDecimal lineTotal() {
+            return unitPrice.multiply(BigDecimal.valueOf(qty));
+        }
+    }
+
+    // Domain class with state, behavior, and logical identity
+    static final class Order {
+        private static int createdCount = 0; // Stored at class level, not per instance
+
+        private final String orderId;
+        private final List&lt;OrderItem&gt; items = new ArrayList&lt;&gt;();
+        private String status = "CREATED";
+        private String transactionId;
+
+        Order(String orderId) {
+            this.orderId = Objects.requireNonNull(orderId, "orderId required");
+            createdCount++;
+        }
+
+        void addItem(OrderItem item) {
+            items.add(Objects.requireNonNull(item));
+        }
+
+        BigDecimal calculateTotal() {
+            BigDecimal sum = BigDecimal.ZERO;
+            for (OrderItem item : items) {
+                sum = sum.add(item.lineTotal());
+            }
+            return sum;
+        }
+
+        void markPaid(String txnId) {
+            if (!"CREATED".equals(this.status)) {
+                throw new IllegalStateException("Order already in state: " + status);
+            }
+            this.transactionId = Objects.requireNonNull(txnId);
+            this.status = "PAID";
+        }
+
+        static int getCreatedCount() { return createdCount; }
+
+        @Override
+        public boolean equals(Object other) {
+            if (this == other) return true;
+            if (!(other instanceof Order that)) return false;
+            return this.orderId.equals(that.orderId);
+        }
+
+        @Override
+        public int hashCode() { return Objects.hash(orderId); }
+    }
+
+    static void tryReassign(Order ref) {
+        ref.addItem(new OrderItem("PEN-1", 1, new BigDecimal("25.00"))); // Mutates caller's heap object
+        ref = new Order("ORD-TEMP"); // Only reassigns local stack copy!
+    }
+
+    public static void main(String[] args) {
+        Order o1 = new Order("ORD-101");
+        o1.addItem(new OrderItem("BOOK-9", 2, new BigDecimal("499.00")));
+        tryReassign(o1);
+        o1.markPaid("TXN-7781");
+
+        Order o2 = new Order("ORD-101"); // Different heap object, same logical ID
+
+        System.out.println("o1 total     : " + o1.calculateTotal());
+        System.out.println("o1 == o2     : " + (o1 == o2));
+        System.out.println("o1.equals(o2): " + o1.equals(o2));
+        System.out.println("Orders built : " + Order.getCreatedCount());
+    }
+}</code></pre>
+</div>
+
+<div class="deep-dive-only">
+  <p><strong>Execution Walkthrough:</strong></p>
+  <ol>
+    <li><code>o1 = new Order("ORD-101")</code> allocates Heap Object #1 and pushes reference <code>o1</code> on <code>main()</code>'s stack; <code>createdCount</code> becomes <code>1</code>.</li>
+    <li><code>tryReassign(o1)</code> copies the pointer into parameter <code>ref</code>. Adding <code>PEN-1</code> updates Object #1 on the Heap (raising the total from <code>998.00</code> to <code>1023.00</code>). Then <code>ref = new Order("ORD-TEMP")</code> allocates Object #2 (<code>createdCount</code> becomes <code>2</code>), points only <code>ref</code> to it, and leaves <code>o1</code> pointing to Object #1.</li>
+    <li><code>o2 = new Order("ORD-101")</code> creates Object #3 (<code>createdCount</code> becomes <code>3</code>). Because <code>o1</code> and <code>o2</code> hold distinct heap addresses, <code>==</code> is <code>false</code>, while our overridden <code>equals()</code> compares <code>orderId</code> and returns <code>true</code>.</li>
+  </ol>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Output</span><span>Console</span></div></div>
+<pre><code>o1 total     : 1023.00
+o1 == o2     : false
+o1.equals(o2): true
+Orders built : 3</code></pre>
+</div>
+
+<h2 id="backend-use-cases"><span class="level-tag level-3">Level 3 – Backend</span> Spring Boot &amp; Backend Use Cases</h2>
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Singleton Service Beans vs Request Objects:</strong> Spring instantiates <code>@Service</code> and <code>@RestController</code> classes once by default in the ApplicationContext. Never store per-user data in an instance field of a singleton bean — 200 concurrent Tomcat threads share that single heap object! Keep services stateless and store user state in local variables, DTOs, or Java <code>record</code> instances.</li>
+    <li><strong>JPA Entities &amp; Identity:</strong> Hibernate tracks entity identity carefully. Overriding <code>equals()</code>/<code>hashCode()</code> on a mutable database-generated ID before persist breaks <code>HashSet</code> lookup after the ID changes from <code>null</code> to <code>42</code>; prefer natural business keys (like a UUID generated at construction).</li>
+    <li><strong>Object Pooling &amp; GC Pressure:</strong> Short-lived DTOs are cheap for modern JVM Eden-space allocation (TLAB bump-pointer allocation), whereas heavy objects holding OS sockets (JDBC connections via HikariCP, HTTP clients) should be reused via pools rather than constructed per request.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#9888;&#65039; Common Mistakes</div>
+  <ul>
+    <li><strong>Using <code>==</code> to compare Strings or IDs:</strong> <code>new String("abc") == "abc"</code> is <code>false</code> even though contents match. Always use <code>Objects.equals(a, b)</code> for object equality.</li>
+    <li><strong>Overriding <code>equals()</code> without <code>hashCode()</code>:</strong> Violates the hash contract and silently breaks <code>HashMap.get()</code> and <code>HashSet.contains()</code>.</li>
+    <li><strong>Anemic "Data Bag" Classes &amp; God Classes:</strong> Putting zero logic in domain classes dumps rules into giant service scripts; cramming unrelated logic into one class destroys maintainability.</li>
+    <li><strong>Mutable Static State:</strong> Sharing a non-thread-safe <code>static SimpleDateFormat</code> or <code>static List</code> across request threads causes race conditions and memory leaks because static GC roots prevent garbage collection.</li>
+  </ul>
+</div>
+
+<h3>Advantages &amp; Trade-offs</h3>
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Advantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Maps naturally to business domains (<code>Order</code>, <code>Invoice</code>, <code>Customer</code>).</li>
+      <li>Localizes state changes inside methods instead of scattering raw mutations.</li>
+      <li>Enables reuse, polymorphism, and clear unit-test boundaries.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">Trade-offs / Disadvantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Object headers (12–16 bytes each) add memory overhead compared to flat primitive arrays.</li>
+      <li>Pointer chasing across heap objects reduces CPU cache locality vs contiguous structs.</li>
+      <li>Over-modeling trivial scripts with dozens of classes slows reading and onboarding.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-qa"><span class="level-tag level-5">Interview Q&amp;A</span> Top Questions</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Does a class occupy Heap memory before any object is instantiated?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Its blueprint metadata (bytecode, method descriptors, runtime constant pool) loads into <strong>Metaspace</strong> (off-heap native memory since Java 8), and a single mirror <code>java.lang.Class&lt;T&gt;</code> object is created on the Heap along with static reference roots. Instance fields consume Heap space only when <code>new</code> allocates an object.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Is Java pass-by-value or pass-by-reference for objects?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Strictly <strong>pass-by-value</strong>. For object variables, the value copied into the method parameter is the <em>reference pointer</em>, not the object itself. That allows mutating the shared heap object through its methods, while reassigning the parameter inside the method never changes the caller's variable.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why must you override hashCode() whenever you override equals()?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Java's contract requires that if <code>a.equals(b)</code> is <code>true</code>, then <code>a.hashCode() == b.hashCode()</code> must also hold. Hash-based collections like <code>HashMap</code> inspect the bucket determined by <code>hashCode()</code> first — if two logically equal objects produce different hash codes, lookups miss completely.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. When is an object eligible for Garbage Collection, and why do static fields cause leaks?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>HotSpot GC uses reachability tracing from <strong>GC Roots</strong> (active thread stack variables, static fields, JNI references). An object is eligible once no live path connects it to any GC Root. A <code>static Map</code> that keeps growing without eviction remains reachable for the lifetime of its ClassLoader, eventually causing <code>OutOfMemoryError</code>.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="oop-classes-and-objects">
+  <script type="application/json">
+    {
+      "title": "Classes and Objects — Quick Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Inside the HotSpot JVM (Java 17/21), where are local reference variables and the objects they point to stored?",
+          "options": [
+            "Both local reference variables and objects live on the Thread Stack.",
+            "Local reference variables live in a Thread Stack frame; object instances live on the shared Heap.",
+            "Local references live in Metaspace; objects live on the CPU L1 cache exclusively.",
+            "Objects live in the Thread Stack until returned, then move to Metaspace."
+          ],
+          "answer": 1,
+          "explanation": "Each thread stack frame holds primitives and object reference pointers, while actual object instances (header + fields) are allocated on the shared garbage-collected Heap."
+        },
+        {
+          "type": "True / False",
+          "question": "Calling a method swap(Order a, Order b) that swaps the local parameters inside the method body swaps the caller's variables too.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Java is strictly pass-by-value: swap() receives copies of the reference values, so reassigning local parameters only modifies swap()'s own stack frame."
+        },
+        {
+          "type": "Code Output",
+          "question": "Order a = new Order(\"ORD-1\"); Order b = new Order(\"ORD-1\"); where Order overrides equals() on orderId. What do (a == b) and a.equals(b) evaluate to?",
+          "options": [
+            "true and true",
+            "true and false",
+            "false and true",
+            "false and false"
+          ],
+          "answer": 2,
+          "explanation": "Each 'new' allocates a separate heap object, so reference equality (==) is false, while logical equality (equals()) compares orderId and returns true."
+        },
+        {
+          "type": "Scenario",
+          "question": "A Spring Boot @RestController stores 'private User currentUser;' as an instance field populated per HTTP request. What happens under concurrent traffic?",
+          "options": [
+            "Spring automatically creates a fresh controller instance per thread.",
+            "Threads overwrite each other's currentUser on the single shared heap bean, leaking data across users.",
+            "The JVM throws a compile-time error for mutable controller fields.",
+            "currentUser is automatically copied to Metaspace safely."
+          ],
+          "answer": 1,
+          "explanation": "Spring beans default to singleton scope. One heap instance serves all concurrent threads, so storing per-request state in fields causes serious race conditions and security leaks."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li>A <strong>class</strong> is a Metaspace blueprint; an <strong>object</strong> is a Heap instance carrying header metadata, state, and behavior, accessed through Stack reference pointers.</li>
+    <li>Java passes references <strong>by value</strong>; understand aliasing, use <code>equals()</code>/<code>hashCode()</code> together, and keep Spring singleton beans stateless.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/constructors">Constructors</a> · <a href="#/chapter/oop/encapsulation">Encapsulation</a> · <a href="#/chapter/oop/composition">Composition</a> · <a href="#/chapter/solid/srp">Single Responsibility Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/oop/constructors">Constructors &rarr;</a> — initializing valid objects safely with chaining, copy constructors, and static factories.</li>
+  </ul>
+</div>

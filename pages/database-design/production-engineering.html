@@ -1,0 +1,235 @@
+<!-- Phase 5: Database Design & Internals — Production Database Engineering -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Production DB Engineering — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>Pool Sizing Formula:</strong> <code>connections = (core_count × 2) + effective_spindle_count</code>. Bigger pools often <em>hurt</em> latency via CPU context switching and lock thrashing!</li>
+      <li><strong>HikariCP Rules:</strong> Keep pool small (10–20 per pod), set tight <code>connectionTimeout</code> (2–5 s), enable <code>leakDetectionThreshold</code>, keep <code>maxLifetime</code> slightly below DB <code>wait_timeout</code>.</li>
+      <li><strong>Caching Patterns:</strong> <em>Cache-Aside</em> (lazy read/invalidate), <em>Write-Through</em> (sync cache+DB write), <em>Write-Behind</em> (async batch flush, risk of loss).</li>
+      <li><strong>Observability:</strong> Slow query log (<code>long_query_time=0.2s</code>), p95/p99 latency, active connections, buffer pool hit ratio (&gt;99%), replication lag, lock waits, deadlocks.</li>
+      <li><strong>Zero-Downtime Migrations:</strong> <strong>Expand → Dual-Write/Backfill → Switch Reads → Contract</strong> via Flyway or Liquibase. Never run blocking <code>DROP COLUMN</code> or unguarded table rewrites on hot tables.</li>
+      <li><strong>Backups:</strong> Untested backups are not backups! Automate PITR (base backup + binlog/WAL) and regularly run restore drills into staging.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Size database connection pools accurately and configure <strong>HikariCP</strong> safely in Spring Boot YAML.</li>
+    <li>Compare MySQL query cache limitations with Redis <strong>cache-aside</strong>, <strong>write-through</strong>, and <strong>write-behind</strong> patterns plus safe invalidation.</li>
+    <li>Diagnose pool exhaustion, lock storms, and slow queries using logs and golden database metrics.</li>
+    <li>Implement <strong>Flyway / Liquibase</strong> zero-downtime <strong>expand-and-contract</strong> schema migrations and automated backup restore drills.</li>
+  </ul>
+</div>
+
+<h2 id="connection-pooling"><span class="level-tag level-2">Level 2 – Technical</span> 1–4. Connection Pooling, Sizing Formula &amp; HikariCP</h2>
+<div class="deep-dive-only">
+  <p>Opening a fresh TCP + TLS + authentication + backend-process connection to MySQL or PostgreSQL takes <strong>20–100 ms</strong> and several megabytes of RAM. A <strong>connection pool</strong> keeps a bounded set of warm, reusable connections in application memory and lends them out for the duration of each query or transaction.</p>
+
+  <h3 id="pool-sizing">The HikariCP / PostgreSQL Sizing Formula</h3>
+  <p>Contrary to intuition, setting <code>maximumPoolSize: 200</code> on a 4-core database <em>destroys</em> throughput because 200 threads contend for 4 CPU cores, disk queues, and mutexes:</p>
+  <pre><code>Optimal Total DB Connections = (CPU_core_count × 2) + effective_spindle_count
+
+Example: 8-core primary on NVMe SSD (effective_spindle = 1)
+  → Optimal total active connections ≈ (8 × 2) + 1 = 17 connections (start testing at 16–32!)
+  → With 10 app pods sharing that DB: set maximumPoolSize = 3–5 per pod (or route through PgBouncer/ProxySQL!).</code></pre>
+
+  <h3 id="hikaricp-config">Production Spring Boot 3 + HikariCP YAML</h3>
+  <pre><code>spring:
+  datasource:
+    url: jdbc:mysql://db-primary.internal:3306/commerce?useSSL=true&amp;rewriteBatchedStatements=true&amp;cachePrepStmts=true&amp;prepStmtCacheSize=250
+    username: ${DB_USER}
+    password: ${DB_PASS}
+    hikari:
+      pool-name: commerce-primary-pool
+      minimum-idle: 5
+      maximum-pool-size: 15
+      connection-timeout: 3000        # fail fast after 3s (never hang 30s!)
+      idle-timeout: 300000            # 5 min
+      max-lifetime: 1500000           # 25 min (&lt; DB wait_timeout of 30 min)
+      keepalive-time: 300000          # prevent firewall silently dropping idle TCP
+      leak-detection-threshold: 10000 # warn if app holds connection &gt; 10s
+  jpa:
+    open-in-view: false               # CRITICAL: never hold DB conn while rendering JSON!
+    properties:
+      hibernate.jdbc.batch_size: 50
+      hibernate.order_inserts: true</code></pre>
+
+  <div class="callout callout-danger">
+    <div class="callout-title">🔥 Connection Pool Exhaustion Trap</div>
+    <p>The #1 cause of pool exhaustion in Spring Boot is leaving <code>spring.jpa.open-in-view: true</code> (the default!) or calling a slow external HTTP payment API <em>inside</em> an <code>@Transactional</code> method. While waiting 5 seconds for Stripe, that thread monopolizes a precious DB connection until all 15 slots fill and every endpoint returns 500 timeouts.</p>
+  </div>
+</div>
+
+<h2 id="caching-patterns"><span class="level-tag level-2">Level 2 – Technical</span> 5–10. Query Cache Limits, Redis Patterns &amp; Invalidation</h2>
+<div class="deep-dive-only">
+  <p><strong>Why MySQL's Legacy Query Cache Was Removed in MySQL 8.0:</strong> It stored exact SQL text → result bytes behind a <em>single global mutex</em>. Any single <code>INSERT</code> or <code>UPDATE</code> on a table invalidated <em>every</em> cached query referencing that table, turning multi-core writes into a lock bottleneck. Modern stacks place <strong>Redis</strong> outside the DB so caching is explicit, shardable, and free of global mutexes.</p>
+
+  <div data-widget="anim-db-cache-inv"></div>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Pattern</th>
+          <th>Read / Write Flow</th>
+          <th>Pros &amp; Cons</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Cache-Aside (Lazy)</strong></td>
+          <td>Read checks Redis → miss reads DB → populates Redis with TTL. Write updates DB → <code>DEL</code> key in Redis.</td>
+          <td>Simple, resilient if Redis dies. Brief stale window on concurrent read-miss + write.</td>
+        </tr>
+        <tr>
+          <td><strong>Write-Through</strong></td>
+          <td>Write synchronously updates DB and Redis together before returning success.</td>
+          <td>Cache is always warm and fresh; adds write latency; pollutes cache with cold keys.</td>
+        </tr>
+        <tr>
+          <td><strong>Write-Behind (Write-Back)</strong></td>
+          <td>Write updates Redis immediately and flushes batches to DB asynchronously.</td>
+          <td>Blazing write throughput (counters, likes); <strong>risk of data loss</strong> if Redis crashes before flush.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="cache-failures">Cache Invalidation &amp; 3 Classic Failure Modes</h3>
+  <ul>
+    <li><strong>Thundering Herd (Stampede):</strong> A hot key expires and 5,000 requests slam the DB simultaneously. Fix with <strong>jittered TTL</strong> (<code>baseTTL + random(0..60s)</code>), single-flight request coalescing, or Redis mutex lock on rebuild.</li>
+    <li><strong>Cache Penetration:</strong> Malicious traffic requests non-existent IDs (<code>GET /users/-999</code>) that always miss cache and hit DB. Fix by caching a short-TTL <code>"NULL"</code> sentinel or checking a <strong>Bloom filter</strong> first.</li>
+    <li><strong>Cache Avalanche:</strong> A whole cache cluster restarts or expires at midnight. Fix with staggered TTLs, Redis Cluster HA, and circuit breakers + rate limiters protecting the DB.</li>
+  </ul>
+
+  <pre><code>// Spring Boot Cache-Aside Example with Jittered TTL &amp; Explicit Invalidation
+@Service
+public class ProductService {
+  private final ProductRepository repo;
+  private final StringRedisTemplate redis;
+  private final ObjectMapper mapper;
+
+  public ProductDto getProduct(long id) {
+    String key = "product:" + id;
+    String cached = redis.opsForValue().get(key);
+    if (cached != null) return mapper.readValue(cached, ProductDto.class);
+
+    ProductDto dto = repo.findById(id).map(ProductDto::from)
+        .orElseThrow(() -&gt; new NotFoundException("Product " + id));
+    int jitter = ThreadLocalRandom.current().nextInt(0, 60);
+    redis.opsForValue().set(key, mapper.writeValueAsString(dto), Duration.ofSeconds(300 + jitter));
+    return dto;
+  }
+
+  @Transactional
+  public void updatePrice(long id, BigDecimal newPrice) {
+    repo.updatePrice(id, newPrice);
+    // Delete (never overwrite!) AFTER DB commit to reduce stale race windows
+    TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+      @Override public void afterCommit() { redis.delete("product:" + id); }
+    });
+  }
+}</code></pre>
+</div>
+
+<h2 id="observability"><span class="level-tag level-3">Level 3 – Advanced</span> 11–15. Slow Query Logs, Golden Metrics &amp; Backups</h2>
+<div class="deep-dive-only">
+  <h3 id="slow-query-log">Slow Query Log &amp; Golden Metrics</h3>
+  <pre><code>-- MySQL 8+ production slow query settings (in my.cnf)
+slow_query_log = 1
+long_query_time = 0.2              -- log anything slower than 200 ms
+log_queries_not_using_indexes = 0  -- avoid noise from tiny lookup tables
+log_slow_extra = 1                 -- include rows_examined, lock_time, bytes_sent</code></pre>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th>Healthy Target</th>
+          <th>Red-Flag Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Buffer Pool Hit Ratio</strong></td><td>&gt; 99%</td><td>Tune <code>innodb_buffer_pool_size</code> (~70% RAM) or fix full scans</td></tr>
+        <tr><td><strong>Active Connections / Max</strong></td><td>&lt; 70%</td><td>Check slow queries, connection leaks, or add pooler</td></tr>
+        <tr><td><strong>Replication Lag</strong></td><td>&lt; 1 s</td><td>Throttle batch writes/backfills; inspect replica I/O thread</td></tr>
+        <tr><td><strong>Deadlocks &amp; Lock Waits</strong></td><td>~0 / min</td><td>Enforce canonical lock order; shrink transaction scope</td></tr>
+        <tr><td><strong>p99 Query Latency</strong></td><td>&lt; 50 ms OLTP</td><td>Inspect <code>EXPLAIN ANALYZE</code> &amp; <code>pt-query-digest</code></td></tr>
+        <tr><td><strong>Disk Utilization / IOPS</strong></td><td>&lt; 75%</td><td>Archive cold data, optimize bloat, scale storage tier</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3 id="backups-restore">16. Backups, PITR &amp; Restore Testing</h3>
+  <ul>
+    <li><strong>Logical vs. Physical:</strong> <code>mysqldump</code>/<code>pg_dump</code> (portable, slow on TBs) vs. physical snapshots (Percona XtraBackup, pgBackRest, cloud EBS/RDS snapshots — fast at TB scale).</li>
+    <li><strong>Point-in-Time Recovery (PITR):</strong> Pair daily full physical snapshots with continuous shipping of <strong>binlog / WAL</strong> segments to immutable object storage (S3 Object Lock). Allows restoring to <code>14:32:07 UTC</code> right before an accidental <code>DELETE</code>.</li>
+    <li><strong>Restore Drills:</strong> Schedule an automated weekly job that restores the latest backup into an isolated staging DB, runs row-count &amp; checksum assertions, and measures real <strong>RTO</strong> (time to recover) and <strong>RPO</strong> (data loss window).</li>
+  </ul>
+</div>
+
+<h2 id="migrations"><span class="level-tag level-3">Level 3 – Advanced</span> 17–20. Flyway, Liquibase &amp; Zero-Downtime Expand-and-Contract</h2>
+<div class="deep-dive-only">
+  <p>Running <code>ALTER TABLE users RENAME COLUMN name TO full_name</code> during a deploy breaks every running v1 pod immediately. Use <strong>Flyway</strong> or <strong>Liquibase</strong> versioned migrations paired with the <strong>4-phase Expand-and-Contract</strong> pattern:</p>
+  <ol>
+    <li><strong>Expand (Deploy 1):</strong> Add the new nullable column <code>full_name</code> (instant metadata-only in MySQL 8+ with <code>ALGORITHM=INSTANT</code>). Old v1 code keeps working untouched.</li>
+    <li><strong>Dual-Write &amp; Backfill (Deploy 2):</strong> New v2 code writes to <em>both</em> <code>name</code> and <code>full_name</code>, reads from <code>COALESCE(full_name, name)</code>. Run a throttled batched backfill (1,000 rows/batch with sleep) for historical rows.</li>
+    <li><strong>Switch Reads &amp; Enforce Constraint (Deploy 3):</strong> Once 0 NULL rows remain, verify parity, switch reads exclusively to <code>full_name</code>, and add <code>NOT NULL</code> constraint safely.</li>
+    <li><strong>Contract (Deploy 4):</strong> After all v1 pods are gone and rollback risk has passed, drop the legacy <code>name</code> column.</li>
+  </ol>
+
+  <pre><code>-- V12__add_full_name_expand.sql (Flyway migration)
+ALTER TABLE users
+  ADD COLUMN full_name VARCHAR(200) NULL,
+  ALGORITHM=INSTANT;
+
+-- Throttled backfill (never lock 50M rows in a single UPDATE!)
+UPDATE users
+   SET full_name = name
+ WHERE id BETWEEN 100000 AND 100999
+   AND full_name IS NULL;</code></pre>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="db-production-engineering">
+  <script type="application/json">
+    {
+      "title": "Production DB Engineering — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why should you set `spring.jpa.open-in-view: false` in Spring Boot production services?",
+          "options": ["It disables transactions entirely", "It stops Hibernate from holding a database connection open while serializing HTTP JSON responses or running view rendering", "It turns off connection pooling", "It enables MySQL's legacy query cache"],
+          "answer": 1,
+          "explanation": "Open-in-view keeps the JDBC connection checked out for the entire HTTP request lifecycle, causing rapid pool exhaustion under slow clients or downstream calls."
+        },
+        {
+          "type": "MCQ",
+          "question": "In the Expand-and-Contract zero-downtime migration pattern, what happens in Phase 1 (Expand)?",
+          "options": ["Drop the old column immediately", "Add the new nullable column using a non-blocking migration while existing code continues running unchanged", "Take the database offline for maintenance", "Backfill 100M rows in one transaction"],
+          "answer": 1,
+          "explanation": "Phase 1 adds backward-compatible schema elements so old and new application versions can coexist safely during rolling deploys."
+        },
+        {
+          "type": "True / False",
+          "question": "Updating Redis inside the @Transactional method BEFORE the database commits is safer than deleting the Redis key in afterCommit().",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. If the DB transaction rolls back after you wrote to Redis, the cache now holds uncommitted phantom data. Always invalidate AFTER commit."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Keep connection pools small and tuned to DB CPU cores, eliminate external I/O inside transactions, and invalidate caches after DB commit with jittered TTLs.</li>
+    <li>Monitor buffer pool hit ratio, replication lag, slow query logs, and deadlocks; automate PITR restore drills and execute every breaking schema change via Expand-and-Contract.</li>
+  </ul>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/database-design/db-projects">5 Complete Practical SQL Database Projects</a> with full DDL, seed data, and business queries.</p>

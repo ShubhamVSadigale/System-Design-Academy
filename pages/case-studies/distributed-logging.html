@@ -1,0 +1,296 @@
+<!-- HLD Case Study 9: Distributed Logging Platform (ELK / Splunk / Datadog-like) -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Distributed Logging Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>End-to-End Pipeline:</strong> Lightweight <strong>Log Agents</strong> (Fluent Bit / Vector) → Ingestion API → <strong>Kafka buffer</strong> (absorbs outage storms!) → Stream Parsers/Enrichers → <strong>Tiered Storage</strong>.</li>
+      <li><strong>Hot / Warm / Cold Tiering:</strong> <em>Hot</em> (NVMe SSD OpenSearch/ClickHouse, 1–7 days, fast search) · <em>Warm</em> (compressed HDD/read-only indices, 7–30 days) · <em>Cold</em> (S3 Parquet/gzip, 30–365+ days, cheap compliance archive).</li>
+      <li><strong>Index Design:</strong> Index structured fields (<code>service</code>, <code>level</code>, <code>trace_id</code>, <code>timestamp</code>) heavily; partition indices by <strong>time + tenant</strong> so retention drops are instant index deletes (never row-by-row <code>DELETE</code>!).</li>
+      <li><strong>Write Storm Protection:</strong> An outage makes every pod spam 100× stack traces! Protect with agent disk buffering, Kafka shock absorber, per-service quotas, and sampling of noisy DEBUG logs.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Architect a high-throughput <strong>write-heavy observability pipeline</strong> from app pods to searchable storage.</li>
+    <li>Use <strong>Kafka buffering</strong> and <strong>backpressure</strong> to survive cascading outage log storms.</li>
+    <li>Design <strong>Hot / Warm / Cold tiered storage</strong> and instant <strong>time-based retention</strong> to slash infrastructure cost.</li>
+    <li>Choose between <strong>inverted-index search (OpenSearch)</strong> and <strong>columnar engines (ClickHouse / Loki-style)</strong>.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🗂️ Real-World Analogy — The Courthouse Filing System</div>
+  <p>Today's active case files sit right on the judge's desk (<strong>Hot SSD tier</strong>). Last month's transcripts go into neat rolling cabinets down the hall (<strong>Warm tier</strong>). Last decade's closed boxes go into a cheap offsite warehouse on pallets (<strong>Cold S3 tier</strong>). When a folder hits its 7-year retention limit, you haul out the whole dated box at once instead of shredding individual pages.</p>
+</div>
+
+<!-- SECTION A -->
+<h2 id="a-problem-understanding">A. Problem Understanding</h2>
+<p>Modern microservices emit terabytes of structured JSON logs every day across thousands of containers. A distributed logging platform collects, buffers, parses, indexes, retains, and makes those logs searchable in near real time so engineers can debug outages within seconds — <em>especially during the exact outage that causes log volume to spike 20×</em>.</p>
+
+<!-- SECTION B -->
+<h2 id="b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Log Collection:</strong> Non-blocking shipping of stdout/file logs with Kubernetes metadata enrichment (pod, service, env, trace_id).</li>
+      <li><strong>Full-Text &amp; Field Search:</strong> Query by time range, service, severity, <code>trace_id</code>, and keyword text.</li>
+      <li><strong>Live Tail &amp; Alerts:</strong> Stream recent logs and trigger alerts on error-rate spikes.</li>
+      <li><strong>Retention &amp; Tiering:</strong> Automated lifecycle transitions (Hot → Warm → Cold → Delete).</li>
+      <li><strong>Multi-Tenant Isolation:</strong> Separate quotas and access control per team/service.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Massive Write Throughput:</strong> Sustain tens of TB/day continuously and absorb 10× spike bursts.</li>
+      <li><strong>Low Ingestion Latency:</strong> Logs searchable within 5–15 seconds (near real-time).</li>
+      <li><strong>Low App Overhead:</strong> Log agents use minimal CPU/RAM and never block app business threads.</li>
+      <li><strong>Cost Efficiency:</strong> Aggressively compress and tier cold logs to S3 object storage.</li>
+    </ul>
+  </div>
+</div>
+<p><strong>Scope &amp; Assumptions:</strong> Covers log collection, buffering, parsing, indexing, tiered storage, retention, and search. Metrics (Prometheus) and distributed trace visualization (Jaeger) UIs are out of scope. Section C metrics are <em>hypothetical estimates</em>.</p>
+
+<!-- SECTION C -->
+<h2 id="c-capacity-estimation">C. Capacity Estimation (Hypothetical Estimates)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Step-by-Step Formula</th><th>Result (Hypothetical)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Log Volume / day (raw)</td><td>2,000 servers × ~5 GB/day avg</td><td><strong>10 TB / day</strong> (~116 MB/s raw)</td></tr>
+      <tr><td>Events per second (EPS)</td><td>Avg log line ≈ 1 KB → <code>10 TB / (86,400 s × 1 KB)</code></td><td>~116,000 logs/s avg (~1M/s spike!)</td></tr>
+      <tr><td>Hot Tier (7 days, indexed)</td><td><code>10 TB × 7 × ~1.2× (index overhead)</code></td><td>~84 TB fast NVMe SSD (with replicas)</td></tr>
+      <tr><td>Warm Tier (23 days, compressed)</td><td><code>10 TB × 23 × ~0.35 (compression)</code></td><td>~80 TB dense HDD/storage</td></tr>
+      <tr><td>Cold Tier (335 days, S3)</td><td><code>10 TB × 335 × ~0.15 (Parquet/Zstd)</code></td><td>~502 TB cheap S3 object storage</td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Key Takeaway:</strong> Without compression and cold tiering, 1 year of raw replicated logs would exceed 7 PB of expensive SSD! Tiering cuts total storage bill by roughly <strong>80–90%</strong>.</p>
+
+<!-- SECTION D -->
+<h2 id="d-api-design">D. API Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Endpoint</th><th>Method</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/api/v1/logs/ingest</code></td><td><code>POST</code></td><td>Batched, gzip/zstd-compressed log ingestion (Protobuf/NDJSON). Returns <code>202 Accepted</code>.</td></tr>
+      <tr><td><code>/api/v1/logs/search</code></td><td><code>POST</code></td><td>Query DSL: <code>{query, service, level, from, to, limit, cursor}</code>. Returns paginated hits + histogram.</td></tr>
+      <tr><td><code>/api/v1/logs/tail</code></td><td><code>GET (SSE/WS)</code></td><td>Live-tail filtered log stream for an active service/deployment.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION E -->
+<h2 id="e-data-model">E. Data Model (Schema, DB Choice &amp; Indexes)</h2>
+<p><strong>Engine Choice:</strong> <strong>OpenSearch/Elasticsearch</strong> gives best-in-class arbitrary full-text search (at higher index cost); <strong>ClickHouse</strong> or <strong>Grafana Loki</strong> cuts storage/CPU cost 3–5× by indexing only structured labels/timestamps and scanning compressed blocks for free text.</p>
+<pre><code>// Canonical Structured Log Document (Index: logs-payments-2026-12-22)
+{
+  "timestamp":  "2026-12-22T16:05:12.481Z", // time-partition key
+  "tenant":     "payments",
+  "service":    "checkout-api",
+  "env":        "prod",
+  "level":      "ERROR",
+  "trace_id":   "4bf92f3577b34da6a3ce929d0e0e4736",
+  "span_id":    "00f067aa0ba902b7",
+  "host":       "ip-10-0-14-82",
+  "message":    "PSP timeout charging order_id=98231",
+  "attrs":      { "latency_ms": 10004, "psp": "stripe" }
+}</code></pre>
+<p><strong>Index Pattern:</strong> Daily/hourly time-rolled indices per tenant (<code>logs-{tenant}-{YYYY-MM-DD}</code>). Dropping 30-day expired logs is an O(1) index delete operation — zero tombstone/VACUUM overhead.</p>
+
+<!-- SECTION F -->
+<h2 id="f-high-level-architecture">F. High-Level Architecture</h2>
+<div style="margin:20px 0; padding:16px; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:var(--radius-md); overflow-x:auto;">
+  <svg viewBox="0 0 920 370" width="100%" style="max-width:920px; display:block; margin:0 auto; font-family:var(--font-sans);" role="img" aria-label="Distributed Logging Platform Architecture">
+    <defs>
+      <marker id="arr-dl" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L10,5 L0,9 z" fill="var(--text-muted)"/>
+      </marker>
+    </defs>
+    <rect x="20" y="130" width="120" height="82" rx="10" fill="var(--accent-blue-soft)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="80" y="164" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">App Pods</text>
+    <text x="80" y="181" text-anchor="middle" fill="var(--text-muted)" font-size="10">Fluent Bit / Vector</text>
+    <text x="80" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="9">Local Disk Buffer</text>
+
+    <rect x="175" y="130" width="120" height="82" rx="10" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="235" y="164" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Ingest Gateway</text>
+    <text x="235" y="181" text-anchor="middle" fill="var(--text-muted)" font-size="10">Auth · Tenant Quota</text>
+    <text x="235" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="9">Gzip/Zstd Batch</text>
+
+    <rect x="330" y="130" width="125" height="82" rx="10" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="392" y="164" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Kafka Cluster</text>
+    <text x="392" y="181" text-anchor="middle" fill="var(--text-muted)" font-size="10">Shock Absorber</text>
+    <text x="392" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="9">Spike Buffering</text>
+
+    <rect x="490" y="130" width="130" height="82" rx="10" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="555" y="164" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Stream Parsers</text>
+    <text x="555" y="181" text-anchor="middle" fill="var(--text-muted)" font-size="10">Parse · PII Mask</text>
+    <text x="555" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="9">Sample · Route</text>
+
+    <!-- Tiered Storage -->
+    <rect x="670" y="32" width="215" height="68" rx="8" fill="var(--accent-rose-soft)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="777" y="61" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Hot Tier (1–7 Days)</text>
+    <text x="777" y="79" text-anchor="middle" fill="var(--text-muted)" font-size="10">NVMe SSD · OpenSearch / ClickHouse</text>
+
+    <rect x="670" y="136" width="215" height="68" rx="8" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="777" y="165" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Warm Tier (7–30 Days)</text>
+    <text x="777" y="183" text-anchor="middle" fill="var(--text-muted)" font-size="10">Read-Only Compressed HDD</text>
+
+    <rect x="670" y="240" width="215" height="68" rx="8" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="777" y="269" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Cold Tier (30–365+ Days)</text>
+    <text x="777" y="287" text-anchor="middle" fill="var(--text-muted)" font-size="10">S3 Parquet / Zstd Archive</text>
+
+    <!-- Search UI / API -->
+    <rect x="330" y="270" width="290" height="58" rx="8" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="475" y="296" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Query API + Alerting + Live Tail</text>
+    <text x="475" y="313" text-anchor="middle" fill="var(--text-muted)" font-size="10">Time-Range Pruning across Hot / Warm / Cold</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="171" x2="173" y2="171" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-dl)"/>
+    <line x1="295" y1="171" x2="328" y2="171" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-dl)"/>
+    <line x1="455" y1="171" x2="488" y2="171" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-dl)"/>
+    <line x1="620" y1="148" x2="668" y2="70" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-dl)"/>
+    <line x1="777" y1="100" x2="777" y2="134" stroke="var(--accent-amber)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-dl)"/>
+    <line x1="777" y1="204" x2="777" y2="238" stroke="var(--accent-cyan)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-dl)"/>
+    <line x1="555" y1="212" x2="555" y2="268" stroke="var(--accent-emerald)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-dl)"/>
+    <line x1="620" y1="299" x2="668" y2="275" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#arr-dl)"/>
+    <line x1="620" y1="286" x2="668" y2="85" stroke="var(--text-muted)" stroke-width="1.1" stroke-dasharray="3 3" marker-end="url(#arr-dl)"/>
+  </svg>
+</div>
+
+<!-- SECTION G -->
+<h2 id="g-request-and-data-flow">G. Request &amp; Data Flow</h2>
+<ol>
+  <li><strong>Ship (Non-blocking):</strong> Applications write structured JSON to <code>stdout</code>. A node DaemonSet agent (Fluent Bit / Vector) tails container files, enriches K8s labels, compresses batches, and buffers to local disk if ingestion slows down.</li>
+  <li><strong>Buffer:</strong> Ingestion Gateway authenticates tenant tokens, enforces per-tenant EPS quotas, and writes batches to Kafka.</li>
+  <li><strong>Process &amp; Sink:</strong> Stream processors normalize schemas, scrub sensitive fields (tokens/credit cards/emails), optionally sample repetitive <code>DEBUG</code> noise, and bulk-insert into <strong>Hot tier</strong> while simultaneously writing immutable compressed Parquet files directly to <strong>Cold S3</strong> for durable backup.</li>
+  <li><strong>Query:</strong> Search API inspects requested time range and tenant, pruning immediately to only matching daily indices (Hot → Warm → Cold).</li>
+</ol>
+
+<!-- SECTION H -->
+<h2 id="h-deep-dives">H. Deep Dives</h2>
+<h3>1. Surviving a 20× Outage Log Storm</h3>
+<p>When a database goes down, 500 pods suddenly print full stack traces on every failed request. If log shipping is synchronous or hits OpenSearch directly, the logging platform dies right when engineers need it most! Kafka absorbs the burst on disk while bulk indexers drain steadily — and automatic <strong>priority dropping</strong> sheds <code>DEBUG/INFO</code> logs before touching <code>ERROR</code> logs.</p>
+
+<h3>2. Avoiding High-Cardinality Mapping Explosion</h3>
+<p>Dynamically indexing arbitrary user-supplied JSON keys (like dynamic request headers or UUID keys) blows up OpenSearch cluster memory (<em>mapping explosion</em>). Enforce an explicit schema whitelist per index and route extra attributes into a flattened/unindexed field.</p>
+
+<!-- SECTION I -->
+<h2 id="i-scalability">I. Scalability</h2>
+<ul>
+  <li><strong>Bulk Writes &amp; Refresh Interval:</strong> Batch 1,000–5,000 documents per bulk index call and raise OpenSearch refresh interval (e.g., 1s → 10–30s) to maximize write throughput.</li>
+  <li><strong>Shard Sizing:</strong> Target ~20–50 GB per shard; roll indices by both size and time to prevent tiny-shard overhead.</li>
+</ul>
+
+<!-- SECTION J -->
+<h2 id="j-reliability">J. Reliability</h2>
+<ul>
+  <li><strong>App Isolation:</strong> Bounded ring buffers + disk spooling in the agent guarantee a logging outage never crashes or blocks production microservices.</li>
+  <li><strong>Re-indexing from S3:</strong> Archiving raw compressed logs to S3 provides a permanent source of truth if you ever need to rebuild/backfill an index after schema changes.</li>
+</ul>
+
+<!-- SECTION K -->
+<h2 id="k-security">K. Security</h2>
+<ul>
+  <li><strong>PII Redaction Pipeline:</strong> Scrub Bearer tokens, passwords, SSNs, and card PANs inside the stream processor before indexing.</li>
+  <li><strong>RBAC &amp; Auditability:</strong> Restrict sensitive namespaces (e.g., payments/auth logs) with tenant-level RBAC and log every query against them.</li>
+</ul>
+
+<!-- SECTION L -->
+<h2 id="l-tradeoffs">L. Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Storage Engine</td><td>OpenSearch (full inverted index)</td><td>Loki / ClickHouse (label/columnar)</td><td>OpenSearch excels at arbitrary full-text search; Loki/ClickHouse cuts cost 3–5× at scale.</td></tr>
+      <tr><td>Ingestion Path</td><td>Direct Agent → Search DB</td><td>Agent → Kafka → Bulk Indexers</td><td>Kafka adds a small hop, but prevents total collapse during outage log storms.</td></tr>
+      <tr><td>Retention</td><td>Row-level DELETE by date</td><td>Drop daily/hourly time-rolled index</td><td>Dropping indices is instantaneous and leaves zero disk fragmentation.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION M -->
+<h2 id="m-interview-summary">M. Interview Summary</h2>
+<p>Close crisply: <em>"Decouple applications from storage with lightweight disk-buffered agents, an ingestion gateway with per-tenant quotas, and Kafka as a shock absorber. Stream processors scrub PII and bulk-index into time-rolled Hot/Warm/Cold storage — keeping recent debugging queries fast on SSD while archiving months of Parquet/Zstd logs cheaply in S3."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why place Kafka in front of OpenSearch instead of shipping logs directly from agents?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>During an outage, log volume explodes right when you need logs most. Direct HTTP writes can overwhelm OpenSearch and trigger GC pauses or dropped logs. Kafka absorbs huge bursts sequentially on disk, enables graceful backpressure, supports multiple consumers (indexing + S3 archive + alerting), and lets you reprocess logs if an indexer crashes.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you delete 10 TB of expired logs every day without hurting search performance?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Never run row-by-row <code>DELETE FROM logs WHERE ts &lt; ...</code>. Partition indices by time (e.g., <code>logs-service-2026-12-22</code>). Expiring an old day is simply dropping/unmounting the entire closed index file — O(1) instant reclamation with zero segment merge or vacuum pressure.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. Why does Hot/Warm/Cold tiering save so much money?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>90%+ of debugging queries inspect logs from the last few hours or days. Keeping only 1–7 days on expensive, fast NVMe SSDs while compressing older data onto warm HDDs and cheap S3 Parquet archives slashes total storage cost by an order of magnitude while still meeting year-long compliance retention.</p>
+  </div>
+</div>
+
+<div data-quiz-id="hld-cs-distributed-logging">
+  <script type="application/json">
+    {
+      "title": "Distributed Logging Platform Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why is Kafka placed between the log ingestion gateway and the search/indexing cluster?",
+          "options": ["To replace TLS encryption", "To buffer sudden outage log storms, enable backpressure, and fan out to indexing + S3 archiving", "To eliminate the need for timestamps", "To store logs permanently in RAM"],
+          "answer": 1,
+          "explanation": "Kafka acts as a durable shock absorber so spikes during production outages don't crash the search/indexing tier."
+        },
+        {
+          "type": "True / False",
+          "question": "Expiring old logs by running row-level DELETE queries against a single giant index is faster than dropping daily time-partitioned indices.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Row-level deletes create tombstones and heavy compaction overhead. Dropping whole time-rolled indices is instantaneous."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which storage tier should hold 6-month-old logs kept strictly for rare security audits and compliance?",
+          "options": ["Hot NVMe SSD OpenSearch nodes", "Redis Cluster in RAM", "Cold object storage (S3) in compressed Parquet/Zstd format", "Application pod local disk"],
+          "answer": 2,
+          "explanation": "Cold S3 object storage with columnar/compressed files cuts compliance storage costs dramatically compared to SSD search nodes."
+        },
+        {
+          "type": "Scenario",
+          "question": "Developers suddenly log dynamic arbitrary JSON keys like request IDs as top-level field names, causing OpenSearch cluster memory to crash. What is this issue?",
+          "options": ["Cache penetration", "Mapping explosion (high-cardinality schema growth)", "Split brain", "Thundering herd"],
+          "answer": 1,
+          "explanation": "Unbounded top-level field names cause OpenSearch cluster state mappings to grow without limit. Enforce explicit field schemas and flatten dynamic attributes."
+        }
+      ]
+    }
+  </script>
+</div>

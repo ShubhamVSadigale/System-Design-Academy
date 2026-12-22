@@ -1,0 +1,334 @@
+<!-- Phase 6 HLD Core Chapter: Forward Proxy, Reverse Proxy, API Gateway & Edge Routing -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Proxy, API Gateway &amp; Edge — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Forward Proxy:</strong> Sits in front of <em>clients</em> (corporate firewall, VPN, egress filter). Hides client IPs from external servers.</li>
+      <li><strong>Reverse Proxy:</strong> Sits in front of <em>servers</em> (Nginx, HAProxy, Envoy). Hides private backend IPs, terminates TLS, compresses responses, caches static files.</li>
+      <li><strong>API Gateway:</strong> Smart L7 front door for microservices: <strong>routing, JWT AuthN/AuthZ, rate limiting, request/response transform, aggregation/BFF, versioning, circuit breaking, observability</strong>.</li>
+      <li><strong>Service Discovery:</strong> How callers find dynamic pod IPs. <em>Client-side</em> (Eureka + Spring LoadBalancer) vs <em>Server-side</em> (K8s Service / Envoy / Consul DNS — cloud-native standard).</li>
+      <li><strong>Edge Routing &amp; TLS Termination:</strong> Decrypt HTTPS once at the edge/LB/gateway to offload CPU, inspect HTTP headers, and keep private hops either mTLS (zero-trust) or trusted internal VPC.</li>
+      <li><strong>Anti-Pattern:</strong> Putting <em>domain business logic</em> inside the API Gateway — turns it into a slow, hard-to-test bottleneck! Keep gateways thin (cross-cutting concerns only).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Contrast <strong>Forward Proxy</strong>, <strong>Reverse Proxy</strong>, <strong>Load Balancer</strong>, and <strong>API Gateway</strong> with zero ambiguity.</li>
+    <li>Design all <strong>8 core API Gateway responsibilities</strong> (routing, auth, authz, rate limiting, transform, aggregation, versioning, redundancy).</li>
+    <li>Choose between <strong>client-side vs server-side Service Discovery</strong> (Eureka, Consul, Kubernetes DNS/EndpointSlices).</li>
+    <li>Explain <strong>edge routing</strong> and <strong>TLS termination vs TLS passthrough vs mTLS re-encryption</strong>.</li>
+    <li>Configure production-ready <strong>Nginx</strong> and <strong>Spring Cloud Gateway</strong> (YAML + reactive Java <code>GlobalFilter</code>).</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: INTERACTIVE EDGE ROUTING ANIMATION WIDGET -->
+<!-- ====================================================================== -->
+<h2 id="edge-routing-widget"><span class="level-tag level-1">Interactive Lab</span> Animated Edge, Gateway &amp; Service Routing</h2>
+<p>Watch how incoming client traffic passes through edge TLS termination, rate limiting, JWT authentication, and path-based routing into internal microservices.</p>
+
+<div data-widget="anim-hld-edge-routing"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: FORWARD PROXY VS REVERSE PROXY VS API GATEWAY -->
+<!-- ====================================================================== -->
+<h2 id="proxies-compared"><span class="level-tag level-1">Level 1 – Foundations</span> Forward Proxy vs Reverse Proxy vs API Gateway</h2>
+
+<div class="deep-dive-only">
+  <div class="callout callout-analogy">
+    <div class="callout-title">🏢 Real-World Analogy — Personal Assistant vs Corporate Reception Desk</div>
+    <p>A <strong>Forward Proxy</strong> is <em>your</em> personal assistant who places calls on your behalf so the outside world only sees the assistant's number (corporate egress proxy, VPN). A <strong>Reverse Proxy</strong> is a building's <em>front-desk receptionist</em> who protects employees behind glass, checks IDs, and forwards mail to the right floor. An <strong>API Gateway</strong> is a <em>smart concierge desk</em> that checks your security badge (JWT), enforces visit limits (rate limiting), combines answers from three departments (aggregation), and routes VIPs to the right wing (canary versioning).</p>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Component</th>
+        <th>Protects / Represents</th>
+        <th>Primary Responsibilities</th>
+        <th>Examples</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Forward Proxy</strong></td>
+        <td><strong>Clients</strong> (outbound)</td>
+        <td>IP masking/anonymity, corporate URL filtering, egress caching, DLP auditing, VPN tunneling.</td>
+        <td>Squid, Envoy egress, Zscaler, corporate HTTP proxy</td>
+      </tr>
+      <tr>
+        <td><strong>Reverse Proxy</strong></td>
+        <td><strong>Servers</strong> (inbound)</td>
+        <td>Hide origin IPs, TLS termination, static caching, gzip/Brotli compression, basic routing.</td>
+        <td>Nginx, HAProxy, Caddy, Traefik</td>
+      </tr>
+      <tr>
+        <td><strong>API Gateway</strong></td>
+        <td><strong>Microservice APIs</strong> (L7 front door)</td>
+        <td>AuthN/Z, per-tenant rate limiting, request/response transform, BFF aggregation, versioning, metering.</td>
+        <td>Spring Cloud Gateway, Kong, AWS API Gateway, Apigee, Envoy Gateway</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: THE 8 CORE API GATEWAY RESPONSIBILITIES -->
+<!-- ====================================================================== -->
+<h2 id="gateway-responsibilities"><span class="level-tag level-2">Level 2 – Architecture</span> The 8 Core API Gateway Responsibilities</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0;">1. Dynamic Path / Header Routing</h4>
+    <p style="font-size:0.86rem;">Routes <code>/api/orders/**</code> → Order Service, <code>/api/payments/**</code> → Payment Service, and canary headers (<code>X-Beta: true</code>) → v2 pods.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">2. Authentication (AuthN)</h4>
+    <p style="font-size:0.86rem;">Validates OAuth2/OIDC JWT signatures and expiry once at the edge using cached JWKS public keys — rejects unauthenticated traffic before it hits business compute.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">3. Authorization (AuthZ)</h4>
+    <p style="font-size:0.86rem;">Checks coarse scopes/roles (<code>ROLE_ADMIN</code>, <code>orders:write</code>) at the gateway; leaves fine-grained ownership checks ("does user 42 own order 99?") inside the service.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">4. Rate Limiting &amp; Quotas</h4>
+    <p style="font-size:0.86rem;">Protects backends from abusive spikes and noisy tenants using Token Bucket / Sliding Window counters backed by Redis (returns <code>429 Too Many Requests</code>).</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">5. Request / Response Transformation</h4>
+    <p style="font-size:0.86rem;">Injects <code>X-Correlation-Id</code>, strips sensitive internal headers, translates XML↔JSON or HTTP↔gRPC, and normalizes error envelopes.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">6. Aggregation (API Composition / BFF)</h4>
+    <p style="font-size:0.86rem;">Calls <code>Profile + Orders + Recommendations</code> in parallel over internal network and returns one compact payload — huge win for high-latency mobile networks.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">7. API Versioning</h4>
+    <p style="font-size:0.86rem;">Serves <code>/v1/</code> and <code>/v2/</code> simultaneously via URI path, header (<code>Accept-Version</code>), or query param so legacy mobile apps never break during upgrades.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">8. Redundancy &amp; High Availability</h4>
+    <p style="font-size:0.86rem;">Gateways sit in the critical path of <strong>100% of traffic</strong>. Run stateless gateway replicas across multiple AZs behind an L4/L7 LB with health checks and strict timeouts.</p>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: SERVICE DISCOVERY & TLS TERMINATION -->
+<!-- ====================================================================== -->
+<h2 id="discovery-and-tls"><span class="level-tag level-2">Level 2 – Mechanics</span> Service Discovery, Edge Routing &amp; TLS Termination</h2>
+
+<div class="deep-dive-only">
+  <h3>Service Discovery (Because Pod IPs Die Every Hour)</h3>
+  <p>In autoscaling cloud environments, hardcoding IP addresses breaks immediately. Services register their live addresses in a <strong>Service Registry</strong> (Consul, Eureka, etcd/Kubernetes API) with heartbeats/health checks:</p>
+  <ul>
+    <li><strong>Client-Side Discovery:</strong> Caller queries registry (e.g., Eureka), caches the healthy IP list, and runs load balancing locally (e.g., Spring Cloud LoadBalancer). Fewer network hops, but couples every language runtime to a discovery SDK.</li>
+    <li><strong>Server-Side Discovery (Cloud-Native Default):</strong> Caller hits a stable virtual DNS name (e.g., <code>http://order-service</code>). Kubernetes <code>kube-proxy</code> / Envoy / ALB resolves healthy EndpointSlices transparently — completely language-agnostic.</li>
+  </ul>
+
+  <h3>Edge Routing &amp; TLS Termination Strategies</h3>
+  <ul>
+    <li><strong>TLS Termination (Offload at Edge/Gateway):</strong> Client↔Gateway is HTTPS (TLS 1.3); Gateway decrypts traffic so it can read paths/headers, run WAF rules, and cache responses. Saves backend CPU.</li>
+    <li><strong>TLS Re-Encryption / mTLS (Zero-Trust Standard):</strong> Edge terminates client TLS, then opens a <em>fresh</em> mutually authenticated TLS (mTLS) connection to internal microservices — satisfies PCI/HIPAA and defeats lateral movement.</li>
+    <li><strong>TLS Passthrough:</strong> Proxy forwards encrypted TCP bytes untouched (no HTTP inspection). Used for strict compliance endpoints where only the final destination may hold the private key.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: REAL NGINX & SPRING CLOUD GATEWAY EXAMPLES -->
+<!-- ====================================================================== -->
+<h2 id="config-examples"><span class="level-tag level-3">Level 3 – Production</span> Nginx &amp; Spring Cloud Gateway Configurations</h2>
+
+<div class="deep-dive-only">
+  <h3>Example 1: Nginx Reverse Proxy + TLS Termination + Rate Limiting</h3>
+  <pre><code class="language-nginx">limit_req_zone $binary_remote_addr zone=api_limit:10m rate=20r/s;
+
+upstream order_backend {
+    least_conn;
+    server 10.0.1.11:8080 max_fails=3 fail_timeout=15s;
+    server 10.0.1.12:8080 max_fails=3 fail_timeout=15s;
+    keepalive 64;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name api.example.com;
+
+    ssl_certificate     /etc/tls/fullchain.pem;
+    ssl_certificate_key /etc/tls/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    location /api/v1/orders/ {
+        limit_req zone=api_limit burst=40 nodelay;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_pass http://order_backend;
+    }
+}</code></pre>
+
+  <h3>Example 2: Spring Cloud Gateway (YAML Routes + Redis Rate Limiter)</h3>
+  <pre><code class="language-yaml">spring:
+  cloud:
+    gateway:
+      routes:
+        - id: order-service-v1
+          uri: lb://order-service           # resolved via service discovery
+          predicates:
+            - Path=/api/v1/orders/**
+          filters:
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 20
+                redis-rate-limiter.burstCapacity: 40
+            - name: CircuitBreaker
+              args:
+                name: ordersCB
+                fallbackUri: forward:/fallback/orders
+            - AddRequestHeader=X-Gateway-Version, v1</code></pre>
+
+  <h3>Example 3: Spring Cloud Gateway Reactive <code>GlobalFilter</code> (Correlation ID)</h3>
+  <pre><code class="language-java">@Component
+public class CorrelationIdFilter implements GlobalFilter, Ordered {
+
+    private static final String HEADER = "X-Correlation-Id";
+
+    @Override
+    public Mono&lt;Void&gt; filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+        String existing = exchange.getRequest().getHeaders().getFirst(HEADER);
+        String cid = (existing != null &amp;&amp; !existing.isBlank())
+                ? existing
+                : UUID.randomUUID().toString();
+
+        ServerWebExchange mutated = exchange.mutate()
+                .request(r -&gt; r.header(HEADER, cid))
+                .build();
+
+        mutated.getResponse().getHeaders().set(HEADER, cid);
+        return chain.filter(mutated);
+    }
+
+    @Override
+    public int getOrder() {
+        return Ordered.HIGHEST_PRECEDENCE;
+    }
+}</code></pre>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Classic Anti-Pattern — The "Smart Gateway" Monolith</div>
+  <p>Do <strong>not</strong> write pricing rules, DB queries, or multi-step workflow orchestration inside your API Gateway. Every line of business logic in the gateway forces unrelated teams to deploy through one choke point and risks taking down <em>every</em> API on a single bug. Keep gateways lean: routing, security, quotas, telemetry, and simple transforms only.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: INTERVIEW Q&A ACCORDION -->
+<!-- ====================================================================== -->
+<h2 id="interview-qa">Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why do you still need authorization inside microservices if the API Gateway already validates JWTs?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Defense in depth and domain context. The gateway verifies <strong>who you are (AuthN)</strong> and coarse scopes (e.g., <code>orders:read</code>), but only the Order Service knows whether <code>user_42</code> actually <em>owns</em> <code>order_99</code>. Also, internal service-to-service calls may bypass the external gateway entirely.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you ensure the API Gateway does not become a single point of failure (SPOF) or latency bottleneck?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Run <strong>stateless</strong> gateway nodes horizontally across multiple AZs behind a managed L4/L7 LB with health checks; use non-blocking reactive I/O (Netty/Envoy/Nginx); cache JWKS keys locally (never call Auth server synchronously per request); set strict timeouts + circuit breakers; and use fail-open vs fail-closed carefully on non-critical dependencies (e.g., rate limiter Redis outage).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When should you pick Server-Side Service Discovery (K8s/Envoy) over Client-Side (Eureka)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In modern containerized or polyglot (Java + Go + Python + Node) platforms, <strong>server-side discovery</strong> (Kubernetes DNS/EndpointSlices or service mesh sidecars like Envoy) wins cleanly because every service avoids embedding discovery client libraries. Client-side discovery is mainly used in homogeneous Spring Cloud VM fleets or ultra-latency-sensitive gRPC meshes.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 7: KNOWLEDGE CHECK QUIZ (4 QUESTIONS) -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-proxy-api-gateway-edge">
+  <script type="application/json">
+    {
+      "title": "Proxy, API Gateway & Edge Routing",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A company forces all employee laptop web traffic through an outbound Squid server that hides internal client IPs and blocks malicious domains. What is Squid acting as?",
+          "options": ["Reverse Proxy", "Forward Proxy", "API Gateway", "CDN Origin Shield"],
+          "answer": 1,
+          "explanation": "A forward proxy represents clients making outbound requests to external servers. A reverse proxy sits in front of servers receiving inbound client requests."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your Spring Cloud Gateway calls the Identity Provider over HTTPS on every single incoming API request to validate the user's JWT, causing high latency. What is the correct fix?",
+          "options": [
+            "Disable HTTPS on all API routes.",
+            "Cache the IdP's JWKS public keys locally at the gateway and verify JWT signatures in memory.",
+            "Move authentication logic into PostgreSQL triggers.",
+            "Replace the API Gateway with a forward proxy."
+          ],
+          "answer": 1,
+          "explanation": "Asymmetric JWTs (RS256/ES256) can be verified locally in microseconds using cached public keys (JWKS), eliminating a blocking network hop on every request."
+        },
+        {
+          "type": "True / False",
+          "question": "TLS Termination at an edge load balancer means it is impossible to encrypt traffic between the load balancer and internal backend pods.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! With TLS re-encryption (or mTLS), the gateway decrypts at the edge to inspect/route, then opens a fresh encrypted TLS connection to internal services."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which responsibility does NOT belong inside a centralized API Gateway?",
+          "options": [
+            "Per-tenant rate limiting",
+            "Injecting X-Correlation-Id trace headers",
+            "Complex multi-table discount eligibility and tax calculation",
+            "Path-based routing to /v1 and /v2 services"
+          ],
+          "answer": 2,
+          "explanation": "Domain business logic like pricing and tax calculations belongs in dedicated microservices — putting it in the gateway creates tight coupling and a single deployment bottleneck."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 8: SUMMARY & NAVIGATION -->
+<!-- ====================================================================== -->
+<h2 id="summary">Key Takeaways &amp; Next Chapter</h2>
+<div class="card">
+  <ul>
+    <li><strong>Forward proxy</strong> guards clients outbound; <strong>Reverse proxy</strong> guards servers inbound; <strong>API Gateway</strong> orchestrates cross-cutting L7 concerns for microservice APIs.</li>
+    <li>Keep gateways <strong>thin, stateless, multi-AZ, and non-blocking</strong> — cache JWKS, enforce quotas, propagate trace IDs, and keep domain logic inside services.</li>
+    <li>Prefer <strong>server-side service discovery</strong> (K8s/Envoy/Consul) and <strong>TLS termination + internal mTLS</strong> for modern zero-trust architectures.</li>
+    <li><strong>Previous Lesson:</strong> <a href="#/chapter/hld/load-balancing">← Load Balancing</a></li>
+    <li><strong>Related Lesson:</strong> <a href="#/chapter/hld/cdn-architecture">CDN Architecture (Edge PoPs, Origin Shield &amp; DDoS)</a></li>
+    <li><strong>Next Lesson →</strong> Continue to <a href="#/chapter/hld/caching-architecture">Caching Architecture (Redis, Eviction, Write Policies &amp; Stampedes)</a>.</li>
+  </ul>
+</div>

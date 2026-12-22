@@ -1,0 +1,573 @@
+<!-- Phase 4 Design Patterns: Iterator -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Iterator — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Provide a way to access the elements of an aggregate object sequentially without exposing its underlying representation (array, linked list, tree, database cursor).</li>
+      <li><strong>Java Contracts:</strong> <code>Iterable&lt;T&gt;</code> (creates an iterator, powers enhanced <code>for-each</code>) + <code>Iterator&lt;T&gt;</code> (<code>hasNext()</code>, <code>next()</code>, optional <code>remove()</code>).</li>
+      <li><strong>External vs. Internal Iteration:</strong> <em>External</em> (caller drives the loop: <code>while (it.hasNext())</code>) vs. <em>Internal</em> (collection drives the loop: <code>forEach(lambda)</code>, <code>Stream</code> API).</li>
+      <li><strong>Fail-Fast vs. Fail-Safe:</strong> <code>ArrayList</code> iterators are <em>fail-fast</em> (throw <code>ConcurrentModificationException</code> via <code>modCount</code>). <code>CopyOnWriteArrayList</code> &amp; <code>ConcurrentHashMap</code> iterators are <em>weakly consistent / snapshot</em>.</li>
+      <li><strong>Interview Bonus:</strong> Enables multiple independent concurrent traversals over the same collection and lazy pagination over huge remote datasets.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Implement Java's <code>Iterable&lt;T&gt;</code> and <code>Iterator&lt;T&gt;</code> contracts cleanly without leaking internal data structures.</li>
+    <li>Contrast <strong>external iteration</strong> (<code>for-each</code> / <code>while</code>) against <strong>internal iteration</strong> (<code>forEach</code> / <code>Stream</code>).</li>
+    <li>Support custom traversal orders (e.g., forward, reverse, filtered, or lazily paginated) over the same aggregate.</li>
+    <li>Explain <strong>fail-fast</strong> (<code>ConcurrentModificationException</code>) vs. <strong>snapshot/weakly consistent</strong> iterators accurately.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Traversing Collections Without Peeking Inside</h2>
+
+<div class="deep-dive-only">
+  <p>Suppose your music app has a <code>Playlist</code> stored internally as an array, a <code>SocialGraph</code> stored as an adjacency list, and a <code>Catalog</code> fetched lazily 20 rows at a time from a remote database. Every caller wants the exact same thing: <em>"Give me the items one by one until there are none left."</em> If callers had to index into arrays for playlists, walk linked pointers for trees, and track page tokens for databases, every caller would break the instant you changed an internal data structure.</p>
+
+  <p>The <strong>Iterator Pattern</strong> extracts traversal state (the current cursor position) into a dedicated object exposing a uniform <code>hasNext()</code> / <code>next()</code> API. Because the cursor lives inside the iterator—not inside the collection—multiple callers can iterate the exact same collection concurrently at completely different speeds and positions.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">📖 Real-World Analogy — Bookmarks in a Shared Book</div>
+    <p>A library book is an aggregate collection of pages. When you read it, you do not tear out pages or scribble "I am on page 42" on the cover. Instead, you slip in a <strong>bookmark</strong> (an <em>Iterator</em>). You and your friend can even read the same book in parallel with two separate bookmarks—one on page 12 and one on page 185—without interfering with each other or knowing how the printer bound the spine.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You are building a media player whose <code>Playlist</code> holds tracks internally in a compact backing array (or could later switch to a doubly-linked list or lazy remote cursor). Clients need to:</p>
+  <ul>
+    <li>Walk through tracks using Java's enhanced <code>for (Track t : playlist)</code> syntax.</li>
+    <li>Support <strong>multiple independent cursors</strong> (e.g., UI rendering the list while an audio thread plays the next song).</li>
+    <li>Add alternative traversal strategies (such as <strong>filtered</strong> or <strong>reverse</strong> iteration) without bloating <code>Playlist</code> with traversal flags.</li>
+  </ul>
+</div>
+
+<h2 id="before-naive">3. Before — Leaking Internal Arrays &amp; Index State</h2>
+
+<div class="deep-dive-only">
+  <p>A naive collection exposes its raw backing storage or embeds a single cursor field inside the collection itself:</p>
+  <pre><code class="language-java">public class NaivePlaylist {
+    private final String[] songs = new String[100];
+    private int size = 0;
+    private int cursor = 0; // Single shared cursor breaks nested/concurrent loops!
+
+    public String[] getSongsArray() {
+        return songs; // Leaks internal representation &amp; allows callers to corrupt it!
+    }
+
+    public String nextSong() {
+        return cursor &lt; size ? songs[cursor++] : null;
+    }
+}</code></pre>
+  <p>Two simultaneous loops overwrite the same <code>cursor</code>, returning <code>getSongsArray()</code> lets callers mutate the backing array directly, and switching from <code>String[]</code> to a <code>LinkedList</code> or database page fetcher breaks every caller.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern — External vs. Internal Iteration</h2>
+
+<div class="deep-dive-only">
+  <p>Java 8+ gives you two complementary ways to iterate:</p>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Style</th>
+          <th>Who Controls the Loop?</th>
+          <th>Java Syntax Example</th>
+          <th>Best For</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>External Iteration</strong></td>
+          <td>The <strong>caller</strong> explicitly calls <code>hasNext()</code> / <code>next()</code></td>
+          <td><code>for (Track t : playlist)</code> or <code>while (it.hasNext())</code></td>
+          <td>Stepping two iterators in lockstep, pausing mid-stream, early custom breaks</td>
+        </tr>
+        <tr>
+          <td><strong>Internal Iteration</strong></td>
+          <td>The <strong>collection/library</strong> drives the loop internally</td>
+          <td><code>playlist.forEach(...)</code> or <code>stream().filter(...).toList()</code></td>
+          <td>Declarative pipelines, readable transforms, easy parallelization</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p>By implementing <code>Iterable&lt;T&gt;</code>, your custom collection gets <strong>both</strong> for free: enhanced <code>for-each</code> loops (external) and the default <code>forEach(Consumer&lt;? super T&gt;)</code> method (internal)!</p>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Type in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Aggregate Interface</strong></td>
+        <td><code>java.lang.Iterable&lt;Track&gt;</code></td>
+        <td>Factory method <code>iterator()</code> that returns a fresh traversal cursor.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Aggregate</strong></td>
+        <td><code>Playlist</code></td>
+        <td>Stores tracks privately and exposes <code>iterator()</code> plus optional <code>reverseIterator()</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Iterator Interface</strong></td>
+        <td><code>java.util.Iterator&lt;Track&gt;</code></td>
+        <td>Declares <code>hasNext()</code> and <code>next()</code> (throws <code>NoSuchElementException</code> when exhausted).</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Iterators</strong></td>
+        <td><code>ForwardIterator</code>, <code>ReverseIterator</code></td>
+        <td>Hold private cursor index state so multiple traversals never interfere.</td>
+      </tr>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td><code>IteratorDemo</code></td>
+        <td>Traverses tracks uniformly without knowing how <code>Playlist</code> stores them.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Iterator Pattern — Custom Playlist Traversal",
+      "subtitle": "Click any class to inspect its attributes, methods, and relationships",
+      "classes": [
+        {
+          "id": "iterable",
+          "name": "Iterable&lt;T&gt;",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+iterator(): Iterator&lt;T&gt;", "+forEach(action: Consumer): void"],
+          "responsibility": "Standard JDK aggregate contract enabling enhanced for-each loops."
+        },
+        {
+          "id": "iterator",
+          "name": "Iterator&lt;T&gt;",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+hasNext(): boolean", "+next(): T"],
+          "responsibility": "Uniform cursor API hiding underlying storage structure."
+        },
+        {
+          "id": "playlist",
+          "name": "Playlist",
+          "layer": "entity",
+          "attributes": ["-tracks: Track[]", "-size: int", "-modCount: int"],
+          "methods": ["+add(track: Track): void", "+iterator(): Iterator&lt;Track&gt;", "+reverseIterator(): Iterator&lt;Track&gt;"],
+          "responsibility": "Owns private backing storage and tracks structural modifications."
+        },
+        {
+          "id": "fwd",
+          "name": "ForwardIterator",
+          "layer": "service",
+          "attributes": ["-cursor: int", "-expectedModCount: int"],
+          "methods": ["+hasNext(): boolean", "+next(): Track"],
+          "responsibility": "Fail-fast forward cursor traversing 0 .. size-1."
+        },
+        {
+          "id": "rev",
+          "name": "ReverseIterator",
+          "layer": "service",
+          "attributes": ["-cursor: int", "-expectedModCount: int"],
+          "methods": ["+hasNext(): boolean", "+next(): Track"],
+          "responsibility": "Fail-fast reverse cursor traversing size-1 .. 0."
+        },
+        {
+          "id": "track",
+          "name": "Track",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+title: String", "+artist: String"],
+          "methods": [],
+          "responsibility": "Immutable domain element stored inside the Playlist."
+        }
+      ],
+      "relations": [
+        { "from": "playlist", "to": "iterable", "type": "implements" },
+        { "from": "fwd", "to": "iterator", "type": "implements" },
+        { "from": "rev", "to": "iterator", "type": "implements" },
+        { "from": "playlist", "to": "fwd", "type": "dependency", "label": "creates" },
+        { "from": "playlist", "to": "rev", "type": "dependency", "label": "creates" },
+        { "from": "playlist", "to": "track", "type": "composition", "label": "holds" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Cursor Traversal</h2>
+
+<p>Step through the interactive animation below to watch the caller request elements from the <code>Playlist [A, B, C]</code> solely through the cursor iterator's <code>hasNext()</code> / <code>next()</code> contract.</p>
+
+<div data-widget="anim-dp-iterator"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.ConcurrentModificationException;
+import java.util.Iterator;
+import java.util.NoSuchElementException;
+
+public class IteratorDemo {
+
+    record Track(String title, String artist) {
+        @Override public String toString() {
+            return title + " - " + artist;
+        }
+    }
+
+    // Concrete Aggregate implementing standard JDK Iterable&lt;Track&gt;
+    static class Playlist implements Iterable&lt;Track&gt; {
+        private Track[] tracks = new Track[4];
+        private int size = 0;
+        private int modCount = 0; // Enables fail-fast iteration
+
+        void add(Track track) {
+            if (size == tracks.length) {
+                tracks = Arrays.copyOf(tracks, tracks.length * 2);
+            }
+            tracks[size++] = track;
+            modCount++;
+        }
+
+        int size() {
+            return size;
+        }
+
+        @Override
+        public Iterator&lt;Track&gt; iterator() {
+            return new ForwardIterator();
+        }
+
+        public Iterator&lt;Track&gt; reverseIterator() {
+            return new ReverseIterator();
+        }
+
+        private class ForwardIterator implements Iterator&lt;Track&gt; {
+            private int cursor = 0;
+            private final int expectedModCount = modCount;
+
+            @Override
+            public boolean hasNext() {
+                return cursor &lt; size;
+            }
+
+            @Override
+            public Track next() {
+                checkForConcurrentModification();
+                if (!hasNext()) {
+                    throw new NoSuchElementException("No more tracks in playlist");
+                }
+                return tracks[cursor++];
+            }
+
+            private void checkForConcurrentModification() {
+                if (modCount != expectedModCount) {
+                    throw new ConcurrentModificationException("Playlist modified during iteration");
+                }
+            }
+        }
+
+        private class ReverseIterator implements Iterator&lt;Track&gt; {
+            private int cursor = size - 1;
+            private final int expectedModCount = modCount;
+
+            @Override
+            public boolean hasNext() {
+                return cursor &gt;= 0;
+            }
+
+            @Override
+            public Track next() {
+                if (modCount != expectedModCount) {
+                    throw new ConcurrentModificationException("Playlist modified during iteration");
+                }
+                if (!hasNext()) {
+                    throw new NoSuchElementException("No more tracks in playlist");
+                }
+                return tracks[cursor--];
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        Playlist playlist = new Playlist();
+        playlist.add(new Track("A", "Artist 1"));
+        playlist.add(new Track("B", "Artist 2"));
+        playlist.add(new Track("C", "Artist 3"));
+
+        // 1. External iteration via enhanced for-each
+        System.out.println("Forward (for-each):");
+        for (Track track : playlist) {
+            System.out.println("  &gt; " + track);
+        }
+
+        // 2. Internal iteration via Iterable.forEach (Java 8+)
+        System.out.println("Internal (forEach lambda):");
+        playlist.forEach(t -&gt; System.out.println("  * " + t));
+
+        // 3. Independent reverse traversal
+        System.out.println("Reverse:");
+        Iterator&lt;Track&gt; rev = playlist.reverseIterator();
+        while (rev.hasNext()) {
+            System.out.println("  &lt; " + rev.next());
+        }
+
+        // 4. Two independent cursors running side-by-side
+        Iterator&lt;Track&gt; it1 = playlist.iterator();
+        Iterator&lt;Track&gt; it2 = playlist.iterator();
+        System.out.println("Concurrent cursors: it1=" + it1.next().title()
+            + ", it2=" + it2.next().title()
+            + ", it1=" + it1.next().title());
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">Forward (for-each):
+  &gt; A - Artist 1
+  &gt; B - Artist 2
+  &gt; C - Artist 3
+Internal (forEach lambda):
+  * A - Artist 1
+  * B - Artist 2
+  * C - Artist 3
+Reverse:
+  &lt; C - Artist 3
+  &lt; B - Artist 2
+  &lt; A - Artist 1
+Concurrent cursors: it1=A, it2=A, it1=B</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Encapsulated backing array:</strong> No caller ever receives <code>Track[] tracks</code> directly. You can swap the backing store to a <code>LinkedList</code> or database cursor tomorrow without changing a single client loop.</li>
+    <li><strong><code>modCount</code> fail-fast safety:</strong> Just like <code>java.util.ArrayList</code>, each iterator snapshots <code>expectedModCount = modCount</code>. Structural mutation during iteration fails loudly with <code>ConcurrentModificationException</code> instead of silently skipping or duplicating tracks.</li>
+    <li><strong>Contract compliance:</strong> Always throw <code>NoSuchElementException</code> if <code>next()</code> is called when <code>hasNext()</code> is <code>false</code>, matching the official <code>java.util.Iterator</code> specification.</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Exposed Array &amp; Shared Cursor)</th>
+        <th>After (Iterator Pattern)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Encapsulation</strong></td>
+        <td>Callers can mutate backing array directly</td>
+        <td>Backing storage remains completely private</td>
+      </tr>
+      <tr>
+        <td><strong>Multiple loops</strong></td>
+        <td>Shared cursor corrupts nested iterations</td>
+        <td>Each <code>iterator()</code> call returns an independent cursor</td>
+      </tr>
+      <tr>
+        <td><strong>Traversal strategies</strong></td>
+        <td>Needs messy flags inside collection</td>
+        <td>Cleanly add <code>reverseIterator()</code> or filtered iterators</td>
+      </tr>
+      <tr>
+        <td><strong>JDK integration</strong></td>
+        <td>Custom <code>nextSong()</code> API</td>
+        <td>Works natively with <code>for-each</code> and <code>forEach()</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Single Responsibility (SRP):</strong> <code>Playlist</code> manages track storage; iterator classes manage traversal cursor state.</li>
+  <li><strong>Open/Closed (OCP):</strong> New traversal orders (e.g., <code>ShuffleIterator</code>, <code>FilteredIterator</code>) can be added without modifying caller loops.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Java Collections Framework:</strong> <code>ArrayList</code>, <code>HashSet</code>, <code>TreeMap</code>, and <code>LinkedList</code> all implement <code>Iterable</code>/<code>Iterator</code> so caller code is storage-agnostic.</li>
+  <li><strong>JDBC <code>ResultSet</code>:</strong> Streams database query rows lazily through a cursor without loading millions of rows into RAM at once.</li>
+  <li><strong>Spring Data / Cloud SDK Pagination:</strong> Paginated iterators transparently fetch the next HTTP/DB page inside <code>hasNext()</code> / <code>next()</code> when the current page buffer runs out.</li>
+  <li><strong>Java <code>Stream</code> &amp; <code>Spliterator</code>:</strong> Modern internal iteration powering filter/map/reduce pipelines and fork-join parallelism.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Hides internal representation (array, list, tree, remote page).</li>
+      <li>Supports multiple concurrent independent traversals.</li>
+      <li>Enables lazy loading of large or infinite sequences.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li>Overkill for simple internal code that just wraps a <code>List</code> — expose <code>Collections.unmodifiableList(...)</code> when appropriate.</li>
+      <li>Fail-fast iterators are <em>best-effort</em>, not a substitute for proper thread synchronization.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Iterator when:</strong> you build a custom aggregate (tree, graph, ring buffer, paginated API client) or need multiple/lazy traversal modes without leaking internals.</li>
+  <li><strong>Avoid Iterator when:</strong> your class already holds a standard <code>List</code> with no custom traversal logic — simply return <code>List.copyOf(items)</code> or an unmodifiable view.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/composite">Composite</a>: Iterators are commonly used to traverse tree-shaped Composite hierarchies (DFS / BFS).</li>
+  <li><a href="#/chapter/design-patterns/factory-method">Factory Method</a>: <code>Iterable.iterator()</code> is itself a Factory Method returning the right concrete iterator for the collection.</li>
+  <li><a href="#/chapter/design-patterns/visitor">Visitor</a>: Often combined with Iterator to execute different operations on each visited element.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Modifying a collection inside a <code>for-each</code> loop:</strong> Calling <code>list.remove(x)</code> during iteration throws <code>ConcurrentModificationException</code>. Use <code>it.remove()</code> or <code>list.removeIf(...)</code> instead.</li>
+    <li><strong>Returning <code>null</code> when exhausted instead of throwing <code>NoSuchElementException</code>:</strong> Violates the JDK <code>Iterator</code> contract and causes confusing <code>NullPointerException</code>s.</li>
+    <li><strong>Doing side-effecting work in <code>hasNext()</code> carelessly:</strong> Calling <code>hasNext()</code> twice in a row must be idempotent and return the same boolean without advancing the cursor.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. What is the difference between a fail-fast iterator and a fail-safe (weakly consistent) iterator in Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A <strong>fail-fast</strong> iterator (e.g., <code>ArrayList</code>, <code>HashMap</code>) checks a <code>modCount</code> counter and throws <code>ConcurrentModificationException</code> immediately on best-effort detection of structural modification. A <strong>snapshot / weakly consistent</strong> iterator (e.g., <code>CopyOnWriteArrayList</code> snapshots the array; <code>ConcurrentHashMap</code> is weakly consistent) does <em>not</em> throw <code>ConcurrentModificationException</code> and safely tolerates concurrent updates.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. When would you choose external iteration over Java Streams (internal iteration)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Choose <strong>external iteration</strong> when you need to advance two collections in lockstep (like merging two sorted streams), pause and resume iteration across calls, mutate via <code>iterator.remove()</code>, or throw checked exceptions cleanly. Choose <strong>internal iteration (Streams)</strong> for expressive filter/map/reduce pipelines.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why should a collection implement Iterable&lt;T&gt; rather than Iterator&lt;T&gt; directly?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If a collection implements <code>Iterator&lt;T&gt;</code> itself, it can only hold one cursor and gets exhausted after a single pass. Implementing <code>Iterable&lt;T&gt;</code> makes the collection a <em>factory</em> that produces a brand-new, independent <code>Iterator&lt;T&gt;</code> on every loop.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-iterator">
+  <script type="application/json">
+    {
+      "title": "Iterator Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which contract must a custom Java collection implement to work with enhanced for-each loops?",
+          "options": [
+            "java.util.Iterator&lt;T&gt; only",
+            "java.lang.Iterable&lt;T&gt;",
+            "java.lang.Comparable&lt;T&gt;",
+            "java.io.Serializable"
+          ],
+          "answer": 1,
+          "explanation": "Enhanced for-each syntax compiles down to calling iterable.iterator() and looping with hasNext()/next()."
+        },
+        {
+          "type": "True / False",
+          "question": "Calling iterator.hasNext() multiple times in a row without calling next() should advance the cursor each time.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. hasNext() must be idempotent — it only reports whether another element is available without consuming it."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your code throws ConcurrentModificationException when removing matching items inside a for (String s : list) loop. What is the cleanest fix?",
+          "options": [
+            "Catch and ignore ConcurrentModificationException.",
+            "Use list.removeIf(predicate) or call iterator.remove() on an explicit Iterator.",
+            "Switch from ArrayList to LinkedList.",
+            "Make the loop index static."
+          ],
+          "answer": 1,
+          "explanation": "list.removeIf() or iterator.remove() updates the iterator's expectedModCount properly instead of triggering fail-fast detection."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why is Iterator especially valuable for a paginated REST API client returning 100,000 log records?",
+          "options": [
+            "It loads all 100,000 records into memory in the constructor.",
+            "It hides page tokens and fetches the next page lazily only when the caller asks for more elements.",
+            "It prevents the caller from stopping early.",
+            "It eliminates the need for network retries."
+          ],
+          "answer": 1,
+          "explanation": "Lazy cursor iteration keeps memory usage bounded to a single page and stops fetching immediately if the caller breaks early."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Build a lazy <strong>PaginatedIterator&lt;T&gt;</strong> wrapper:</p>
+  <ol>
+    <li>Accept a <code>Function&lt;Integer, List&lt;T&gt;&gt; pageFetcher</code> that returns the items for page <code>0, 1, 2...</code> (or an empty list when done).</li>
+    <li>Fetch page <code>0</code> lazily on first access, and automatically fetch page <code>n + 1</code> only when the current page buffer is exhausted.</li>
+    <li>Verify that calling <code>next()</code> only twice never fetches page 1 or later.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Iterator</strong> decouples traversal logic and cursor state from the collection's internal storage.</li>
+    <li>Implement <code>Iterable&lt;T&gt;</code> (not <code>Iterator&lt;T&gt;</code>) on your aggregate so multiple independent loops work concurrently.</li>
+    <li>Prefer <strong>internal iteration</strong> (Streams/<code>forEach</code>) for readable pipelines and <strong>external iteration</strong> for lockstep, resumable, or lazy control.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/composite">Composite</a> · <a href="#/chapter/design-patterns/factory-method">Factory Method</a> · <a href="#/chapter/design-patterns/visitor">Visitor</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/mediator">Behavioral: Mediator →</a></li>
+  </ul>
+</div>

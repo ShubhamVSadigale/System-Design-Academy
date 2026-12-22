@@ -1,0 +1,484 @@
+<!-- Phase 4 Structural Pattern 7: Proxy -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Proxy Pattern — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Provide a <strong>surrogate or placeholder</strong> for another object to <strong>control access</strong> to it (same interface as the real subject).</li>
+      <li><strong>The 4 Classic Proxy Types:</strong>
+        <ul>
+          <li><strong>Virtual Proxy:</strong> Lazy-loads expensive resources (e.g., high-res images, heavy DB graphs) only when actually accessed.</li>
+          <li><strong>Protection Proxy:</strong> Enforces authentication/authorization (RBAC) before forwarding calls.</li>
+          <li><strong>Remote Proxy:</strong> Local stub hiding network/RPC serialization (gRPC stubs, Java RMI).</li>
+          <li><strong>Caching Proxy:</strong> Stores expensive results in memory so repeat calls return instantly without touching the real subject.</li>
+        </ul>
+      </li>
+      <li><strong>Proxy vs Decorator:</strong> Identical UML shape! <strong>Proxy</strong> <em>controls access &amp; lifecycle</em> (often creating/managing the real subject internally); <strong>Decorator</strong> <em>adds stackable behaviors</em> chosen and assembled by the client.</li>
+      <li><strong>JDK &amp; Spring Examples:</strong> <code>java.lang.reflect.Proxy</code> (dynamic proxies), Spring AOP proxies (<code>@Transactional</code>, <code>@Cacheable</code>, <code>@PreAuthorize</code> — JDK dynamic proxy or CGLIB), Hibernate lazy-loading entity proxies.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain and differentiate all four classic Proxy variants: <strong>Virtual</strong>, <strong>Protection</strong>, <strong>Remote</strong>, and <strong>Caching</strong>.</li>
+    <li>Implement a Java 17 <code>CachingAuthProxy</code> (plus lazy Virtual Proxy behavior) protecting a heavy <code>RealVideoService</code>.</li>
+    <li>Explain how Spring Boot uses dynamic proxies to power <code>@Transactional</code> and <code>@Cacheable</code> — including the infamous <em>self-invocation pitfall</em>.</li>
+    <li>Articulate the exact difference between <strong>Proxy</strong>, <strong>Decorator</strong>, and <strong>Adapter</strong> in interviews.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> Standing In Front of an Expensive or Sensitive Object</h2>
+
+<p>Suppose your streaming app loads videos from a heavy <code>RealVideoService</code> backed by S3 and a relational database. Fetching metadata takes 180 ms, only authorized subscribers should access premium videos, and you do not want to instantiate the heavy service until a request actually misses the cache.</p>
+
+<p>If you dump RBAC checks, in-memory caching, and lazy initialization straight inside <code>RealVideoService</code>, business logic turns into a tangled mess. The <strong>Proxy Pattern</strong> places a lightweight surrogate object implementing the <em>exact same</em> <code>VideoService</code> interface in front of <code>RealVideoService</code>. Callers treat the proxy identically to the real service, while the proxy intercepts every call to enforce security, serve cached hits in 1 ms, or defer expensive initialization.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">💳 Real-World Analogy — A Credit Card Is a Proxy for Your Bank Account</div>
+  <p>When you pay at a café, you do not haul a vault of cash out of your bank account. You tap a <strong>credit card</strong> — a proxy implementing the same "pay for goods" interface. Behind the tap, the card network verifies authorization (<strong>Protection Proxy</strong>), checks spending limits, and forwards the settlement request to your bank remotely (<strong>Remote Proxy</strong>). Same interface, controlled access.</p>
+</div>
+
+<h2 id="problem-statement">Problem Statement &amp; Before (Naive Java)</h2>
+
+<p>Hardcoding caching, auth, and lazy-init checks inside the core service violates SRP and forces callers to deal with heavy setup even for rejected or cached calls:</p>
+
+<pre><code class="language-java">// Naive approach: core service mixes S3/DB video loading + auth + caching!
+class NaiveVideoService {
+    private final java.util.Map&lt;String, String&gt; cache = new java.util.HashMap&lt;&gt;();
+
+    public String fetchVideo(String videoId, String userRole) {
+        if (!"USER".equals(userRole) &amp;&amp; !"ADMIN".equals(userRole)) {
+            throw new SecurityException("Access denied");
+        }
+        if (cache.containsKey(videoId)) return cache.get(videoId);
+        // Heavy DB/S3 fetch mixed right into auth &amp; caching code...
+        String data = "HD_STREAM:" + videoId;
+        cache.put(videoId, data);
+        return data;
+    }
+}</code></pre>
+
+<h2 id="understanding-pattern"><span class="level-tag level-2">Level 2 – Technical</span> The 4 Classic Proxy Variants</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Proxy Type</th>
+        <th>Primary Job</th>
+        <th>Real-World Java / System Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Virtual Proxy</strong></td>
+        <td>Defers creating/loading an expensive object until first use (lazy loading).</td>
+        <td>Hibernate lazy-loaded entity/collection proxies; high-res image placeholders.</td>
+      </tr>
+      <tr>
+        <td><strong>Protection Proxy</strong></td>
+        <td>Checks caller permissions/roles before delegating.</td>
+        <td>Spring Security <code>@PreAuthorize</code> method proxies.</td>
+      </tr>
+      <tr>
+        <td><strong>Remote Proxy</strong></td>
+        <td>Local object representing a service living in another JVM/network host.</td>
+        <td>gRPC generated stubs, Java RMI stubs, Feign clients.</td>
+      </tr>
+      <tr>
+        <td><strong>Caching Proxy</strong></td>
+        <td>Caches expensive read results and short-circuits duplicate requests.</td>
+        <td>Spring <code>@Cacheable</code> proxies, CDN edge servers.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p><strong>Proxy vs Decorator (Classic Interview Question):</strong> Although both implement the same interface and wrap another object, <strong>Proxy</strong> manages <em>access/lifecycle</em> (often hiding and lazily creating the real subject itself). <strong>Decorator</strong> adds <em>stackable behaviors</em> assembled explicitly by the caller (e.g., <code>new Log(new Encrypt(sink))</code>).</p>
+
+<h2 id="participants">Pattern Participants</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Java Element</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Subject</strong></td>
+        <td><code>VideoService</code></td>
+        <td>Shared interface implemented by both the proxy and the real service.</td>
+      </tr>
+      <tr>
+        <td><strong>Real Subject</strong></td>
+        <td><code>RealVideoService</code></td>
+        <td>Heavy object performing the actual DB/S3 video lookup.</td>
+      </tr>
+      <tr>
+        <td><strong>Proxy</strong></td>
+        <td><code>CachingAuthVideoProxy</code></td>
+        <td>Intercepts calls to check authorization, serve cache hits, and lazily initialize <code>RealVideoService</code> on first miss.</td>
+      </tr>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td><code>ProxyPatternDemo</code></td>
+        <td>Calls <code>videoService.fetchVideo(...)</code> without caring whether a proxy or real service answers.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Proxy Pattern — Caching, Auth & Lazy Video Proxy",
+      "subtitle": "Click any class to inspect how CachingAuthVideoProxy transparently guards RealVideoService",
+      "classes": [
+        {
+          "id": "subj",
+          "name": "VideoService",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+fetchVideo(videoId: String, role: String): String"],
+          "responsibility": "Shared Subject interface ensuring clients interact with proxy and real subject identically."
+        },
+        {
+          "id": "proxy",
+          "name": "CachingAuthVideoProxy",
+          "layer": "service",
+          "attributes": ["-realService: RealVideoService", "-cache: Map<String, String>"],
+          "methods": ["+fetchVideo(videoId: String, role: String): String", "-getOrInitRealService(): RealVideoService"],
+          "responsibility": "Protection + Caching + Virtual Proxy controlling access and short-circuiting cache hits."
+        },
+        {
+          "id": "real",
+          "name": "RealVideoService",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+fetchVideo(videoId: String, role: String): String"],
+          "responsibility": "Expensive real subject simulating heavy DB/S3 video retrieval."
+        },
+        {
+          "id": "client",
+          "name": "StreamingClient",
+          "layer": "service",
+          "attributes": ["-service: VideoService"],
+          "methods": ["+play(videoId: String, role: String): void"],
+          "responsibility": "Client coding strictly against VideoService."
+        }
+      ],
+      "relations": [
+        { "from": "client", "to": "subj", "type": "association", "label": "uses" },
+        { "from": "proxy", "to": "subj", "type": "implements", "label": "implements" },
+        { "from": "real", "to": "subj", "type": "implements", "label": "implements" },
+        { "from": "proxy", "to": "real", "type": "association", "label": "lazy delegates" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">Execution Flow &amp; Step-by-Step Animation</h2>
+
+<p>Watch the difference between a <strong>cache miss</strong> (forwarded to <code>RealVideoService</code>) and a <strong>cache hit</strong> (short-circuited directly inside <code>CachingAuthProxy</code>):</p>
+
+<div data-widget="anim-dp-proxy"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class ProxyPatternDemo {
+
+    // Subject interface
+    interface VideoService {
+        String fetchVideo(String videoId, String userRole);
+    }
+
+    // Real Subject: expensive to construct &amp; slow to query (DB / S3)
+    static class RealVideoService implements VideoService {
+        RealVideoService() {
+            System.out.println("  [RealVideoService] Initializing heavy S3 &amp; DB pools...");
+        }
+
+        @Override
+        public String fetchVideo(String videoId, String userRole) {
+            System.out.println("  [RealVideoService] Fetching stream '" + videoId + "' from S3 (180ms)...");
+            return "HD_STREAM(" + videoId + ")";
+        }
+    }
+
+    // Combined Protection + Caching + Virtual (Lazy) Proxy
+    static class CachingAuthVideoProxy implements VideoService {
+        private static final Set&lt;String&gt; ALLOWED_ROLES = Set.of("USER", "ADMIN");
+        private final Map&lt;String, String&gt; cache = new ConcurrentHashMap&lt;&gt;();
+        private volatile RealVideoService realService; // lazily created on first miss
+
+        @Override
+        public String fetchVideo(String videoId, String userRole) {
+            // 1. Protection Proxy check
+            if (userRole == null || !ALLOWED_ROLES.contains(userRole)) {
+                System.out.println("  [Proxy] BLOCKED unauthorized role=" + userRole + " for '" + videoId + "'");
+                throw new SecurityException("Access denied for role: " + userRole);
+            }
+
+            // 2. Caching Proxy check (short-circuit on hit!)
+            String cached = cache.get(videoId);
+            if (cached != null) {
+                System.out.println("  [Proxy] CACHE HIT (1ms) for '" + videoId + "'");
+                return cached;
+            }
+
+            // 3. Cache miss -&gt; lazily initialize RealVideoService (Virtual Proxy) &amp; store result
+            System.out.println("  [Proxy] CACHE MISS for '" + videoId + "' -&gt; delegating...");
+            String stream = cache.computeIfAbsent(videoId, id -&gt; getOrInitRealService().fetchVideo(id, userRole));
+            return stream;
+        }
+
+        private RealVideoService getOrInitRealService() {
+            RealVideoService local = realService;
+            if (local == null) {
+                synchronized (this) {
+                    local = realService;
+                    if (local == null) {
+                        local = new RealVideoService();
+                        realService = local;
+                    }
+                }
+            }
+            return local;
+        }
+    }
+
+    public static void main(String[] args) {
+        VideoService videoService = new CachingAuthVideoProxy();
+
+        System.out.println("1. Unauthorized guest request (RealVideoService NOT even created!):");
+        try {
+            videoService.fetchVideo("keynote-2026", "GUEST");
+        } catch (SecurityException ex) {
+            System.out.println("Caught: " + ex.getMessage());
+        }
+
+        System.out.println("\n2. Authorized first request (cache miss -&gt; lazy init + S3 fetch):");
+        System.out.println("Result: " + videoService.fetchVideo("keynote-2026", "USER"));
+
+        System.out.println("\n3. Authorized second request (cache hit -&gt; RealVideoService untouched):");
+        System.out.println("Result: " + videoService.fetchVideo("keynote-2026", "ADMIN"));
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code>1. Unauthorized guest request (RealVideoService NOT even created!):
+  [Proxy] BLOCKED unauthorized role=GUEST for 'keynote-2026'
+Caught: Access denied for role: GUEST
+
+2. Authorized first request (cache miss -&gt; lazy init + S3 fetch):
+  [Proxy] CACHE MISS for 'keynote-2026' -&gt; delegating...
+  [RealVideoService] Initializing heavy S3 &amp; DB pools...
+  [RealVideoService] Fetching stream 'keynote-2026' from S3 (180ms)...
+Result: HD_STREAM(keynote-2026)
+
+3. Authorized second request (cache hit -&gt; RealVideoService untouched):
+  [Proxy] CACHE HIT (1ms) for 'keynote-2026'
+Result: HD_STREAM(keynote-2026)</code></pre>
+
+<h2 id="walkthrough">Code Walkthrough &amp; After vs Before Comparison</h2>
+
+<p>Notice three wins in a single compact class: unauthorized requests are rejected <em>before</em> allocating <code>RealVideoService</code>; the first authorized call lazily creates the real subject using thread-safe double-checked locking; and repeat authorized calls return in 1 ms straight from <code>ConcurrentHashMap</code>.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Aspect</th>
+        <th>Before (All in One Class)</th>
+        <th>After (Proxy)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Separation of Concerns</strong></td>
+        <td>Auth, caching, and S3 I/O tangled together.</td>
+        <td>Core service does S3 I/O only; proxy guards access.</td>
+      </tr>
+      <tr>
+        <td><strong>Startup / Idle Cost</strong></td>
+        <td>Heavy pools created even if unused.</td>
+        <td>Lazy init happens only on first valid cache miss.</td>
+      </tr>
+      <tr>
+        <td><strong>Swapping Cache Policy</strong></td>
+        <td>Modify core business class.</td>
+        <td>Swap or configure the proxy transparently.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid-principles">How Proxy Aligns with SOLID Principles</h2>
+
+<ul>
+  <li><strong>Single Responsibility Principle (SRP):</strong> Cross-cutting concerns (auth, caching, lazy init) stay outside <code>RealVideoService</code>.</li>
+  <li><strong>Open/Closed Principle (OCP):</strong> You can wrap existing services with new access-control or metrics proxies without editing the original service class.</li>
+  <li><strong>Liskov Substitution Principle (LSP):</strong> Proxy implements the exact same <code>VideoService</code> interface and behaves as a valid substitute.</li>
+</ul>
+
+<h2 id="real-world">Real-World Applications (JDK &amp; Spring Boot)</h2>
+
+<ul>
+  <li><strong>Spring AOP Proxies:</strong> Annotations like <code>@Transactional</code>, <code>@Cacheable</code>, <code>@Async</code>, and <code>@PreAuthorize</code> work by wrapping your Spring beans in dynamic proxies (JDK dynamic proxy for interfaces, CGLIB subclass proxy for concrete classes).</li>
+  <li><strong>Hibernate / JPA Lazy Loading:</strong> Calling <code>order.getCustomer()</code> with <code>FetchType.LAZY</code> returns a lightweight Virtual Proxy that fires the SQL <code>SELECT</code> only when you read a property.</li>
+  <li><strong>Java Dynamic Proxies (<code>java.lang.reflect.Proxy</code>):</strong> Built-in JDK mechanism generating runtime proxy classes for any interface.</li>
+  <li><strong>gRPC &amp; Reverse Proxies (Nginx/Envoy):</strong> Remote stubs hide network serialization locally, while Nginx/Envoy proxy HTTP traffic for TLS termination, caching, and rate limiting.</li>
+</ul>
+
+<h2 id="pros-cons">Advantages, Trade-offs &amp; When to Use / Avoid</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Pros &amp; When to Use</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Adds caching, security, logging, or lazy initialization transparently without modifying core services.</li>
+      <li>Controls resource lifecycle cleanly (defers expensive startup costs).</li>
+      <li>Works cleanly even if you cannot modify the real subject class.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Cons &amp; When to Avoid</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Adds extra classes and slight latency per call.</li>
+      <li>Dynamic proxies can confuse debugging stack traces and cause <strong>self-invocation bugs</strong> in Spring!</li>
+      <li><strong>Avoid</strong> adding an empty pass-through proxy with no access-control, caching, or lifecycle responsibility.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="related-patterns">Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/decorator"><strong>Decorator:</strong></a> Same interface wrapping — Decorator <em>enhances behavior</em> in client-assembled stacks; Proxy <em>controls access</em> transparently.</li>
+  <li><a href="#/chapter/design-patterns/adapter"><strong>Adapter:</strong></a> <em>Changes</em> the interface; Proxy keeps the <em>exact same</em> interface.</li>
+  <li><a href="#/chapter/design-patterns/facade"><strong>Facade:</strong></a> Provides a <em>new simplified</em> interface over multiple classes; Proxy matches <em>one</em> subject's interface.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Proxy Mistakes (Including the Classic Spring Trap!)</div>
+  <ul>
+    <li><strong>Spring AOP Self-Invocation Trap:</strong> Calling <code>this.saveOrder()</code> (annotated with <code>@Transactional</code> or <code>@Cacheable</code>) from another method inside the <em>same</em> bean bypasses the Spring proxy completely — so the transaction or cache never activates!</li>
+    <li><strong>Stale Cache Without Eviction/TTL:</strong> A caching proxy holding entries forever serves outdated data and leaks RAM. Use TTL/LRU eviction (e.g., Caffeine or Redis).</li>
+    <li><strong>Forgetting Thread Safety:</strong> Multiple threads share proxies (especially Spring singletons). Always guard lazy init and use thread-safe maps like <code>ConcurrentHashMap</code>.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does calling a @Transactional or @Cacheable method via 'this.method()' fail in Spring Boot?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Spring implements <code>@Transactional</code> and <code>@Cacheable</code> using <strong>dynamic proxies</strong> wrapping the bean. External callers invoke the <em>proxy</em>, which starts the transaction or checks the cache before delegating to the real target bean. When a method inside the target bean calls <code>this.otherMethod()</code>, it invokes the raw object directly — <strong>bypassing the proxy entirely!</strong> Fix it by extracting the method into a separate bean.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Name the 4 classic types of Proxy and give one real example of each.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Virtual</strong> (lazy-loading heavy resources like Hibernate LAZY collections), <strong>Protection</strong> (RBAC / Spring Security <code>@PreAuthorize</code>), <strong>Remote</strong> (gRPC / RMI local client stubs), and <strong>Caching</strong> (Spring <code>@Cacheable</code> or CDN edge caches).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you explain Proxy vs Decorator vs Adapter in one quick table?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Adapter</strong> <em>changes</em> the interface so incompatible classes work together. <strong>Decorator</strong> keeps the <em>same</em> interface to <em>stack extra behaviors</em> dynamically chosen by the client. <strong>Proxy</strong> keeps the <em>same</em> interface to <em>control access</em> (auth, caching, lazy creation, remote calls) to the real object.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-proxy">
+  <script type="application/json">
+    {
+      "title": "Proxy Pattern Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which proxy type defers creating or loading an expensive object until it is actually needed?",
+          "options": [
+            "Protection Proxy",
+            "Virtual Proxy",
+            "Remote Proxy",
+            "Adapter Proxy"
+          ],
+          "answer": 1,
+          "explanation": "A Virtual Proxy acts as a lightweight placeholder and initializes the heavy real subject lazily on first use."
+        },
+        {
+          "type": "True / False",
+          "question": "In Spring Boot, calling an @Cacheable method on the same class via this.getUser() executes through the Spring caching proxy.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Internal self-invocation bypasses the Spring proxy, so caching/transaction advice does not run."
+        },
+        {
+          "type": "Scenario",
+          "question": "A gRPC client calls userStub.getUser(id) as if it were a local Java method, while the stub actually serializes protobuf messages over HTTP/2 to another microservice. Which proxy type is this?",
+          "options": [
+            "Virtual Proxy",
+            "Protection Proxy",
+            "Remote Proxy",
+            "Flyweight Proxy"
+          ],
+          "answer": 2,
+          "explanation": "A Remote Proxy hides network communication and serialization behind a local object with the same contract."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which statement accurately distinguishes Proxy from Decorator?",
+          "options": [
+            "Proxy always changes the interface, while Decorator keeps it the same.",
+            "Proxy controls access/lifecycle (auth, caching, lazy load); Decorator stacks composable behaviors chosen by the caller.",
+            "Proxy uses inheritance while Decorator cannot use composition.",
+            "There is no difference in intent or usage."
+          ],
+          "answer": 1,
+          "explanation": "Both share the same structural shape, so the distinction in GoF and interviews is strictly intent and lifecycle control."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">Practice Exercise</h2>
+<div class="card">
+  <p><strong>Challenge:</strong> Implement a <strong>Protection Proxy</strong> around <code>interface DocumentRepository { void delete(String docId); String read(String docId); }</code>. Allow <code>VIEWER</code> to call <code>read()</code> only, while requiring <code>ADMIN</code> for <code>delete()</code>. Bonus: add a TTL-based cache entry (e.g., record <code>CacheEntry(String value, Instant expiresAt)</code>) to your caching proxy.</p>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Proxy = Controlled Surrogate:</strong> Same interface as the real subject, intercepting calls for lazy init (<strong>Virtual</strong>), RBAC (<strong>Protection</strong>), RPC (<strong>Remote</strong>), or memoization (<strong>Caching</strong>).</li>
+    <li>Watch out for the <strong>Spring AOP self-invocation pitfall</strong> — internal <code>this.method()</code> calls skip the proxy.</li>
+    <li>Congratulations — you have completed all <strong>7 Structural Design Patterns</strong>! Next we move into Behavioral patterns.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/decorator">Decorator</a> · <a href="#/chapter/design-patterns/adapter">Adapter</a> · <a href="#/chapter/design-patterns/facade">Facade</a> · <a href="#/chapter/design-patterns/java-spring-real-world">Patterns in Java JDK &amp; Spring Boot</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/chain-of-responsibility">Behavioral: Chain of Responsibility →</a></li>
+  </ul>
+</div>

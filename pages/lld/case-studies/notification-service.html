@@ -1,0 +1,1349 @@
+<!-- LLD Intermediate Case Study 6: Notification Service -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Notification Service LLD — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Abstractions:</strong> <code>NotificationProvider</code> (Strategy/Adapter per vendor) + <code>RetryPolicy</code> (exponential backoff + jitter) + <code>DeadLetterQueue</code> (failure recovery &amp; replay).</li>
+      <li><strong>Multi-Channel &amp; Failover:</strong> <code>EMAIL</code> (SendGrid → AWS SES), <code>SMS</code> (Twilio → AWS SNS), <code>PUSH</code> (FCM → APNs) stored in an ordered registry <code>Map&lt;NotificationChannel, List&lt;NotificationProvider&gt;&gt;</code>.</li>
+      <li><strong>User Preferences &amp; Quiet Hours:</strong> Enforce channel opt-out, category opt-out (<code>MARKETING</code>), and overnight-wrapping quiet hours (<code>22:00 → 07:00</code>); allow <code>CRITICAL</code> alerts (OTP, fraud) to bypass.</li>
+      <li><strong>Retry Discipline:</strong> Retry <em>only</em> transient faults (<code>503</code>, timeouts, <code>429</code>); fail over immediately on non-retryable <code>4xx</code> errors. Always cap exponential delay and add jitter to stop thundering herds.</li>
+      <li><strong>Durability Guarantee:</strong> When every provider in a channel chain fails, push to a <code>DeadLetterQueue</code> with full error trace for operator inspection and idempotent replay.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Design a clean, <strong>extensible multi-channel notification platform</strong> supporting Email, SMS, and Push with ordered vendor failover per channel.</li>
+    <li>Separate <strong>template rendering</strong>, <strong>preference &amp; quiet-hours evaluation</strong>, <strong>retry/backoff scheduling</strong>, and <strong>DLQ recovery</strong> into cohesive SOLID classes.</li>
+    <li>Implement <strong>Equal-Jitter exponential backoff</strong> with injectable jitter/sleep strategies so retries are production-safe and 100% deterministic in unit tests.</li>
+    <li>Distinguish <strong>retryable vs. non-retryable provider failures</strong> and handle overnight quiet-hours wrap-around without off-by-one timezone bugs.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p>Every modern backend product — e-commerce, banking, ride-hailing, SaaS — needs a reliable <strong>Notification Service</strong> to deliver OTPs, order updates, receipts, and promotional campaigns across <strong>Email</strong>, <strong>SMS</strong>, and <strong>Push</strong>. Naive implementations scatter <code>if (channel == EMAIL) sendGrid.send(...)</code> directly inside business services. When SendGrid returns HTTP <code>503</code>, users miss login OTPs, marketing blasts wake customers at 2:00 AM, and hardcoded copy breaks every time Product edits a subject line.</p>
+
+<p>A production-grade Notification Service acts as a resilient <strong>delivery orchestrator</strong>: it validates and renders parameterized templates, checks per-user opt-out and timezone-aware quiet hours, retries transient outages with capped exponential backoff plus jitter, fails over seamlessly across backup vendors (e.g., <strong>SendGrid → AWS SES</strong>, <strong>Twilio → AWS SNS</strong>, <strong>FCM → APNs</strong>), and captures total delivery failures in a replayable <strong>Dead Letter Queue (DLQ)</strong>.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Corporate Mailroom With Courier Fallback</div>
+  <p>Imagine an executive mailroom. Before mailing a parcel, a clerk checks the recipient's <strong>standing instructions</strong> (no promotional flyers, no knocks between 10 PM and 7 AM unless marked Urgent), fills in a <strong>standard letter template</strong>, and hands it to the primary courier (FedEx). If FedEx has a brief delay, the clerk waits progressively longer before retrying. If FedEx's hub goes down completely, the clerk switches immediately to UPS. If every courier fails, the parcel lands on the <strong>Undeliverable Desk (DLQ)</strong> for later re-dispatch — it is <em>never</em> tossed silently in the trash.</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Maximize delivery reliability across multiple channels and third-party vendors while honoring user preferences, preventing retry storms, and keeping adding a new channel (e.g., WhatsApp or Slack) a zero-rewrite extension.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Upstream Domain Services:</strong> Order, Auth, Billing, and Marketing services submitting typed <code>NotificationRequest</code> payloads.</li>
+      <li><strong>End User:</strong> Configures enabled channels, category opt-outs, timezone, and quiet hours.</li>
+      <li><strong>External Channel Vendors:</strong> SendGrid, AWS SES, Twilio, AWS SNS, FCM, and APNs.</li>
+      <li><strong>Platform Operator / SRE:</strong> Monitors failure counts, repairs credentials/outages, and replays DLQ entries.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>Render Parameterized Template:</strong> Merge <code>{{variable}}</code> placeholders into subject and body; fail fast if required placeholders are missing.</li>
+  <li><strong>Evaluate User Preferences &amp; Quiet Hours:</strong> Skip opted-out channels/categories, defer non-critical notifications during local quiet hours, and allow <code>CRITICAL</code> security alerts (e.g., OTPs) to bypass.</li>
+  <li><strong>Deliver With Retry &amp; Jitter:</strong> Attempt the primary vendor up to <code>maxAttempts</code> for transient faults using capped exponential backoff with jitter; abort retries immediately for permanent <code>4xx</code> rejections.</li>
+  <li><strong>Fail Over Across Providers:</strong> Automatically fall through to the next registered vendor in the channel's priority chain (SendGrid → SES, Twilio → SNS, FCM → APNs).</li>
+  <li><strong>Dead-Letter &amp; Replay:</strong> Enqueue exhausted notifications into the DLQ with full diagnostic history; replay them once vendors recover.</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Support <strong>EMAIL</strong>, <strong>SMS</strong>, and <strong>PUSH</strong> channels with at least two interchangeable providers per channel (SendGrid/SES, Twilio/SNS, FCM/APNs).</li>
+      <li>Manage versioned templates with strict <code>{{var}}</code> placeholder substitution.</li>
+      <li>Enforce user opt-out (per channel and per category) and timezone-aware quiet hours including overnight wrap-around (e.g., <code>22:00 → 07:00</code>).</li>
+      <li>Allow <code>CRITICAL</code> priority notifications to bypass quiet hours and non-regulatory opt-outs.</li>
+      <li>Retry transient provider errors with <strong>capped exponential backoff + jitter</strong>; skip retries on non-retryable <code>4xx</code> faults.</li>
+      <li>Fail over sequentially across backup providers; push to a <strong>Dead Letter Queue</strong> if all providers fail and support <code>replayDeadLetters()</code>.</li>
+      <li>Return a structured <code>DeliveryRecord</code> detailing status, winning provider, attempts, retry delays, and error trail.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Extensibility (OCP):</strong> Adding a new vendor or channel (e.g., Slack, WhatsApp) plugs into the provider registry with zero edits to orchestration logic.</li>
+      <li><strong>Thread Safety:</strong> Concurrent callers can dispatch notifications, update templates, and drain the DLQ without corrupting shared state.</li>
+      <li><strong>Deterministic Testability:</strong> Injectable <code>JitterStrategy</code> and <code>SleepStrategy</code> keep unit tests fast (0 ms sleeps) and assertions exact.</li>
+      <li><strong>Resilience Against Retry Storms:</strong> Capped exponential backoff + jitter prevents synchronized retry waves from crushing recovering vendors.</li>
+      <li><strong>Idempotency Readiness:</strong> Every request carries a stable <code>requestId</code> so downstream gateways and DLQ replays avoid duplicate user alerts.</li>
+      <li><strong>Observability:</strong> Record every attempt, winning vendor, error reason, and backoff delay for auditability and SLO alerts.</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions &amp; Scope Boundaries</h3>
+<ul>
+  <li>This LLD models an in-process Java 17 notification engine with simulated HTTP vendor adapters, in-memory template/preference stores, and an in-memory thread-safe DLQ.</li>
+  <li>Distributed message brokers (Kafka/SQS partitioning), persistent scheduled-delay queues for quiet-hours wakeups, and webhook bounce ingestion belong in the HLD layer (see <a href="#/chapter/hld/message-queues-event-driven">Message Queues, Kafka &amp; RabbitMQ</a>).</li>
+  <li>Email/SMS payloads are pre-sanitized plain text/UTF-8 strings; DKIM signing, unsubscribe headers, and carrier TCP throttling are out of scope.</li>
+  <li>Default channel routing uses priority failover (SendGrid → SES); round-robin or cost-based weighted routing is covered in Section M.</li>
+</ul>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Question</th><th>Why It Matters</th><th>Our Design Decision</th></tr></thead>
+    <tbody>
+      <tr><td>Should retries happen before failover or alternate across providers?</td><td>Determines failure latency vs. staying on the cheaper/preferred primary vendor.</td><td>Retry transient faults up to <code>maxAttempts</code> on the active provider with backoff+jitter, then fail over to the backup. (See Section O for circuit-breaker shortcutting.)</td></tr>
+      <tr><td>Should permanent <code>4xx</code> errors (e.g., invalid token or sender) be retried?</td><td>Retrying deterministic bad requests wastes quota, latency, and vendor reputation.</td><td>Tag exceptions/results with <code>retryable</code> boolean; non-retryable faults skip remaining retries on that vendor and fail over (in case config differs) or DLQ.</td></tr>
+      <tr><td>Can users opt out of OTP or security fraud alerts?</td><td>Security and legal obligations differ sharply from marketing newsletters.</td><td>Model three categories: <code>MARKETING</code>, <code>TRANSACTIONAL</code>, and <code>CRITICAL</code>. Only <code>CRITICAL</code> bypasses quiet hours and channel/category opt-outs.</td></tr>
+      <tr><td>What happens to non-critical notifications triggered during quiet hours?</td><td>Silent dropping loses order updates; sending wakes the user up.</td><td>Return <code>DEFERRED_QUIET_HOURS</code> (and compute/record the eligible local wake time) so a scheduler can re-dispatch at <code>quietEnd</code>.</td></tr>
+      <tr><td>How should missing template variables behave?</td><td>Sending literal <code>Hi {{name}}</code> destroys brand trust and leaks bugs.</td><td>Fail fast with <code>IllegalArgumentException</code> before calling any vendor or consuming retry budget.</td></tr>
+      <tr><td>How do we prevent duplicate sends during retries or DLQ replay?</td><td>Network timeouts can hide a vendor <code>200 OK</code> response.</td><td>Attach <code>requestId</code> as an idempotency key on every <code>RenderedMessage</code> passed to vendors (discussed further in <a href="#/chapter/distributed-systems/idempotency-retries">Idempotency &amp; Retries</a>).</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Entity / Type</th><th>Kind</th><th>Why It Exists &amp; Responsibilities</th></tr></thead>
+    <tbody>
+      <tr><td><code>NotificationChannel</code></td><td>Enum</td><td>Supported delivery media (<code>EMAIL</code>, <code>SMS</code>, <code>PUSH</code>); extensible via registry pattern.</td></tr>
+      <tr><td><code>NotificationCategory</code></td><td>Enum</td><td>Policy tier (<code>MARKETING</code>, <code>TRANSACTIONAL</code>, <code>CRITICAL</code>) governing opt-out and quiet-hours bypass rules.</td></tr>
+      <tr><td><code>DeliveryStatus</code></td><td>Enum</td><td>Final outcome vocabulary: <code>SENT</code>, <code>SKIPPED_OPT_OUT</code>, <code>DEFERRED_QUIET_HOURS</code>, <code>DEAD_LETTERED</code>.</td></tr>
+      <tr><td><code>NotificationRequest</code></td><td>Record</td><td>Immutable inbound command: <code>requestId</code>, <code>userId</code>, <code>channel</code>, <code>category</code>, <code>templateId</code>, <code>recipient</code>, <code>variables</code>, <code>requestedAt</code>.</td></tr>
+      <tr><td><code>NotificationTemplate</code></td><td>Record</td><td>Named subject/body template strings containing <code>{{key}}</code> tokens.</td></tr>
+      <tr><td><code>RenderedMessage</code></td><td>Record</td><td>Idempotent, vendor-ready payload holding <code>requestId</code>, channel, recipient, rendered subject, and rendered body.</td></tr>
+      <tr><td><code>UserPreference</code></td><td>Entity</td><td>Stores disabled channels, opted-out categories, IANA/offset <code>ZoneId</code>, and optional <code>quietStart</code>/<code>quietEnd</code> window.</td></tr>
+      <tr><td><code>ProviderResult</code></td><td>Record</td><td>Outcome of a single vendor call: <code>success</code>, <code>retryable</code>, <code>statusCode</code>, <code>message</code>.</td></tr>
+      <tr><td><code>DeliveryRecord</code></td><td>Record</td><td>Complete audit trace returned to callers (status, winning provider, attempts, delays ms, errors).</td></tr>
+      <tr><td><code>FailedNotification</code></td><td>Record</td><td>DLQ envelope wrapping original <code>NotificationRequest</code>, <code>RenderedMessage</code>, attempt count, and last error.</td></tr>
+      <tr><td><code>NotificationProvider</code></td><td>Interface</td><td>Vendor adapter contract implemented by SendGrid, AWS SES, Twilio, AWS SNS, FCM, and APNs.</td></tr>
+      <tr><td><code>RetryPolicy</code></td><td>Interface</td><td>Strategy calculating max attempts per provider and backoff delay (with jitter) for each retry.</td></tr>
+      <tr><td><code>DeadLetterQueue</code></td><td>Interface</td><td>Storage contract for unrecoverable messages supporting <code>enqueue</code>, <code>drainAll</code>, <code>snapshot</code>, and <code>size</code>.</td></tr>
+      <tr><td><code>TemplateEngine</code></td><td>Service</td><td>Thread-safe template registry and strict regex-based <code>{{var}}</code> renderer.</td></tr>
+      <tr><td><code>PreferenceService</code></td><td>Service</td><td>Evaluates opt-out and overnight-wrapping quiet hours against user timezone.</td></tr>
+      <tr><td><code>NotificationService</code></td><td>Service</td><td>Orchestration facade chaining validation, rendering, preference gates, retry loop, failover, and DLQ replay.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Class Design &amp; Trade-Off Reasoning</h2>
+
+<p>The design keeps <strong>four independent axes of change</strong> cleanly decoupled so changes to one never ripple into another:</p>
+<ul>
+  <li><strong>Vendor / Channel Axis (<code>NotificationProvider</code>):</strong> Each third-party vendor implements a single 3-method interface. <code>NotificationService</code> stores an ordered <code>Map&lt;NotificationChannel, CopyOnWriteArrayList&lt;NotificationProvider&gt;&gt;</code>, so promoting AWS SES above SendGrid or plugging in a brand-new Slack webhook adapter takes one registration call.</li>
+  <li><strong>Retry Math Axis (<code>RetryPolicy</code>):</strong> Separating delay math from the loop avoids burying bit-shifts and randomness inside <code>NotificationService</code>. Injecting a <code>SleepStrategy</code> (<code>long -&gt; void</code>) and <code>JitterStrategy</code> (<code>(half, attempt) -&gt; long</code>) guarantees instantaneous, deterministic unit tests.</li>
+  <li><strong>Content Axis (<code>TemplateEngine</code>):</strong> Product copy lives in versioned <code>NotificationTemplate</code> records rather than string concatenation in Java code. Regex matcher validates every placeholder so no unresolved <code>{{token}}</code> ever reaches a customer.</li>
+  <li><strong>Recovery Axis (<code>DeadLetterQueue</code>):</strong> Decoupling DLQ storage lets production swap <code>InMemoryDeadLetterQueue</code> for an SQS/Kafka dead-letter topic without touching retry or failover logic.</li>
+</ul>
+
+<div class="callout callout-warning">
+  <div class="callout-title">Subtle Pitfall — Equal Jitter vs. No Jitter</div>
+  <p style="margin-bottom:0;">Plain exponential backoff (<code>200ms, 400ms, 800ms</code>) still synchronizes thousands of workers that all failed during the exact same 10-second vendor blip. <strong>Equal Jitter</strong> splits each capped delay in half: <code>delay = (exp / 2) + random(0, exp / 2)</code>. You keep a guaranteed minimum cooling period (preventing instant hammering) while spreading retries evenly across the upper half to flatten traffic spikes.</p>
+</div>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Notification Service — Multi-Provider Failover, Retry & DLQ UML",
+      "subtitle": "Click any class to inspect contracts, failover routing, template rendering, preference checks, and DLQ recovery",
+      "classes": [
+        {
+          "id": "provider",
+          "name": "NotificationProvider",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ channel(): NotificationChannel", "+ providerName(): String", "+ send(msg: RenderedMessage): ProviderResult"],
+          "responsibility": "Unified Adapter/Strategy contract implemented by every third-party Email, SMS, or Push vendor.",
+          "notes": "Hides SDK specifics (SendGrid HTTP, Twilio REST, FCM gRPC) behind one stable boundary."
+        },
+        {
+          "id": "retrypolicy",
+          "name": "RetryPolicy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ maxAttemptsPerProvider(): int", "+ nextDelayMillis(attempt: int): long"],
+          "responsibility": "Strategy defining retry budget and delay progression after transient vendor failures.",
+          "notes": "Swappable between EqualJitter, FullJitter, FixedDelay, or NoRetry."
+        },
+        {
+          "id": "dlq",
+          "name": "DeadLetterQueue",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ enqueue(item: FailedNotification)", "+ drainAll(): List<FailedNotification>", "+ snapshot(): List<FailedNotification>", "+ size(): int"],
+          "responsibility": "Captures notifications that exhausted every provider in their channel chain for audit and replay.",
+          "notes": "Backed by InMemoryDeadLetterQueue in LLD; swap for SQS/Kafka in production."
+        },
+        {
+          "id": "service",
+          "name": "NotificationService",
+          "layer": "service",
+          "attributes": ["- providersByChannel: Map<Channel, List>", "- templateEngine: TemplateEngine", "- preferenceService: PreferenceService", "- retryPolicy: RetryPolicy", "- dlq: DeadLetterQueue", "- sleeper: SleepStrategy"],
+          "methods": ["+ registerProvider(p: NotificationProvider)", "+ send(req: NotificationRequest): DeliveryRecord", "+ replayDeadLetters(): List<DeliveryRecord>", "+ getHistory(): List<DeliveryRecord>"],
+          "responsibility": "Central orchestrator enforcing render -> preference gate -> retry with backoff -> failover -> DLQ.",
+          "notes": "Uses CopyOnWriteArrayList per channel for lock-free reads during vendor dispatch."
+        },
+        {
+          "id": "templates",
+          "name": "TemplateEngine",
+          "layer": "service",
+          "attributes": ["- templates: ConcurrentHashMap<String, NotificationTemplate>"],
+          "methods": ["+ registerTemplate(t: NotificationTemplate)", "+ render(req: NotificationRequest): RenderedMessage"],
+          "responsibility": "Substitutes {{variable}} tokens safely and fails fast on missing template IDs or variables.",
+          "notes": "Compiled static Pattern keeps rendering fast and allocation-light."
+        },
+        {
+          "id": "prefs",
+          "name": "PreferenceService",
+          "layer": "service",
+          "attributes": ["- preferences: ConcurrentHashMap<String, UserPreference>"],
+          "methods": ["+ upsert(pref: UserPreference)", "+ evaluate(req: NotificationRequest): PreferenceDecision"],
+          "responsibility": "Enforces channel opt-out, category opt-out, quiet-hours windows, and CRITICAL bypass policy.",
+          "notes": "Handles overnight windows (22:00 -> 07:00) in the user's configured ZoneId."
+        },
+        {
+          "id": "backoff",
+          "name": "ExponentialBackoffRetryPolicy",
+          "layer": "service",
+          "attributes": ["- maxAttempts: int", "- baseDelayMs: long", "- maxDelayMs: long", "- jitterSource: LongBinaryOperator"],
+          "methods": ["+ maxAttemptsPerProvider(): int", "+ nextDelayMillis(attempt: int): long"],
+          "responsibility": "Computes capped Equal-Jitter exponential backoff delays with injectable determinism.",
+          "notes": "Formula: exp = min(cap, base * 2^(attempt-1)); half = exp/2; return half + jitter(half)."
+        },
+        {
+          "id": "vendors",
+          "name": "SendGrid / SES / Twilio / SNS / FCM / APNs",
+          "layer": "service",
+          "attributes": ["- name: String", "- channel: NotificationChannel", "- scriptedFailures: Queue<ProviderResult>"],
+          "methods": ["+ send(msg: RenderedMessage): ProviderResult", "+ queueFailures(...)"],
+          "responsibility": "Concrete provider adapters wired into ordered per-channel failover lists.",
+          "notes": "Base class SimulatedProvider keeps vendor boilerplate minimal for testing failover."
+        },
+        {
+          "id": "memdlq",
+          "name": "InMemoryDeadLetterQueue",
+          "layer": "service",
+          "attributes": ["- queue: ConcurrentLinkedQueue<FailedNotification>"],
+          "methods": ["+ enqueue(item)", "+ drainAll(): List", "+ snapshot(): List", "+ size(): int"],
+          "responsibility": "Lock-free thread-safe DLQ preserving FIFO failure order for replay.",
+          "notes": "Implements DeadLetterQueue."
+        },
+        {
+          "id": "request",
+          "name": "NotificationRequest",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ requestId: String", "+ userId: String", "+ channel: NotificationChannel", "+ category: NotificationCategory", "+ templateId: String", "+ variables: Map<String, String>"],
+          "methods": ["+ NotificationRequest(...)"],
+          "responsibility": "Immutable delivery request carrying idempotency key, target channel, template, and timestamp.",
+          "notes": "Defensive Map.copyOf prevents callers from mutating variables mid-retry."
+        },
+        {
+          "id": "prefentity",
+          "name": "UserPreference",
+          "layer": "entity",
+          "attributes": ["- userId: String", "- disabledChannels: Set", "- optedOutCategories: Set", "- quietStart: LocalTime", "- quietEnd: LocalTime", "- zone: ZoneId"],
+          "methods": ["+ isChannelDisabled(ch): boolean", "+ isCategoryOptedOut(cat): boolean", "+ isInQuietHours(instant): boolean"],
+          "responsibility": "Encapsulates user opt-out flags and timezone-local quiet-hours interval math.",
+          "notes": "Immutable sets avoid accidental mutation under concurrency."
+        },
+        {
+          "id": "enums",
+          "name": "Channel / Category / DeliveryStatus",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["EMAIL, SMS, PUSH", "MARKETING, TRANSACTIONAL, CRITICAL", "SENT, SKIPPED_OPT_OUT, DEFERRED_QUIET_HOURS, DEAD_LETTERED"],
+          "methods": [],
+          "responsibility": "Type-safe domain vocabulary across routing, preferences, and audit records.",
+          "notes": "Prevents fragile string comparisons."
+        }
+      ],
+      "relations": [
+        { "from": "vendors", "to": "provider", "type": "implements" },
+        { "from": "backoff", "to": "retrypolicy", "type": "implements" },
+        { "from": "memdlq", "to": "dlq", "type": "implements" },
+        { "from": "service", "to": "provider", "type": "aggregation", "label": "ordered chains", "mult": "1..*" },
+        { "from": "service", "to": "templates", "type": "composition", "label": "renders via" },
+        { "from": "service", "to": "prefs", "type": "composition", "label": "checks via" },
+        { "from": "service", "to": "retrypolicy", "type": "aggregation", "label": "backoff" },
+        { "from": "service", "to": "dlq", "type": "aggregation", "label": "dead-letters" },
+        { "from": "prefs", "to": "prefentity", "type": "composition", "label": "stores", "mult": "0..*" },
+        { "from": "service", "to": "request", "type": "dependency", "label": "processes" },
+        { "from": "vendors", "to": "enums", "type": "dependency", "label": "tags channel" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram &amp; Live Failover Simulator</h2>
+
+<p>Trace how an inbound <code>NotificationRequest</code> moves through rendering, preference gating, retries with jittered exponential backoff, provider failover, and DLQ fallback:</p>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 880 390" role="img" aria-label="Notification Service Retry, Failover and DLQ Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="ns-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="ns-ok" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#10b981" stroke-width="1.8"></path>
+      </marker>
+      <marker id="ns-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#f43f5e" stroke-width="1.8"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="10.8" font-weight="700" text-anchor="middle">
+      <rect x="16" y="12" width="120" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="76" y="32" fill="var(--text-primary)">NotificationSvc</text>
+      <line x1="76" y1="44" x2="76" y2="372" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="172" y="12" width="112" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="228" y="32" fill="var(--text-primary)">TemplateEngine</text>
+      <line x1="228" y1="44" x2="228" y2="372" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="318" y="12" width="114" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="375" y="32" fill="var(--text-primary)">PreferenceSvc</text>
+      <line x1="375" y1="44" x2="375" y2="372" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="466" y="12" width="112" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="522" y="32" fill="var(--text-primary)">Primary (SendGrid)</text>
+      <line x1="522" y1="44" x2="522" y2="372" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="610" y="12" width="112" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="1.4"></rect>
+      <text x="666" y="32" fill="var(--text-primary)">Backup (AWS SES)</text>
+      <line x1="666" y1="44" x2="666" y2="372" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="752" y="12" width="110" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f43f5e" stroke-width="1.4"></rect>
+      <text x="807" y="32" fill="var(--text-primary)">DLQ Storage</text>
+      <line x1="807" y1="44" x2="807" y2="372" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="9.2">
+      <line x1="76" y1="74" x2="224" y2="74" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#ns-arr)"></line>
+      <text x="150" y="68" text-anchor="middle" fill="var(--text-secondary)">1. render(req) → {{vars}}</text>
+
+      <line x1="76" y1="106" x2="371" y2="106" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#ns-arr)"></line>
+      <text x="223" y="100" text-anchor="middle" fill="var(--text-secondary)">2. evaluate(req) [opt-out / quiet hrs]</text>
+
+      <rect x="52" y="124" width="498" height="106" rx="8" fill="rgba(245,158,11,0.06)" stroke="#f59e0b" stroke-dasharray="5 3"></rect>
+      <text x="64" y="140" fill="#f59e0b" font-weight="700">RETRY LOOP [maxAttempts = 3, Equal-Jitter Backoff]</text>
+
+      <line x1="76" y1="160" x2="518" y2="160" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#ns-arr)"></line>
+      <text x="297" y="154" text-anchor="middle" fill="var(--text-secondary)">3. attempt 1..3: send(renderedMsg)</text>
+
+      <line x1="522" y1="186" x2="80" y2="186" stroke="#f43f5e" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ns-err)"></line>
+      <text x="297" y="180" text-anchor="middle" fill="#f43f5e">4. 503 transient → sleep(137ms), sleep(274ms)</text>
+
+      <text x="297" y="214" text-anchor="middle" fill="#f59e0b">5. primary exhausted (or 4xx non-retryable) → FAILOVER</text>
+
+      <line x1="76" y1="256" x2="662" y2="256" stroke="#10b981" stroke-width="1.7" marker-end="url(#ns-ok)"></line>
+      <text x="369" y="250" text-anchor="middle" fill="#10b981">6. send(renderedMsg) via backup provider</text>
+
+      <line x1="666" y1="286" x2="80" y2="286" stroke="#10b981" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#ns-ok)"></line>
+      <text x="369" y="280" text-anchor="middle" fill="#10b981">7. 200 OK → record DeliveryStatus.SENT</text>
+
+      <rect x="52" y="306" width="778" height="52" rx="8" fill="rgba(244,63,94,0.06)" stroke="#f43f5e" stroke-dasharray="5 3"></rect>
+      <text x="64" y="322" fill="#f43f5e" font-weight="700">ALT: ALL PROVIDERS FAILED</text>
+      <line x1="76" y1="342" x2="803" y2="342" stroke="#f43f5e" stroke-width="1.7" marker-end="url(#ns-err)"></line>
+      <text x="440" y="336" text-anchor="middle" fill="#f43f5e">8. enqueue(FailedNotification) → status = DEAD_LETTERED (replayable later)</text>
+    </g>
+  </svg>
+</div>
+
+<h3>Interactive Failover, Backoff &amp; DLQ Simulator</h3>
+<p>Toggle outages on the primary and backup vendors below and trigger a send to observe exponential backoff, failover, and Dead Letter Queue routing live:</p>
+<div data-widget="sim-notification"></div>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> Delivery Lifecycle State Diagram</h2>
+
+<p>Every notification travels through a strict directed lifecycle before reaching a terminal (or replayable) outcome:</p>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 880 250" role="img" aria-label="Notification Delivery State Machine Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="ns-st" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="var(--text-secondary)" stroke-width="1.7"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="10.8" font-weight="700" text-anchor="middle">
+      <rect x="20" y="92" width="102" height="44" rx="9" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.8"></rect>
+      <text x="71" y="118" fill="var(--text-primary)">CREATED</text>
+
+      <rect x="164" y="92" width="112" height="44" rx="9" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.6"></rect>
+      <text x="220" y="118" fill="var(--text-primary)">RENDERED</text>
+
+      <rect x="318" y="92" width="122" height="44" rx="9" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.6"></rect>
+      <text x="379" y="112" fill="var(--text-primary)">PREF CHECK</text>
+      <text x="379" y="126" fill="var(--text-muted)" font-size="9">Opt-out / Quiet</text>
+
+      <rect x="302" y="16" width="154" height="36" rx="8" fill="rgba(148,163,184,0.12)" stroke="#94a3b8" stroke-width="1.4"></rect>
+      <text x="379" y="38" fill="var(--text-secondary)" font-size="10">SKIPPED_OPT_OUT</text>
+
+      <rect x="302" y="178" width="154" height="36" rx="8" fill="rgba(245,158,11,0.12)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="379" y="200" fill="#f59e0b" font-size="10">DEFERRED_QUIET_HOURS</text>
+
+      <rect x="494" y="92" width="126" height="44" rx="9" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.6"></rect>
+      <text x="557" y="112" fill="var(--text-primary)">DISPATCHING</text>
+      <text x="557" y="126" fill="var(--text-muted)" font-size="9">Retry / Failover</text>
+
+      <rect x="692" y="38" width="160" height="42" rx="9" fill="rgba(16,185,129,0.12)" stroke="#10b981" stroke-width="1.8"></rect>
+      <text x="772" y="64" fill="#10b981">SENT (200 OK)</text>
+
+      <rect x="692" y="146" width="160" height="42" rx="9" fill="rgba(244,63,94,0.12)" stroke="#f43f5e" stroke-width="1.8"></rect>
+      <text x="772" y="172" fill="#f43f5e">DEAD_LETTERED</text>
+    </g>
+
+    <g fill="none" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#ns-st)">
+      <line x1="122" y1="114" x2="160" y2="114"></line>
+      <line x1="276" y1="114" x2="314" y2="114"></line>
+      <line x1="379" y1="92" x2="379" y2="56"></line>
+      <line x1="379" y1="136" x2="379" y2="174"></line>
+      <line x1="440" y1="114" x2="490" y2="114"></line>
+      <path d="M 620 104 L 688 64"></path>
+      <path d="M 620 124 L 688 164"></path>
+      <path d="M 772 188 Q 772 232 557 232 Q 557 180 557 140" stroke="#8b5cf6" stroke-dasharray="5 3"></path>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="8.8" fill="var(--text-muted)">
+      <text x="141" y="106" text-anchor="middle">vars ok</text>
+      <text x="415" y="76">opted out</text>
+      <text x="421" y="160">quiet hours</text>
+      <text x="466" y="106" text-anchor="middle">allow</text>
+      <text x="650" y="74" text-anchor="middle" fill="#10b981">ok</text>
+      <text x="652" y="158" text-anchor="middle" fill="#f43f5e">all fail</text>
+      <text x="665" y="226" text-anchor="middle" fill="#8b5cf6">replayDeadLetters()</text>
+    </g>
+  </svg>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Status</th><th>Trigger Condition</th><th>Calls External Vendor?</th><th>Follow-Up Action</th></tr></thead>
+    <tbody>
+      <tr><td><code>SKIPPED_OPT_OUT</code></td><td>Channel disabled or category opted out (and not <code>CRITICAL</code>)</td><td>No</td><td>Record metric; never retry</td></tr>
+      <tr><td><code>DEFERRED_QUIET_HOURS</code></td><td>User local time falls in <code>[quietStart, quietEnd)</code> (and not <code>CRITICAL</code>)</td><td>No</td><td>Hold in scheduler until <code>quietEnd</code></td></tr>
+      <tr><td><code>SENT</code></td><td>Any provider in channel chain returns <code>success = true</code></td><td>Yes (1+ attempts)</td><td>Persist winning vendor &amp; audit trace</td></tr>
+      <tr><td><code>DEAD_LETTERED</code></td><td>All registered providers exhausted retries or failed permanently</td><td>Yes</td><td>Alert on-call; call <code>replayDeadLetters()</code> post-recovery</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<p>Package layout for a clean, modular multi-channel Java 17 project:</p>
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">text</span><span>Package Structure</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>com.sda.notification
+├── model/       NotificationChannel, NotificationCategory, DeliveryStatus,
+│                NotificationRequest, NotificationTemplate, RenderedMessage,
+│                UserPreference, ProviderResult, DeliveryRecord, FailedNotification
+├── template/    TemplateEngine
+├── preference/  PreferenceDecision, PreferenceService
+├── retry/       RetryPolicy, ExponentialBackoffRetryPolicy, SleepStrategy
+├── provider/    NotificationProvider, SimulatedProvider,
+│                SendGridProvider, SesProvider, TwilioProvider, SnsProvider, FcmProvider, ApnsProvider
+├── dlq/         DeadLetterQueue, InMemoryDeadLetterQueue
+├── service/     NotificationService
+└── NotificationDemo</code></pre>
+</div>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="ns-model">1. Models &amp; Enums</button>
+    <button type="button" class="tab-btn" data-tab="ns-core">2. Templates, Prefs &amp; Retry</button>
+    <button type="button" class="tab-btn" data-tab="ns-providers">3. Providers, DLQ &amp; Service</button>
+    <button type="button" class="tab-btn" data-tab="ns-demo">4. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="ns-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>model/* — Domain Records, Enums &amp; Quiet-Hours Entity</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.notification.model;
+
+import java.time.Instant;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+
+public enum NotificationChannel { EMAIL, SMS, PUSH }
+
+public enum NotificationCategory { MARKETING, TRANSACTIONAL, CRITICAL }
+
+public enum DeliveryStatus {
+    SENT,
+    SKIPPED_OPT_OUT,
+    DEFERRED_QUIET_HOURS,
+    DEAD_LETTERED
+}
+
+public record NotificationRequest(
+        String requestId,
+        String userId,
+        NotificationChannel channel,
+        NotificationCategory category,
+        String templateId,
+        String recipient,
+        Map&lt;String, String&gt; variables,
+        Instant requestedAt
+) {
+    public NotificationRequest {
+        Objects.requireNonNull(requestId, "requestId required");
+        Objects.requireNonNull(userId, "userId required");
+        Objects.requireNonNull(channel, "channel required");
+        Objects.requireNonNull(category, "category required");
+        Objects.requireNonNull(templateId, "templateId required");
+        Objects.requireNonNull(recipient, "recipient required");
+        Objects.requireNonNull(requestedAt, "requestedAt required");
+        variables = Map.copyOf(variables == null ? Map.of() : variables);
+    }
+}
+
+public record NotificationTemplate(
+        String templateId,
+        String subjectPattern,
+        String bodyPattern
+) {
+    public NotificationTemplate {
+        Objects.requireNonNull(templateId);
+        Objects.requireNonNull(subjectPattern);
+        Objects.requireNonNull(bodyPattern);
+    }
+}
+
+public record RenderedMessage(
+        String requestId,
+        NotificationChannel channel,
+        String recipient,
+        String subject,
+        String body
+) {}
+
+public record ProviderResult(
+        boolean success,
+        boolean retryable,
+        int statusCode,
+        String detail
+) {
+    public static ProviderResult ok(String detail) {
+        return new ProviderResult(true, false, 200, detail);
+    }
+
+    public static ProviderResult transientFailure(int statusCode, String detail) {
+        return new ProviderResult(false, true, statusCode, detail);
+    }
+
+    public static ProviderResult permanentFailure(int statusCode, String detail) {
+        return new ProviderResult(false, false, statusCode, detail);
+    }
+}
+
+public record DeliveryRecord(
+        String requestId,
+        NotificationChannel channel,
+        DeliveryStatus status,
+        String providerUsed,
+        int totalAttempts,
+        List&lt;Long&gt; retryDelaysMs,
+        String reason
+) {
+    public DeliveryRecord {
+        retryDelaysMs = List.copyOf(retryDelaysMs == null ? List.of() : retryDelaysMs);
+    }
+}
+
+public record FailedNotification(
+        NotificationRequest request,
+        RenderedMessage renderedMessage,
+        int totalAttempts,
+        List&lt;String&gt; errorHistory
+) {
+    public FailedNotification {
+        errorHistory = List.copyOf(errorHistory);
+    }
+}
+
+public final class UserPreference {
+    private final String userId;
+    private final Set&lt;NotificationChannel&gt; disabledChannels;
+    private final Set&lt;NotificationCategory&gt; optedOutCategories;
+    private final LocalTime quietStart;
+    private final LocalTime quietEnd;
+    private final ZoneId zone;
+
+    public UserPreference(
+            String userId,
+            Set&lt;NotificationChannel&gt; disabledChannels,
+            Set&lt;NotificationCategory&gt; optedOutCategories,
+            LocalTime quietStart,
+            LocalTime quietEnd,
+            ZoneId zone
+    ) {
+        this.userId = Objects.requireNonNull(userId);
+        this.disabledChannels = Set.copyOf(disabledChannels);
+        this.optedOutCategories = Set.copyOf(optedOutCategories);
+        this.quietStart = quietStart;
+        this.quietEnd = quietEnd;
+        this.zone = Objects.requireNonNull(zone);
+    }
+
+    public String getUserId() { return userId; }
+    public boolean isChannelDisabled(NotificationChannel channel) {
+        return disabledChannels.contains(channel);
+    }
+    public boolean isCategoryOptedOut(NotificationCategory category) {
+        return optedOutCategories.contains(category);
+    }
+
+    public boolean isInQuietHours(Instant instant) {
+        if (quietStart == null || quietEnd == null || quietStart.equals(quietEnd)) {
+            return false;
+        }
+        LocalTime local = instant.atZone(zone).toLocalTime();
+        // Handle both daytime (13:00-15:00) and overnight wrap (22:00-07:00)
+        if (quietStart.isBefore(quietEnd)) {
+            return !local.isBefore(quietStart) &amp;&amp; local.isBefore(quietEnd);
+        }
+        return !local.isBefore(quietStart) || local.isBefore(quietEnd);
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="ns-core">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>template/*, preference/* &amp; retry/*</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">// --- package com.sda.notification.template ---
+package com.sda.notification.template;
+
+import com.sda.notification.model.NotificationRequest;
+import com.sda.notification.model.NotificationTemplate;
+import com.sda.notification.model.RenderedMessage;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class TemplateEngine {
+    private static final Pattern TOKEN = Pattern.compile("\\{\\{([a-zA-Z0-9_]+)}}");
+    private final ConcurrentHashMap&lt;String, NotificationTemplate&gt; templates = new ConcurrentHashMap&lt;&gt;();
+
+    public void registerTemplate(NotificationTemplate template) {
+        templates.put(template.templateId(), template);
+    }
+
+    public RenderedMessage render(NotificationRequest req) {
+        NotificationTemplate template = templates.get(req.templateId());
+        if (template == null) {
+            throw new IllegalArgumentException("Unknown template: " + req.templateId());
+        }
+        String subject = substitute(template.subjectPattern(), req.variables(), req.templateId());
+        String body = substitute(template.bodyPattern(), req.variables(), req.templateId());
+        return new RenderedMessage(req.requestId(), req.channel(), req.recipient(), subject, body);
+    }
+
+    private String substitute(String pattern, Map&lt;String, String&gt; vars, String templateId) {
+        Matcher matcher = TOKEN.matcher(pattern);
+        StringBuilder out = new StringBuilder();
+        while (matcher.find()) {
+            String key = matcher.group(1);
+            String value = vars.get(key);
+            if (value == null) {
+                throw new IllegalArgumentException(
+                        "Missing variable '" + key + "' for template " + templateId);
+            }
+            matcher.appendReplacement(out, Matcher.quoteReplacement(value));
+        }
+        matcher.appendTail(out);
+        return out.toString();
+    }
+}
+
+// --- package com.sda.notification.preference ---
+package com.sda.notification.preference;
+
+import com.sda.notification.model.NotificationCategory;
+import com.sda.notification.model.NotificationRequest;
+import com.sda.notification.model.UserPreference;
+
+import java.util.concurrent.ConcurrentHashMap;
+
+public record PreferenceDecision(boolean allowed, boolean quietHoursDeferred, String reason) {
+    public static PreferenceDecision permit() {
+        return new PreferenceDecision(true, false, "Allowed by user preferences");
+    }
+    public static PreferenceDecision optOut(String reason) {
+        return new PreferenceDecision(false, false, reason);
+    }
+    public static PreferenceDecision deferQuietHours(String reason) {
+        return new PreferenceDecision(false, true, reason);
+    }
+}
+
+public class PreferenceService {
+    private final ConcurrentHashMap&lt;String, UserPreference&gt; preferences = new ConcurrentHashMap&lt;&gt;();
+
+    public void upsert(UserPreference pref) {
+        preferences.put(pref.getUserId(), pref);
+    }
+
+    public PreferenceDecision evaluate(NotificationRequest req) {
+        // Security/OTP notifications bypass quiet hours and optional opt-outs
+        if (req.category() == NotificationCategory.CRITICAL) {
+            return PreferenceDecision.permit();
+        }
+        UserPreference pref = preferences.get(req.userId());
+        if (pref == null) {
+            return PreferenceDecision.permit();
+        }
+        if (pref.isChannelDisabled(req.channel())) {
+            return PreferenceDecision.optOut("Channel " + req.channel() + " disabled by user");
+        }
+        if (pref.isCategoryOptedOut(req.category())) {
+            return PreferenceDecision.optOut("Category " + req.category() + " opted out by user");
+        }
+        if (pref.isInQuietHours(req.requestedAt())) {
+            return PreferenceDecision.deferQuietHours("Inside user quiet hours");
+        }
+        return PreferenceDecision.permit();
+    }
+}
+
+// --- package com.sda.notification.retry ---
+package com.sda.notification.retry;
+
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.LongBinaryOperator;
+
+@FunctionalInterface
+public interface SleepStrategy {
+    void pauseMillis(long millis);
+}
+
+public interface RetryPolicy {
+    int maxAttemptsPerProvider();
+    long nextDelayMillis(int failedAttemptNumber);
+}
+
+public class ExponentialBackoffRetryPolicy implements RetryPolicy {
+    private final int maxAttempts;
+    private final long baseDelayMs;
+    private final long maxDelayMs;
+    private final LongBinaryOperator jitterSource;
+
+    public ExponentialBackoffRetryPolicy(int maxAttempts, long baseDelayMs, long maxDelayMs) {
+        this(maxAttempts, baseDelayMs, maxDelayMs,
+                (half, attempt) -&gt; half &lt;= 0 ? 0 : ThreadLocalRandom.current().nextLong(half + 1));
+    }
+
+    // Injectable jitter function enables 100% deterministic unit tests
+    public ExponentialBackoffRetryPolicy(
+            int maxAttempts,
+            long baseDelayMs,
+            long maxDelayMs,
+            LongBinaryOperator jitterSource
+    ) {
+        if (maxAttempts &lt; 1 || baseDelayMs &lt; 0 || maxDelayMs &lt; baseDelayMs) {
+            throw new IllegalArgumentException("Invalid retry policy configuration");
+        }
+        this.maxAttempts = maxAttempts;
+        this.baseDelayMs = baseDelayMs;
+        this.maxDelayMs = maxDelayMs;
+        this.jitterSource = jitterSource;
+    }
+
+    @Override
+    public int maxAttemptsPerProvider() { return maxAttempts; }
+
+    @Override
+    public long nextDelayMillis(int failedAttemptNumber) {
+        int shift = Math.min(failedAttemptNumber - 1, 30);
+        long exp = Math.min(maxDelayMs, baseDelayMs * (1L &lt;&lt; shift));
+        long half = exp / 2;
+        long jitter = Math.max(0, Math.min(half, jitterSource.applyAsLong(half, failedAttemptNumber)));
+        return Math.min(maxDelayMs, half + jitter); // Equal Jitter
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="ns-providers">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>provider/*, dlq/* &amp; NotificationService.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">// --- package com.sda.notification.provider ---
+package com.sda.notification.provider;
+
+import com.sda.notification.model.NotificationChannel;
+import com.sda.notification.model.ProviderResult;
+import com.sda.notification.model.RenderedMessage;
+
+import java.util.ArrayDeque;
+import java.util.Deque;
+
+public interface NotificationProvider {
+    NotificationChannel channel();
+    String providerName();
+    ProviderResult send(RenderedMessage message);
+}
+
+public abstract class SimulatedProvider implements NotificationProvider {
+    private final NotificationChannel channel;
+    private final String name;
+    private final Deque&lt;ProviderResult&gt; scriptedFailures = new ArrayDeque&lt;&gt;();
+
+    protected SimulatedProvider(NotificationChannel channel, String name) {
+        this.channel = channel;
+        this.name = name;
+    }
+
+    public synchronized void queueFailure(ProviderResult failure) {
+        scriptedFailures.addLast(failure);
+    }
+
+    @Override public NotificationChannel channel() { return channel; }
+    @Override public String providerName() { return name; }
+
+    @Override
+    public synchronized ProviderResult send(RenderedMessage message) {
+        if (!scriptedFailures.isEmpty()) {
+            return scriptedFailures.removeFirst();
+        }
+        return ProviderResult.ok("Accepted by " + name + " [idempotencyKey=" + message.requestId() + "]");
+    }
+}
+
+public class SendGridProvider extends SimulatedProvider {
+    public SendGridProvider() { super(NotificationChannel.EMAIL, "SendGrid"); }
+}
+public class SesProvider extends SimulatedProvider {
+    public SesProvider() { super(NotificationChannel.EMAIL, "AWS-SES"); }
+}
+public class TwilioProvider extends SimulatedProvider {
+    public TwilioProvider() { super(NotificationChannel.SMS, "Twilio"); }
+}
+public class SnsProvider extends SimulatedProvider {
+    public SnsProvider() { super(NotificationChannel.SMS, "AWS-SNS"); }
+}
+public class FcmProvider extends SimulatedProvider {
+    public FcmProvider() { super(NotificationChannel.PUSH, "FCM"); }
+}
+public class ApnsProvider extends SimulatedProvider {
+    public ApnsProvider() { super(NotificationChannel.PUSH, "APNs"); }
+}
+
+// --- package com.sda.notification.dlq ---
+package com.sda.notification.dlq;
+
+import com.sda.notification.model.FailedNotification;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ConcurrentLinkedQueue;
+
+public interface DeadLetterQueue {
+    void enqueue(FailedNotification item);
+    List&lt;FailedNotification&gt; drainAll();
+    List&lt;FailedNotification&gt; snapshot();
+    int size();
+}
+
+public class InMemoryDeadLetterQueue implements DeadLetterQueue {
+    private final ConcurrentLinkedQueue&lt;FailedNotification&gt; queue = new ConcurrentLinkedQueue&lt;&gt;();
+
+    @Override public void enqueue(FailedNotification item) { queue.add(item); }
+
+    @Override
+    public List&lt;FailedNotification&gt; drainAll() {
+        List&lt;FailedNotification&gt; batch = new ArrayList&lt;&gt;();
+        FailedNotification item;
+        while ((item = queue.poll()) != null) {
+            batch.add(item);
+        }
+        return batch;
+    }
+
+    @Override public List&lt;FailedNotification&gt; snapshot() { return List.copyOf(queue); }
+    @Override public int size() { return queue.size(); }
+}
+
+// --- package com.sda.notification.service ---
+package com.sda.notification.service;
+
+import com.sda.notification.dlq.DeadLetterQueue;
+import com.sda.notification.model.*;
+import com.sda.notification.preference.PreferenceDecision;
+import com.sda.notification.preference.PreferenceService;
+import com.sda.notification.provider.NotificationProvider;
+import com.sda.notification.retry.RetryPolicy;
+import com.sda.notification.retry.SleepStrategy;
+import com.sda.notification.template.TemplateEngine;
+
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+public class NotificationService {
+    private final Map&lt;NotificationChannel, CopyOnWriteArrayList&lt;NotificationProvider&gt;&gt; providers =
+            new EnumMap&lt;&gt;(NotificationChannel.class);
+    private final TemplateEngine templateEngine;
+    private final PreferenceService preferenceService;
+    private final RetryPolicy retryPolicy;
+    private final DeadLetterQueue dlq;
+    private final SleepStrategy sleeper;
+    private final List&lt;DeliveryRecord&gt; history = new CopyOnWriteArrayList&lt;&gt;();
+
+    public NotificationService(
+            TemplateEngine templateEngine,
+            PreferenceService preferenceService,
+            RetryPolicy retryPolicy,
+            DeadLetterQueue dlq,
+            SleepStrategy sleeper
+    ) {
+        this.templateEngine = Objects.requireNonNull(templateEngine);
+        this.preferenceService = Objects.requireNonNull(preferenceService);
+        this.retryPolicy = Objects.requireNonNull(retryPolicy);
+        this.dlq = Objects.requireNonNull(dlq);
+        this.sleeper = Objects.requireNonNull(sleeper);
+        for (NotificationChannel ch : NotificationChannel.values()) {
+            providers.put(ch, new CopyOnWriteArrayList&lt;&gt;());
+        }
+    }
+
+    public void registerProvider(NotificationProvider provider) {
+        providers.get(provider.channel()).add(Objects.requireNonNull(provider));
+    }
+
+    public DeliveryRecord send(NotificationRequest request) {
+        // Step 1: Fail fast on missing template or missing {{variable}}
+        RenderedMessage rendered = templateEngine.render(request);
+
+        // Step 2: Check opt-out &amp; quiet hours (CRITICAL bypasses)
+        PreferenceDecision pref = preferenceService.evaluate(request);
+        if (!pref.allowed()) {
+            DeliveryStatus status = pref.quietHoursDeferred()
+                    ? DeliveryStatus.DEFERRED_QUIET_HOURS
+                    : DeliveryStatus.SKIPPED_OPT_OUT;
+            DeliveryRecord skipped = new DeliveryRecord(
+                    request.requestId(), request.channel(), status,
+                    "NONE", 0, List.of(), pref.reason());
+            history.add(skipped);
+            return skipped;
+        }
+
+        // Step 3: Dispatch across ordered channel providers with retry &amp; failover
+        return dispatch(request, rendered);
+    }
+
+    private DeliveryRecord dispatch(NotificationRequest request, RenderedMessage rendered) {
+        List&lt;NotificationProvider&gt; chain = providers.get(request.channel());
+        if (chain == null || chain.isEmpty()) {
+            throw new IllegalStateException("No providers registered for " + request.channel());
+        }
+
+        int totalAttempts = 0;
+        List&lt;Long&gt; delays = new ArrayList&lt;&gt;();
+        List&lt;String&gt; errors = new ArrayList&lt;&gt;();
+
+        for (NotificationProvider provider : chain) {
+            int max = retryPolicy.maxAttemptsPerProvider();
+            for (int attempt = 1; attempt &lt;= max; attempt++) {
+                totalAttempts++;
+                ProviderResult result = provider.send(rendered);
+                if (result.success()) {
+                    DeliveryRecord ok = new DeliveryRecord(
+                            request.requestId(), request.channel(), DeliveryStatus.SENT,
+                            provider.providerName(), totalAttempts, delays, result.detail());
+                    history.add(ok);
+                    return ok;
+                }
+                errors.add(provider.providerName() + "#" + attempt + "=" + result.statusCode() + ":" + result.detail());
+                if (!result.retryable()) {
+                    break; // Permanent 4xx on this provider -&gt; fail over immediately
+                }
+                if (attempt &lt; max) {
+                    long delayMs = retryPolicy.nextDelayMillis(attempt);
+                    delays.add(delayMs);
+                    sleeper.pauseMillis(delayMs);
+                }
+            }
+        }
+
+        // Step 4: Every vendor failed -&gt; persist to Dead Letter Queue
+        dlq.enqueue(new FailedNotification(request, rendered, totalAttempts, errors));
+        DeliveryRecord dead = new DeliveryRecord(
+                request.requestId(), request.channel(), DeliveryStatus.DEAD_LETTERED,
+                "NONE", totalAttempts, delays, String.join("; ", errors));
+        history.add(dead);
+        return dead;
+    }
+
+    public List&lt;DeliveryRecord&gt; replayDeadLetters() {
+        List&lt;FailedNotification&gt; batch = dlq.drainAll();
+        List&lt;DeliveryRecord&gt; outcomes = new ArrayList&lt;&gt;();
+        for (FailedNotification failed : batch) {
+            outcomes.add(dispatch(failed.request(), failed.renderedMessage()));
+        }
+        return outcomes;
+    }
+
+    public List&lt;DeliveryRecord&gt; getHistory() { return List.copyOf(history); }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="ns-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>NotificationDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.notification;
+
+import com.sda.notification.dlq.InMemoryDeadLetterQueue;
+import com.sda.notification.model.*;
+import com.sda.notification.preference.PreferenceService;
+import com.sda.notification.provider.*;
+import com.sda.notification.retry.ExponentialBackoffRetryPolicy;
+import com.sda.notification.service.NotificationService;
+import com.sda.notification.template.TemplateEngine;
+
+import java.time.Instant;
+import java.time.LocalTime;
+import java.time.ZoneOffset;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+public class NotificationDemo {
+    public static void main(String[] args) {
+        TemplateEngine templates = new TemplateEngine();
+        templates.registerTemplate(new NotificationTemplate(
+                "ORDER_SHIPPED", "Order {{orderId}} shipped",
+                "Hi {{name}}, your order {{orderId}} is on the way!"));
+        templates.registerTemplate(new NotificationTemplate(
+                "WEEKLY_PROMO", "Weekend Deal",
+                "Save {{percent}}% now, {{name}}!"));
+        templates.registerTemplate(new NotificationTemplate(
+                "SECURITY_OTP", "Verification Code",
+                "Your code is {{otp}}."));
+
+        PreferenceService prefs = new PreferenceService();
+        prefs.upsert(new UserPreference(
+                "u-101",
+                Set.of(),
+                Set.of(NotificationCategory.MARKETING),
+                LocalTime.of(22, 0),
+                LocalTime.of(7, 0),
+                ZoneOffset.UTC));
+
+        // Deterministic Equal-Jitter: jitter = (attempt * 37) % (half + 1)
+        ExponentialBackoffRetryPolicy retry = new ExponentialBackoffRetryPolicy(
+                3, 200L, 1000L, (half, attempt) -&gt; (attempt * 37L) % (half + 1));
+        InMemoryDeadLetterQueue dlq = new InMemoryDeadLetterQueue();
+        NotificationService service = new NotificationService(templates, prefs, retry, dlq, ms -&gt; {});
+
+        SendGridProvider sendGrid = new SendGridProvider();
+        SesProvider ses = new SesProvider();
+        TwilioProvider twilio = new TwilioProvider();
+        SnsProvider sns = new SnsProvider();
+        FcmProvider fcm = new FcmProvider();
+        ApnsProvider apns = new ApnsProvider();
+
+        // Register ordered failover chains per channel
+        service.registerProvider(sendGrid);
+        service.registerProvider(ses);
+        service.registerProvider(twilio);
+        service.registerProvider(sns);
+        service.registerProvider(fcm);
+        service.registerProvider(apns);
+
+        // Scenario 1: SendGrid suffers 503 outage -&gt; 3 attempts, failover to AWS-SES
+        for (int i = 0; i &lt; 3; i++) {
+            sendGrid.queueFailure(ProviderResult.transientFailure(503, "Service Unavailable"));
+        }
+        DeliveryRecord r1 = service.send(new NotificationRequest(
+                "REQ-1", "u-101", NotificationChannel.EMAIL, NotificationCategory.TRANSACTIONAL,
+                "ORDER_SHIPPED", "riya@example.com",
+                Map.of("name", "Riya", "orderId", "ORD-77"),
+                Instant.parse("2026-12-21T14:00:00Z")));
+        print(r1);
+
+        // Scenario 2: User opted out of MARKETING
+        DeliveryRecord r2 = service.send(new NotificationRequest(
+                "REQ-2", "u-101", NotificationChannel.EMAIL, NotificationCategory.MARKETING,
+                "WEEKLY_PROMO", "riya@example.com",
+                Map.of("name", "Riya", "percent", "25"),
+                Instant.parse("2026-12-21T14:05:00Z")));
+        print(r2);
+
+        // Scenario 3: Overnight quiet hours (23:30 UTC inside 22:00-07:00)
+        DeliveryRecord r3 = service.send(new NotificationRequest(
+                "REQ-3", "u-101", NotificationChannel.PUSH, NotificationCategory.TRANSACTIONAL,
+                "ORDER_SHIPPED", "device-token-1",
+                Map.of("name", "Riya", "orderId", "ORD-78"),
+                Instant.parse("2026-12-21T23:30:00Z")));
+        print(r3);
+
+        // Scenario 4: CRITICAL OTP bypasses quiet hours; Twilio returns non-retryable 400
+        twilio.queueFailure(ProviderResult.permanentFailure(400, "Invalid sender ID"));
+        DeliveryRecord r4 = service.send(new NotificationRequest(
+                "REQ-4", "u-101", NotificationChannel.SMS, NotificationCategory.CRITICAL,
+                "SECURITY_OTP", "+919876543210",
+                Map.of("otp", "849201"),
+                Instant.parse("2026-12-21T23:31:00Z")));
+        print(r4);
+
+        // Scenario 5: Both FCM &amp; APNs down -&gt; exhausted and pushed to DLQ
+        for (int i = 0; i &lt; 3; i++) {
+            fcm.queueFailure(ProviderResult.transientFailure(503, "FCM overloaded"));
+            apns.queueFailure(ProviderResult.transientFailure(503, "APNs timeout"));
+        }
+        DeliveryRecord r5 = service.send(new NotificationRequest(
+                "REQ-5", "u-101", NotificationChannel.PUSH, NotificationCategory.CRITICAL,
+                "SECURITY_OTP", "device-token-1",
+                Map.of("otp", "551029"),
+                Instant.parse("2026-12-21T23:32:00Z")));
+        print(r5);
+        System.out.println("DLQ size after total outage: " + dlq.size());
+
+        // Scenario 6: Replay DLQ once FCM recovers
+        List&lt;DeliveryRecord&gt; replayed = service.replayDeadLetters();
+        for (DeliveryRecord rec : replayed) {
+            System.out.println("REPLAY -&gt; " + rec.requestId() + " | " + rec.status()
+                    + " | provider=" + rec.providerUsed() + " | attempts=" + rec.totalAttempts());
+        }
+        System.out.println("DLQ size after replay: " + dlq.size());
+
+        // Scenario 7: Missing template variable fails fast
+        try {
+            service.send(new NotificationRequest(
+                    "REQ-6", "u-101", NotificationChannel.EMAIL, NotificationCategory.TRANSACTIONAL,
+                    "ORDER_SHIPPED", "riya@example.com",
+                    Map.of("name", "Riya"),
+                    Instant.parse("2026-12-21T15:00:00Z")));
+        } catch (IllegalArgumentException e) {
+            System.out.println("Template guard: " + e.getMessage());
+        }
+    }
+
+    private static void print(DeliveryRecord r) {
+        System.out.println(r.requestId() + " | " + r.channel() + " | " + r.status()
+                + " | provider=" + r.providerUsed() + " | attempts=" + r.totalAttempts()
+                + " | delaysMs=" + r.retryDelaysMs());
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>REQ-1 | EMAIL | SENT | provider=AWS-SES | attempts=4 | delaysMs=[137, 274]
+REQ-2 | EMAIL | SKIPPED_OPT_OUT | provider=NONE | attempts=0 | delaysMs=[]
+REQ-3 | PUSH | DEFERRED_QUIET_HOURS | provider=NONE | attempts=0 | delaysMs=[]
+REQ-4 | SMS | SENT | provider=AWS-SNS | attempts=2 | delaysMs=[]
+REQ-5 | PUSH | DEAD_LETTERED | provider=NONE | attempts=6 | delaysMs=[137, 274, 137, 274]
+DLQ size after total outage: 1
+REPLAY -&gt; REQ-5 | SENT | provider=FCM | attempts=1
+DLQ size after replay: 0
+Template guard: Missing variable 'orderId' for template ORDER_SHIPPED</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong><code>REQ-1</code> (Transient Retry + Failover):</strong> <code>SendGrid</code> fails attempt 1 with <code>503</code>. Equal Jitter calculates <code>exp = 200</code>, <code>half = 100</code>, <code>jitter = (1 × 37) % 101 = 37</code> → waits <code>137ms</code>. Attempt 2 fails → <code>exp = 400</code>, <code>half = 200</code>, <code>jitter = (2 × 37) % 201 = 74</code> → waits <code>274ms</code>. Attempt 3 fails with no trailing sleep because the retry budget on SendGrid is spent. Control immediately moves to <code>AWS-SES</code>, which succeeds on attempt 4 overall (<code>delaysMs=[137, 274]</code>).</li>
+  <li><strong><code>REQ-2</code> &amp; <code>REQ-3</code> (Preference Gates):</strong> Both pass template validation cleanly, then stop at <code>PreferenceService</code> with <strong>0 vendor calls</strong>. For <code>REQ-3</code> at <code>23:30 UTC</code>, because <code>quietStart (22:00) &gt; quietEnd (07:00)</code>, the wrap-around branch checks <code>!23:30.isBefore(22:00) || 23:30.isBefore(07:00)</code> → <code>true</code>!</li>
+  <li><strong><code>REQ-4</code> (Critical Bypass + Non-Retryable Short-Circuit):</strong> <code>CRITICAL</code> skips the quiet-hours check at <code>23:31 UTC</code>. <code>Twilio</code> returns permanent <code>400</code>, so <code>!result.retryable()</code> breaks immediately — <strong>zero backoff delay wasted</strong> — and <code>AWS-SNS</code> delivers on attempt 2.</li>
+  <li><strong><code>REQ-5</code> (Total Outage → DLQ → Replay):</strong> Both <code>FCM</code> and <code>APNs</code> consume 3 attempts each (<code>6</code> total, delays <code>[137, 274, 137, 274]</code>). The envelope lands in <code>InMemoryDeadLetterQueue</code> with the complete 6-item error history. Once <code>FCM</code> recovers, <code>replayDeadLetters()</code> re-dispatches with the exact original <code>requestId="REQ-5"</code> idempotency key and empties the DLQ!</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<ul>
+  <li><strong><a href="#/chapter/solid/srp">SRP</a>:</strong> <code>TemplateEngine</code> owns variable rendering, <code>PreferenceService</code> owns opt-out/quiet-hours rules, <code>ExponentialBackoffRetryPolicy</code> owns backoff math, and <code>NotificationService</code> strictly orchestrates the pipeline.</li>
+  <li><strong><a href="#/chapter/solid/ocp">OCP</a>:</strong> Adding Postmark for Email, Vonage for SMS, or a new Slack vendor only requires implementing <code>NotificationProvider</code> and calling <code>registerProvider()</code>.</li>
+  <li><strong><a href="#/chapter/solid/lsp">LSP</a>:</strong> Every <code>NotificationProvider</code> honors identical <code>ProviderResult</code> semantics — callers never branch on vendor class names.</li>
+  <li><strong><a href="#/chapter/solid/isp">ISP</a>:</strong> Lean contracts (<code>RetryPolicy</code> = 2 methods, <code>NotificationProvider</code> = 3 methods, <code>SleepStrategy</code> = 1 functional method) keep adapters and mocks tiny.</li>
+  <li><strong><a href="#/chapter/solid/dip">DIP</a>:</strong> <code>NotificationService</code> depends on interfaces (<code>NotificationProvider</code>, <code>RetryPolicy</code>, <code>DeadLetterQueue</code>, <code>SleepStrategy</code>), never on SendGrid or Twilio SDK classes.</li>
+</ul>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used</h2>
+
+<ul>
+  <li><strong>Strategy Pattern (<a href="#/chapter/design-patterns/strategy">deep dive</a>):</strong> Interchangeable <code>RetryPolicy</code>, <code>SleepStrategy</code>, and per-channel <code>NotificationProvider</code> implementations.</li>
+  <li><strong>Adapter Pattern (<a href="#/chapter/design-patterns/adapter">deep dive</a>):</strong> Concrete vendor classes wrap incompatible HTTP/gRPC third-party APIs into one uniform <code>send(RenderedMessage)</code> method.</li>
+  <li><strong>Chain of Responsibility (failover variant) (<a href="#/chapter/design-patterns/chain-of-responsibility">deep dive</a>):</strong> Sequential fallback across ordered vendors (<code>SendGrid → AWS-SES</code>) stops at the first healthy provider.</li>
+  <li><strong>Facade Pattern (<a href="#/chapter/design-patterns/facade">deep dive</a>):</strong> <code>NotificationService.send()</code> hides templating, preference math, retry scheduling, vendor failover, and DLQ handling behind one clean API call.</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility</h2>
+
+<ul>
+  <li><strong>Adding New Channels (WhatsApp, Slack, In-App):</strong> For maximum runtime extensibility without even editing an enum, replace <code>NotificationChannel</code> with a value object <code>record ChannelId(String name)</code> (with constants <code>EMAIL</code>, <code>SMS</code>, <code>PUSH</code>) and change the registry map from <code>EnumMap</code> to <code>ConcurrentHashMap&lt;ChannelId, CopyOnWriteArrayList&lt;NotificationProvider&gt;&gt;</code>. New teams can then ship a <code>SlackProvider</code> plugin jar with zero edits to core code!</li>
+  <li><strong>Circuit Breaker Per Provider:</strong> Wrap each <code>NotificationProvider</code> in a decorator tracking rolling failure rate. When SendGrid hits 50% errors over 20 requests, the breaker opens for 30s and routes straight to SES without burning <code>3</code> retries per message! (See <a href="#/chapter/distributed-systems/circuit-breaker-bulkhead">Circuit Breaker, Bulkhead &amp; DLQ</a>.)</li>
+  <li><strong>Weighted / Cost-Aware Routing:</strong> Replace the ordered list with a <code>ProviderRouter</code> strategy that sends 90% traffic through the cheaper vendor and 10% canary traffic through backup so failover stays continuously battle-tested.</li>
+  <li><strong>Multi-Channel Fan-Out:</strong> Add a <code>sendMulti(List&lt;NotificationChannel&gt;)</code> helper or subscribe event listeners (Observer pattern) for order-confirmed emails + push alerts simultaneously.</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Scenario</th><th>Input / Fault Condition</th><th>Expected Outcome</th></tr></thead>
+    <tbody>
+      <tr><td>Transient vendor recovery</td><td>SendGrid fails twice (503), succeeds on 3rd</td><td><code>SENT</code> via <code>SendGrid</code>, <code>attempts=3</code>, delays <code>[137, 274]</code></td></tr>
+      <tr><td>Non-retryable 4xx error</td><td>Twilio returns 400 Invalid Sender</td><td>Zero backoff sleep; immediate failover to <code>AWS-SNS</code></td></tr>
+      <tr><td>Overnight quiet-hours wrap</td><td><code>quietStart=22:00, quietEnd=07:00</code>, request at <code>02:15</code></td><td><code>DEFERRED_QUIET_HOURS</code>; request at <code>07:00</code> is allowed (half-open interval)</td></tr>
+      <tr><td>Critical OTP during quiet hours</td><td><code>category=CRITICAL</code> at <code>23:31 UTC</code></td><td>Bypasses quiet hours &amp; opt-out; dispatched immediately</td></tr>
+      <tr><td>Missing template placeholder</td><td><code>ORDER_SHIPPED</code> missing <code>orderId</code></td><td>Throws <code>IllegalArgumentException</code>; zero vendor calls</td></tr>
+      <tr><td>Regex replacement characters</td><td>Variable <code>name</code> contains <code>$1</code> or <code>\</code></td><td><code>Matcher.quoteReplacement(value)</code> prevents <code>IllegalArgumentException</code></td></tr>
+      <tr><td>Empty provider chain</td><td>No provider registered for <code>SMS</code></td><td>Throws <code>IllegalStateException</code> cleanly</td></tr>
+      <tr><td>Concurrent DLQ replay</td><td>Two threads call <code>replayDeadLetters()</code></td><td><code>ConcurrentLinkedQueue.poll()</code> delivers each DLQ entry to exactly one thread</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why add jitter to exponential backoff instead of plain 200ms → 400ms → 800ms?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When a vendor experiences a brief outage, thousands of notification workers fail at the exact same second. Plain deterministic doubling causes all workers to wake up together in synchronized waves (a <strong>retry storm</strong> or thundering herd), knocking the recovering vendor right back down. Adding jitter (Equal Jitter or Full Jitter) spreads retries smoothly across the window, flattening peak load dramatically while keeping retry latency predictable.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. During a prolonged SendGrid outage, retrying 3 times on every single email adds massive latency. How do you fix that?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Wrap each <code>NotificationProvider</code> in a <strong>Circuit Breaker</strong> (CLOSED → OPEN → HALF_OPEN). Once SendGrid trips the failure threshold (e.g., 50% errors over 30 seconds), the breaker opens and <code>NotificationService</code> skips SendGrid instantaneously in O(1), routing straight to AWS SES without burning backoff sleeps or tying up worker threads. After a cooldown period, one probe request tests recovery in <code>HALF_OPEN</code> state.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. A vendor returns a read timeout even though it actually accepted the SMS. How do you avoid sending duplicate OTPs on retry?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Network timeouts create ambiguity between "never arrived" and "succeeded, ACK lost." We achieve <strong>at-least-once delivery + idempotent deduplication</strong>: every <code>RenderedMessage</code> carries a stable <code>requestId</code> passed as an <code>Idempotency-Key</code> header to the vendor (or checked against a Redis deduplication cache with TTL). When failing over between two separate vendors (Twilio → SNS), accept that a rare duplicate SMS is safer for security OTPs than a lost one, and rate-limit per user.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How should you architect deferred quiet-hours delivery in production without losing messages on restart?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Never hold deferred messages in JVM memory via <code>ScheduledExecutorService</code> — a deploy or crash wipes them. Instead, persist the deferred payload to a durable <strong>delay queue or database outbox</strong> indexed by <code>deliverAtUtc</code> (calculated from the user's next <code>quietEnd</code> in their IANA timezone, accounting for DST shifts!). A poller claims due rows with <code>SELECT ... FOR UPDATE SKIP LOCKED</code> and re-publishes them into the dispatch queue.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-notification-service">
+  <script type="application/json">
+    {
+      "title": "Notification Service LLD Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A primary SMS provider (Twilio) returns HTTP 400 Invalid Sender ID, which is marked non-retryable. What should NotificationService do?",
+          "options": [
+            "Retry Twilio 3 times with exponential backoff before failing over.",
+            "Skip remaining retries on Twilio immediately with zero sleep and fail over to the backup provider (AWS SNS).",
+            "Drop the message silently and return SENT.",
+            "Wait until the user's quiet hours end."
+          ],
+          "answer": 1,
+          "explanation": "Non-retryable 4xx faults will produce the exact same failure on retry. Short-circuiting saves latency and quota while letting a backup provider with valid configuration succeed."
+        },
+        {
+          "type": "True / False",
+          "question": "When checking overnight quiet hours from 22:00 to 07:00, testing !local.isBefore(22:00) && local.isBefore(07:00) works correctly.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! No single time can be simultaneously >= 22:00 AND < 07:00. Overnight wrap-around windows require OR logic (!local.isBefore(start) || local.isBefore(end))."
+        },
+        {
+          "type": "Scenario",
+          "question": "SendGrid is experiencing a 10-minute total outage affecting 10,000 emails per minute. Which design enhancement best prevents wasting 3 backoff sleeps on every email?",
+          "options": [
+            "Increase maxAttempts from 3 to 10.",
+            "Remove AWS SES so only one queue exists.",
+            "Wrap each provider in a Circuit Breaker that opens on high error rate and routes straight to AWS SES.",
+            "Disable template variable validation."
+          ],
+          "answer": 2,
+          "explanation": "A Circuit Breaker detects sustained vendor failure and fails fast in O(1), shifting traffic directly to the healthy backup vendor until a half-open probe confirms recovery."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why does ExponentialBackoffRetryPolicy accept an injectable LongBinaryOperator jitter source and SleepStrategy?",
+          "options": [
+            "Java 17 forbids calling Thread.sleep inside services.",
+            "To guarantee zero-latency, deterministic unit tests without flaky randomness or real sleeps.",
+            "To encrypt notification bodies before sending.",
+            "To allow Equal Jitter to bypass user opt-out settings."
+          ],
+          "answer": 1,
+          "explanation": "Injecting randomness and sleeping dependencies isolates non-deterministic side effects so test suites execute in milliseconds and assert exact delay calculations."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Case Study</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> <code>NotificationService</code> composes <code>TemplateEngine</code>, <code>PreferenceService</code> (opt-out + overnight quiet hours + <code>CRITICAL</code> bypass), <code>ExponentialBackoffRetryPolicy</code> (Equal Jitter), ordered per-channel <code>NotificationProvider</code> chains (SendGrid/SES, Twilio/SNS, FCM/APNs), and a replayable <code>DeadLetterQueue</code>.</li>
+    <li><strong>Key Takeaway:</strong> Treat vendor outages as normal operating conditions — classify retryable vs. permanent faults, spread retries with jitter, isolate every external SDK behind an adapter, and always keep a replayable DLQ.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/distributed-systems/idempotency-retries">Idempotency &amp; Retries</a> · <a href="#/chapter/distributed-systems/circuit-breaker-bulkhead">Circuit Breaker, Bulkhead &amp; DLQ</a> · <a href="#/chapter/hld/message-queues-event-driven">Message Queues, Kafka &amp; RabbitMQ</a> · <a href="#/chapter/fundamentals/sync-vs-async">Sync vs Async Communication</a></li>
+    <li><strong>Next Intermediate Case Study:</strong> <a href="#/chapter/lld-cases/logging-framework">Logging Framework (Levels, Appender Chain, Formatters &amp; Async Buffer) →</a></li>
+  </ul>
+</div>

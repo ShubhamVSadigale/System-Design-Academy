@@ -1,0 +1,305 @@
+<!-- Chapter: Latency vs Throughput -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Latency vs Throughput — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Latency:</strong> Time for <em>one</em> request to travel from client to server and back (measured in ms/µs; track P50, P95, P99 — never just average).</li>
+      <li><strong>Throughput:</strong> Number of requests, messages, or bytes processed <em>per unit time</em> (RPS, QPS, TPS, MB/s).</li>
+      <li><strong>Core Rule:</strong> Low latency ≠ high throughput, and high throughput ≠ low latency. They are related by <strong>Little’s Law</strong> (<code>L = λ × W</code>), where concurrency <code>L</code> bridges throughput <code>λ</code> and latency <code>W</code>.</li>
+      <li><strong>Classic Trade-off — Batching:</strong> Grouping 500 log lines or DB inserts into one call skyrockets throughput (amortizes network/disk overhead) while increasing per-item latency (waiting for the batch window).</li>
+      <li><strong>Saturation Cliff:</strong> Below ~70% utilization, latency stays flat as throughput grows. Past the knee, queuing explodes and P99 spikes exponentially — throughput plateaus or collapses.</li>
+      <li><strong>Which to Optimize First:</strong> Checkout APIs / voice / trading → <em>low tail latency</em>. Video encoding / Kafka analytics / nightly ETL → <em>high throughput</em>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Define latency and throughput precisely and explain why improving one does not automatically improve the other.</li>
+    <li>Apply <strong>Little’s Law (<code>L = λW</code>)</strong> to size thread pools, connection pools, and autoscaling thresholds.</li>
+    <li>Identify the <strong>four quadrants</strong> of latency–throughput trade-offs across real workloads (trading, search, Kafka, batch ETL).</li>
+    <li>Spot the <strong>saturation knee</strong> on latency-vs-throughput curves and avoid queuing collapses in Spring Boot services.</li>
+    <li>Choose between batching, pipelining, caching, and horizontal scaling to hit both SLA and capacity goals.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-intuition"><span class="level-tag level-1">Level 1 – Beginner</span> Two Metrics People Constantly Mix Up</h2>
+
+<div class="deep-dive-only">
+  <p>Ask ten junior engineers to describe a "fast" backend and half will say "50 ms response time" while the other half say "10,000 requests per second." Both are right — and completely different. Confusing <strong>latency</strong> with <strong>throughput</strong> leads to disastrous engineering decisions, like adding Kafka batching to a real-time payment screen or tuning a single SQL query when the server actually ran out of worker threads.</p>
+
+  <p><strong>Latency</strong> is the <em>duration</em> a single request takes from start to finish (e.g., 42 ms). <strong>Throughput</strong> is the <em>rate</em> at which the system completes work over time (e.g., 8,500 RPS). A system can achieve tiny latency with awful throughput (a lone sports car on an empty road), or gigantic throughput with terrible latency (a freight train carrying 10,000 tons that takes 12 hours to arrive).</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🛣️ Real-World Analogy — The Highway vs The Sports Car</div>
+    <p>Picture two roads connecting Mumbai and Pune:</p>
+    <ul>
+      <li><strong>A 1-lane expressway with a Ferrari (Low Latency, Low Throughput):</strong> One passenger reaches the destination in 90 minutes, which feels blazingly fast. Yet only 100 cars per hour can use the road safely before collisions happen.</li>
+      <li><strong>A 16-lane bus rapid transit corridor (Higher Latency, Massive Throughput):</strong> Every bus stops briefly and moves slower, taking 150 minutes door-to-door — higher individual latency — yet the corridor moves <strong>40,000 commuters per hour</strong>.</li>
+      <li><strong>The goal of great system design:</strong> Build enough lanes (horizontal scaling) <em>and</em> remove toll-booth delays (caching, indexing) so commuters enjoy both smooth speed and massive capacity.</li>
+    </ul>
+  </div>
+
+  <p>If you want to revisit each metric individually first, review <a href="#/chapter/fundamentals/latency">Latency &amp; Percentiles</a> and <a href="#/chapter/fundamentals/throughput">Throughput</a>, then come right back to examine how they collide under load.</p>
+</div>
+
+<h2 id="level-2-mechanics"><span class="level-tag level-2">Level 2 – Technical</span> Little’s Law, Utilization Curves &amp; Queuing</h2>
+
+<div class="deep-dive-only">
+  <p>In steady state, latency and throughput are locked together mathematically by <strong>Little’s Law</strong>, one of the most practical equations in distributed systems:</p>
+  <div class="card" style="text-align:center; padding:14px 18px; margin:14px 0;">
+    <code style="font-size:1.15rem;">L = λ × W</code>
+    <p style="margin:6px 0 0; font-size:0.86rem; color:var(--text-muted);"><strong>L</strong> = average concurrent requests inside the system · <strong>λ</strong> = throughput (req/sec) · <strong>W</strong> = average latency (sec)</p>
+  </div>
+  <p>Suppose your Spring Boot checkout service averages <strong>W = 0.20 s</strong> (200 ms) per request and receives <strong>λ = 1,000 RPS</strong>. By Little’s Law, your system holds <code>L = 1,000 × 0.20 = 200</code> requests in flight simultaneously. If Tomcat's default <code>server.tomcat.threads.max</code> is 200, you have <strong>zero spare headroom</strong>! The moment traffic ticks up to 1,050 RPS — or a downstream payment gateway slows from 200 ms to 400 ms — requests pile into the TCP queue, wait time <code>W</code> balloons, and throughput hits a hard ceiling.</p>
+
+  <p>Even more startling is <strong>M/M/1 queuing theory</strong>: wait time does not rise linearly with utilization <code>ρ</code>. It scales roughly as <code>ρ / (1 - ρ)</code>. Moving from 50% CPU to 80% CPU triples queuing delay; moving from 80% to 95% multiplies it by <strong>another 4.75×</strong>. That curved hockey stick is called the <em>saturation cliff</em> (or latency knee).</p>
+</div>
+
+<div class="interactive-lab">
+  <div class="lab-header">
+    <div class="lab-title-group">
+      <div class="lab-title">Latency vs Throughput Curve — The Saturation Knee</div>
+      <div class="lab-subtitle">Why keeping utilization around 60–70% protects P99 tail latency from collapsing</div>
+    </div>
+    <span class="pill pill-cyan">Diagram</span>
+  </div>
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 740 270" role="img" aria-label="Latency vs throughput curve showing optimal zone and saturation cliff">
+        <defs>
+          <marker id="lvt-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+          </marker>
+        </defs>
+        <!-- Background zones -->
+        <rect x="82" y="34" width="320" height="178" rx="6" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-dasharray="4 4"></rect>
+        <rect x="402" y="34" width="150" height="178" rx="6" fill="rgba(245,158,11,0.08)" stroke="var(--accent-amber)" stroke-dasharray="4 4"></rect>
+        <rect x="552" y="34" width="142" height="178" rx="6" fill="rgba(244,63,94,0.09)" stroke="var(--accent-rose)" stroke-dasharray="4 4"></rect>
+        <!-- Zone labels -->
+        <text x="242" y="54" text-anchor="middle" style="fill:var(--accent-emerald); font-size:11px; font-weight:600;">HEALTHY ZONE (&lt;70% util)</text>
+        <text x="477" y="54" text-anchor="middle" style="fill:var(--accent-amber); font-size:11px; font-weight:600;">KNEE (70–90%)</text>
+        <text x="623" y="54" text-anchor="middle" style="fill:var(--accent-rose); font-size:11px; font-weight:600;">CLIFF (&gt;90%)</text>
+        <!-- Axes -->
+        <line x1="80" y1="214" x2="704" y2="214" stroke="var(--text-muted)" stroke-width="1.6" marker-end="url(#lvt-arr)"></line>
+        <line x1="80" y1="214" x2="80" y2="24" stroke="var(--text-muted)" stroke-width="1.6" marker-end="url(#lvt-arr)"></line>
+        <text x="392" y="246" text-anchor="middle" style="fill:var(--text-primary); font-size:12px; font-weight:600;">Incoming Load / Throughput (RPS)</text>
+        <text x="26" y="124" text-anchor="middle" transform="rotate(-90 26 124)" style="fill:var(--text-primary); font-size:12px; font-weight:600;">P99 Latency (ms)</text>
+        <!-- Latency curve (cyan to amber to rose) -->
+        <path d="M 85 186 Q 280 183 410 174 T 535 126 Q 565 82 585 38" fill="none" stroke="var(--accent-cyan)" stroke-width="3"></path>
+        <!-- Max throughput vertical line -->
+        <line x1="590" y1="34" x2="590" y2="214" stroke="var(--accent-rose)" stroke-width="1.5" stroke-dasharray="6 3"></line>
+        <text x="598" y="88" style="fill:var(--accent-rose); font-size:10px; font-family:var(--font-mono);">Queue ∞</text>
+        <text x="598" y="102" style="fill:var(--accent-rose); font-size:10px; font-family:var(--font-mono);">503 / Timeout</text>
+        <!-- P50 curve -->
+        <path d="M 85 198 Q 320 197 460 190 Q 545 180 610 132" fill="none" stroke="var(--accent-purple)" stroke-width="2" stroke-dasharray="5 3"></path>
+        <!-- Dots -->
+        <circle cx="380" cy="177" r="5" fill="var(--accent-emerald)"></circle>
+        <text x="366" y="164" text-anchor="end" style="fill:var(--text-primary); font-size:10px; font-family:var(--font-mono);">Target (~65%)</text>
+        <circle cx="515" cy="144" r="5" fill="var(--accent-amber)"></circle>
+        <text x="498" y="132" text-anchor="end" style="fill:var(--text-muted); font-size:10px; font-family:var(--font-mono);">Autoscale trigger</text>
+        <!-- Legend -->
+        <line x1="100" y1="84" x2="128" y2="84" stroke="var(--accent-cyan)" stroke-width="3"></line>
+        <text x="134" y="88" style="fill:var(--text-primary); font-size:10.5px;">P99 Tail Latency</text>
+        <line x1="100" y1="104" x2="128" y2="104" stroke="var(--accent-purple)" stroke-width="2" stroke-dasharray="5 3"></line>
+        <text x="134" y="108" style="fill:var(--text-muted); font-size:10.5px;">P50 Median Latency</text>
+        <!-- Ticks -->
+        <text x="120" y="229" text-anchor="middle" style="fill:var(--text-muted); font-size:10px;">1k</text>
+        <text x="260" y="229" text-anchor="middle" style="fill:var(--text-muted); font-size:10px;">5k</text>
+        <text x="402" y="229" text-anchor="middle" style="fill:var(--text-muted); font-size:10px;">10k</text>
+        <text x="552" y="229" text-anchor="middle" style="fill:var(--text-muted); font-size:10px;">14k</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> The Batching Trade-off in Java &amp; Spring Boot</h2>
+
+<div class="deep-dive-only">
+  <p>Nowhere is the tension between latency and throughput clearer than in <strong>database writes and event publishing</strong>. Writing one audit event at a time yields sub-5 ms latency per event but chokes Postgres with thousands of round-trips and fsync locks per second. Batching 100 events or waiting up to 25 ms jumps throughput 15–30× — at the intentional cost of adding up to 25 ms of wait latency per record.</p>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>AuditWriter.java — Single Write (Latency) vs Micro-Batch (Throughput)</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>// 1. Low per-item latency (~3ms), low throughput (~300 inserts/sec per thread)
+public void saveSingle(AuditEvent event) {
+    jdbcTemplate.update(
+        "INSERT INTO audit_events(user_id, action) VALUES (?, ?)",
+        event.userId(), event.action()
+    ); // 1 network RTT + 1 transaction commit/fsync per event!
+}
+
+// 2. High throughput (10,000+ inserts/sec), slight batching latency (up to 25ms)
+public void saveBatch(List&lt;AuditEvent&gt; batch) {
+    jdbcTemplate.batchUpdate(
+        "INSERT INTO audit_events(user_id, action) VALUES (?, ?)",
+        batch,
+        250, // Flush in chunks of 250 — amortizes RTT &amp; WAL commit overhead
+        (PreparedStatement ps, AuditEvent e) -&gt; {
+            ps.setLong(1, e.userId());
+            ps.setString(2, e.action());
+        }
+    );
+}</code></pre>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Latency</th>
+        <th>Throughput</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Definition</strong></td>
+        <td>Time elapsed to complete a single operation.</td>
+        <td>Operations completed per second (RPS / QPS / TPS).</td>
+      </tr>
+      <tr>
+        <td><strong>Common Units</strong></td>
+        <td>µs, ms, seconds (always track P50, P95, P99).</td>
+        <td>RPS, TPS, messages/sec, MB/sec, Gbps.</td>
+      </tr>
+      <tr>
+        <td><strong>What Users Notice</strong></td>
+        <td>"This button feels sluggish / instant."</td>
+        <td>"The site crashed during the flash sale."</td>
+      </tr>
+      <tr>
+        <td><strong>Typical Optimizations</strong></td>
+        <td>Caching (Redis), CDN edge, DB indexes, fewer hops, HTTP/2 keep-alive, faster serialization.</td>
+        <td>Horizontal scaling, batching, async queues, compression, partitioning/sharding, connection pooling.</td>
+      </tr>
+      <tr>
+        <td><strong>Real-World Priority</strong></td>
+        <td>Stock trading, gaming, voice calls, autocomplete, checkout submit.</td>
+        <td>Analytics ingestion, Kafka pipelines, log shipping, video transcoding, backups.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Common Mistakes &amp; Optimization Order</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Three Classic Production Mistakes</div>
+  <ul>
+    <li><strong>Optimizing averages instead of P99:</strong> If 95% of requests take 20 ms and 5% take 3,000 ms, the average looks okay (169 ms) while 1 in 20 customers abandons checkout.</li>
+    <li><strong>Cranking batch sizes blindly:</strong> Setting Kafka <code>linger.ms=5000</code> maximizes broker throughput but breaks interactive dashboards that expect updates within 200 ms. Pair batch-size caps (<code>batch.size</code>) with tight time bounds (<code>linger.ms=10..50</code>).</li>
+    <li><strong>Scaling thread count past CPU/DB limits:</strong> Raising Tomcat threads from 200 to 2,000 does <em>not</em> add throughput when HikariCP only has 20 DB connections — it just adds context-switching memory overhead and hides queuing deeper inside your JVM.</li>
+  </ul>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">When Cutting Latency Boosts Throughput</h4>
+    <p style="font-size:0.88rem;">Adding a missing B+Tree index drops a query from 400 ms to 4 ms. Because each DB connection is now held for 1/100th the time, <strong>both</strong> latency improves (100× faster) and throughput skyrockets — a rare free win before reaching hardware limits.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">When Throughput Hurts Latency</h4>
+    <p style="font-size:0.88rem;">Turning on bulk inserts, gzip level 9 compression, or packing more tenants onto one box increases throughput per dollar, but adds buffering delay, CPU jitter, and noisy-neighbor queuing that inflate P99 tail latency.</p>
+  </div>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Can a system have very low latency yet very low throughput? Give an example.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Yes! A single-threaded in-memory lookup service running on one core might answer each request in 0.5 ms when idle — awesome latency — yet drop frames or fail to scale past 1,500 RPS when heavy serialization or locking prevents parallelism. Similarly, a dedicated point-to-point satellite link may carry low bytes per second despite low per-packet overhead on tiny payloads.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Your API handles 500 RPS with 250 ms average latency. How many worker threads do you need at minimum?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Apply <strong>Little’s Law</strong>: <code>L = λ × W = 500 × 0.25 = 125</code> concurrent requests in flight on average. You need at least 125 active threads (for blocking I/O) — and in practice <strong>200–250 threads</strong> (or non-blocking / virtual threads) to keep utilization under 65–70% and absorb bursty P99 spikes without queuing collapse.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you explain to a PM why adding a 30-second batch window lowers AWS cost but hurts UX?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Batching amortizes per-call network, TLS, and database fsync overhead, so far fewer servers process the same volume (higher throughput per dollar). The trade-off is wait latency: the first event in a batch waits up to 30 seconds before processing. Reserve long batch windows for async background jobs (billing emails, analytics) and keep interactive flows unbatched or micro-batched (&lt;20 ms).</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="fundamentals-latency-vs-throughput">
+  <script type="application/json">
+    {
+      "title": "Latency vs Throughput Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A payment service processes 400 requests/second with an average response time of 500 ms. According to Little's Law, roughly how many requests are inside the system simultaneously?",
+          "options": ["80", "200", "450", "800"],
+          "answer": 1,
+          "explanation": "L = λ × W = 400 req/s × 0.5 s = 200 concurrent requests in flight on average."
+        },
+        {
+          "type": "True / False",
+          "question": "Batching 500 database inserts into a single JDBC batch always reduces the latency experienced by the very first event in the batch.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Batching boosts throughput dramatically by amortizing RTT and disk commits, but the first event has to wait until the batch fills or the flush timer fires — increasing its individual latency."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your Spring Boot service runs at 94% CPU utilization and P99 latency jumped from 80 ms to 2,400 ms even though traffic only grew 10%. What phenomenon explains this?",
+          "options": [
+            "Consistent hashing ring skew",
+            "Queuing saturation cliff — wait times grow sharply as utilization nears 100%",
+            "DNS TTL expiration",
+            "TCP 3-way handshake slowdown"
+          ],
+          "answer": 1,
+          "explanation": "Queuing delay follows roughly ρ / (1 - ρ). Pushing utilization from ~85% to 94% creates an exponential latency knee before requests start timing out."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which workload should prioritize HIGH THROUGHPUT over ultra-low per-event latency?",
+          "options": [
+            "Live voice-over-IP audio packets",
+            "Typeahead search autocomplete dropdown",
+            "Nightly clickstream analytics ingestion into a data warehouse",
+            "High-frequency stock order cancellation"
+          ],
+          "answer": 2,
+          "explanation": "Analytics ingestion tolerates seconds of batching latency so it can compress and flush millions of rows efficiently at low cost."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Latency</strong> is time per request; <strong>Throughput</strong> is requests per second — always state <em>both</em> in SLA discussions.</li>
+    <li><strong>Little’s Law (<code>L = λW</code>)</strong> translates traffic targets and response times directly into required concurrency and pool sizes.</li>
+    <li><strong>Batching favors throughput;</strong> caching, indexing, and eliminating hops favor latency — and fast DB queries unlock both!</li>
+    <li>Operate clusters below the <strong>~70% utilization knee</strong> so sudden bursts do not trigger P99 tail-latency cliffs.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/fundamentals/latency">Latency &amp; Percentiles</a> · <a href="#/chapter/fundamentals/throughput">Throughput</a> · <a href="#/chapter/fundamentals/performance">Performance</a> · <a href="#/chapter/fundamentals/scalability">Scalability</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/fundamentals/horizontal-scaling">Horizontal Scaling (1 → 1,000,000+ Users Evolution) →</a></li>
+  </ul>
+</div>

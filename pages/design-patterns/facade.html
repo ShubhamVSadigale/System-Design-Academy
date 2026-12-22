@@ -1,0 +1,491 @@
+<!-- Phase 4 Structural Pattern 5: Facade -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Facade Pattern — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Provide a <strong>unified, simplified higher-level interface</strong> to a set of interfaces in a complex subsystem, making the subsystem easier to use.</li>
+      <li><strong>Core Problem:</strong> Callers (like REST controllers) get tightly coupled to 4–8 internal services and must remember exact orchestration order (reserve stock → charge card → schedule shipping → send email).</li>
+      <li><strong>Does NOT Lock Out Subsystems:</strong> Power users and batch jobs can still call <code>InventoryService</code> or <code>ShippingService</code> directly — Facade simply gives 90% of callers one clean entry point.</li>
+      <li><strong>Facade vs Adapter:</strong> <strong>Facade</strong> creates a <em>new simplified interface</em> over <em>multiple</em> subsystem classes. <strong>Adapter</strong> wraps an <em>existing incompatible</em> class to conform to an <em>existing target</em> interface.</li>
+      <li><strong>JDK &amp; Spring Examples:</strong> <code>org.slf4j.Logger</code> (facade over logging backends), Spring <code>JdbcTemplate</code> (simplifies JDBC connection/statement/exception plumbing), Spring Boot <code>RestClient</code> / <code>WebClient</code>, Tomcat <code>RequestFacade</code>.</li>
+      <li><strong>Pitfall:</strong> Don't let your Facade turn into a 2,000-line <strong>God Class</strong> full of business logic — keep it a thin coordinator!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Decouple web controllers and clients from complex multi-service subsystems using a thin <strong>Facade</strong>.</li>
+    <li>Build a clean Java 17 <code>CheckoutFacade</code> coordinating inventory, payment, shipping, and email notifications with safe rollback behavior.</li>
+    <li>Distinguish <strong>Facade</strong> cleanly from <strong>Adapter</strong>, <strong>Mediator</strong>, and <strong>Proxy</strong>.</li>
+    <li>Prevent Facades from degrading into unmaintainable God Classes.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> One Simple Button Over a Complex Workflow</h2>
+
+<p>Checking out an online shopping cart involves at least four distinct backend subsystems: reserving stock in <code>InventoryService</code>, charging the buyer via <code>PaymentService</code>, booking a courier with <code>ShippingService</code>, and sending a confirmation via <code>EmailService</code>. If every REST controller, mobile BFF, and CLI admin tool calls all four services directly, every single caller duplicates the orchestration sequence — and forgets to release inventory if payment fails!</p>
+
+<p>The <strong>Facade Pattern</strong> introduces one clean, opinionated entry point — <code>checkoutFacade.placeOrder(cart)</code> — that hides that multi-step coordination behind a single method. Callers stay simple and loosely coupled, while the underlying subsystem services remain cleanly separated and directly accessible whenever advanced workflows need them.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏨 Real-World Analogy — The Hotel Concierge Desk</div>
+  <p>You want to book a dinner reservation, arrange airport pickup, and get theater tickets. You do not call the restaurant host, the taxi dispatcher, and the theater box office separately while coordinating timing yourself. You call the <strong>hotel concierge</strong> once and say, <em>"Please plan my evening."</em> Behind the desk, the concierge coordinates all three independent services on your behalf.</p>
+</div>
+
+<h2 id="problem-statement">Problem Statement &amp; Before (Naive Java)</h2>
+
+<p>When callers reach straight into every subsystem class, coupling skyrockets and error handling drifts out of sync across entry points:</p>
+
+<pre><code class="language-java">// Naive approach: Controller knows ALL 4 subsystem services &amp; exact call order!
+class NaiveCheckoutController {
+    private final InventoryService inventory = new InventoryService();
+    private final PaymentService payment = new PaymentService();
+    private final ShippingService shipping = new ShippingService();
+    private final EmailService email = new EmailService();
+
+    public String submitOrder(String sku, int qty, double amount, String userEmail) {
+        if (!inventory.reserve(sku, qty)) {
+            throw new IllegalStateException("Out of stock");
+        }
+        String txnId = payment.charge(userEmail, amount); // What if this throws? Stock leaks!
+        String tracking = shipping.schedule(sku, qty, userEmail);
+        email.sendReceipt(userEmail, tracking, txnId);
+        return tracking;
+    }
+}</code></pre>
+
+<h2 id="understanding-pattern"><span class="level-tag level-2">Level 2 – Technical</span> Understanding the Facade Pattern</h2>
+
+<p>A Facade is intentionally <strong>thin and delegating</strong>. It follows the <strong>Law of Demeter</strong> ("only talk to your immediate friends") by giving external clients one stable surface area instead of exposing a web of internal dependencies. Crucially:</p>
+
+<ul>
+  <li><strong>No Hidden Business Rules:</strong> Each subsystem still owns its core domain invariants (e.g., <code>InventoryService</code> owns stock locking, <code>PaymentService</code> owns gateway retries). The facade only coordinates the workflow.</li>
+  <li><strong>Optional Entry Point:</strong> Unlike a strict firewall, a Facade doesn't forbid advanced callers (like a warehouse restock job) from talking straight to <code>InventoryService</code>.</li>
+  <li><strong>Facade vs Adapter:</strong> Adapter translates <em>one</em> incompatible API into a pre-existing target interface; Facade invents a <em>new simplified interface</em> over <em>multiple</em> cooperating classes.</li>
+</ul>
+
+<h2 id="participants">Pattern Participants</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Java Element</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td><code>WebController</code></td>
+        <td>Calls a single method: <code>checkoutFacade.placeOrder(request)</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Facade</strong></td>
+        <td><code>CheckoutFacade</code></td>
+        <td>Coordinates the 4 subsystems in the right order and releases reserved stock if payment fails.</td>
+      </tr>
+      <tr>
+        <td><strong>Subsystem Classes</strong></td>
+        <td><code>InventoryService</code>, <code>PaymentService</code>, <code>ShippingService</code>, <code>EmailService</code></td>
+        <td>Cohesive domain services performing the actual work; unaware of the Facade.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Facade Pattern — E-Commerce Checkout Subsystem",
+      "subtitle": "Click any class to inspect how CheckoutFacade shields WebController from 4 internal services",
+      "classes": [
+        {
+          "id": "ctrl",
+          "name": "WebController",
+          "layer": "service",
+          "attributes": ["-facade: CheckoutFacade"],
+          "methods": ["+submit(req: OrderRequest): OrderReceipt"],
+          "responsibility": "Client depending on only ONE class (CheckoutFacade) instead of four subsystem services."
+        },
+        {
+          "id": "fac",
+          "name": "CheckoutFacade",
+          "layer": "service",
+          "attributes": ["-inventory: InventoryService", "-payment: PaymentService", "-shipping: ShippingService", "-email: EmailService"],
+          "methods": ["+placeOrder(req: OrderRequest): OrderReceipt"],
+          "responsibility": "Thin orchestration facade providing one clean checkout entry point with compensating stock release."
+        },
+        {
+          "id": "inv",
+          "name": "InventoryService",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+reserve(sku: String, qty: int): boolean", "+release(sku: String, qty: int): void"],
+          "responsibility": "Manages warehouse stock reservations and rollback releases."
+        },
+        {
+          "id": "pay",
+          "name": "PaymentService",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+charge(email: String, amount: BigDecimal): String"],
+          "responsibility": "Charges the customer's payment method and returns a transaction ID."
+        },
+        {
+          "id": "shp",
+          "name": "ShippingService",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+schedule(sku: String, qty: int, address: String): String"],
+          "responsibility": "Books carrier pickup and issues a tracking number."
+        },
+        {
+          "id": "ntf",
+          "name": "EmailService",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+sendReceipt(email: String, txnId: String, tracking: String): void"],
+          "responsibility": "Delivers the order confirmation receipt email."
+        }
+      ],
+      "relations": [
+        { "from": "ctrl", "to": "fac", "type": "association", "label": "calls" },
+        { "from": "fac", "to": "inv", "type": "dependency", "label": "1. reserve" },
+        { "from": "fac", "to": "pay", "type": "dependency", "label": "2. charge" },
+        { "from": "fac", "to": "shp", "type": "dependency", "label": "3. schedule" },
+        { "from": "fac", "to": "ntf", "type": "dependency", "label": "4. notify" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">Execution Flow &amp; Step-by-Step Animation</h2>
+
+<p>Step through <code>checkoutFacade.placeOrder(cart)</code> coordinating Inventory, Payment, Shipping, and Email while keeping the Web Controller clean:</p>
+
+<div data-widget="anim-dp-facade"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.math.BigDecimal;
+import java.util.Objects;
+
+public class FacadePatternDemo {
+
+    // Immutable request &amp; response records (Java 17)
+    record OrderRequest(String sku, int qty, BigDecimal total, String email, String address) {}
+    record OrderReceipt(String txnId, String trackingNumber) {}
+
+    // Subsystem 1: Inventory
+    static class InventoryService {
+        public boolean reserve(String sku, int qty) {
+            System.out.println("  [Inventory] Reserved " + qty + "x " + sku);
+            return qty &gt; 0 &amp;&amp; qty &lt;= 10;
+        }
+        public void release(String sku, int qty) {
+            System.out.println("  [Inventory] Released " + qty + "x " + sku + " (rollback)");
+        }
+    }
+
+    // Subsystem 2: Payments
+    static class PaymentService {
+        public String charge(String email, BigDecimal amount) {
+            if (amount.compareTo(BigDecimal.ZERO) &lt;= 0) {
+                throw new IllegalArgumentException("Amount must be positive");
+            }
+            String txnId = "TXN-88421";
+            System.out.println("  [Payment] Charged " + email + " USD " + amount + " -&gt; " + txnId);
+            return txnId;
+        }
+    }
+
+    // Subsystem 3: Shipping
+    static class ShippingService {
+        public String schedule(String sku, int qty, String address) {
+            String tracking = "TRK-55019";
+            System.out.println("  [Shipping] Scheduled " + qty + "x " + sku + " to " + address + " -&gt; " + tracking);
+            return tracking;
+        }
+    }
+
+    // Subsystem 4: Email notifications
+    static class EmailService {
+        public void sendReceipt(String email, String txnId, String tracking) {
+            System.out.println("  [Email] Receipt sent to " + email + " (" + txnId + ", " + tracking + ")");
+        }
+    }
+
+    // FACADE: Single simplified entry point over 4 subsystems
+    static class CheckoutFacade {
+        private final InventoryService inventory;
+        private final PaymentService payment;
+        private final ShippingService shipping;
+        private final EmailService email;
+
+        CheckoutFacade(InventoryService inventory,
+                       PaymentService payment,
+                       ShippingService shipping,
+                       EmailService email) {
+            this.inventory = Objects.requireNonNull(inventory);
+            this.payment   = Objects.requireNonNull(payment);
+            this.shipping  = Objects.requireNonNull(shipping);
+            this.email     = Objects.requireNonNull(email);
+        }
+
+        public OrderReceipt placeOrder(OrderRequest req) {
+            Objects.requireNonNull(req, "order request must not be null");
+            if (!inventory.reserve(req.sku(), req.qty())) {
+                throw new IllegalStateException("Insufficient stock for SKU: " + req.sku());
+            }
+
+            String txnId;
+            try {
+                txnId = payment.charge(req.email(), req.total());
+            } catch (RuntimeException ex) {
+                inventory.release(req.sku(), req.qty());
+                throw ex;
+            }
+
+            String tracking = shipping.schedule(req.sku(), req.qty(), req.address());
+            email.sendReceipt(req.email(), txnId, tracking);
+            return new OrderReceipt(txnId, tracking);
+        }
+    }
+
+    public static void main(String[] args) {
+        CheckoutFacade facade = new CheckoutFacade(
+                new InventoryService(),
+                new PaymentService(),
+                new ShippingService(),
+                new EmailService()
+        );
+
+        System.out.println("=== Happy Path ===");
+        OrderReceipt receipt = facade.placeOrder(
+                new OrderRequest("LAPTOP-PRO", 1, new BigDecimal("1499.00"), "alice@acme.io", "42 Market St"));
+        System.out.println("Order complete: " + receipt);
+
+        System.out.println("\n=== Payment Failure (Automatic Stock Release) ===");
+        try {
+            facade.placeOrder(
+                    new OrderRequest("MOUSE-01", 2, BigDecimal.ZERO, "bob@acme.io", "10 Main St"));
+        } catch (IllegalArgumentException ex) {
+            System.out.println("Handled error cleanly: " + ex.getMessage());
+        }
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code>=== Happy Path ===
+  [Inventory] Reserved 1x LAPTOP-PRO
+  [Payment] Charged alice@acme.io USD 1499.00 -&gt; TXN-88421
+  [Shipping] Scheduled 1x LAPTOP-PRO to 42 Market St -&gt; TRK-55019
+  [Email] Receipt sent to alice@acme.io (TXN-88421, TRK-55019)
+Order complete: OrderReceipt[txnId=TXN-88421, trackingNumber=TRK-55019]
+
+=== Payment Failure (Automatic Stock Release) ===
+  [Inventory] Reserved 2x MOUSE-01
+  [Inventory] Released 2x MOUSE-01 (rollback)
+Handled error cleanly: Amount must be positive</code></pre>
+
+<h2 id="walkthrough">Code Walkthrough &amp; After vs Before Comparison</h2>
+
+<p>The controller now depends on <strong>one</strong> type (<code>CheckoutFacade</code>) instead of four, and the compensating <code>inventory.release()</code> safeguard happens automatically for every caller that uses the facade.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Direct Subsystem Calls)</th>
+        <th>After (CheckoutFacade)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Controller Dependencies</strong></td>
+        <td>4 subsystem services</td>
+        <td>1 facade (<code>CheckoutFacade</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>Orchestration Duplication</strong></td>
+        <td>Repeated in REST, CLI, and batch callers</td>
+        <td>Defined once inside <code>placeOrder()</code></td>
+      </tr>
+      <tr>
+        <td><strong>Failure Compensation</strong></td>
+        <td>Easy to forget <code>release()</code></td>
+        <td>Consistent rollback in one place</td>
+      </tr>
+      <tr>
+        <td><strong>Subsystem Independence</strong></td>
+        <td>Direct coupling leaks internals</td>
+        <td>Subsystems stay modular &amp; directly usable</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid-principles">How Facade Aligns with SOLID Principles</h2>
+
+<ul>
+  <li><strong>Single Responsibility Principle (SRP):</strong> Workflow orchestration is separated from HTTP handling and from individual subsystem responsibilities.</li>
+  <li><strong>Dependency Inversion Principle (DIP):</strong> Clients depend on a stable high-level facade boundary rather than internal low-level classes (and you can even place an interface over the facade if needed).</li>
+  <li><strong>Interface Segregation Principle (ISP):</strong> Callers receive one compact method tailored to their use case instead of dozens of subsystem APIs.</li>
+</ul>
+
+<h2 id="real-world">Real-World Applications (JDK &amp; Spring Boot)</h2>
+
+<ul>
+  <li><strong>SLF4J (<code>org.slf4j.LoggerFactory</code>):</strong> Simple unified logging facade over complex backends like Logback and Log4j2.</li>
+  <li><strong>Spring <code>JdbcTemplate</code>:</strong> Hides verbose JDBC connection opening, statement preparation, result-set cleanup, and checked <code>SQLException</code> translation behind one clean API.</li>
+  <li><strong>API Gateways (Microservices):</strong> System-level facades aggregating calls to Auth, Catalog, Cart, and Recommendation services for mobile/web clients.</li>
+  <li><strong>Apache Tomcat <code>RequestFacade</code>:</strong> Wraps internal request internals behind the standard servlet interface.</li>
+</ul>
+
+<h2 id="pros-cons">Advantages, Trade-offs &amp; When to Use / Avoid</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Pros &amp; When to Use</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Drastically reduces coupling between callers and complex subsystems.</li>
+      <li>Makes onboarding faster — developers learn one clean entry point first.</li>
+      <li>Provides natural transaction/compensation boundaries for multi-step flows.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Cons &amp; When to Avoid</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Can easily bloat into a <strong>God Object</strong> if developers keep dumping unrelated methods inside it.</li>
+      <li>Adds a thin wrapper layer you must maintain when subsystem signatures change.</li>
+      <li><strong>Avoid</strong> adding a facade in front of a single simple class that already has a clean API.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="related-patterns">Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/adapter"><strong>Adapter:</strong></a> Makes <em>one</em> incompatible class fit an existing interface; Facade defines a <em>new simpler</em> interface over a multi-class subsystem.</li>
+  <li><a href="#/chapter/design-patterns/mediator"><strong>Mediator:</strong></a> Subsystems are unaware of a Facade (one-way calls); Colleagues know about and communicate through a Mediator (bidirectional coordination).</li>
+  <li><a href="#/chapter/design-patterns/singleton"><strong>Singleton:</strong></a> Facades are often stateless and registered as singletons (e.g., Spring <code>@Service</code> beans).</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Facade Mistakes</div>
+  <ul>
+    <li><strong>Turning the Facade into a God Class:</strong> Split large domains into cohesive facades (<code>CheckoutFacade</code>, <code>RefundFacade</code>, <code>CatalogFacade</code>) rather than one giant <code>EcommerceFacade</code>.</li>
+    <li><strong>Blocking direct subsystem access unnecessarily:</strong> Remember Facade is a convenience entry point — advanced internal callers should still be able to use individual services directly.</li>
+    <li><strong>Putting raw SQL or HTTP serialization inside the Facade:</strong> Keep it strictly an orchestrator!</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Compare Facade vs Adapter in one crisp sentence each.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Adapter</strong> makes an existing incompatible class conform to an interface the client <em>already expects</em> (usually 1-to-1). <strong>Facade</strong> defines a <em>brand-new, simplified</em> interface over an entire subsystem of cooperating classes (1-to-many) to reduce coupling.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you prevent a Facade from becoming a God Object?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Keep domain logic inside the subsystem services (not in the facade), scope each facade to a single cohesive workflow (e.g., <code>CheckoutFacade</code> vs <code>FulfillmentFacade</code>), and avoid adding methods that belong in separate bounded contexts.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Does a Facade prevent clients from calling subsystem classes directly?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>No.</strong> By definition, Facade is an optional convenience layer. Most clients use the simplified facade, while power users or specialized background jobs may still access individual subsystem classes directly when they need fine-grained control.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-facade">
+  <script type="application/json">
+    {
+      "title": "Facade Pattern Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which statement best describes the Facade pattern?",
+          "options": [
+            "It provides one unified, simplified interface over a complex multi-class subsystem.",
+            "It creates clones of expensive objects to avoid calling constructors.",
+            "It swaps algorithms dynamically inside a context class.",
+            "It shares intrinsic immutable state across thousands of objects."
+          ],
+          "answer": 0,
+          "explanation": "Facade hides subsystem complexity and orchestration behind a clean, high-level entry point."
+        },
+        {
+          "type": "True / False",
+          "question": "Subsystem classes like InventoryService and PaymentService must hold a reference back to CheckoutFacade.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Subsystems should have zero knowledge of the Facade. (Bidirectional coordination through a hub is the Mediator pattern.)"
+        },
+        {
+          "type": "Scenario",
+          "question": "Spring's JdbcTemplate hides connection acquisition, PreparedStatement setup, ResultSet cleanup, and exception translation behind methods like queryForObject(). Which pattern does it exemplify?",
+          "options": [
+            "Flyweight",
+            "Facade",
+            "Prototype",
+            "Memento"
+          ],
+          "answer": 1,
+          "explanation": "JdbcTemplate acts as a clean facade (alongside Template Method callbacks) over verbose raw JDBC APIs."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your single AppFacade has grown to 60 methods spanning Checkout, Search, Admin Analytics, and User Profiles. What is the best refactor?",
+          "options": [
+            "Make all methods static.",
+            "Split it into cohesive workflow facades like CheckoutFacade, SearchFacade, and ProfileFacade.",
+            "Convert every subsystem class into a Singleton.",
+            "Delete all subsystem services and move all SQL into AppFacade."
+          ],
+          "answer": 1,
+          "explanation": "Breaking an oversized facade into focused workflow facades restores SRP and keeps dependencies minimal."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">Practice Exercise</h2>
+<div class="card">
+  <p><strong>Challenge:</strong> Build a <code>HomeTheaterFacade</code> with <code>watchMovie(String title)</code> and <code>endMovie()</code> coordinating four subsystems: <code>Lights</code> (dim/on), <code>Projector</code> (on/off/setInput), <code>SoundSystem</code> (on/setVolume/off), and <code>StreamingPlayer</code> (play/stop).</p>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Facade = Simple Front Door:</strong> Decouples callers from multi-class subsystem choreography.</li>
+    <li>Keep facades <strong>thin and cohesive</strong> — delegate all real business logic to subsystem services.</li>
+    <li><strong>Facade vs Adapter:</strong> Facade simplifies <em>many</em> classes with a <em>new</em> interface; Adapter translates <em>one</em> class to an <em>existing</em> interface.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/adapter">Adapter</a> · <a href="#/chapter/design-patterns/mediator">Mediator</a> · <a href="#/chapter/solid/srp">Single Responsibility Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/flyweight">Structural: Flyweight →</a></li>
+  </ul>
+</div>

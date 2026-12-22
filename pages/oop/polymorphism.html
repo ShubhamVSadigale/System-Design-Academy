@@ -1,0 +1,344 @@
+<!-- Phase 2 OOP Chapter: Polymorphism -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Polymorphism — 2-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Meaning ("Many Forms"):</strong> One uniform reference or method name behaving differently depending on the parameter types or the actual runtime object.</li>
+      <li><strong>Compile-Time (Static):</strong> Method overloading (same name, different parameter list). Resolved by <code>javac</code> using <em>reference type</em>, emitting a direct bytecode target.</li>
+      <li><strong>Runtime (Dynamic Dispatch):</strong> Method overriding via inheritance or interfaces. Resolved at runtime using the <strong>actual Heap object's vtable/itable</strong> (<code>invokevirtual</code> / <code>invokeinterface</code>).</li>
+      <li><strong>Golden Rule:</strong> <em>Variables have a compile-time type; objects have a runtime type!</em> Instance methods dispatch on runtime type; <code>static</code> methods, <code>private</code> methods, and fields bind on compile-time type.</li>
+      <li><strong>Backend Superpower:</strong> Replaces brittle <code>if/else</code> &amp; <code>switch</code> chains with plug-and-play interfaces — unlocking OCP, Strategy Pattern, and effortless JUnit mocking.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives</div>
+  <ul>
+    <li>Distinguish <strong>compile-time polymorphism</strong> (overloading) from <strong>runtime polymorphism</strong> (dynamic method dispatch).</li>
+    <li>Explain intuitively how the HotSpot JVM dispatches calls through <strong>vtables</strong> (<code>invokevirtual</code>) and <strong>itables</strong> (<code>invokeinterface</code>) plus JIT inline caches.</li>
+    <li>Refactor rigid <code>if (type.equals("UPI")) ... else if ...</code> checkout logic into clean polymorphic handlers.</li>
+    <li>Predict dispatch behavior accurately when fields, static methods, and overridden instance methods are mixed through a parent reference.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> One Call, Many Behaviors</h2>
+
+<div class="deep-dive-only">
+  <p>Consider a payment processor that starts with credit cards, then adds UPI, wallets, bank transfers, and gift cards. Without polymorphism, <code>CheckoutService</code> turns into a terrifying 400-line <code>if / else if / else if</code> chain checking payment strings everywhere — checkout, refunds, fees, and receipts. Every new payment rail forces you to edit ten files and risk breaking working flows.</p>
+
+  <p><strong>Polymorphism</strong> ("many forms") lets your code speak to a single abstract type — <code>PaymentMethod</code> — and call <code>method.pay(amount)</code>. At runtime, the exact same line of code executes UPI verification for a <code>UpiPayment</code>, 3DS authorization for a <code>CardPayment</code>, or a ledger debit for a <code>WalletPayment</code>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">&#128268; Real-World Analogy — A Universal Wall Socket</div>
+    <p>Every wall outlet exposes one identical plug shape and promises AC power. Plug in a laptop charger, a coffee maker, or a fan — pressing the exact same wall switch triggers three completely different actions inside each appliance. The wiring in your wall (<code>CheckoutService</code>) never needs to know whether you bought a new appliance tomorrow!</p>
+  </div>
+</div>
+
+<div data-widget="anim-polymorphism"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Static Binding vs Dynamic Dispatch (JVM Internals)</h2>
+
+<div class="deep-dive-only">
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Property</th>
+          <th>Compile-Time Polymorphism</th>
+          <th>Runtime Polymorphism</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><strong>Mechanism</strong></td><td>Method Overloading</td><td>Method Overriding (Class or Interface)</td></tr>
+        <tr><td><strong>Resolved By</strong></td><td><code>javac</code> compiler (early/static binding)</td><td>JVM execution engine (late/dynamic binding)</td></tr>
+        <tr><td><strong>Depends On</strong></td><td>Reference variable's declared type &amp; argument types</td><td>Actual object instance created with <code>new</code> on the Heap</td></tr>
+        <tr><td><strong>Bytecode Opcode</strong></td><td><code>invokevirtual</code> (exact overload descriptor) / <code>invokestatic</code></td><td><code>invokevirtual</code> (vtable) / <code>invokeinterface</code> (itable)</td></tr>
+        <tr><td><strong>Non-Polymorphic Members</strong></td><td colspan="2"><code>static</code> methods, <code>private</code> methods, <code>final</code> methods, constructors (<code>invokespecial</code>), and <strong>fields</strong> bind statically!</td></tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>How Fast Is Dynamic Dispatch? (vtable &amp; JIT Devirtualization)</h3>
+  <p>Every class in Metaspace keeps a <strong>vtable</strong> (array of method pointers indexed by slot). When <code>PaymentMethod m = new UpiPayment(); m.pay(500);</code> runs:</p>
+  <ol>
+    <li>JVM follows the object's Heap header <em>Klass pointer</em> to <code>UpiPayment</code>'s metadata in Metaspace.</li>
+    <li>It looks up the entry for <code>pay(BigDecimal)</code> in the <code>itable</code>/<code>vtable</code> and jumps to <code>UpiPayment.pay</code>.</li>
+    <li><strong>HotSpot JIT Magic:</strong> If 99% of calls at a call site see the exact same concrete class (<em>monomorphic</em>), the C2 JIT compiler speculatively <strong>inlines</strong> the method body behind a tiny type-guard — making polymorphism essentially <strong>zero-overhead</strong>! Only heavily mixed call sites (<em>megamorphic</em>, 3+ types) fall back to indirect dispatch.</li>
+  </ol>
+</div>
+
+<figure style="margin:24px 0;">
+  <div class="lab-canvas">
+    <svg viewBox="0 0 740 258" role="img" aria-label="UML Class Diagram showing CheckoutService calling PaymentMethod interface realized by UpiPayment, CardPayment, and WalletPayment">
+      <defs>
+        <marker id="poly-realize" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto">
+          <path d="M 1 1 L 11 6 L 1 11 z" fill="var(--bg-canvas)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+        </marker>
+        <marker id="poly-assoc" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+          <path d="M 0 1 L 10 5 L 0 9" fill="none" stroke="var(--accent-purple)" stroke-width="1.6"/>
+        </marker>
+      </defs>
+      <!-- CheckoutService -->
+      <rect x="20" y="76" width="176" height="84" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+      <text x="108" y="99" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">CheckoutService</text>
+      <line x1="20" y1="108" x2="196" y2="108" stroke="var(--border-subtle)"/>
+      <text x="32" y="128" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.3">+ checkout(pm, amt)</text>
+      <text x="32" y="145" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.9">Zero if/else branches!</text>
+
+      <!-- Interface -->
+      <rect x="256" y="70" width="184" height="96" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+      <text x="348" y="89" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9">&laquo;interface&raquo;</text>
+      <text x="348" y="106" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12.5" font-weight="700">PaymentMethod</text>
+      <line x1="256" y1="115" x2="440" y2="115" stroke="var(--border-strong)"/>
+      <text x="268" y="135" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.4">+ name() : String</text>
+      <text x="268" y="151" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.4">+ pay(BigDecimal) : String</text>
+
+      <!-- Concrete Types -->
+      <rect x="514" y="18" width="204" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      <text x="616" y="40" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.6" font-weight="700">UpiPayment</text>
+      <line x1="514" y1="49" x2="718" y2="49" stroke="var(--border-subtle)"/>
+      <text x="526" y="67" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.1">+ pay(amt) [NPCI VPA]</text>
+
+      <rect x="514" y="96" width="204" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      <text x="616" y="118" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.6" font-weight="700">CardPayment</text>
+      <line x1="514" y1="127" x2="718" y2="127" stroke="var(--border-subtle)"/>
+      <text x="526" y="145" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.1">+ pay(amt) [3DS + Fee]</text>
+
+      <rect x="514" y="174" width="204" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      <text x="616" y="196" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.6" font-weight="700">WalletPayment</text>
+      <line x1="514" y1="205" x2="718" y2="205" stroke="var(--border-subtle)"/>
+      <text x="526" y="223" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9.1">+ pay(amt) [Store Credit]</text>
+
+      <!-- Arrows -->
+      <line x1="196" y1="118" x2="254" y2="118" stroke="var(--accent-purple)" stroke-width="1.8" marker-end="url(#poly-assoc)"/>
+      <line x1="514" y1="50" x2="442" y2="100" stroke="var(--accent-cyan)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#poly-realize)"/>
+      <line x1="514" y1="128" x2="442" y2="120" stroke="var(--accent-cyan)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#poly-realize)"/>
+      <line x1="514" y1="206" x2="442" y2="140" stroke="var(--accent-cyan)" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#poly-realize)"/>
+    </svg>
+  </div>
+  <figcaption style="text-align:center; font-size:0.8rem; color:var(--text-muted); margin-top:8px;">Runtime polymorphism: <code>CheckoutService</code> depends solely on <code>PaymentMethod</code>; JVM dynamic dispatch picks the concrete <code>pay()</code> implementation.</figcaption>
+</figure>
+
+<h2 id="java-example"><span class="level-tag level-3">Level 3 – Practical</span> Complete Java Example (Eliminating <code>if/else</code> Chains)</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>PolymorphismDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.List;
+
+public class PolymorphismDemo {
+
+    interface PaymentMethod {
+        String label();
+        String charge(BigDecimal amount);
+    }
+
+    static final class UpiPayment implements PaymentMethod {
+        private final String vpa;
+        UpiPayment(String vpa) { this.vpa = vpa; }
+
+        @Override public String label() { return "UPI"; }
+        @Override public String charge(BigDecimal amount) {
+            return "Debited " + amount + " via NPCI from " + vpa;
+        }
+    }
+
+    static final class CardPayment implements PaymentMethod {
+        private final String last4;
+        CardPayment(String last4) { this.last4 = last4; }
+
+        @Override public String label() { return "CARD"; }
+        @Override public String charge(BigDecimal amount) {
+            BigDecimal fee = amount.multiply(new BigDecimal("0.02")).setScale(2, RoundingMode.HALF_UP);
+            return "Authorized " + amount.add(fee) + " (incl. fee " + fee + ") on ****" + last4;
+        }
+    }
+
+    static final class WalletPayment implements PaymentMethod {
+        @Override public String label() { return "WALLET"; }
+        @Override public String charge(BigDecimal amount) {
+            return "Deducted " + amount + " from store wallet balance";
+        }
+    }
+
+    // Notice: fields are NOT polymorphic (demonstrating static binding!)
+    static class Base {
+        String tag = "BASE_FIELD";
+        String describe() { return "BASE_METHOD"; }
+    }
+
+    static class Sub extends Base {
+        String tag = "SUB_FIELD";
+        @Override String describe() { return "SUB_METHOD"; }
+    }
+
+    static String checkout(PaymentMethod method, BigDecimal amount) {
+        return "[" + method.label() + "] " + method.charge(amount);
+    }
+
+    public static void main(String[] args) {
+        List&lt;PaymentMethod&gt; rails = List.of(
+                new UpiPayment("asha@okaxis"),
+                new CardPayment("4242"),
+                new WalletPayment()
+        );
+
+        BigDecimal orderTotal = new BigDecimal("500.00");
+        for (PaymentMethod pm : rails) {
+            System.out.println(checkout(pm, orderTotal));
+        }
+
+        // Subtle interview trap: fields bind to reference type, methods to runtime type!
+        Base ref = new Sub();
+        System.out.println("ref.tag        = " + ref.tag);
+        System.out.println("ref.describe() = " + ref.describe());
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Output</span><span>Console</span></div></div>
+<pre><code>[UPI] Debited 500.00 via NPCI from asha@okaxis
+[CARD] Authorized 510.00 (incl. fee 10.00) on ****4242
+[WALLET] Deducted 500.00 from store wallet balance
+ref.tag        = BASE_FIELD
+ref.describe() = SUB_METHOD</code></pre>
+</div>
+
+<h2 id="backend-use-cases"><span class="level-tag level-3">Level 3 – Backend</span> Spring Boot &amp; Backend Use Cases</h2>
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Spring Auto-Discovered Strategy Maps:</strong> Annotate each <code>PaymentMethod</code> implementation with <code>@Component</code>, then inject <code>List&lt;PaymentMethod&gt;</code> into <code>CheckoutService</code> to populate a lookup map dynamically. Adding Crypto support requires zero edits to <code>CheckoutService</code>!</li>
+    <li><strong>Java Collections Framework:</strong> Methods accept <code>List&lt;T&gt;</code> or <code>Map&lt;K, V&gt;</code> so callers pass <code>ArrayList</code>, <code>LinkedList</code>, or <code>CopyOnWriteArrayList</code> seamlessly.</li>
+    <li><strong>Testing &amp; Mocking:</strong> Mockito creates polymorphic subclasses/proxies of interfaces at runtime so unit tests isolate business rules in milliseconds without touching real databases or payment APIs.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#9888;&#65039; Common Mistakes</div>
+  <ul>
+    <li><strong>Abusing <code>instanceof</code> chains:</strong> Writing <code>if (pm instanceof UpiPayment) ... else if (pm instanceof CardPayment) ...</code> defeats polymorphism completely. Move the behavior onto the type itself!</li>
+    <li><strong>Assuming fields or static methods are polymorphic:</strong> Shadowed fields and <code>static</code> methods resolve using the <em>reference type</em> at compile time, creating nasty subtle bugs.</li>
+    <li><strong>Unsafe Downcasting:</strong> Blindly casting <code>(CardPayment) pm</code> without checking causes <code>ClassCastException</code> in production. Prefer Java 21 pattern-matching <code>switch</code> only when inspecting closed <code>sealed</code> data variants.</li>
+  </ul>
+</div>
+
+<h3>Advantages &amp; Trade-offs</h3>
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Advantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Eliminates duplicated conditional branches across business services.</li>
+      <li>Satisfies Open/Closed Principle — add new types without modifying callers.</li>
+      <li>Enables clean Dependency Injection and fast mock-based unit testing.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">Trade-offs / Disadvantages</h4>
+    <ul style="font-size:0.86rem; margin-bottom:0;">
+      <li>Reading code requires jumping to implementations when debugging which subtype ran.</li>
+      <li>Megamorphic call sites (many types in hot loops) disable some JIT inlining optimizations.</li>
+      <li>Over-generalizing unrelated concepts into fake shared interfaces creates LSP bugs.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-qa"><span class="level-tag level-5">Interview Q&amp;A</span> Top Questions</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Given Base ref = new Sub(); where both define field 'x' and method 'f()', which ones execute?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>ref.x</code> resolves to <strong><code>Base.x</code></strong> because Java fields are <em>shadowed/hidden</em> and bound statically to the compile-time reference type. <code>ref.f()</code> (assuming non-static, non-private instance method) dispatches dynamically to <strong><code>Sub.f()</code></strong> using the runtime Heap object's vtable.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does the JVM implement runtime polymorphism internally?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Each Heap object header holds a Klass pointer to its class metadata in Metaspace, which contains a virtual method table (<strong>vtable</strong>) for class inheritance and interface method tables (<strong>itables</strong>) for interfaces. <code>invokevirtual</code> and <code>invokeinterface</code> jump to the entry matching the actual runtime class, and the JIT optimizes monomorphic sites via inline caching and devirtualization.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Are static methods, private methods, and constructors polymorphic?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>No. <code>static</code> methods use <code>invokestatic</code> (bound at compile time to the class/reference type — redefining one in a subclass is <em>method hiding</em>, not overriding). <code>private</code> methods and constructors use <code>invokespecial</code> and cannot be overridden.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How does Spring Boot leverage polymorphism to avoid if/else chains for strategies?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Spring can inject <code>List&lt;PaymentMethod&gt;</code> (all beans implementing the interface) directly into a service constructor. Collecting them into an unmodifiable <code>Map&lt;String, PaymentMethod&gt;</code> turns dispatch into an O(1) lookup with zero <code>if/else</code> edits whenever a new bean is introduced.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="oop-polymorphism">
+  <script type="application/json">
+    {
+      "title": "Polymorphism — Quick Check",
+      "questions": [
+        {
+          "type": "Code Output",
+          "question": "Given class Base { int v = 1; int f() { return 1; } } and class Sub extends Base { int v = 2; @Override int f() { return 2; } }, what does: Base b = new Sub(); System.out.println(b.v + \",\" + b.f()); print?",
+          "options": ["1,1", "1,2", "2,1", "2,2"],
+          "answer": 1,
+          "explanation": "Fields bind statically to the reference type (Base.v = 1), whereas overridden instance methods dispatch dynamically on the runtime type (Sub.f() = 2)."
+        },
+        {
+          "type": "True / False",
+          "question": "Method overloading is an example of runtime polymorphism resolved by the JVM vtable.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Method overloading is compile-time (static) polymorphism resolved by javac based on declared parameter and reference types."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which bytecode instruction does HotSpot emit to invoke a method on an interface reference?",
+          "options": ["invokestatic", "invokeinterface", "invokespecial", "newarray"],
+          "answer": 1,
+          "explanation": "invokestatic targets static methods, invokespecial targets constructors/private/super calls, and invokeinterface dispatches interface calls dynamically."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "A CheckoutService contains 12 branches of 'if (type.equals(...))' across 5 different classes. What polymorphic refactor removes the duplication cleanly?",
+          "options": [
+            "Move all 12 branches into one static utility helper.",
+            "Define a PaymentMethod interface, implement one class per rail, and look up the handler polymorphically (Strategy Pattern).",
+            "Add more nested switch statements.",
+            "Downcast every object to Object first."
+          ],
+          "answer": 1,
+          "explanation": "Replacing type-code conditionals with polymorphism (Strategy Pattern) localizes each payment rail's logic and satisfies the Open/Closed Principle."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li><strong>Compile-time polymorphism</strong> (overloading) resolves on reference/argument types; <strong>runtime polymorphism</strong> (overriding) dispatches via vtable/itable on the actual Heap object.</li>
+    <li>Remember the exception list: <code>fields</code>, <code>static</code> methods, <code>private</code> methods, and constructors bind statically!</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/method-overloading">Method Overloading</a> · <a href="#/chapter/oop/method-overriding">Method Overriding</a> · <a href="#/chapter/oop/interfaces">Interfaces</a> · <a href="#/chapter/solid/ocp">Open/Closed Principle</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/oop/method-overloading">Method Overloading &rarr;</a> — compile-time resolution rules, autoboxing, and varargs traps.</li>
+  </ul>
+</div>

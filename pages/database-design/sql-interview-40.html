@@ -1,0 +1,802 @@
+<!-- Phase 5 Batch 1, Chapter 6: 40 Complete SQL Interview Problems (MySQL 8+) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; 40 SQL Interview Problems — Pattern Cheat Sheet</h2>
+    <ul>
+      <li><strong>Ranking &amp; Top-N (Q1–Q6, Q13–Q16):</strong> Use <code>DENSE_RANK()</code> for ties without gaps, <code>ROW_NUMBER()</code> for strict single winners, and CTE + outer filter (never put window functions in <code>WHERE</code>).</li>
+      <li><strong>Duplicates &amp; Dedup (Q7–Q10):</strong> Detect with <code>GROUP BY ... HAVING COUNT(*) &gt; 1</code>; delete safely with <code>ROW_NUMBER()</code> CTE or self-join keeping <code>MIN(id)</code>.</li>
+      <li><strong>Anti-Joins &amp; Missing Data (Q17–Q20):</strong> Prefer <code>NOT EXISTS</code> or <code>LEFT JOIN ... WHERE right.id IS NULL</code> (never trust <code>NOT IN</code> when <code>NULL</code>s exist).</li>
+      <li><strong>Gaps, Islands &amp; Streaks (Q21–Q25):</strong> Combine <code>LAG</code>/<code>LEAD</code> or the classic <code>date - ROW_NUMBER()</code> trick for consecutive runs.</li>
+      <li><strong>Analytics &amp; Revenue (Q26–Q40):</strong> Running totals, rolling averages, MoM growth, cohort retention, conversion funnels, medians, and data-quality audits.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; How to Use This 40-Problem Master Bank</div>
+  <p>Every problem uses canonical interview schemas (<code>employees</code>, <code>departments</code>, <code>customers</code>, <code>orders</code>, <code>order_items</code>, <code>products</code>, <code>logs</code>, <code>user_events</code>) and targets <strong>MySQL 8.0+</strong>. For each question, read the prompt and sample output, formulate your approach mentally, then expand or inspect the reasoning, SQL solution, and alternative/complexity note.</p>
+</div>
+
+<h2 id="cat-salary"><span class="level-tag level-1">Problems 1–6</span> Classic Salary, Ranking &amp; Hierarchy Problems</h2>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">1. Second Highest Salary</h3>
+  <p><strong>Problem:</strong> Return the second highest distinct salary from <code>employees(id, name, salary)</code>, or <code>NULL</code> if fewer than two distinct salaries exist.</p>
+  <p><strong>Sample Input → Output:</strong> <code>[(1,100), (2,200), (3,200), (4,300)]</code> → <code>200</code>. If only <code>[(1,100)]</code> → <code>NULL</code>.</p>
+  <p><strong>Reasoning:</strong> Deduplicate with <code>DISTINCT</code>, sort descending, skip 1 row, take 1 row. Wrap in an outer <code>SELECT (...)</code> scalar subquery so an empty inner result returns <code>NULL</code> instead of 0 rows.</p>
+<pre><code class="language-sql">SELECT (
+    SELECT DISTINCT salary
+    FROM employees
+    ORDER BY salary DESC
+    LIMIT 1 OFFSET 1
+) AS second_highest_salary;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> <code>SELECT MAX(salary) FROM employees WHERE salary &lt; (SELECT MAX(salary) FROM employees);</code> handles <code>NULL</code> naturally in two indexed seeks (<code>O(log N)</code> with an index on <code>salary</code>) vs sorting <code>O(N log N)</code>.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">2. Nth Highest Distinct Salary (Generalized)</h3>
+  <p><strong>Problem:</strong> Find the 3rd (or arbitrary <code>N</code>th) highest distinct salary using a tie-safe MySQL 8+ query.</p>
+  <p><strong>Sample Input → Output (N=3):</strong> <code>[500, 500, 400, 300]</code> → <code>300</code>.</p>
+  <p><strong>Reasoning:</strong> <code>DENSE_RANK()</code> handles duplicate salaries cleanly without leaving rank gaps. Filtering inside an outer <code>SELECT</code> prevents duplicate rows if multiple people tie for rank <code>N</code>.</p>
+<pre><code class="language-sql">WITH ranked AS (
+    SELECT salary, DENSE_RANK() OVER (ORDER BY salary DESC) AS dr
+    FROM employees
+)
+SELECT MAX(salary) AS nth_highest_salary
+FROM ranked
+WHERE dr = 3; -- Replace 3 with N</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Can use <code>LIMIT 1 OFFSET N-1</code> on <code>DISTINCT salary</code> inside a stored function. Window sort is <code>O(N log N)</code>.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">3. Employees Earning More Than Their Manager</h3>
+  <p><strong>Problem:</strong> Given <code>employees(id, name, salary, manager_id)</code>, list employees earning strictly more than their direct manager.</p>
+  <p><strong>Sample Input → Output:</strong> <code>(1,Alice,90k,3)</code>, <code>(3,Bob,80k,NULL)</code> → <code>Alice</code>.</p>
+  <p><strong>Reasoning:</strong> Self-join <code>employees</code> to itself on <code>e.manager_id = m.id</code>, then compare salaries.</p>
+<pre><code class="language-sql">SELECT e.name AS employee
+FROM employees e
+INNER JOIN employees m ON e.manager_id = m.id
+WHERE e.salary &gt; m.salary;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> <code>O(N)</code> with an index on <code>employees(id)</code> (PK clustered lookup per row).</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">4. Department Highest Salary (Including Ties)</h3>
+  <p><strong>Problem:</strong> Return each department's highest-paid employee(s) given <code>employees(id, name, salary, dept_id)</code> and <code>departments(id, name)</code>.</p>
+  <p><strong>Sample Input → Output:</strong> Eng has Joe (90k) and Jim (90k) → return <em>both</em>.</p>
+  <p><strong>Reasoning:</strong> Partition by <code>dept_id</code> and order by <code>salary DESC</code> using <code>DENSE_RANK()</code> (not <code>ROW_NUMBER()</code>) so ties are preserved.</p>
+<pre><code class="language-sql">WITH dept_ranked AS (
+    SELECT
+        d.name   AS department,
+        e.name   AS employee,
+        e.salary,
+        DENSE_RANK() OVER (PARTITION BY e.dept_id ORDER BY e.salary DESC) AS rnk
+    FROM employees e
+    JOIN departments d ON e.dept_id = d.id
+)
+SELECT department, employee, salary
+FROM dept_ranked
+WHERE rnk = 1;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Tuple subquery <code>WHERE (dept_id, salary) IN (SELECT dept_id, MAX(salary) FROM employees GROUP BY dept_id)</code>. Index on <code>(dept_id, salary DESC)</code> makes either plan very fast.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">5. Department Top 3 Unique Salaries</h3>
+  <p><strong>Problem:</strong> Find all employees who earn one of the top 3 <em>unique</em> salaries in their department.</p>
+  <p><strong>Sample Input → Output:</strong> Eng salaries <code>[100k, 90k, 90k, 80k, 70k]</code> → keep <code>100k, 90k, 90k, 80k</code>.</p>
+  <p><strong>Reasoning:</strong> <code>DENSE_RANK() &lt;= 3</code> counts unique salary tiers rather than individual headcount.</p>
+<pre><code class="language-sql">WITH dept_tiers AS (
+    SELECT
+        d.name AS department,
+        e.name AS employee,
+        e.salary,
+        DENSE_RANK() OVER (PARTITION BY e.dept_id ORDER BY e.salary DESC) AS dr
+    FROM employees e
+    JOIN departments d ON e.dept_id = d.id
+)
+SELECT department, employee, salary
+FROM dept_tiers
+WHERE dr &lt;= 3
+ORDER BY department, salary DESC;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> <code>O(N log N)</code> partition sort; avoids the slow correlated subquery counting <code>COUNT(DISTINCT e2.salary) &lt; 3</code> (<code>O(N^2)</code>).</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">6. Employees Earning Above Their Department Average</h3>
+  <p><strong>Problem:</strong> Return employees whose salary strictly exceeds the mean salary of their own department.</p>
+  <p><strong>Sample Input → Output:</strong> Dept A <code>[60k, 80k, 100k]</code> (avg 80k) → return employee with <code>100k</code>.</p>
+  <p><strong>Reasoning:</strong> Compute <code>AVG(salary) OVER (PARTITION BY dept_id)</code> in a CTE to preserve employee rows in a single scan.</p>
+<pre><code class="language-sql">WITH with_avg AS (
+    SELECT
+        id, name, dept_id, salary,
+        AVG(salary) OVER (PARTITION BY dept_id) AS dept_avg
+    FROM employees
+)
+SELECT id, name, dept_id, salary, ROUND(dept_avg, 2) AS dept_avg
+FROM with_avg
+WHERE salary &gt; dept_avg;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Joining a grouped subquery works in older MySQL 5.7 too; window approach scans <code>employees</code> once (<code>O(N log N)</code>).</p>
+</div>
+
+<h2 id="cat-duplicates"><span class="level-tag level-2">Problems 7–10</span> Duplicates &amp; Safe Deduplication</h2>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">7. Find Duplicate Emails</h3>
+  <p><strong>Problem:</strong> Report all email addresses that appear more than once in <code>users(id, email)</code>.</p>
+  <p><strong>Sample Input → Output:</strong> <code>['a@x.com', 'b@x.com', 'a@x.com']</code> → <code>'a@x.com'</code>.</p>
+  <p><strong>Reasoning:</strong> Group by <code>email</code> and filter groups with <code>HAVING COUNT(*) &gt; 1</code>.</p>
+<pre><code class="language-sql">SELECT email, COUNT(*) AS dup_count
+FROM users
+GROUP BY email
+HAVING COUNT(*) &gt; 1;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> <code>O(N)</code> with hash/stream aggregation; an index on <code>email</code> enables an index-only scan.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">8. Delete Duplicate Emails Safely (Keep Lowest ID)</h3>
+  <p><strong>Problem:</strong> Delete duplicate rows from <code>users(id, email)</code> while retaining the row with the smallest <code>id</code> for each email.</p>
+  <p><strong>Sample Input → Output:</strong> <code>[(1,'a@x.com'), (2,'b@x.com'), (3,'a@x.com')]</code> → deletes row <code>id = 3</code>.</p>
+  <p><strong>Reasoning:</strong> MySQL forbids referencing the target table directly in a <code>WHERE id IN (SELECT ...)</code> subquery of a <code>DELETE</code>. A self-join <code>DELETE</code> works cleanly and atomically.</p>
+<pre><code class="language-sql">DELETE u1
+FROM users u1
+INNER JOIN users u2
+    ON u1.email = u2.email
+   AND u1.id    &gt; u2.id;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> On very large tables, delete in chunks of 5,000 rows inside a transaction, or build a deduped copy + atomic <code>RENAME TABLE</code> swap to avoid long locks.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">9. Deduplicate Result Set Keeping Latest Updated Row</h3>
+  <p><strong>Problem:</strong> Given <code>user_profiles(user_id, email, updated_at)</code> with multiple versions per user, return only the latest row per <code>user_id</code>.</p>
+  <p><strong>Sample Input → Output:</strong> User 1 rows on May 1 &amp; May 5 → return May 5 row.</p>
+  <p><strong>Reasoning:</strong> Partition by <code>user_id</code>, sort by <code>updated_at DESC</code>, assign <code>ROW_NUMBER()</code>, filter <code>rn = 1</code>.</p>
+<pre><code class="language-sql">WITH latest AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY updated_at DESC) AS rn
+    FROM user_profiles
+)
+SELECT user_id, email, updated_at
+FROM latest
+WHERE rn = 1;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Index on <code>(user_id, updated_at DESC)</code> avoids full filesort for large partitions.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">10. Find Duplicate Composite Keys (Same Order + Same Product)</h3>
+  <p><strong>Problem:</strong> Audit a staging table <code>order_items_raw(row_id, order_id, product_id)</code> for duplicate <code>(order_id, product_id)</code> pairs before adding a composite PK.</p>
+  <p><strong>Sample Input → Output:</strong> <code>[(1,10,5), (2,10,5), (3,10,6)]</code> → <code>(10, 5, 2)</code>.</p>
+  <p><strong>Reasoning:</strong> Group by all columns of the intended composite key.</p>
+<pre><code class="language-sql">SELECT order_id, product_id, COUNT(*) AS occurrences
+FROM order_items_raw
+GROUP BY order_id, product_id
+HAVING COUNT(*) &gt; 1;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Fast single-pass grouping; pair with <code>ROW_NUMBER() OVER (PARTITION BY order_id, product_id ORDER BY row_id)</code> to remove extras.</p>
+</div>
+
+<h2 id="cat-ranks"><span class="level-tag level-2">Problems 11–16</span> Rankings, Percentiles &amp; Top-N Per Group</h2>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">11. Dense Rank Scores Without Gaps</h3>
+  <p><strong>Problem:</strong> Rank rows in <code>scores(id, score)</code> from highest to lowest so tied scores share a rank and no rank number is skipped.</p>
+  <p><strong>Sample Input → Output:</strong> <code>[3.50, 3.65, 4.00, 3.85, 4.00]</code> → ranks <code>1, 1, 2, 3, 4</code>.</p>
+  <p><strong>Reasoning:</strong> Directly applies <code>DENSE_RANK()</code>.</p>
+<pre><code class="language-sql">SELECT score, DENSE_RANK() OVER (ORDER BY score DESC) AS `rank`
+FROM scores
+ORDER BY score DESC;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Escape reserved keyword <code>rank</code> with backticks in MySQL 8+. Complexity <code>O(N log N)</code>.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">12. Top 2 Products Per Category by Revenue</h3>
+  <p><strong>Problem:</strong> From <code>products</code> and <code>order_items</code>, list the top 2 revenue-generating products within each category.</p>
+  <p><strong>Sample Input → Output:</strong> Up to 2 rows per category sorted by total sales descending.</p>
+  <p><strong>Reasoning:</strong> Aggregate revenue per product first, then apply <code>ROW_NUMBER()</code> partitioned by <code>category</code>.</p>
+<pre><code class="language-sql">WITH product_rev AS (
+    SELECT
+        p.category,
+        p.product_id,
+        p.name,
+        SUM(oi.quantity * oi.price_at_purchase) AS revenue
+    FROM order_items oi
+    JOIN products p ON oi.product_id = p.product_id
+    GROUP BY p.category, p.product_id, p.name
+),
+ranked AS (
+    SELECT *, ROW_NUMBER() OVER (PARTITION BY category ORDER BY revenue DESC) AS rn
+    FROM product_rev
+)
+SELECT category, product_id, name, ROUND(revenue, 2) AS revenue
+FROM ranked
+WHERE rn &lt;= 2
+ORDER BY category, revenue DESC;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Swap <code>ROW_NUMBER()</code> for <code>DENSE_RANK()</code> if business rules require keeping ties for 2nd place.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">13. First and Last Order Per Customer</h3>
+  <p><strong>Problem:</strong> Show each customer's earliest and most recent order ID and amount in one row.</p>
+  <p><strong>Sample Input → Output:</strong> Customer 1 with orders 101 ($120, Jan) and 106 ($200, Mar) → <code>(1, 101, 120, 106, 200)</code>.</p>
+  <p><strong>Reasoning:</strong> Compute both ascending and descending <code>ROW_NUMBER()</code>, then pivot with conditional aggregation.</p>
+<pre><code class="language-sql">WITH numbered AS (
+    SELECT
+        customer_id, order_id, total_amount, placed_at,
+        ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY placed_at ASC, order_id ASC)   AS rn_first,
+        ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY placed_at DESC, order_id DESC) AS rn_last
+    FROM orders
+)
+SELECT
+    customer_id,
+    MAX(CASE WHEN rn_first = 1 THEN order_id END)     AS first_order_id,
+    MAX(CASE WHEN rn_first = 1 THEN total_amount END) AS first_amount,
+    MAX(CASE WHEN rn_last  = 1 THEN order_id END)     AS last_order_id,
+    MAX(CASE WHEN rn_last  = 1 THEN total_amount END) AS last_amount
+FROM numbered
+WHERE rn_first = 1 OR rn_last = 1
+GROUP BY customer_id;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> <code>FIRST_VALUE</code>/<code>LAST_VALUE</code> also work, but remember <code>LAST_VALUE</code> requires <code>ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING</code>.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">14. Top 10% High-Spending Customers (Percentiles / NTILE)</h3>
+  <p><strong>Problem:</strong> Segment customers into deciles (1 = top 10% spenders) and return the top decile.</p>
+  <p><strong>Sample Input → Output:</strong> Customers sorted by spend descending; returns bucket <code>1</code>.</p>
+  <p><strong>Reasoning:</strong> <code>NTILE(10)</code> partitions ordered rows into 10 approximately equal buckets.</p>
+<pre><code class="language-sql">WITH spend AS (
+    SELECT customer_id, SUM(total_amount) AS ltv
+    FROM orders
+    WHERE status &lt;&gt; 'CANCELLED'
+    GROUP BY customer_id
+),
+buckets AS (
+    SELECT customer_id, ltv, NTILE(10) OVER (ORDER BY ltv DESC) AS decile
+    FROM spend
+)
+SELECT customer_id, ROUND(ltv, 2) AS ltv
+FROM buckets
+WHERE decile = 1
+ORDER BY ltv DESC;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Use <code>PERCENT_RANK() OVER (ORDER BY ltv DESC) &lt;= 0.10</code> when exact tie handling matters more than equal bucket sizes.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">15. Median Order Value (MySQL 8+ Without MEDIAN())</h3>
+  <p><strong>Problem:</strong> Compute the exact median <code>total_amount</code> of paid orders in MySQL 8+ (which lacks a built-in <code>MEDIAN()</code> aggregate).</p>
+  <p><strong>Sample Input → Output:</strong> <code>[10, 20, 30, 40]</code> → <code>25.00</code>; <code>[10, 20, 30]</code> → <code>20.00</code>.</p>
+  <p><strong>Reasoning:</strong> Assign <code>ROW_NUMBER()</code> and total count <code>COUNT(*) OVER ()</code>; average the middle one (odd count) or two (even count) rows.</p>
+<pre><code class="language-sql">WITH ordered AS (
+    SELECT
+        total_amount,
+        ROW_NUMBER() OVER (ORDER BY total_amount) AS rn,
+        COUNT(*)     OVER ()                      AS cnt
+    FROM orders
+    WHERE status = 'PAID'
+)
+SELECT ROUND(AVG(total_amount), 2) AS median_order_value
+FROM ordered
+WHERE rn IN (FLOOR((cnt + 1) / 2), CEIL((cnt + 1) / 2));</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Clean, standard SQL; handles both odd and even row counts in a single pass.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">16. Most Frequently Ordered Product (Mode)</h3>
+  <p><strong>Problem:</strong> Find the product(s) appearing in the largest number of distinct orders.</p>
+  <p><strong>Sample Input → Output:</strong> Product 5 in 12 orders, Product 7 in 9 orders → Product <code>5</code>.</p>
+  <p><strong>Reasoning:</strong> Count distinct orders per product, rank descending with <code>DENSE_RANK()</code>, return rank 1 (tie-safe).</p>
+<pre><code class="language-sql">WITH freq AS (
+    SELECT
+        product_id,
+        COUNT(DISTINCT order_id) AS order_cnt,
+        DENSE_RANK() OVER (ORDER BY COUNT(DISTINCT order_id) DESC) AS rnk
+    FROM order_items
+    GROUP BY product_id
+)
+SELECT product_id, order_cnt
+FROM freq
+WHERE rnk = 1;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Unlike <code>LIMIT 1</code>, <code>DENSE_RANK()</code> properly returns all tied top products.</p>
+</div>
+
+<h2 id="cat-missing"><span class="level-tag level-3">Problems 17–20</span> Missing Records, Anti-Joins &amp; Relational Division</h2>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">17. Customers Who Have Never Ordered</h3>
+  <p><strong>Problem:</strong> Return all customers in <code>customers</code> with zero matching rows in <code>orders</code>.</p>
+  <p><strong>Sample Input → Output:</strong> Dave has no orders → returns <code>Dave</code>.</p>
+  <p><strong>Reasoning:</strong> Anti-join via <code>LEFT JOIN ... WHERE o.order_id IS NULL</code> (or <code>NOT EXISTS</code>).</p>
+<pre><code class="language-sql">SELECT c.customer_id, c.full_name
+FROM customers c
+LEFT JOIN orders o ON c.customer_id = o.customer_id
+WHERE o.order_id IS NULL;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> <code>WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id)</code> short-circuits on first hit and is NULL-safe.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">18. Products Never Sold</h3>
+  <p><strong>Problem:</strong> Identify catalog items in <code>products</code> that have never appeared in <code>order_items</code>.</p>
+  <p><strong>Sample Input → Output:</strong> Returns unsold SKUs for clearance decisions.</p>
+  <p><strong>Reasoning:</strong> Use <code>NOT EXISTS</code> against an indexed <code>order_items.product_id</code>.</p>
+<pre><code class="language-sql">SELECT p.product_id, p.sku, p.name
+FROM products p
+WHERE NOT EXISTS (
+    SELECT 1 FROM order_items oi WHERE oi.product_id = p.product_id
+);</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Avoid <code>NOT IN</code> if <code>order_items.product_id</code> could ever be nullable.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">19. Find Missing Sequence IDs (Gaps in Invoice Numbers)</h3>
+  <p><strong>Problem:</strong> Given <code>invoices(inv_id)</code> with values <code>[1, 2, 4, 5, 8]</code>, find every missing integer ID between min and max.</p>
+  <p><strong>Sample Input → Output:</strong> <code>[3, 6, 7]</code>.</p>
+  <p><strong>Reasoning:</strong> Generate the contiguous integer spine with a Recursive CTE, then anti-join against <code>invoices</code>.</p>
+<pre><code class="language-sql">WITH RECURSIVE seq AS (
+    SELECT MIN(inv_id) AS n, MAX(inv_id) AS max_n FROM invoices
+    UNION ALL
+    SELECT n + 1, max_n FROM seq WHERE n &lt; max_n
+)
+SELECT s.n AS missing_inv_id
+FROM seq s
+LEFT JOIN invoices i ON i.inv_id = s.n
+WHERE i.inv_id IS NULL;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> For huge ranges (&gt;1,000), raise <code>cte_max_recursion_depth</code> or use <code>LEAD(inv_id)</code> to report gap ranges <code>(inv_id+1, next_id-1)</code> in <code>O(N log N)</code> without generating every missing integer.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">20. Customers Who Bought ALL Products in a Category (Relational Division)</h3>
+  <p><strong>Problem:</strong> Find customers who have purchased every single product in the <code>'Books'</code> category.</p>
+  <p><strong>Sample Input → Output:</strong> If 3 Books exist, return customers who bought all 3 distinct Books.</p>
+  <p><strong>Reasoning:</strong> Match each customer's distinct purchased Books count against the total catalog count of Books.</p>
+<pre><code class="language-sql">SELECT o.customer_id
+FROM orders o
+JOIN order_items oi ON oi.order_id   = o.order_id
+JOIN products p     ON p.product_id  = oi.product_id
+WHERE p.category = 'Books'
+GROUP BY o.customer_id
+HAVING COUNT(DISTINCT p.product_id) = (
+    SELECT COUNT(*) FROM products WHERE category = 'Books'
+);</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Add <code>AND (SELECT COUNT(*) FROM products WHERE category = 'Books') &gt; 0</code> if the category could be empty.</p>
+</div>
+
+<h2 id="cat-consecutive"><span class="level-tag level-3">Problems 21–25</span> Consecutive Rows, Streaks, Gaps &amp; Islands</h2>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">21. Numbers Appearing at Least 3 Times Consecutively</h3>
+  <p><strong>Problem:</strong> Given <code>logs(id, num)</code> with auto-incrementing <code>id</code>, find all numbers that appear at least 3 times in a row.</p>
+  <p><strong>Sample Input → Output:</strong> <code>[(1,1),(2,1),(3,1),(4,2),(5,1),(6,2),(7,2)]</code> → <code>1</code>.</p>
+  <p><strong>Reasoning:</strong> Use <code>LAG(num, 1)</code> and <code>LAG(num, 2)</code> ordered by <code>id</code> to inspect the two preceding rows in a single pass.</p>
+<pre><code class="language-sql">WITH lagged AS (
+    SELECT
+        num,
+        LAG(num, 1) OVER (ORDER BY id) AS prev1,
+        LAG(num, 2) OVER (ORDER BY id) AS prev2
+    FROM logs
+)
+SELECT DISTINCT num AS consecutive_nums
+FROM lagged
+WHERE num = prev1 AND num = prev2;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Single <code>O(N)</code> pass (if ordered by PK) vs older 3-way self-join approach.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">22. Rising Temperature (Warmer Than Yesterday)</h3>
+  <p><strong>Problem:</strong> Given <code>weather(id, record_date, temperature)</code>, find IDs of days hotter than the <em>exact previous calendar day</em>.</p>
+  <p><strong>Sample Input → Output:</strong> Handle missing days safely (May 3 compared to May 1 must NOT match as "yesterday"!).</p>
+  <p><strong>Reasoning:</strong> Use <code>LAG()</code> and explicitly verify <code>DATEDIFF(record_date, prev_date) = 1</code>.</p>
+<pre><code class="language-sql">WITH w AS (
+    SELECT
+        id, record_date, temperature,
+        LAG(record_date) OVER (ORDER BY record_date) AS prev_date,
+        LAG(temperature) OVER (ORDER BY record_date) AS prev_temp
+    FROM weather
+)
+SELECT id
+FROM w
+WHERE DATEDIFF(record_date, prev_date) = 1
+  AND temperature &gt; prev_temp;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Self-join on <code>DATEDIFF(w1.record_date, w2.record_date) = 1</code> gives the same semantics.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">23. Longest Login Streak (Gaps &amp; Islands Trick)</h3>
+  <p><strong>Problem:</strong> From <code>user_logins(user_id, login_date)</code> (deduplicated per user/day), find each user's longest streak of consecutive login days.</p>
+  <p><strong>Sample Input → Output:</strong> Dates <code>[May 1, May 2, May 3, May 6, May 7]</code> → longest streak <code>3</code>.</p>
+  <p><strong>Reasoning:</strong> Subtracting <code>ROW_NUMBER()</code> days from <code>login_date</code> produces a <em>constant anchor date</em> for every consecutive island!</p>
+<pre><code class="language-sql">WITH dedup AS (
+    SELECT DISTINCT user_id, login_date FROM user_logins
+),
+islands AS (
+    SELECT
+        user_id,
+        login_date,
+        DATE_SUB(login_date, INTERVAL ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY login_date) DAY) AS grp
+    FROM dedup
+),
+streaks AS (
+    SELECT user_id, grp, COUNT(*) AS streak_len
+    FROM islands
+    GROUP BY user_id, grp
+)
+SELECT user_id, MAX(streak_len) AS longest_streak
+FROM streaks
+GROUP BY user_id;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> The classic gaps-and-islands pattern handles arbitrary streak lengths in <code>O(N log N)</code> with no recursion.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">24. Consecutive 3+ Days With High Traffic (&gt;= 100 Visits)</h3>
+  <p><strong>Problem:</strong> From <code>daily_visits(visit_date, visit_id, people)</code>, return rows belonging to runs of 3+ consecutive days where <code>people &gt;= 100</code>.</p>
+  <p><strong>Sample Input → Output:</strong> Returns every day inside qualifying high-traffic streaks.</p>
+  <p><strong>Reasoning:</strong> Filter <code>people &gt;= 100</code> first, apply gaps-and-islands grouping on <code>visit_id - ROW_NUMBER()</code>, then keep groups with <code>COUNT(*) &gt;= 3</code>.</p>
+<pre><code class="language-sql">WITH high_traffic AS (
+    SELECT
+        visit_id, visit_date, people,
+        visit_id - ROW_NUMBER() OVER (ORDER BY visit_id) AS grp
+    FROM daily_visits
+    WHERE people &gt;= 100
+),
+with_len AS (
+    SELECT *, COUNT(*) OVER (PARTITION BY grp) AS run_len
+    FROM high_traffic
+)
+SELECT visit_id, visit_date, people
+FROM with_len
+WHERE run_len &gt;= 3
+ORDER BY visit_date;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Works for any streak threshold <code>K</code> just by changing <code>run_len &gt;= K</code>.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">25. Sessionize User Clickstream Events (30-Min Inactivity Gap)</h3>
+  <p><strong>Problem:</strong> Group raw <code>user_events(user_id, event_time)</code> into sessions where a gap &gt; 30 minutes starts a brand-new session.</p>
+  <p><strong>Sample Input → Output:</strong> Assigns deterministic <code>session_num</code> per user.</p>
+  <p><strong>Reasoning:</strong> Flag session starts with <code>CASE WHEN TIMESTAMPDIFF(MINUTE, prev_time, event_time) &gt; 30 THEN 1 ELSE 0 END</code>, then take a cumulative <code>SUM()</code>.</p>
+<pre><code class="language-sql">WITH with_prev AS (
+    SELECT
+        user_id, event_time,
+        LAG(event_time) OVER (PARTITION BY user_id ORDER BY event_time) AS prev_time
+    FROM user_events
+),
+flagged AS (
+    SELECT
+        user_id, event_time,
+        CASE
+            WHEN prev_time IS NULL OR TIMESTAMPDIFF(MINUTE, prev_time, event_time) &gt; 30 THEN 1
+            ELSE 0
+        END AS is_new_session
+    FROM with_prev
+)
+SELECT
+    user_id,
+    event_time,
+    SUM(is_new_session) OVER (PARTITION BY user_id ORDER BY event_time) AS session_num
+FROM flagged;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Standard analytics engineering pattern; runs in a single <code>O(N log N)</code> partition sort.</p>
+</div>
+
+<h2 id="cat-running"><span class="level-tag level-4">Problems 26–30</span> Running Totals, Rolling Windows &amp; Time-Series</h2>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">26. Cumulative Daily Revenue (Running Total)</h3>
+  <p><strong>Problem:</strong> Compute daily revenue and cumulative year-to-date revenue from <code>orders</code>.</p>
+  <p><strong>Sample Input → Output:</strong> Day 1 ($100 → $100), Day 2 ($250 → $350).</p>
+  <p><strong>Reasoning:</strong> Aggregate by day first, then apply <code>SUM(daily_rev) OVER (ORDER BY order_date)</code>.</p>
+<pre><code class="language-sql">WITH daily AS (
+    SELECT DATE(placed_at) AS order_date, SUM(total_amount) AS daily_rev
+    FROM orders
+    WHERE status IN ('PAID', 'SHIPPED', 'DELIVERED')
+    GROUP BY DATE(placed_at)
+)
+SELECT
+    order_date,
+    ROUND(daily_rev, 2) AS daily_rev,
+    ROUND(SUM(daily_rev) OVER (ORDER BY order_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW), 2) AS cumulative_rev
+FROM daily
+ORDER BY order_date;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Explicit <code>ROWS BETWEEN</code> frame avoids MySQL's default <code>RANGE</code> tie aggregation surprises.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">27. 7-Day Rolling Moving Average Revenue</h3>
+  <p><strong>Problem:</strong> Smooth daily revenue spikes by calculating a 7-day rolling sum and moving average.</p>
+  <p><strong>Sample Input → Output:</strong> For each date, averages current day + 6 preceding days.</p>
+  <p><strong>Reasoning:</strong> Use <code>ROWS BETWEEN 6 PRECEDING AND CURRENT ROW</code> (after filling zero-order days via a date spine in production).</p>
+<pre><code class="language-sql">WITH daily AS (
+    SELECT DATE(placed_at) AS dt, SUM(total_amount) AS rev
+    FROM orders
+    WHERE status &lt;&gt; 'CANCELLED'
+    GROUP BY DATE(placed_at)
+)
+SELECT
+    dt,
+    ROUND(SUM(rev) OVER (ORDER BY dt ROWS BETWEEN 6 PRECEDING AND CURRENT ROW), 2) AS rolling_7d_sum,
+    ROUND(AVG(rev) OVER (ORDER BY dt ROWS BETWEEN 6 PRECEDING AND CURRENT ROW), 2) AS rolling_7d_avg
+FROM daily
+ORDER BY dt;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> If dates can have gaps (no orders), left-join onto a Recursive CTE date spine first or use <code>RANGE BETWEEN INTERVAL 6 DAY PRECEDING AND CURRENT ROW</code>.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">28. Monthly Revenue &amp; Month-over-Month (MoM) Growth %</h3>
+  <p><strong>Problem:</strong> Produce monthly total revenue and percentage change versus the previous month.</p>
+  <p><strong>Sample Input → Output:</strong> Jan $10,000 (NULL), Feb $12,000 (+20.00%).</p>
+  <p><strong>Reasoning:</strong> Group by <code>DATE_FORMAT(placed_at, '%Y-%m')</code>, then compare against <code>LAG(rev)</code> with <code>NULLIF(..., 0)</code> to prevent divide-by-zero.</p>
+<pre><code class="language-sql">WITH monthly AS (
+    SELECT
+        DATE_FORMAT(placed_at, '%Y-%m') AS ym,
+        SUM(total_amount)               AS revenue
+    FROM orders
+    WHERE status &lt;&gt; 'CANCELLED'
+    GROUP BY DATE_FORMAT(placed_at, '%Y-%m')
+)
+SELECT
+    ym,
+    ROUND(revenue, 2) AS revenue,
+    ROUND(
+        100.0 * (revenue - LAG(revenue) OVER (ORDER BY ym))
+        / NULLIF(LAG(revenue) OVER (ORDER BY ym), 0),
+        2
+    ) AS mom_growth_pct
+FROM monthly
+ORDER BY ym;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Always guard denominators with <code>NULLIF(x, 0)</code> in financial SQL.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">29. Year-over-Year (YoY) Revenue Comparison</h3>
+  <p><strong>Problem:</strong> Compare each month's revenue against the exact same month one year prior.</p>
+  <p><strong>Sample Input → Output:</strong> 2025-03 revenue side-by-side with 2024-03 revenue and delta.</p>
+  <p><strong>Reasoning:</strong> Self-join the monthly CTE on matching month number and <code>year - 1</code> (safer than <code>LAG(..., 12)</code> if a month has zero orders).</p>
+<pre><code class="language-sql">WITH monthly AS (
+    SELECT
+        YEAR(placed_at)  AS yr,
+        MONTH(placed_at) AS mo,
+        SUM(total_amount) AS revenue
+    FROM orders
+    WHERE status &lt;&gt; 'CANCELLED'
+    GROUP BY YEAR(placed_at), MONTH(placed_at)
+)
+SELECT
+    curr.yr, curr.mo,
+    ROUND(curr.revenue, 2) AS current_rev,
+    ROUND(prev.revenue, 2) AS prior_year_rev,
+    ROUND(100.0 * (curr.revenue - prev.revenue) / NULLIF(prev.revenue, 0), 2) AS yoy_pct
+FROM monthly curr
+LEFT JOIN monthly prev
+    ON curr.mo = prev.mo AND curr.yr = prev.yr + 1
+ORDER BY curr.yr, curr.mo;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Immune to missing months compared to positional <code>LAG(revenue, 12)</code>.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">30. Cumulative Weight Limit (Last Person to Fit on Bus)</h3>
+  <p><strong>Problem:</strong> Given <code>queue(person_name, weight, turn)</code> and a 1,000 kg elevator limit, find the last person who can board without exceeding 1,000 kg.</p>
+  <p><strong>Sample Input → Output:</strong> Running weights <code>[250, 600, 1000, 1200]</code> → 3rd person.</p>
+  <p><strong>Reasoning:</strong> Compute cumulative weight ordered by <code>turn</code>, filter <code>running_wt &lt;= 1000</code>, pick highest <code>turn</code>.</p>
+<pre><code class="language-sql">WITH boarded AS (
+    SELECT
+        person_name,
+        turn,
+        SUM(weight) OVER (ORDER BY turn ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS running_wt
+    FROM queue
+)
+SELECT person_name
+FROM boarded
+WHERE running_wt &lt;= 1000
+ORDER BY turn DESC
+LIMIT 1;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Classic FAANG SQL window framing question; runs in <code>O(N log N)</code>.</p>
+</div>
+
+<h2 id="cat-retention"><span class="level-tag level-4">Problems 31–35</span> User Retention, Cohorts &amp; Order Analytics</h2>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">31. Day-1 User Retention Rate</h3>
+  <p><strong>Problem:</strong> From <code>activity(user_id, event_date)</code>, calculate the fraction of users who returned the <em>very next day</em> after their first-ever login.</p>
+  <p><strong>Sample Input → Output:</strong> 2 of 4 users logged in on <code>first_date + 1 day</code> → <code>0.50</code>.</p>
+  <p><strong>Reasoning:</strong> Find each user's <code>MIN(event_date)</code> as <code>first_day</code>, left-join back to <code>activity</code> on <code>first_day + 1</code>.</p>
+<pre><code class="language-sql">WITH first_login AS (
+    SELECT user_id, MIN(event_date) AS first_day
+    FROM activity
+    GROUP BY user_id
+)
+SELECT
+    ROUND(
+        COUNT(DISTINCT a.user_id) / NULLIF(COUNT(DISTINCT f.user_id), 0),
+        2
+    ) AS day1_retention
+FROM first_login f
+LEFT JOIN activity a
+    ON a.user_id = f.user_id
+   AND a.event_date = DATE_ADD(f.first_day, INTERVAL 1 DAY);</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Using <code>LEFT JOIN</code> preserves users who never returned in the denominator.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">32. Monthly Signup Cohort Retention Matrix (M0, M1, M2)</h3>
+  <p><strong>Problem:</strong> Group customers by their first order month (cohort) and count active buyers at month offset <code>0, 1, 2</code>.</p>
+  <p><strong>Sample Input → Output:</strong> One row per cohort month showing retained users in M0, M1, M2.</p>
+  <p><strong>Reasoning:</strong> Compute <code>PERIOD_DIFF(order_ym, cohort_ym)</code> and pivot with conditional <code>COUNT(DISTINCT ...)</code>.</p>
+<pre><code class="language-sql">WITH cohort AS (
+    SELECT customer_id, MIN(DATE_FORMAT(placed_at, '%Y%m')) AS cohort_ym
+    FROM orders
+    WHERE status &lt;&gt; 'CANCELLED'
+    GROUP BY customer_id
+),
+activity AS (
+    SELECT
+        o.customer_id,
+        c.cohort_ym,
+        PERIOD_DIFF(DATE_FORMAT(o.placed_at, '%Y%m'), c.cohort_ym) AS month_offset
+    FROM orders o
+    JOIN cohort c ON o.customer_id = c.customer_id
+    WHERE o.status &lt;&gt; 'CANCELLED'
+)
+SELECT
+    cohort_ym,
+    COUNT(DISTINCT CASE WHEN month_offset = 0 THEN customer_id END) AS m0_users,
+    COUNT(DISTINCT CASE WHEN month_offset = 1 THEN customer_id END) AS m1_users,
+    COUNT(DISTINCT CASE WHEN month_offset = 2 THEN customer_id END) AS m2_users
+FROM activity
+GROUP BY cohort_ym
+ORDER BY cohort_ym;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Divide <code>m1_users / m0_users</code> for percentage retention.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">33. Repeat Purchase Rate &amp; New vs Returning Orders</h3>
+  <p><strong>Problem:</strong> For each month, count how many orders came from first-time buyers vs returning buyers.</p>
+  <p><strong>Sample Input → Output:</strong> Distinguishes acquisition vs retention momentum.</p>
+  <p><strong>Reasoning:</strong> Label each order with <code>ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY placed_at)</code>: <code>rn = 1</code> is New, <code>rn &gt; 1</code> is Returning.</p>
+<pre><code class="language-sql">WITH tagged AS (
+    SELECT
+        DATE_FORMAT(placed_at, '%Y-%m') AS ym,
+        ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY placed_at, order_id) AS order_seq
+    FROM orders
+    WHERE status &lt;&gt; 'CANCELLED'
+)
+SELECT
+    ym,
+    SUM(CASE WHEN order_seq = 1 THEN 1 ELSE 0 END) AS new_buyer_orders,
+    SUM(CASE WHEN order_seq &gt; 1 THEN 1 ELSE 0 END) AS returning_buyer_orders
+FROM tagged
+GROUP BY ym
+ORDER BY ym;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Single pass over <code>orders</code> without extra self-joins.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">34. Average Order Value (AOV) &amp; Share of Total Revenue by Category</h3>
+  <p><strong>Problem:</strong> Compute each product category's total revenue and percentage contribution to overall store revenue.</p>
+  <p><strong>Sample Input → Output:</strong> Electronics ($6,000, 60.00%), Books ($4,000, 40.00%).</p>
+  <p><strong>Reasoning:</strong> Divide category sum by <code>SUM(cat_rev) OVER ()</code> (grand total window without partitioning).</p>
+<pre><code class="language-sql">WITH cat_sales AS (
+    SELECT
+        p.category,
+        SUM(oi.quantity * oi.price_at_purchase) AS cat_rev
+    FROM order_items oi
+    JOIN products p ON p.product_id = oi.product_id
+    GROUP BY p.category
+)
+SELECT
+    category,
+    ROUND(cat_rev, 2) AS cat_rev,
+    ROUND(100.0 * cat_rev / NULLIF(SUM(cat_rev) OVER (), 0), 2) AS rev_share_pct
+FROM cat_sales
+ORDER BY cat_rev DESC;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Avoids scanning <code>order_items</code> a second time just to get the denominator.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">35. Frequently Bought Together (Product Market Basket Pairs)</h3>
+  <p><strong>Problem:</strong> Find the top 5 pairs of distinct products purchased together inside the same order.</p>
+  <p><strong>Sample Input → Output:</strong> <code>(Laptop, Mouse, 14 orders)</code> — never emits mirrored duplicate <code>(Mouse, Laptop)</code>.</p>
+  <p><strong>Reasoning:</strong> Self-join <code>order_items</code> on <code>a.order_id = b.order_id AND a.product_id &lt; b.product_id</code> to canonicalize unordered pairs.</p>
+<pre><code class="language-sql">SELECT
+    a.product_id AS product_a,
+    b.product_id AS product_b,
+    COUNT(*)     AS co_order_count
+FROM order_items a
+INNER JOIN order_items b
+    ON a.order_id   = b.order_id
+   AND a.product_id &lt; b.product_id
+GROUP BY a.product_id, b.product_id
+ORDER BY co_order_count DESC
+LIMIT 5;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> The strict inequality <code>&lt;</code> prevents both self-pairs <code>(X, X)</code> and reversed duplicates <code>(B, A)</code>.</p>
+</div>
+
+<h2 id="cat-mixed"><span class="level-tag level-5">Problems 36–40</span> Tricky Edge Cases, Pivots &amp; Data Quality Audits</h2>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">36. Swap Adjacent Seats (Even/Odd ID Remapping)</h3>
+  <p><strong>Problem:</strong> Given <code>seats(id, student)</code> with contiguous IDs starting at 1, swap every pair of adjacent students (1↔2, 3↔4). If the total count is odd, leave the last student unchanged.</p>
+  <p><strong>Sample Input → Output:</strong> <code>[1:A, 2:B, 3:C]</code> → <code>[1:B, 2:A, 3:C]</code>.</p>
+  <p><strong>Reasoning:</strong> Use <code>CASE</code> to compute the new ID, handling the final odd ID first.</p>
+<pre><code class="language-sql">SELECT
+    CASE
+        WHEN id % 2 = 1 AND id = (SELECT MAX(id) FROM seats) THEN id
+        WHEN id % 2 = 1 THEN id + 1
+        ELSE id - 1
+    END AS id,
+    student
+FROM seats
+ORDER BY id;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Works in <code>O(N log N)</code> with zero joins or temp tables.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">37. Swap 'M' and 'F' Gender Values in One UPDATE</h3>
+  <p><strong>Problem:</strong> Flip all <code>'M'</code> to <code>'F'</code> and all <code>'F'</code> to <code>'M'</code> in a single atomic SQL statement without a temporary column.</p>
+  <p><strong>Sample Input → Output:</strong> <code>['M', 'F', 'M']</code> → <code>['F', 'M', 'F']</code>.</p>
+  <p><strong>Reasoning:</strong> SQL evaluates the right-hand side of <code>SET</code> against the original row snapshot before applying writes.</p>
+<pre><code class="language-sql">UPDATE employees
+SET sex = CASE
+    WHEN sex = 'M' THEN 'F'
+    WHEN sex = 'F' THEN 'M'
+    ELSE sex
+END;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Avoids two sequential UPDATEs which would incorrectly turn every row into the same value.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">38. Conditional Pivot: Monthly Revenue by Status</h3>
+  <p><strong>Problem:</strong> Pivot order revenue into columns <code>paid_rev</code>, <code>shipped_rev</code>, and <code>cancelled_rev</code> per month.</p>
+  <p><strong>Sample Input → Output:</strong> One row per <code>YYYY-MM</code> with status totals side-by-side.</p>
+  <p><strong>Reasoning:</strong> Conditional <code>SUM(CASE WHEN ...)</code> is the portable MySQL idiom since MySQL lacks a native <code>PIVOT</code> keyword.</p>
+<pre><code class="language-sql">SELECT
+    DATE_FORMAT(placed_at, '%Y-%m') AS ym,
+    ROUND(SUM(CASE WHEN status = 'PAID'      THEN total_amount ELSE 0 END), 2) AS paid_rev,
+    ROUND(SUM(CASE WHEN status = 'SHIPPED'   THEN total_amount ELSE 0 END), 2) AS shipped_rev,
+    ROUND(SUM(CASE WHEN status = 'CANCELLED' THEN total_amount ELSE 0 END), 2) AS cancelled_rev
+FROM orders
+GROUP BY DATE_FORMAT(placed_at, '%Y-%m')
+ORDER BY ym;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Scans the <code>orders</code> table exactly once (<code>O(N)</code>).</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">39. Reconcile Mismatched Order Totals (Data Integrity Audit)</h3>
+  <p><strong>Problem:</strong> Detect corrupted orders where <code>orders.total_amount</code> disagrees with the sum of its line items in <code>order_items</code>.</p>
+  <p><strong>Sample Input → Output:</strong> Returns order IDs with non-zero discrepancy for engineering alerts.</p>
+  <p><strong>Reasoning:</strong> Aggregate <code>order_items</code> per <code>order_id</code> first (avoiding fan-out!), left-join onto <code>orders</code>, and compare with <code>COALESCE</code>.</p>
+<pre><code class="language-sql">WITH item_totals AS (
+    SELECT order_id, SUM(quantity * price_at_purchase) AS calc_total
+    FROM order_items
+    GROUP BY order_id
+)
+SELECT
+    o.order_id,
+    o.total_amount                 AS stored_total,
+    COALESCE(it.calc_total, 0.00)  AS calculated_total,
+    (o.total_amount - COALESCE(it.calc_total, 0.00)) AS discrepancy
+FROM orders o
+LEFT JOIN item_totals it ON o.order_id = it.order_id
+WHERE o.total_amount &lt;&gt; COALESCE(it.calc_total, 0.00);</code></pre>
+  <p><strong>Alternative / Complexity:</strong> Run nightly as a reconciliation check in financial systems.</p>
+</div>
+
+<div class="card" style="margin-bottom:14px;">
+  <h3 style="margin-top:0;">40. Tree Node Classification (Root, Inner, Leaf)</h3>
+  <p><strong>Problem:</strong> Given <code>categories(id, parent_id)</code> representing a tree, classify each node as <code>Root</code>, <code>Inner</code>, or <code>Leaf</code>.</p>
+  <p><strong>Sample Input → Output:</strong> Node with <code>parent_id IS NULL</code> → <code>Root</code>; node appearing as someone's parent → <code>Inner</code>; otherwise → <code>Leaf</code>.</p>
+  <p><strong>Reasoning:</strong> Use <code>EXISTS</code> (never <code>NOT IN</code> because <code>parent_id</code> contains <code>NULL</code> at the root!) inside a <code>CASE</code> expression.</p>
+<pre><code class="language-sql">SELECT
+    c.id,
+    CASE
+        WHEN c.parent_id IS NULL THEN 'Root'
+        WHEN EXISTS (SELECT 1 FROM categories ch WHERE ch.parent_id = c.id) THEN 'Inner'
+        ELSE 'Leaf'
+    END AS node_type
+FROM categories c
+ORDER BY c.id;</code></pre>
+  <p><strong>Alternative / Complexity:</strong> The classic <code>NOT IN</code> trap catches many candidates here because the root row has <code>parent_id = NULL</code>; <code>EXISTS</code> eliminates that bug completely.</p>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li>Nearly every SQL interview problem reduces to <strong>5 reusable patterns</strong>: Window ranking/filtering, self-joins, NULL-safe anti-joins, gaps-and-islands, and conditional aggregation.</li>
+    <li>Always think about <strong>ties, NULLs, empty sets, zero denominators (<code>NULLIF</code>), and calendar gaps</strong> before writing the final query.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/normalization">Database Normalization (1NF → 2NF → 3NF → BCNF &amp; Denormalization) →</a></li>
+  </ul>
+</div>

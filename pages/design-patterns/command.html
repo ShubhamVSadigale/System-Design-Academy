@@ -1,0 +1,602 @@
+<!-- Phase 4 Design Patterns: Command -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Command — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Encapsulate a request as a standalone object, letting you parameterize clients with different requests, queue or log requests, and support undoable operations.</li>
+      <li><strong>4 Classic Roles:</strong> <strong>Command</strong> (interface with <code>execute()</code> / <code>undo()</code>), <strong>ConcreteCommand</strong> (binds Receiver + parameters), <strong>Invoker</strong> (triggers &amp; tracks history/queues), and <strong>Receiver</strong> (knows how to do the real work).</li>
+      <li><strong>Key Capabilities:</strong> Multi-level <strong>Undo/Redo</strong> stacks, <strong>task queues / async workers</strong>, <strong>macro commands</strong> (batching multiple commands), and <strong>audit logs</strong>.</li>
+      <li><strong>Command vs. Strategy:</strong> <em>Strategy</em> swaps algorithms for the same task ("how"); <em>Command</em> reifies distinct actions/requests ("what") so they can be stored, scheduled, queued, or reversed.</li>
+      <li><strong>Undo Tip:</strong> For complex mutations where computing an exact inverse is hard or lossy, pair Command with <strong>Memento</strong> (store an opaque pre-execution snapshot).</li>
+      <li><strong>Java Examples:</strong> <code>Runnable</code> / <code>Callable</code> submitted to <code>ExecutorService</code>, Swing/JavaFX <code>Action</code>, database migrations, and job schedulers.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Decouple action triggers (buttons, schedulers, queues) from domain receivers by encapsulating requests as objects.</li>
+    <li>Build reliable <strong>Undo/Redo</strong> history stacks with proper redo-stack clearing when new commands execute.</li>
+    <li>Combine Command with <code>ExecutorService</code> / task queues for deferred or asynchronous execution.</li>
+    <li>Distinguish cleanly between <strong>Command</strong>, <strong>Memento</strong>, and <strong>Strategy</strong> in system design interviews.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Turning Actions into First-Class Objects</h2>
+
+<div class="deep-dive-only">
+  <p>In simple Java code, calling a method is immediate and ephemeral: <code>doc.insert("Hello")</code> runs right now and vanishes from memory the instant it returns. That breaks down the moment your application needs to answer questions like: <em>"Can the user press Ctrl+Z to undo the last five edits?"</em>, <em>"Can we queue these export jobs and run them on a background worker pool?"</em>, or <em>"Can we record every action so we can replay them after a crash?"</em></p>
+
+  <p>The <strong>Command Pattern</strong> solves this by wrapping a method call—the target receiver, the operation name, and its arguments—inside an object implementing a simple interface such as <code>execute()</code> and <code>undo()</code>. Once an action is an object, you can pass it around, push it onto a stack, enqueue it in a thread pool, compose macros, or persist it in an audit log.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🧾 Real-World Analogy — The Restaurant Order Ticket</div>
+    <p>In a busy diner, customers do not shout cooking instructions directly into the chef's ear. Instead, the waiter writes the request on a paper <strong>order ticket</strong> ("2x Pasta, no garlic") and clips it onto the kitchen rail. That ticket is a <em>Command</em> object: the waiter (<strong>Invoker</strong>) does not know how to cook, the ticket queues neatly behind earlier orders, the chef (<strong>Receiver</strong>) executes tickets when ready, and if a customer cancels before plating, the ticket can be pulled or reversed.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You are building a collaborative text editor toolbar. Clicking <strong>Insert</strong>, <strong>Delete</strong>, <strong>Bold</strong>, or pressing keyboard shortcuts must update a <code>TextDocument</code>. Additionally, users expect multi-step <strong>Undo (Ctrl+Z)</strong> and <strong>Redo (Ctrl+Y)</strong>, and heavy actions like auto-save formatting should be queued for asynchronous execution. Hard-wiring UI buttons directly to <code>TextDocument</code> methods leaves you with no clean place to record reversible state or defer execution.</p>
+</div>
+
+<h2 id="before-naive">3. Before — Tightly Coupled Direct Calls</h2>
+
+<div class="deep-dive-only">
+  <p>Without Command, the caller knows every method on <code>TextDocument</code> and tries to track undo history with brittle flags or string copies scattered across the UI layer:</p>
+  <pre><code class="language-java">public class NaiveEditorUI {
+    private final StringBuilder doc = new StringBuilder();
+    private String lastSnapshot = "";
+    private String lastAction = "";
+
+    public void onInsertClicked(String text) {
+        lastSnapshot = doc.toString(); // Copies entire document every keystroke!
+        lastAction = "INSERT";
+        doc.append(text);
+    }
+
+    public void onUndoClicked() {
+        if ("INSERT".equals(lastAction)) {
+            doc.setLength(0);
+            doc.append(lastSnapshot); // Only supports 1 level of undo!
+            lastAction = "";
+        }
+    }
+}</code></pre>
+  <p>This naive design supports only a single level of undo, wastes memory copying the entire document on every edit, and mixes action bookkeeping directly into the UI class. Adding Redo, Delete, Replace, or a background job queue quickly turns into spaghetti.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern</h2>
+
+<div class="deep-dive-only">
+  <p>Command separates <strong>who requests an operation</strong> from <strong>who knows how to perform it</strong>:</p>
+  <ul>
+    <li>The <strong>Receiver</strong> (<code>TextDocument</code>) owns the domain state and knows how to execute primitive operations like <code>insert(pos, text)</code> and <code>delete(pos, length)</code>.</li>
+    <li>Each <strong>ConcreteCommand</strong> (<code>InsertTextCommand</code>, <code>DeleteTextCommand</code>) stores a reference to the receiver plus just enough state to execute and invert that specific edit (for example, the deleted substring and its index).</li>
+    <li>The <strong>Invoker</strong> (<code>EditorInvoker</code>) only depends on the <code>EditorCommand</code> interface. It invokes <code>cmd.execute()</code>, pushes <code>cmd</code> onto an <code>undoStack</code>, and clears the <code>redoStack</code> whenever a fresh edit diverges history.</li>
+  </ul>
+  <p>For asynchronous workloads where undo is not needed, the exact same pattern powers task queues: create a <code>Runnable</code>/<code>Command</code> object, place it in a <code>BlockingQueue</code> or <code>ExecutorService</code>, and let worker threads call <code>execute()</code> later.</p>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Command</strong></td>
+        <td><code>EditorCommand</code></td>
+        <td>Declares <code>execute()</code>, <code>undo()</code>, and optional description for logging/UI menus.</td>
+      </tr>
+      <tr>
+        <td><strong>ConcreteCommand</strong></td>
+        <td><code>InsertTextCommand</code>, <code>DeleteTextCommand</code></td>
+        <td>Binds a receiver and edit parameters; stores minimal inverse state to reverse the operation cleanly.</td>
+      </tr>
+      <tr>
+        <td><strong>Invoker</strong></td>
+        <td><code>EditorInvoker</code></td>
+        <td>Triggers commands and manages <code>undoStack</code> / <code>redoStack</code> without knowing receiver internals.</td>
+      </tr>
+      <tr>
+        <td><strong>Receiver</strong></td>
+        <td><code>TextDocument</code></td>
+        <td>Performs the real state mutation on the underlying text buffer.</td>
+      </tr>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td><code>CommandDemo</code></td>
+        <td>Constructs concrete commands, wires them to the receiver, and hands them to the invoker or task queue.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Command Pattern — Editor Undo/Redo & Task Queue",
+      "subtitle": "Click any class to inspect its responsibilities and relationships",
+      "classes": [
+        {
+          "id": "cmd",
+          "name": "EditorCommand",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+execute(): void", "+undo(): void", "+name(): String"],
+          "responsibility": "Uniform contract representing a reversible action object."
+        },
+        {
+          "id": "inv",
+          "name": "EditorInvoker",
+          "layer": "service",
+          "attributes": ["-undoStack: Deque&lt;EditorCommand&gt;", "-redoStack: Deque&lt;EditorCommand&gt;"],
+          "methods": ["+run(cmd: EditorCommand): void", "+undo(): boolean", "+redo(): boolean"],
+          "responsibility": "Executes commands and maintains LIFO undo/redo history stacks."
+        },
+        {
+          "id": "ins",
+          "name": "InsertTextCommand",
+          "layer": "service",
+          "attributes": ["-doc: TextDocument", "-position: int", "-text: String"],
+          "methods": ["+execute(): void", "+undo(): void"],
+          "responsibility": "Inserts text at position; undo deletes the exact inserted span."
+        },
+        {
+          "id": "del",
+          "name": "DeleteTextCommand",
+          "layer": "service",
+          "attributes": ["-doc: TextDocument", "-position: int", "-length: int", "-deleted: String"],
+          "methods": ["+execute(): void", "+undo(): void"],
+          "responsibility": "Deletes text while capturing the removed substring so undo restores it."
+        },
+        {
+          "id": "rec",
+          "name": "TextDocument",
+          "layer": "entity",
+          "attributes": ["-content: StringBuilder"],
+          "methods": ["+insert(pos: int, text: String): void", "+delete(pos: int, len: int): String", "+read(): String"],
+          "responsibility": "Receiver that owns and mutates the actual document buffer."
+        }
+      ],
+      "relations": [
+        { "from": "inv", "to": "cmd", "type": "aggregation", "label": "history" },
+        { "from": "ins", "to": "cmd", "type": "implements" },
+        { "from": "del", "to": "cmd", "type": "implements" },
+        { "from": "ins", "to": "rec", "type": "association", "label": "mutates" },
+        { "from": "del", "to": "rec", "type": "association", "label": "mutates" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Execute &amp; Undo Stack</h2>
+
+<p>Use the interactive animation below to trace how <code>EditorInvoker</code> executes an <code>InsertTextCommand</code>, pushes it onto the LIFO Undo stack, and pops it on <code>undo()</code> to cleanly restore <code>TextDocument</code>.</p>
+
+<div data-widget="anim-dp-command"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.List;
+import java.util.Queue;
+
+public class CommandDemo {
+
+    // Receiver
+    static class TextDocument {
+        private final StringBuilder content = new StringBuilder();
+
+        void insert(int position, String text) {
+            content.insert(position, text);
+        }
+
+        String delete(int position, int length) {
+            String removed = content.substring(position, position + length);
+            content.delete(position, position + length);
+            return removed;
+        }
+
+        String read() {
+            return content.toString();
+        }
+    }
+
+    // Command contract
+    interface EditorCommand {
+        void execute();
+        void undo();
+        String label();
+    }
+
+    // Concrete Command 1: Insert
+    static class InsertTextCommand implements EditorCommand {
+        private final TextDocument doc;
+        private final int position;
+        private final String text;
+
+        InsertTextCommand(TextDocument doc, int position, String text) {
+            this.doc = doc;
+            this.position = position;
+            this.text = text;
+        }
+
+        @Override
+        public void execute() {
+            doc.insert(position, text);
+        }
+
+        @Override
+        public void undo() {
+            doc.delete(position, text.length());
+        }
+
+        @Override
+        public String label() {
+            return "Insert(\"" + text + "\" @" + position + ")";
+        }
+    }
+
+    // Concrete Command 2: Delete (saves removed text for exact undo)
+    static class DeleteTextCommand implements EditorCommand {
+        private final TextDocument doc;
+        private final int position;
+        private final int length;
+        private String removed = "";
+
+        DeleteTextCommand(TextDocument doc, int position, int length) {
+            this.doc = doc;
+            this.position = position;
+            this.length = length;
+        }
+
+        @Override
+        public void execute() {
+            removed = doc.delete(position, length);
+        }
+
+        @Override
+        public void undo() {
+            doc.insert(position, removed);
+        }
+
+        @Override
+        public String label() {
+            return "Delete(len=" + length + " @" + position + ")";
+        }
+    }
+
+    // Macro Command: Composite batch executed atomically in order, undone in reverse
+    static class MacroCommand implements EditorCommand {
+        private final String name;
+        private final List&lt;EditorCommand&gt; steps;
+
+        MacroCommand(String name, List&lt;EditorCommand&gt; steps) {
+            this.name = name;
+            this.steps = List.copyOf(steps);
+        }
+
+        @Override
+        public void execute() {
+            steps.forEach(EditorCommand::execute);
+        }
+
+        @Override
+        public void undo() {
+            for (int i = steps.size() - 1; i &gt;= 0; i--) {
+                steps.get(i).undo();
+            }
+        }
+
+        @Override
+        public String label() {
+            return "Macro(" + name + ")";
+        }
+    }
+
+    // Invoker managing Undo/Redo stacks
+    static class EditorInvoker {
+        private final Deque&lt;EditorCommand&gt; undoStack = new ArrayDeque&lt;&gt;();
+        private final Deque&lt;EditorCommand&gt; redoStack = new ArrayDeque&lt;&gt;();
+
+        void run(EditorCommand command) {
+            command.execute();
+            undoStack.push(command);
+            redoStack.clear(); // New branch invalidates previous redo history
+            System.out.println("  RUN  " + command.label());
+        }
+
+        void undo() {
+            if (undoStack.isEmpty()) return;
+            EditorCommand cmd = undoStack.pop();
+            cmd.undo();
+            redoStack.push(cmd);
+            System.out.println("  UNDO " + cmd.label());
+        }
+
+        void redo() {
+            if (redoStack.isEmpty()) return;
+            EditorCommand cmd = redoStack.pop();
+            cmd.execute();
+            undoStack.push(cmd);
+            System.out.println("  REDO " + cmd.label());
+        }
+    }
+
+    public static void main(String[] args) {
+        TextDocument doc = new TextDocument();
+        EditorInvoker invoker = new EditorInvoker();
+
+        // Interactive Undo / Redo
+        invoker.run(new InsertTextCommand(doc, 0, "Hello"));
+        invoker.run(new InsertTextCommand(doc, 5, " World!"));
+        invoker.run(new DeleteTextCommand(doc, 5, 6));
+        System.out.println("Doc: \"" + doc.read() + "\"");
+
+        invoker.undo();
+        System.out.println("After Undo: \"" + doc.read() + "\"");
+
+        invoker.redo();
+        System.out.println("After Redo: \"" + doc.read() + "\"");
+
+        // Deferred Task Queue demo
+        Queue&lt;EditorCommand&gt; jobQueue = new ArrayDeque&lt;&gt;();
+        jobQueue.add(new InsertTextCommand(doc, doc.read().length(), " [Saved]"));
+        jobQueue.add(new MacroCommand("Banner", List.of(
+            new InsertTextCommand(doc, 0, "&gt;&gt; "),
+            new InsertTextCommand(doc, doc.read().length() + 11, " &lt;&lt;")
+        )));
+        while (!jobQueue.isEmpty()) {
+            invoker.run(jobQueue.poll());
+        }
+        System.out.println("Final Doc: \"" + doc.read() + "\"");
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">  RUN  Insert("Hello" @0)
+  RUN  Insert(" World!" @5)
+  RUN  Delete(len=6 @5)
+Doc: "Hello!"
+  UNDO Delete(len=6 @5)
+After Undo: "Hello World!"
+  REDO Delete(len=6 @5)
+After Redo: "Hello!"
+  RUN  Insert(" [Saved]" @6)
+  RUN  Macro(Banner)
+Final Doc: "&gt;&gt; Hello! [Saved] &lt;&lt;"</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Use <code>ArrayDeque</code>, not legacy <code>Stack</code>:</strong> Java's <code>Stack</code> extends synchronized <code>Vector</code> and is slower in single-threaded UI or editor contexts. <code>ArrayDeque</code> is the modern LIFO/FIFO recommendation.</li>
+    <li><strong>Clearing <code>redoStack</code> on new edits:</strong> Just like Git or VS Code, once you undo and then execute a <em>new</em> command, the old future branch is discarded so Redo cannot corrupt indices.</li>
+    <li><strong>Reverse-order undo in <code>MacroCommand</code>:</strong> Macros execute steps <code>0 → n-1</code> and must undo in exact reverse <code>n-1 → 0</code> so positional offsets stay consistent.</li>
+    <li><strong>Task queue flexibility:</strong> Because <code>EditorCommand</code> implements a single action object, the exact same commands sit cleanly in an <code>ArrayDeque</code> queue or an <code>ExecutorService</code> worker pool.</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Direct Calls + String Copy)</th>
+        <th>After (Command Pattern)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Undo / Redo</strong></td>
+        <td>1-step snapshot copy, wastes memory</td>
+        <td>Arbitrary multi-level LIFO Undo &amp; Redo stacks storing minimal delta</td>
+      </tr>
+      <tr>
+        <td><strong>Adding a new edit</strong></td>
+        <td>Add more <code>if ("ACTION")</code> branches inside UI</td>
+        <td>Create a new <code>EditorCommand</code> class without touching <code>EditorInvoker</code></td>
+      </tr>
+      <tr>
+        <td><strong>Batching / Queuing</strong></td>
+        <td>Not supported — runs synchronously inline</td>
+        <td>Compose <code>MacroCommand</code> or push into a job queue / thread pool</td>
+      </tr>
+      <tr>
+        <td><strong>Auditability</strong></td>
+        <td>Lost after method returns</td>
+        <td>Every command carries a label/payload ready for logging</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Single Responsibility (SRP):</strong> <code>EditorInvoker</code> manages scheduling and history; <code>TextDocument</code> manages text storage; each command owns one reversible action.</li>
+  <li><strong>Open/Closed (OCP):</strong> New operations (e.g., <code>ReplaceTextCommand</code>, <code>FormatBoldCommand</code>) plug in without modifying the invoker.</li>
+  <li><strong>Dependency Inversion (DIP):</strong> Buttons, schedulers, and undo stacks depend solely on the <code>EditorCommand</code> interface.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Java Concurrency:</strong> <code>Runnable</code> and <code>Callable&lt;T&gt;</code> are textbook Command objects submitted to <code>ExecutorService</code> queues and executed later by worker threads.</li>
+  <li><strong>GUI Editors &amp; IDEs:</strong> IntelliJ IDEA, VS Code, and Swing/JavaFX <code>Action</code> objects back toolbar buttons, keyboard shortcuts, and Ctrl+Z stacks.</li>
+  <li><strong>Database &amp; Workflow Jobs:</strong> Flyway/Liquibase migrations (with <code>up</code>/<code>undo</code>), CQRS command handlers, and durable job queues (Quartz, RabbitMQ workers).</li>
+  <li><strong>Transactional Sagas:</strong> Each step in a distributed order saga pairs an action with a compensating command if a downstream step fails.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Cleanly decouples invokers from domain receivers.</li>
+      <li>Makes Undo/Redo, macros, retries, and deferred queuing straightforward.</li>
+      <li>Easy to log, audit, and unit-test individual operations.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li>Increases class count (one class per distinct command type, though Java lambdas reduce boilerplate for non-undoable tasks).</li>
+      <li>Unbounded undo stacks can leak memory if not capped with a max history size.</li>
+      <li>Inverting lossy operations (like deleting an external file or sending an email) is hard or impossible.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Command when:</strong> you need Undo/Redo, macro batching, deferred/queued execution, retries, audit logs, or parameterized UI triggers.</li>
+  <li><strong>Avoid Command when:</strong> you simply want to call a straightforward method synchronously with no history, queuing, or decoupling benefit — a direct method call or simple lambda is cleaner.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/memento">Memento</a>: Frequently paired with Command when restoring state via an opaque snapshot is safer than writing inverse math.</li>
+  <li><a href="#/chapter/design-patterns/chain-of-responsibility">Chain of Responsibility</a>: Commands are often routed through an auth/validation chain before execution.</li>
+  <li><a href="#/chapter/design-patterns/strategy">Strategy</a>: Both encapsulate behavior behind an interface, but Strategy swaps <em>how</em> a single task is computed while Command represents a specific <em>action request</em> to invoke, queue, or undo.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Forgetting to clear <code>redoStack</code> on new commands:</strong> Executing a new command after an undo creates a forked timeline; leaving stale redo commands corrupts document offsets.</li>
+    <li><strong>Unbounded history stacks:</strong> Always cap <code>undoStack</code> (e.g., max 100 entries) so long-running sessions do not cause an <code>OutOfMemoryError</code>.</li>
+    <li><strong>Putting business logic inside the Invoker:</strong> The Invoker should only call <code>execute()</code>/<code>undo()</code> and track history — never inspect concrete command types with <code>instanceof</code>.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How is Command different from Strategy in Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Strategy</strong> defines interchangeable algorithms to accomplish the <em>same</em> goal (e.g., sorting with QuickSort vs. MergeSort, or paying via Card vs. UPI). <strong>Command</strong> encapsulates a <em>distinct request/action</em> along with its receiver and arguments so it can be queued, logged, batched into macros, retried, or undone.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. When should you use Command + Memento together instead of pure inverse logic in undo()?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When an operation is <strong>lossy or hard to invert mathematically</strong> (for example, running "auto-format document", rounding floating-point values, or deleting complex nested objects). The command captures an opaque <code>Memento</code> snapshot before calling <code>execute()</code> and restores that snapshot during <code>undo()</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Can Java lambdas replace the Command pattern?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>For <strong>one-way fire-and-forget tasks</strong> (like submitting a <code>Runnable</code> to an <code>ExecutorService</code>), yes — lambdas eliminate boilerplate subclasses. When you need <strong>multiple operations</strong> like <code>undo()</code>, serialization to a database/queue, metadata labels, or equality/idempotency keys, a dedicated concrete class is still the right choice.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-command">
+  <script type="application/json">
+    {
+      "title": "Command Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which Command pattern participant owns the LIFO undo/redo stacks without knowing the receiver's concrete methods?",
+          "options": [
+            "Receiver",
+            "Invoker",
+            "ConcreteCommand",
+            "Client"
+          ],
+          "answer": 1,
+          "explanation": "The Invoker depends only on the Command interface, calls execute()/undo(), and manages history stacks without coupling to Receiver internals."
+        },
+        {
+          "type": "True / False",
+          "question": "When a user undoes two edits and then executes a brand-new edit, the redo stack should remain untouched so the old edits can still be replayed.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. A new command starts a new edit timeline; keeping stale redo entries leads to inconsistent or out-of-bounds state."
+        },
+        {
+          "type": "Scenario",
+          "question": "You built a MacroCommand containing 3 sequential edits [A, B, C]. In what order must MacroCommand.undo() call undo() on those steps?",
+          "options": [
+            "A, B, C (forward order)",
+            "C, B, A (reverse order)",
+            "In parallel across 3 threads",
+            "Only undo step A"
+          ],
+          "answer": 1,
+          "explanation": "Undoing in reverse LIFO order (C, then B, then A) ensures each step sees the exact document state that existed right after it executed."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which real-world JDK abstraction is the closest everyday example of the Command pattern for deferred execution?",
+          "options": [
+            "java.lang.Runnable / Callable submitted to an ExecutorService",
+            "java.lang.StringBuilder",
+            "java.util.HashMap",
+            "java.lang.Math"
+          ],
+          "answer": 0,
+          "explanation": "Runnable and Callable encapsulate executable tasks as objects that can be queued, scheduled, logged, and run later by worker threads."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Extend the Java 17 editor above with a <strong>history cap</strong> and a <strong>ReplaceTextCommand</strong>:</p>
+  <ol>
+    <li>Update <code>EditorInvoker</code> to accept <code>int maxHistory</code> and drop the oldest command (<code>undoStack.removeLast()</code>) when size exceeds the cap.</li>
+    <li>Implement <code>ReplaceTextCommand(doc, position, oldLength, newText)</code> that stores the replaced text on <code>execute()</code> and restores it cleanly on <code>undo()</code>.</li>
+    <li>Verify that running 5 commands with <code>maxHistory = 3</code> lets you undo only the last 3 edits.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Command</strong> turns actions into objects so you can undo, redo, queue, retry, log, and batch them cleanly.</li>
+    <li>Keep the <strong>Invoker</strong> decoupled from the <strong>Receiver</strong>, cap your undo stack, and clear the redo stack on new edits.</li>
+    <li>Pair Command with <strong>Memento</strong> when inverse math is error-prone or lossy.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/memento">Memento</a> · <a href="#/chapter/design-patterns/chain-of-responsibility">Chain of Responsibility</a> · <a href="#/chapter/design-patterns/strategy">Strategy</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/interpreter">Behavioral: Interpreter →</a></li>
+  </ul>
+</div>

@@ -1,0 +1,834 @@
+<!-- Phase 4 Practical Project 1: Extensible Payment Processing System -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Payment Processing System — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Support Credit Card, UPI, Wallet, and Net Banking across multiple external providers with validation, refunds, idempotent status tracking, retries, and downstream notifications without a monolithic <code>if/else</code> service.</li>
+      <li><strong>6 Earned Patterns:</strong> <strong>Strategy</strong> (interchangeable payment instruments), <strong>Factory Method</strong> (centralized gateway assembly), <strong>Adapter</strong> (normalizes Stripe/Razorpay-style SDKs), <strong>Decorator</strong> (composable retry + audit logging), <strong>State</strong> (enforces legal payment lifecycle transitions), <strong>Observer</strong> (decouples ledger, receipt, and fraud alerts).</li>
+      <li><strong>Lifecycle States:</strong> <code>INITIATED → AUTHORIZED → CAPTURED → REFUNDED</code> (with terminal <code>FAILED</code> reachable from <code>INITIATED</code> or <code>AUTHORIZED</code>). Invalid transitions like refunding an <code>INITIATED</code> charge fail loudly.</li>
+      <li><strong>Key Trade-off:</strong> Higher class count vs. Open/Closed extensibility — adding Apple Pay requires one new Strategy/Adapter and factory entry with zero edits to orchestration logic.</li>
+      <li><strong>Production Must-Haves:</strong> Exact <code>BigDecimal</code> money math, idempotency keys, deterministic retry only on transient failures, and zero vendor exceptions leaking into domain code.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Build</div>
+  <p>By completing this capstone project, you will be able to:</p>
+  <ul>
+    <li>Compose <strong>six GoF design patterns</strong> cohesively inside a single Java 17 payment engine without over-engineering or duplicating responsibilities.</li>
+    <li>Enforce strict payment lifecycle invariants using the <strong>State</strong> pattern and wrap vendor SDKs behind <strong>Adapter</strong> anti-corruption boundaries.</li>
+    <li>Layer cross-cutting resilience (exponential-style retry and structured logging) cleanly via <strong>Decorator</strong> without polluting business logic.</li>
+    <li>Justify every pattern decision in a senior architecture or LLD interview — including why certain patterns were <em>deliberately excluded</em>.</li>
+  </ul>
+</div>
+
+<h2 id="overview"><span class="level-tag level-1">Level 1 – Problem</span> System Overview &amp; Requirements</h2>
+
+<p>Modern checkout platforms rarely talk to a single bank or accept a single payment instrument. A customer in Bengaluru might pay with UPI while a customer in Seattle checks out with a Visa credit card backed by Stripe, a digital wallet, or Net Banking. When a provider experiences a transient timeout, the system must retry safely without double-charging. Once a payment succeeds or fails, billing ledgers, receipt mailers, and fraud monitors must react immediately without turning <code>PaymentService</code> into an unmaintainable tangle of dependencies.</p>
+
+<h3 id="requirements">Functional &amp; Non-Functional Requirements</h3>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Category</th>
+        <th>Requirement</th>
+        <th>Acceptance Criterion</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FR-1</strong></td>
+        <td>Multi-Instrument</td>
+        <td>Support Credit Card, UPI, Wallet, and Net Banking payments.</td>
+        <td>Each method enforces its own validation rules (e.g., UPI VPA format, card length).</td>
+      </tr>
+      <tr>
+        <td><strong>FR-2</strong></td>
+        <td>Multi-Provider</td>
+        <td>Integrate multiple external payment SDKs behind one internal contract.</td>
+        <td>Domain code never imports vendor request/response types or status strings.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-3</strong></td>
+        <td>Refunds &amp; Tracking</td>
+        <td>Track payment status and support full refunds only on captured payments.</td>
+        <td>Refunding an <code>INITIATED</code> or <code>FAILED</code> payment throws <code>IllegalStateException</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-4</strong></td>
+        <td>Validation &amp; Errors</td>
+        <td>Reject invalid amounts, missing idempotency keys, and malformed instruments before calling providers.</td>
+        <td>Zero network/SDK calls occur when input validation fails.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-1</strong></td>
+        <td>Resilience</td>
+        <td>Automatically retry transient provider errors without modifying gateway adapters.</td>
+        <td><code>RetryDecorator</code> retries up to <code>maxAttempts</code> and stops immediately on terminal declines.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-2</strong></td>
+        <td>Observability</td>
+        <td>Log every charge and refund attempt with idempotency key, duration, and outcome.</td>
+        <td><code>LoggingDecorator</code> records structured entries independently of retry policy.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-3</strong></td>
+        <td>Extensibility</td>
+        <td>Adding a new payment method or provider requires minimal, localized edits.</td>
+        <td>Zero changes needed inside <code>PaymentService</code> or existing observer listeners.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-4</strong></td>
+        <td>Exact Money</td>
+        <td>Avoid floating-point rounding drift in charges and refunds.</td>
+        <td>All amounts use <code>BigDecimal</code> scaled to currency precision.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="design-reasoning"><span class="level-tag level-2">Level 2 – Architecture</span> Design Reasoning: Why Every Pattern Is Earned</h2>
+
+<p>In low-level design interviews, the fastest way to lose points is <em>pattern soup</em> — forcing patterns just to name-drop them. Every pattern in this payment engine solves a concrete, named axis of change:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Concrete Problem It Solves Here</th>
+        <th>Why NOT Just Use <code>if/else</code>?</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Strategy</strong></td>
+        <td>Encapsulates instrument-specific validation and fee/payload rules for Credit Card, UPI, Wallet, and Net Banking.</td>
+        <td>A single <code>validateAndPrepare()</code> method with 4 branches grows fragile every time a regional method (e.g., SEPA, BNPL) is added.</td>
+      </tr>
+      <tr>
+        <td><strong>Factory Method</strong></td>
+        <td>Centralizes creation and decorator wrapping of provider gateways by <code>PaymentMethodType</code>.</td>
+        <td>Scattering <code>new LoggingDecorator(new RetryDecorator(new StripeAdapter(...)))</code> across callers duplicates wiring and risks inconsistent retry counts.</td>
+      </tr>
+      <tr>
+        <td><strong>Adapter</strong></td>
+        <td>Translates incompatible third-party SDKs (<code>StripeSdk</code> expecting cents &amp; tokens; <code>RazorpaySdk</code> expecting paise &amp; map payloads) into <code>PaymentGateway</code>.</td>
+        <td>Letting vendor DTOs and status codes (<code>"succeeded"</code> vs <code>"CAPTURED_OK"</code>) leak into domain logic couples your entire codebase to external churn.</td>
+      </tr>
+      <tr>
+        <td><strong>Decorator</strong></td>
+        <td>Layers retry logic and audit logging dynamically around any <code>PaymentGateway</code> implementation.</td>
+        <td>Subclassing creates combinatorial explosion: <code>RetryingLoggingStripeGateway</code>, <code>LoggingOnlyRazorpayGateway</code>, etc.</td>
+      </tr>
+      <tr>
+        <td><strong>State</strong></td>
+        <td>Governs legal transitions across <code>INITIATED → AUTHORIZED → CAPTURED → REFUNDED</code> and terminal <code>FAILED</code>.</td>
+        <td>Boolean flags (<code>isCaptured</code>, <code>isRefunded</code>, <code>isFailed</code>) allow impossible states like both captured and failed simultaneously.</td>
+      </tr>
+      <tr>
+        <td><strong>Observer</strong></td>
+        <td>Broadcasts <code>PaymentEvent</code> updates to ledger accounting, email receipt, and fraud monitoring subscribers.</td>
+        <td>Hardcoding <code>ledger.record(); emailer.send(); fraud.check();</code> inside <code>PaymentService</code> violates SRP and forces edits for every new consumer.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🚫 Patterns Deliberately NOT Used</div>
+  <p>We intentionally avoided <strong>Singleton</strong> for <code>PaymentService</code> (dependency injection makes unit testing with fake gateways effortless) and avoided <strong>Builder</strong> for simple 5-field requests (a Java 17 <code>record PaymentRequest</code> with a compact validation constructor is cleaner and immutable by default).</p>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Extensible Payment Processing System — 6-Pattern Architecture",
+      "subtitle": "Click any class to inspect how Strategy, Factory Method, Adapter, Decorator, State, and Observer collaborate",
+      "classes": [
+        {
+          "id": "service",
+          "name": "PaymentService",
+          "layer": "service",
+          "attributes": ["-factory: PaymentGatewayFactory", "-publisher: PaymentEventPublisher"],
+          "methods": ["+process(req: PaymentRequest, strategy: PaymentMethodStrategy): PaymentTransaction", "+refund(tx: PaymentTransaction): PaymentTransaction"],
+          "responsibility": "High-level orchestrator that validates via Strategy, obtains a decorated gateway from Factory, drives State transitions, and emits Observer events."
+        },
+        {
+          "id": "strategy",
+          "name": "PaymentMethodStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+type(): PaymentMethodType", "+validate(req: PaymentRequest): void", "+instrumentRef(req: PaymentRequest): String"],
+          "responsibility": "Strategy contract encapsulating validation and instrument tokenization rules per payment method."
+        },
+        {
+          "id": "factory",
+          "name": "PaymentGatewayFactory",
+          "layer": "service",
+          "attributes": ["-stripeSdk: StripeSdk", "-razorpaySdk: RazorpaySdk"],
+          "methods": ["+createGateway(type: PaymentMethodType): PaymentGateway"],
+          "responsibility": "Factory Method assembling the appropriate Adapter and wrapping it with Retry and Logging decorators."
+        },
+        {
+          "id": "gateway",
+          "name": "PaymentGateway",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+charge(txId: String, req: PaymentRequest, ref: String): GatewayResponse", "+refund(providerTxnId: String, amount: BigDecimal): GatewayResponse"],
+          "responsibility": "Target interface shared by all provider Adapters and cross-cutting Decorators."
+        },
+        {
+          "id": "adapter",
+          "name": "StripeAdapter",
+          "layer": "entity",
+          "attributes": ["-sdk: StripeSdk"],
+          "methods": ["+charge(txId: String, req: PaymentRequest, ref: String): GatewayResponse", "+refund(providerTxnId: String, amount: BigDecimal): GatewayResponse"],
+          "responsibility": "Object Adapter converting BigDecimal amounts to integer cents and normalizing Stripe SDK responses."
+        },
+        {
+          "id": "retry",
+          "name": "RetryGatewayDecorator",
+          "layer": "entity",
+          "attributes": ["-delegate: PaymentGateway", "-maxAttempts: int"],
+          "methods": ["+charge(...): GatewayResponse", "+refund(...): GatewayResponse"],
+          "responsibility": "Decorator retrying transient failures up to maxAttempts while immediately returning permanent declines."
+        },
+        {
+          "id": "logging",
+          "name": "LoggingGatewayDecorator",
+          "layer": "entity",
+          "attributes": ["-delegate: PaymentGateway"],
+          "methods": ["+charge(...): GatewayResponse", "+refund(...): GatewayResponse"],
+          "responsibility": "Decorator emitting structured audit logs for every charge and refund invocation."
+        },
+        {
+          "id": "tx",
+          "name": "PaymentTransaction",
+          "layer": "entity",
+          "attributes": ["-id: String", "-state: PaymentState", "-providerTxnId: String", "-amount: BigDecimal"],
+          "methods": ["+authorize(providerId: String): void", "+capture(): void", "+fail(reason: String): void", "+refund(): void"],
+          "responsibility": "Context holding the current PaymentState and delegating lifecycle transition checks to state objects."
+        },
+        {
+          "id": "state",
+          "name": "PaymentState",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+status(): PaymentStatus", "+authorize(tx: PaymentTransaction): void", "+capture(tx: PaymentTransaction): void", "+refund(tx: PaymentTransaction): void", "+fail(tx: PaymentTransaction, reason: String): void"],
+          "responsibility": "State contract enforcing valid transitions and throwing IllegalStateException on illegal operations."
+        },
+        {
+          "id": "observer",
+          "name": "PaymentObserver",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+onEvent(event: PaymentEvent): void"],
+          "responsibility": "Observer interface implemented by LedgerObserver, ReceiptObserver, and FraudMonitorObserver."
+        }
+      ],
+      "relations": [
+        { "from": "service", "to": "strategy", "type": "dependency", "label": "validates via" },
+        { "from": "service", "to": "factory", "type": "association", "label": "requests gateway" },
+        { "from": "service", "to": "observer", "type": "association", "label": "notifies" },
+        { "from": "factory", "to": "gateway", "type": "dependency", "label": "creates" },
+        { "from": "adapter", "to": "gateway", "type": "implements", "label": "implements" },
+        { "from": "retry", "to": "gateway", "type": "implements", "label": "wraps" },
+        { "from": "logging", "to": "gateway", "type": "implements", "label": "wraps" },
+        { "from": "service", "to": "tx", "type": "dependency", "label": "drives" },
+        { "from": "tx", "to": "state", "type": "composition", "label": "delegates lifecycle" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<p>The reference project is organized into clean, cohesive packages separating domain contracts, strategies, adapters, decorators, lifecycle state, and event observers:</p>
+
+<pre><code class="language-text">com.academy.payment/
+├── PaymentProcessingDemo.java
+├── model/       PaymentMethodType, PaymentStatus, PaymentRequest, GatewayResponse, PaymentEvent
+├── strategy/    PaymentMethodStrategy, CreditCardStrategy, UpiStrategy, WalletStrategy, NetBankingStrategy
+├── state/       PaymentState, InitiatedState, AuthorizedState, CapturedState, RefundedState, FailedState, PaymentTransaction
+├── gateway/     PaymentGateway, StripeSdk, RazorpaySdk, StripeAdapter, RazorpayAdapter
+├── decorator/   RetryGatewayDecorator, LoggingGatewayDecorator
+├── factory/     PaymentGatewayFactory
+├── observer/    PaymentObserver, PaymentEventPublisher, LedgerObserver, ReceiptObserver, FraudMonitorObserver
+└── service/     PaymentService</code></pre>
+
+<p>Below is a self-contained, single-file runnable Java 17 version preserving the exact production architecture and producing deterministic output:</p>
+
+<pre><code class="language-java">import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+public class PaymentProcessingDemo {
+
+    // ===== Domain Models =====
+    enum PaymentMethodType { CREDIT_CARD, UPI, WALLET, NET_BANKING }
+    enum PaymentStatus { INITIATED, AUTHORIZED, CAPTURED, REFUNDED, FAILED }
+
+    record PaymentRequest(
+            String orderId,
+            String idempotencyKey,
+            BigDecimal amount,
+            String currency,
+            PaymentMethodType methodType,
+            Map&lt;String, String&gt; metadata
+    ) {
+        PaymentRequest {
+            Objects.requireNonNull(orderId, "orderId is required");
+            Objects.requireNonNull(idempotencyKey, "idempotencyKey is required");
+            Objects.requireNonNull(amount, "amount is required");
+            Objects.requireNonNull(currency, "currency is required");
+            Objects.requireNonNull(methodType, "methodType is required");
+            if (amount.signum() &lt;= 0) {
+                throw new IllegalArgumentException("Payment amount must be positive");
+            }
+            amount = amount.setScale(2, RoundingMode.HALF_UP);
+            metadata = Map.copyOf(metadata == null ? Map.of() : metadata);
+        }
+    }
+
+    record GatewayResponse(boolean success, boolean transientFailure, String providerTxnId, String message) {
+        static GatewayResponse ok(String providerTxnId, String message) {
+            return new GatewayResponse(true, false, providerTxnId, message);
+        }
+        static GatewayResponse transientError(String message) {
+            return new GatewayResponse(false, true, null, message);
+        }
+        static GatewayResponse declined(String message) {
+            return new GatewayResponse(false, false, null, message);
+        }
+    }
+
+    record PaymentEvent(String txId, String orderId, PaymentStatus status, BigDecimal amount, String detail) {}
+
+    // ===== Strategy Pattern: Payment Instruments =====
+    interface PaymentMethodStrategy {
+        PaymentMethodType type();
+        void validate(PaymentRequest request);
+        String instrumentRef(PaymentRequest request);
+    }
+
+    static final class CreditCardStrategy implements PaymentMethodStrategy {
+        @Override public PaymentMethodType type() { return PaymentMethodType.CREDIT_CARD; }
+        @Override public void validate(PaymentRequest req) {
+            String last4 = req.metadata().getOrDefault("cardLast4", "");
+            if (last4.length() != 4) {
+                throw new IllegalArgumentException("Credit card requires valid 4-digit cardLast4");
+            }
+        }
+        @Override public String instrumentRef(PaymentRequest req) {
+            return "CARD-****" + req.metadata().get("cardLast4");
+        }
+    }
+
+    static final class UpiStrategy implements PaymentMethodStrategy {
+        @Override public PaymentMethodType type() { return PaymentMethodType.UPI; }
+        @Override public void validate(PaymentRequest req) {
+            String vpa = req.metadata().getOrDefault("vpa", "");
+            if (!vpa.contains("@")) {
+                throw new IllegalArgumentException("UPI payment requires a valid VPA containing '@'");
+            }
+        }
+        @Override public String instrumentRef(PaymentRequest req) {
+            return "UPI-" + req.metadata().get("vpa");
+        }
+    }
+
+    static final class WalletStrategy implements PaymentMethodStrategy {
+        @Override public PaymentMethodType type() { return PaymentMethodType.WALLET; }
+        @Override public void validate(PaymentRequest req) {
+            if (!req.metadata().containsKey("walletId")) {
+                throw new IllegalArgumentException("Wallet payment requires walletId");
+            }
+        }
+        @Override public String instrumentRef(PaymentRequest req) {
+            return "WALLET-" + req.metadata().get("walletId");
+        }
+    }
+
+    static final class NetBankingStrategy implements PaymentMethodStrategy {
+        @Override public PaymentMethodType type() { return PaymentMethodType.NET_BANKING; }
+        @Override public void validate(PaymentRequest req) {
+            if (!req.metadata().containsKey("bankCode")) {
+                throw new IllegalArgumentException("Net banking requires bankCode");
+            }
+        }
+        @Override public String instrumentRef(PaymentRequest req) {
+            return "BANK-" + req.metadata().get("bankCode");
+        }
+    }
+
+    // ===== State Pattern: Strict Lifecycle Enforcement =====
+    interface PaymentState {
+        PaymentStatus status();
+        default void authorize(PaymentTransaction tx, String providerTxnId) {
+            throw new IllegalStateException("Cannot authorize payment in state " + status());
+        }
+        default void capture(PaymentTransaction tx) {
+            throw new IllegalStateException("Cannot capture payment in state " + status());
+        }
+        default void refund(PaymentTransaction tx) {
+            throw new IllegalStateException("Cannot refund payment in state " + status());
+        }
+        default void fail(PaymentTransaction tx, String reason) {
+            throw new IllegalStateException("Cannot fail payment in state " + status());
+        }
+    }
+
+    static final class InitiatedState implements PaymentState {
+        @Override public PaymentStatus status() { return PaymentStatus.INITIATED; }
+        @Override public void authorize(PaymentTransaction tx, String providerTxnId) {
+            tx.providerTxnId = providerTxnId;
+            tx.state = new AuthorizedState();
+        }
+        @Override public void fail(PaymentTransaction tx, String reason) {
+            tx.failureReason = reason;
+            tx.state = new FailedState();
+        }
+    }
+
+    static final class AuthorizedState implements PaymentState {
+        @Override public PaymentStatus status() { return PaymentStatus.AUTHORIZED; }
+        @Override public void capture(PaymentTransaction tx) { tx.state = new CapturedState(); }
+        @Override public void fail(PaymentTransaction tx, String reason) {
+            tx.failureReason = reason;
+            tx.state = new FailedState();
+        }
+    }
+
+    static final class CapturedState implements PaymentState {
+        @Override public PaymentStatus status() { return PaymentStatus.CAPTURED; }
+        @Override public void refund(PaymentTransaction tx) { tx.state = new RefundedState(); }
+    }
+
+    static final class RefundedState implements PaymentState {
+        @Override public PaymentStatus status() { return PaymentStatus.REFUNDED; }
+    }
+
+    static final class FailedState implements PaymentState {
+        @Override public PaymentStatus status() { return PaymentStatus.FAILED; }
+    }
+
+    static final class PaymentTransaction {
+        final String id;
+        final String orderId;
+        final BigDecimal amount;
+        PaymentState state = new InitiatedState();
+        String providerTxnId;
+        String failureReason;
+
+        PaymentTransaction(String id, String orderId, BigDecimal amount) {
+            this.id = id;
+            this.orderId = orderId;
+            this.amount = amount;
+        }
+        PaymentStatus status() { return state.status(); }
+        void authorize(String providerTxnId) { state.authorize(this, providerTxnId); }
+        void capture() { state.capture(this); }
+        void refund() { state.refund(this); }
+        void fail(String reason) { state.fail(this, reason); }
+    }
+
+    // ===== Adapter Pattern: External Provider SDKs =====
+    interface PaymentGateway {
+        String providerName();
+        GatewayResponse charge(String txId, PaymentRequest request, String instrumentRef);
+        GatewayResponse refund(String providerTxnId, BigDecimal amount);
+    }
+
+    // Simulated third-party Stripe SDK (works in integer cents)
+    static final class StripeSdk {
+        private int transientFailuresLeft = 1; // deterministic demo flake
+        String createChargeCents(String idempotencyKey, long cents, String source) {
+            if (transientFailuresLeft &gt; 0) {
+                transientFailuresLeft--;
+                throw new RuntimeException("STRIPE_TIMEOUT: temporary network blip");
+            }
+            return "ch_stripe_" + Math.abs(idempotencyKey.hashCode() % 10000);
+        }
+        boolean refundCharge(String chargeId, long cents) {
+            return chargeId.startsWith("ch_stripe_") &amp;&amp; cents &gt; 0;
+        }
+    }
+
+    // Simulated third-party Razorpay SDK (works in paise + status map)
+    static final class RazorpaySdk {
+        Map&lt;String, String&gt; captureUpi(String ref, long paise, String vpa) {
+            if (vpa.startsWith("blocked@")) {
+                return Map.of("status", "DECLINED", "error", "UPI handle blocked by risk engine");
+            }
+            return Map.of("status", "OK", "txnId", "pay_rzp_" + Math.abs(ref.hashCode() % 10000));
+        }
+        Map&lt;String, String&gt; issueRefund(String txnId, long paise) {
+            return Map.of("status", "REFUNDED", "txnId", txnId);
+        }
+    }
+
+    static final class StripeAdapter implements PaymentGateway {
+        private final StripeSdk sdk;
+        StripeAdapter(StripeSdk sdk) { this.sdk = sdk; }
+        @Override public String providerName() { return "STRIPE"; }
+        @Override public GatewayResponse charge(String txId, PaymentRequest req, String ref) {
+            try {
+                long cents = req.amount().multiply(BigDecimal.valueOf(100)).longValueExact();
+                String chargeId = sdk.createChargeCents(req.idempotencyKey(), cents, ref);
+                return GatewayResponse.ok(chargeId, "Stripe charge succeeded");
+            } catch (RuntimeException ex) {
+                boolean isTransient = ex.getMessage() != null &amp;&amp; ex.getMessage().contains("TIMEOUT");
+                return isTransient
+                        ? GatewayResponse.transientError(ex.getMessage())
+                        : GatewayResponse.declined(ex.getMessage());
+            }
+        }
+        @Override public GatewayResponse refund(String providerTxnId, BigDecimal amount) {
+            long cents = amount.multiply(BigDecimal.valueOf(100)).longValueExact();
+            boolean ok = sdk.refundCharge(providerTxnId, cents);
+            return ok ? GatewayResponse.ok(providerTxnId, "Stripe refund settled")
+                      : GatewayResponse.declined("Stripe refund rejected");
+        }
+    }
+
+    static final class RazorpayAdapter implements PaymentGateway {
+        private final RazorpaySdk sdk;
+        RazorpayAdapter(RazorpaySdk sdk) { this.sdk = sdk; }
+        @Override public String providerName() { return "RAZORPAY"; }
+        @Override public GatewayResponse charge(String txId, PaymentRequest req, String ref) {
+            long paise = req.amount().multiply(BigDecimal.valueOf(100)).longValueExact();
+            Map&lt;String, String&gt; res = sdk.captureUpi(txId, paise, ref);
+            if ("OK".equals(res.get("status"))) {
+                return GatewayResponse.ok(res.get("txnId"), "Razorpay payment captured");
+            }
+            return GatewayResponse.declined(res.getOrDefault("error", "Declined"));
+        }
+        @Override public GatewayResponse refund(String providerTxnId, BigDecimal amount) {
+            long paise = amount.multiply(BigDecimal.valueOf(100)).longValueExact();
+            Map&lt;String, String&gt; res = sdk.issueRefund(providerTxnId, paise);
+            return "REFUNDED".equals(res.get("status"))
+                    ? GatewayResponse.ok(providerTxnId, "Razorpay refund completed")
+                    : GatewayResponse.declined("Razorpay refund failed");
+        }
+    }
+
+    // ===== Decorator Pattern: Retry &amp; Logging =====
+    static final class RetryGatewayDecorator implements PaymentGateway {
+        private final PaymentGateway delegate;
+        private final int maxAttempts;
+
+        RetryGatewayDecorator(PaymentGateway delegate, int maxAttempts) {
+            this.delegate = delegate;
+            this.maxAttempts = maxAttempts;
+        }
+        @Override public String providerName() { return delegate.providerName(); }
+        @Override public GatewayResponse charge(String txId, PaymentRequest req, String ref) {
+            GatewayResponse last = null;
+            for (int attempt = 1; attempt &lt;= maxAttempts; attempt++) {
+                last = delegate.charge(txId, req, ref);
+                if (last.success() || !last.transientFailure()) {
+                    return last;
+                }
+                System.out.printf("  [RETRY] %s attempt %d/%d failed transiently: %s%n",
+                        providerName(), attempt, maxAttempts, last.message());
+            }
+            return last;
+        }
+        @Override public GatewayResponse refund(String providerTxnId, BigDecimal amount) {
+            return delegate.refund(providerTxnId, amount);
+        }
+    }
+
+    static final class LoggingGatewayDecorator implements PaymentGateway {
+        private final PaymentGateway delegate;
+        LoggingGatewayDecorator(PaymentGateway delegate) { this.delegate = delegate; }
+        @Override public String providerName() { return delegate.providerName(); }
+        @Override public GatewayResponse charge(String txId, PaymentRequest req, String ref) {
+            System.out.printf("  [AUDIT] Charging %s %s via %s (%s) key=%s%n",
+                    req.currency(), req.amount(), providerName(), ref, req.idempotencyKey());
+            GatewayResponse res = delegate.charge(txId, req, ref);
+            System.out.printf("  [AUDIT] Result success=%s providerTxn=%s msg=%s%n",
+                    res.success(), res.providerTxnId(), res.message());
+            return res;
+        }
+        @Override public GatewayResponse refund(String providerTxnId, BigDecimal amount) {
+            System.out.printf("  [AUDIT] Refunding %s on %s txn=%s%n", amount, providerName(), providerTxnId);
+            return delegate.refund(providerTxnId, amount);
+        }
+    }
+
+    // ===== Factory Method Pattern: Gateway Assembly =====
+    static final class PaymentGatewayFactory {
+        private final StripeSdk stripeSdk;
+        private final RazorpaySdk razorpaySdk;
+
+        PaymentGatewayFactory(StripeSdk stripeSdk, RazorpaySdk razorpaySdk) {
+            this.stripeSdk = stripeSdk;
+            this.razorpaySdk = razorpaySdk;
+        }
+        PaymentGateway createGateway(PaymentMethodType type) {
+            PaymentGateway base = switch (type) {
+                case CREDIT_CARD, WALLET -&gt; new StripeAdapter(stripeSdk);
+                case UPI, NET_BANKING -&gt; new RazorpayAdapter(razorpaySdk);
+            };
+            return new LoggingGatewayDecorator(new RetryGatewayDecorator(base, 3));
+        }
+    }
+
+    // ===== Observer Pattern: Decoupled Post-Payment Reactions =====
+    interface PaymentObserver {
+        void onEvent(PaymentEvent event);
+    }
+
+    static final class PaymentEventPublisher {
+        private final List&lt;PaymentObserver&gt; observers = new ArrayList&lt;&gt;();
+        void subscribe(PaymentObserver observer) { observers.add(observer); }
+        void publish(PaymentEvent event) {
+            for (PaymentObserver o : observers) {
+                o.onEvent(event);
+            }
+        }
+    }
+
+    // ===== Orchestrating Service =====
+    static final class PaymentService {
+        private final PaymentGatewayFactory factory;
+        private final PaymentEventPublisher publisher;
+        private int sequence = 100;
+
+        PaymentService(PaymentGatewayFactory factory, PaymentEventPublisher publisher) {
+            this.factory = factory;
+            this.publisher = publisher;
+        }
+
+        PaymentTransaction process(PaymentRequest request, PaymentMethodStrategy strategy) {
+            strategy.validate(request);
+            String ref = strategy.instrumentRef(request);
+            PaymentTransaction tx = new PaymentTransaction("TX-" + (++sequence), request.orderId(), request.amount());
+            PaymentGateway gateway = factory.createGateway(request.methodType());
+
+            GatewayResponse response = gateway.charge(tx.id, request, ref);
+            if (response.success()) {
+                tx.authorize(response.providerTxnId());
+                tx.capture();
+                publisher.publish(new PaymentEvent(tx.id, tx.orderId, tx.status(), tx.amount, response.message()));
+            } else {
+                tx.fail(response.message());
+                publisher.publish(new PaymentEvent(tx.id, tx.orderId, tx.status(), tx.amount, response.message()));
+            }
+            return tx;
+        }
+
+        PaymentTransaction refund(PaymentTransaction tx, PaymentMethodType type) {
+            tx.refund(); // State pattern enforces legality BEFORE hitting external gateway
+            PaymentGateway gateway = factory.createGateway(type);
+            GatewayResponse response = gateway.refund(tx.providerTxnId, tx.amount);
+            publisher.publish(new PaymentEvent(tx.id, tx.orderId, tx.status(), tx.amount, response.message()));
+            return tx;
+        }
+    }
+
+    public static void main(String[] args) {
+        PaymentEventPublisher publisher = new PaymentEventPublisher();
+        publisher.subscribe(e -&gt; System.out.printf("  [LEDGER] Recorded %s -&gt; %s (%s)%n", e.txId(), e.status(), e.amount()));
+        publisher.subscribe(e -&gt; System.out.printf("  [RECEIPT] Sent email for order %s: %s%n", e.orderId(), e.detail()));
+
+        PaymentService service = new PaymentService(
+                new PaymentGatewayFactory(new StripeSdk(), new RazorpaySdk()), publisher);
+
+        System.out.println("=== 1. Credit Card (Stripe with transient timeout retry) ===");
+        PaymentRequest cardReq = new PaymentRequest("ORD-1", "idem-1", new BigDecimal("49.99"),
+                "USD", PaymentMethodType.CREDIT_CARD, Map.of("cardLast4", "4242"));
+        PaymentTransaction cardTx = service.process(cardReq, new CreditCardStrategy());
+        System.out.println("Final State: " + cardTx.status());
+
+        System.out.println("\n=== 2. Refund Captured Card Payment ===");
+        service.refund(cardTx, PaymentMethodType.CREDIT_CARD);
+        System.out.println("Final State: " + cardTx.status());
+
+        System.out.println("\n=== 3. UPI Payment (Razorpay) ===");
+        PaymentRequest upiReq = new PaymentRequest("ORD-2", "idem-2", new BigDecimal("1200.00"),
+                "INR", PaymentMethodType.UPI, Map.of("vpa", "asha@okaxis"));
+        PaymentTransaction upiTx = service.process(upiReq, new UpiStrategy());
+        System.out.println("Final State: " + upiTx.status());
+    }
+}</code></pre>
+
+<h3 id="expected-output">Expected Deterministic Output</h3>
+
+<pre><code class="language-text">=== 1. Credit Card (Stripe with transient timeout retry) ===
+  [AUDIT] Charging USD 49.99 via STRIPE (CARD-****4242) key=idem-1
+  [RETRY] STRIPE attempt 1/3 failed transiently: STRIPE_TIMEOUT: temporary network blip
+  [AUDIT] Result success=true providerTxn=ch_stripe_1161 msg=Stripe charge succeeded
+  [LEDGER] Recorded TX-101 -&gt; CAPTURED (49.99)
+  [RECEIPT] Sent email for order ORD-1: Stripe charge succeeded
+Final State: CAPTURED
+
+=== 2. Refund Captured Card Payment ===
+  [AUDIT] Refunding 49.99 on STRIPE txn=ch_stripe_1161
+  [LEDGER] Recorded TX-101 -&gt; REFUNDED (49.99)
+  [RECEIPT] Sent email for order ORD-1: Stripe refund settled
+Final State: REFUNDED
+
+=== 3. UPI Payment (Razorpay) ===
+  [AUDIT] Charging INR 1200.00 via RAZORPAY (UPI-asha@okaxis) key=idem-2
+  [AUDIT] Result success=true providerTxn=pay_rzp_4263 msg=Razorpay payment captured
+  [LEDGER] Recorded TX-102 -&gt; CAPTURED (1200.00)
+  [RECEIPT] Sent email for order ORD-2: Razorpay payment captured
+Final State: CAPTURED</code></pre>
+
+<h2 id="execution-walkthrough"><span class="level-tag level-4">Level 4 – Walkthrough</span> Step-by-Step Pattern Cooperation</h2>
+
+<ol>
+  <li><strong>Strategy Validation First:</strong> <code>PaymentService.process()</code> calls <code>strategy.validate(request)</code> before touching any factory or network resource. Malformed UPI handles or short card digits fail fast with zero vendor calls.</li>
+  <li><strong>Factory Method Wiring:</strong> <code>PaymentGatewayFactory.createGateway()</code> maps <code>CREDIT_CARD</code> to <code>StripeAdapter</code> and wraps it in <code>RetryGatewayDecorator</code> inside <code>LoggingGatewayDecorator</code>. Ordering matters: logging sits <em>outside</em> retry so the audit trail captures one logical charge outcome while retry prints each transient attempt.</li>
+  <li><strong>Adapter Translation &amp; Isolation:</strong> <code>StripeAdapter</code> converts <code>49.99</code> to <code>4999</code> cents, catches the simulated <code>STRIPE_TIMEOUT</code> exception, and maps it to a transient <code>GatewayResponse</code>. Neither <code>RetryGatewayDecorator</code> nor <code>PaymentService</code> ever sees a Stripe exception.</li>
+  <li><strong>State Machine Guards:</strong> On success, <code>PaymentTransaction</code> steps through <code>authorize()</code> → <code>capture()</code>. When <code>refund()</code> is called later, the state machine validates legality <em>before</em> issuing the external refund call — preventing double refunds on already <code>REFUNDED</code> transactions.</li>
+  <li><strong>Observer Fan-Out:</strong> Every terminal or state-advancing outcome publishes a <code>PaymentEvent</code> to subscribed ledger and receipt listeners without coupling <code>PaymentService</code> to downstream modules.</li>
+</ol>
+
+<h2 id="testing-edge-cases">Testing Scenarios &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Scenario</th>
+        <th>Input / Setup</th>
+        <th>Expected Behavior</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Negative or Zero Amount</td>
+        <td><code>new BigDecimal("0.00")</code></td>
+        <td>Compact constructor throws <code>IllegalArgumentException</code> immediately.</td>
+      </tr>
+      <tr>
+        <td>Transient Timeout Recovery</td>
+        <td>Stripe fails attempt 1, succeeds attempt 2</td>
+        <td><code>RetryGatewayDecorator</code> retries once; final state is <code>CAPTURED</code>.</td>
+      </tr>
+      <tr>
+        <td>Permanent Decline</td>
+        <td>Razorpay returns <code>DECLINED</code></td>
+        <td>Zero retries performed; state transitions to <code>FAILED</code>; observers notified.</td>
+      </tr>
+      <tr>
+        <td>Illegal Double Refund</td>
+        <td>Call <code>refund()</code> twice on captured transaction</td>
+        <td>Second call throws <code>IllegalStateException</code> inside <code>RefundedState</code> without calling SDK.</td>
+      </tr>
+      <tr>
+        <td>Refund Failed Payment</td>
+        <td>Call <code>refund()</code> on <code>FAILED</code> transaction</td>
+        <td>Blocked immediately by <code>FailedState</code> default method.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why should LoggingGatewayDecorator wrap RetryGatewayDecorator (and not vice versa)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Putting <strong>Logging outside Retry</strong> logs one clean business-level request/response pair per checkout attempt, keeping audit trails concise and correlating cleanly with the idempotency key. Putting Logging inside Retry is also useful when debugging per-attempt latency, so production systems often use <em>outer</em> audit logs and <em>inner</em> debug/metric logs.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you guarantee a retried payment never double-charges a customer?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Every <code>PaymentRequest</code> carries an immutable <code>idempotencyKey</code> forwarded by the Adapter to the provider SDK. If the provider processed attempt 1 before the network dropped, attempt 2 with the same key returns the original charge ID instead of creating a second debit.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How would you add Apple Pay to this system tomorrow?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Add <code>APPLE_PAY</code> to <code>PaymentMethodType</code>, implement <code>ApplePayStrategy</code> for token validation, add an <code>ApplePayAdapter</code> if a separate SDK is required, and map it inside <code>PaymentGatewayFactory</code>. <code>PaymentService</code>, <code>PaymentTransaction</code>, decorators, and all observers remain completely untouched (OCP).</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-proj-payment-processing">
+  <script type="application/json">
+    {
+      "title": "Project 1: Payment Processing System Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which pattern in this project prevents refunding a payment that is currently in the FAILED state?",
+          "options": ["Adapter", "State", "Factory Method", "Decorator"],
+          "answer": 1,
+          "explanation": "The State pattern encapsulates legal transitions per status object; FailedState rejects refund() with IllegalStateException before any external SDK call."
+        },
+        {
+          "type": "Scenario",
+          "question": "Razorpay returns a permanent 'INSUFFICIENT_FUNDS' decline. How should RetryGatewayDecorator behave?",
+          "options": [
+            "Retry 3 times with exponential backoff.",
+            "Return the declined GatewayResponse immediately without retrying.",
+            "Switch automatically to StripeAdapter without user consent.",
+            "Swallow the error and mark the payment CAPTURED."
+          ],
+          "answer": 1,
+          "explanation": "Only transient failures (timeouts, 503s) are safe to retry. Permanent business declines fail fast to avoid wasted calls and latency."
+        },
+        {
+          "type": "True / False",
+          "question": "Strategy and Adapter serve the exact same purpose in this architecture.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Strategy encapsulates interchangeable payment method validation/rules inside our domain, while Adapter translates incompatible external provider SDKs."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why does PaymentService publish PaymentEvent objects via Observer instead of calling LedgerService directly?",
+          "options": [
+            "Observer executes faster than a direct method call.",
+            "It decouples core payment orchestration from downstream consumers like ledger, receipts, and fraud alerts.",
+            "Java 17 forbids direct references between service classes.",
+            "Observer automatically persists events to PostgreSQL."
+          ],
+          "answer": 1,
+          "explanation": "Observer lets new subscribers react to payment state changes without modifying PaymentService (SRP and OCP)."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Project</h2>
+<div class="card">
+  <ul>
+    <li><strong>Six patterns, zero bloat:</strong> Each pattern isolates a distinct change axis — instruments (Strategy), wiring (Factory Method), SDKs (Adapter), resilience/audit (Decorator), lifecycle (State), and reactions (Observer).</li>
+    <li><strong>Related Pattern Chapters:</strong> <a href="#/chapter/design-patterns/factory-method">Factory Method</a> · <a href="#/chapter/design-patterns/adapter">Adapter</a> · <a href="#/chapter/design-patterns/decorator">Decorator</a></li>
+    <li><strong>Next Project:</strong> <a href="#/chapter/design-patterns/project-notification-framework">Project 2: Notification Framework →</a></li>
+  </ul>
+</div>

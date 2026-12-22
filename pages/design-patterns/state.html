@@ -1,0 +1,550 @@
+<!-- Phase 4 Design Patterns: State -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ State — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Allow an object to alter its behavior when its internal state changes. The object will appear to change its class.</li>
+      <li><strong>Core Idea:</strong> Replace sprawling <code>if/else</code> or <code>switch(state)</code> blocks scattered across every method with a polymorphic <strong>State</strong> object held by the <strong>Context</strong>.</li>
+      <li><strong>Transitions:</strong> Either the <strong>State</strong> objects themselves call <code>context.setState(new NextState())</code> (classic decentralized workflow), or the <strong>Context</strong> owns transition rules (easier to view the whole graph).</li>
+      <li><strong>State vs. Strategy:</strong> Nearly identical UML! <em>Strategy</em> swaps interchangeable algorithms chosen by the client (strategies don't know about each other). <em>State</em> models lifecycle phases where states transition into one another automatically based on events.</li>
+      <li><strong>Java 17 Tip:</strong> Model closed state sets with a <code>sealed interface</code> or stateless singleton state objects to eliminate GC churn.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Eliminate duplicated, error-prone state-checking conditionals using polymorphic <strong>State</strong> objects.</li>
+    <li>Design clean, fail-fast lifecycle transitions for workflows like <strong>E-commerce Orders</strong> and <strong>Vending Machines</strong>.</li>
+    <li>Distinguish cleanly between <strong>State</strong> and <strong>Strategy</strong> despite their nearly identical class diagrams.</li>
+    <li>Choose between Context-driven vs. State-driven transitions and reuse stateless state instances safely.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Turning State Machines Into Clean Objects</h2>
+
+<div class="deep-dive-only">
+  <p>Almost every business domain has objects with a strict lifecycle: an <code>Order</code> moves from <code>NEW → PAID → SHIPPED → DELIVERED</code> (or <code>CANCELLED</code>); a <code>VendingMachine</code> moves from <code>IDLE → HAS_COIN → DISPENSING → SOLD_OUT</code>; a TCP connection steps through handshake states. The exact same method call—say <code>cancel()</code> or <code>ship()</code>—behaves completely differently depending on which phase the object is currently in.</p>
+
+  <p>The <strong>State Pattern</strong> models each lifecycle phase as its own dedicated class implementing a shared <code>State</code> interface. The owning object (the <strong>Context</strong>) keeps a reference to its current <code>State</code> and delegates every action to it. Changing state simply swaps that reference—no more duplicated <code>switch (status)</code> blocks copy-pasted across ten methods.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🎵 Real-World Analogy — Smartphone Side Button &amp; Modes</div>
+    <p>Pressing the <em>Play/Pause</em> button on your headphones sends the exact same signal every time. When the phone is <strong>Playing</strong>, it pauses the track. When it is <strong>Paused</strong>, it resumes. When it is <strong>In a Call</strong>, it mutes or ignores media playback. The button never checks a giant <code>if</code> statement—the phone's current mode determines what happens next.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You are building an <code>Order</code> workflow with four states: <code>NEW</code>, <code>PAID</code>, <code>SHIPPED</code>, and <code>CANCELLED</code>. Actions include <code>pay()</code>, <code>ship()</code>, and <code>cancel()</code>. Invalid transitions (like shipping an unpaid order or cancelling an already shipped order) must fail loudly with an <code>IllegalStateException</code>. Adding a fifth state later—say <code>REFUNDED</code> or <code>DELIVERED</code>—should be safe and surgical rather than forcing edits into every single method of <code>Order</code>.</p>
+</div>
+
+<h2 id="before-naive">3. Before — Giant Conditional Chains in Every Method</h2>
+
+<div class="deep-dive-only">
+  <p>Without the State pattern, state rules get duplicated across every action method:</p>
+  <pre><code class="language-java">public class NaiveOrder {
+    private String state = "NEW";
+
+    public void pay() {
+        if (state.equals("NEW")) {
+            state = "PAID";
+            System.out.println("Payment accepted.");
+        } else if (state.equals("PAID")) {
+            throw new IllegalStateException("Already paid.");
+        } else if (state.equals("SHIPPED")) {
+            throw new IllegalStateException("Already shipped.");
+        } else {
+            throw new IllegalStateException("Cannot pay cancelled order.");
+        }
+    }
+
+    public void ship() {
+        if (state.equals("PAID")) {
+            state = "SHIPPED";
+            System.out.println("Order shipped.");
+        } else if (state.equals("NEW")) {
+            throw new IllegalStateException("Must pay before shipping.");
+        } else {
+            throw new IllegalStateException("Invalid state for shipping: " + state);
+        }
+    }
+
+    public void cancel() {
+        if (state.equals("NEW") || state.equals("PAID")) {
+            state = "CANCELLED";
+            System.out.println("Order cancelled.");
+        } else {
+            throw new IllegalStateException("Cannot cancel in state: " + state);
+        }
+    }
+}</code></pre>
+  <p>With 4 states and 3 methods, this is already noisy. With 10 states and 8 methods (like a real vending machine or fulfillment pipeline), you end up with 80 branching paths where forgetting a single <code>else if</code> introduces a silent production bug (like double-charging or shipping a cancelled order).</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern — State-Driven vs. Context-Driven Transitions</h2>
+
+<div class="deep-dive-only">
+  <p>Each concrete state encapsulates both <strong>behavior</strong> and <strong>valid transitions</strong> for one lifecycle phase:</p>
+  <ul>
+    <li><strong>State-driven transitions (classic GoF):</strong> <code>NewState.pay(order)</code> calls <code>order.setState(new PaidState())</code>. Rules for leaving a state live right inside that state class—high cohesion, easy to add new states.</li>
+    <li><strong>Context-driven transitions:</strong> Concrete states return the next state or throw, and the <code>Context</code> decides when to transition. Useful when the transition matrix is very simple or needs centralized auditing/logging.</li>
+    <li><strong>Vending Machine parallel:</strong> A <code>VendingMachine</code> with <code>IdleState</code>, <code>HasCoinState</code>, and <code>DispensingState</code> uses the exact same design: inserting a coin in <code>IdleState</code> moves to <code>HasCoinState</code>; pressing dispense in <code>IdleState</code> prompts you to insert a coin; pressing dispense in <code>HasCoinState</code> drops the snack and transitions back to <code>IdleState</code> (or <code>SoldOutState</code>).</li>
+  </ul>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Context</strong></td>
+        <td><code>Order</code></td>
+        <td>Holds current <code>OrderState</code> reference and delegates <code>pay()</code>, <code>ship()</code>, and <code>cancel()</code> to it.</td>
+      </tr>
+      <tr>
+        <td><strong>State Interface</strong></td>
+        <td><code>OrderState</code> (<code>sealed interface</code>)</td>
+        <td>Declares all lifecycle operations and default fail-fast rejections for invalid actions.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete States</strong></td>
+        <td><code>NewState</code>, <code>PaidState</code>, <code>ShippedState</code>, <code>CancelledState</code></td>
+        <td>Encapsulate exact valid behavior and transitions for each lifecycle phase.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "State Pattern — Order Lifecycle Machine",
+      "subtitle": "Click any state to inspect its allowed transitions",
+      "classes": [
+        {
+          "id": "context",
+          "name": "Order",
+          "layer": "service",
+          "attributes": ["-id: String", "-state: OrderState"],
+          "methods": ["+pay(): void", "+ship(): void", "+cancel(): void", "+setState(next: OrderState): void", "+getStateName(): String"],
+          "responsibility": "Context delegating all lifecycle actions to its current OrderState instance."
+        },
+        {
+          "id": "state",
+          "name": "OrderState",
+          "stereotype": "sealed interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+name(): String", "+pay(order: Order): void", "+ship(order: Order): void", "+cancel(order: Order): void"],
+          "responsibility": "Defines state operations and default IllegalStateException guards."
+        },
+        {
+          "id": "new",
+          "name": "NewState",
+          "layer": "component",
+          "attributes": [],
+          "methods": ["+pay(order: Order): void", "+cancel(order: Order): void"],
+          "responsibility": "Allows pay() -> PAID and cancel() -> CANCELLED; rejects ship()."
+        },
+        {
+          "id": "paid",
+          "name": "PaidState",
+          "layer": "component",
+          "attributes": [],
+          "methods": ["+ship(order: Order): void", "+cancel(order: Order): void"],
+          "responsibility": "Allows ship() -> SHIPPED and cancel() -> CANCELLED (refund); rejects pay()."
+        },
+        {
+          "id": "shipped",
+          "name": "ShippedState",
+          "layer": "component",
+          "attributes": [],
+          "methods": ["+name(): String"],
+          "responsibility": "Terminal phase in this example; rejects pay(), ship(), and cancel()."
+        },
+        {
+          "id": "cancelled",
+          "name": "CancelledState",
+          "layer": "component",
+          "attributes": [],
+          "methods": ["+name(): String"],
+          "responsibility": "Terminal phase; rejects all further transitions."
+        }
+      ],
+      "relations": [
+        { "from": "context", "to": "state", "type": "aggregation", "label": "delegates to" },
+        { "from": "new", "to": "state", "type": "implements" },
+        { "from": "paid", "to": "state", "type": "implements" },
+        { "from": "shipped", "to": "state", "type": "implements" },
+        { "from": "cancelled", "to": "state", "type": "implements" },
+        { "from": "new", "to": "paid", "type": "uses", "label": "pay()" },
+        { "from": "paid", "to": "shipped", "type": "uses", "label": "ship()" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Lifecycle Transitions</h2>
+
+<p>Step through the interactive animation below to watch an <code>Order</code> transition cleanly from <code>NEW</code> → <code>PAID</code> → <code>SHIPPED</code> while rejecting illegal actions automatically.</p>
+
+<div data-widget="anim-dp-state"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">public class StateDemo {
+
+    // Sealed interface documents the exact closed set of lifecycle states in Java 17
+    sealed interface OrderState permits NewState, PaidState, ShippedState, CancelledState {
+        String name();
+
+        default void pay(Order order) {
+            throw new IllegalStateException("Cannot pay order in state: " + name());
+        }
+
+        default void ship(Order order) {
+            throw new IllegalStateException("Cannot ship order in state: " + name());
+        }
+
+        default void cancel(Order order) {
+            throw new IllegalStateException("Cannot cancel order in state: " + name());
+        }
+    }
+
+    // Stateless singleton instances eliminate unnecessary object allocations
+    static final class NewState implements OrderState {
+        static final NewState INSTANCE = new NewState();
+        private NewState() {}
+
+        @Override public String name() { return "NEW"; }
+
+        @Override
+        public void pay(Order order) {
+            System.out.println("[" + order.id() + "] Payment captured.");
+            order.setState(PaidState.INSTANCE);
+        }
+
+        @Override
+        public void cancel(Order order) {
+            System.out.println("[" + order.id() + "] Cancelled before payment.");
+            order.setState(CancelledState.INSTANCE);
+        }
+    }
+
+    static final class PaidState implements OrderState {
+        static final PaidState INSTANCE = new PaidState();
+        private PaidState() {}
+
+        @Override public String name() { return "PAID"; }
+
+        @Override
+        public void ship(Order order) {
+            System.out.println("[" + order.id() + "] Handed to carrier.");
+            order.setState(ShippedState.INSTANCE);
+        }
+
+        @Override
+        public void cancel(Order order) {
+            System.out.println("[" + order.id() + "] Refund initiated &amp; order cancelled.");
+            order.setState(CancelledState.INSTANCE);
+        }
+    }
+
+    static final class ShippedState implements OrderState {
+        static final ShippedState INSTANCE = new ShippedState();
+        private ShippedState() {}
+
+        @Override public String name() { return "SHIPPED"; }
+    }
+
+    static final class CancelledState implements OrderState {
+        static final CancelledState INSTANCE = new CancelledState();
+        private CancelledState() {}
+
+        @Override public String name() { return "CANCELLED"; }
+    }
+
+    // Context class — zero if/else blocks!
+    static class Order {
+        private final String id;
+        private OrderState state = NewState.INSTANCE;
+
+        Order(String id) {
+            this.id = id;
+        }
+
+        String id() { return id; }
+        String currentState() { return state.name(); }
+
+        // Package-private transition hook for states + audit logging in one place
+        void setState(OrderState next) {
+            System.out.println("[" + id + "] Transition: " + state.name() + " -&gt; " + next.name());
+            this.state = next;
+        }
+
+        public void pay() { state.pay(this); }
+        public void ship() { state.ship(this); }
+        public void cancel() { state.cancel(this); }
+    }
+
+    public static void main(String[] args) {
+        Order order = new Order("ORD-101");
+        System.out.println("Initial state: " + order.currentState());
+
+        // Illegal transition fails loudly
+        try {
+            order.ship();
+        } catch (IllegalStateException ex) {
+            System.out.println("Blocked: " + ex.getMessage());
+        }
+
+        order.pay();
+        order.ship();
+
+        try {
+            order.cancel();
+        } catch (IllegalStateException ex) {
+            System.out.println("Blocked: " + ex.getMessage());
+        }
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">Initial state: NEW
+Blocked: Cannot ship order in state: NEW
+[ORD-101] Payment captured.
+[ORD-101] Transition: NEW -&gt; PAID
+[ORD-101] Handed to carrier.
+[ORD-101] Transition: PAID -&gt; SHIPPED
+Blocked: Cannot cancel order in state: SHIPPED</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Default fail-fast guards:</strong> Because <code>OrderState</code> defines default methods throwing <code>IllegalStateException</code>, terminal states like <code>ShippedState</code> and <code>CancelledState</code> need only a single line—every invalid action is rejected safely by default.</li>
+    <li><strong>Zero allocation overhead:</strong> Stateless concrete states expose a <code>static final INSTANCE</code> singleton, so transitioning millions of orders per day creates zero garbage.</li>
+    <li><strong>Centralized transition logging:</strong> Every transition flows through <code>Order.setState(...)</code>, giving you one place to log, emit <a href="#/chapter/design-patterns/observer">Observer</a> events, or increment metrics.</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Switch/If Chains)</th>
+        <th>After (State Pattern)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Where state rules live</strong></td>
+        <td>Scattered across every method</td>
+        <td>Cohesively grouped inside each state class</td>
+      </tr>
+      <tr>
+        <td><strong>Adding a new state</strong></td>
+        <td>Edit every method's conditional</td>
+        <td>Add one new <code>OrderState</code> class &amp; wire entry transition</td>
+      </tr>
+      <tr>
+        <td><strong>Safety against missed cases</strong></td>
+        <td>Easy to forget an <code>else if</code></td>
+        <td>Default interface methods reject illegal actions</td>
+      </tr>
+      <tr>
+        <td><strong>Readability of Context</strong></td>
+        <td>Bloated 300-line class</td>
+        <td>Tiny delegating class with zero conditionals</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Single Responsibility (SRP):</strong> Each concrete state owns the rules for exactly one lifecycle phase.</li>
+  <li><strong>Open/Closed (OCP):</strong> New lifecycle states can be introduced with minimal impact on existing state classes and zero changes to <code>Order</code>'s delegating methods.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>E-commerce &amp; Payments:</strong> Order fulfillment (<code>NEW → PAID → SHIPPED → DELIVERED</code>) and payment authorization lifecycles.</li>
+  <li><strong>Hardware &amp; Kiosks:</strong> Vending machines, ATMs, and elevator controllers.</li>
+  <li><strong>Network Protocols:</strong> TCP connection state machine (<code>LISTEN</code>, <code>SYN_SENT</code>, <code>ESTABLISHED</code>, <code>TIME_WAIT</code>).</li>
+  <li><strong>Workflow Engines:</strong> Spring State Machine, Apache Camel routes, and document approval pipelines (<code>DRAFT → IN_REVIEW → APPROVED</code>).</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Eliminates duplicated conditional logic across Context methods.</li>
+      <li>Makes invalid state transitions impossible to overlook.</li>
+      <li>Each state class is tiny, cohesive, and trivially unit-testable.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li>Overkill for simple 2-state flags (a boolean or tiny enum is cleaner).</li>
+      <li>Transition graph is spread across classes when states transition each other.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use State when:</strong> an object has 3+ distinct lifecycle modes whose behavior differs sharply across multiple methods, and invalid transitions must be strictly guarded.</li>
+  <li><strong>Avoid State when:</strong> a class only has a simple <code>enabled/disabled</code> flag or only one method varies — a plain boolean or <a href="#/chapter/design-patterns/strategy">Strategy</a> is far simpler.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/strategy">Strategy</a>: Shares the same delegation UML, but Strategy lets the caller swap independent algorithms, whereas State evolves automatically through lifecycle transitions.</li>
+  <li><a href="#/chapter/design-patterns/flyweight">Flyweight</a>: Stateless State singletons (<code>PaidState.INSTANCE</code>) are effectively flyweights shared by all Context instances.</li>
+  <li><a href="#/chapter/design-patterns/observer">Observer</a>: <code>setState()</code> is the natural place to notify subscribers whenever a lifecycle transition completes.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Exposing a public <code>setState()</code> to external callers:</strong> Lets clients jump straight from <code>NEW</code> to <code>SHIPPED</code> without paying! Keep <code>setState()</code> package-private.</li>
+    <li><strong>Storing mutable per-order data inside singleton states:</strong> Never put order-specific fields inside <code>PaidState.INSTANCE</code>—it is shared across concurrent orders!</li>
+    <li><strong>Forgetting concurrency:</strong> Under concurrent threads calling <code>pay()</code> and <code>cancel()</code> simultaneously, synchronize on the <code>Order</code> (or use optimistic locking in the DB) so transitions remain atomic.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. State and Strategy have identical UML diagrams. How are they different?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The difference is <strong>intent and awareness</strong>. In <strong>Strategy</strong>, the client chooses which interchangeable algorithm to inject, and strategies are unaware of each other. In <strong>State</strong>, the Context starts in an initial state and transitions automatically between states in response to domain events—each state knows its valid successor states.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Should concrete State objects hold references to Context fields, or receive Context as a parameter?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Passing <code>Context</code> as a method parameter (like <code>pay(Order order)</code>) keeps concrete states completely <strong>stateless</strong>, which lets you reuse a single <code>static final INSTANCE</code> across millions of orders with zero heap overhead and no stale reference bugs.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you handle concurrent transitions on the same Order in production?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In memory, guard delegating methods on <code>Order</code> with synchronization or a lock so read-check-transition is atomic. In distributed systems backed by a database, enforce transitions atomically using conditional updates (<code>UPDATE orders SET state = 'PAID' WHERE id = ? AND state = 'NEW'</code>) or optimistic locking via a <code>version</code> column.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-state">
+  <script type="application/json">
+    {
+      "title": "State Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why is making Order.setState(OrderState) package-private safer than making it public?",
+          "options": [
+            "It improves JVM JIT inlining speed.",
+            "It prevents external callers from bypassing domain rules and jumping directly to invalid states.",
+            "It is required by sealed interfaces.",
+            "It enables automatic JSON serialization."
+          ],
+          "answer": 1,
+          "explanation": "External callers should only invoke domain actions like pay() and ship() so state invariants remain protected."
+        },
+        {
+          "type": "True / False",
+          "question": "Stateless concrete State objects can safely be shared as singletons across thousands of Context instances.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! When all mutable data lives in the Context and is passed via method arguments, singleton states are thread-safe and allocation-free."
+        },
+        {
+          "type": "Scenario",
+          "question": "A VendingMachine has Idle, HasCoin, Dispensing, and SoldOut modes. What happens when a user calls insertCoin()?",
+          "options": [
+            "A giant switch statement runs inside main().",
+            "VendingMachine delegates insertCoin() to its current State object, which decides whether to accept the coin and transition.",
+            "The user manually calls machine.setState(new HasCoinState()).",
+            "All four states execute in parallel."
+          ],
+          "answer": 1,
+          "explanation": "Delegating to the current State encapsulates both the response and the transition logic for that mode."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which characteristic best distinguishes the State pattern from the Strategy pattern?",
+          "options": [
+            "Strategy uses interfaces; State uses abstract classes.",
+            "State models lifecycle transitions where states trigger changes to other states; Strategy swaps independent algorithms chosen by the caller.",
+            "State cannot be used with Java 17.",
+            "Strategy forbids polymorphism."
+          ],
+          "answer": 1,
+          "explanation": "Both rely on composition and delegation, but State manages internal state-driven transitions while Strategy lets clients pick interchangeable algorithms."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Extend <code>OrderState</code> with a new <strong><code>DeliveredState</code></strong> and build a mini <code>VendingMachine</code>:</p>
+  <ol>
+    <li>Add <code>DeliveredState</code> to the <code>permits</code> list of <code>OrderState</code> and add <code>deliver(Order)</code> on <code>ShippedState</code>.</li>
+    <li>Confirm that calling <code>cancel()</code> on a <code>DELIVERED</code> order fails fast via the default guard.</li>
+    <li>Bonus: Model a <code>VendingMachine</code> with <code>Idle</code>, <code>HasCoin</code>, and <code>SoldOut</code> states tracking <code>itemCount</code> on the Context.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>State</strong> replaces sprawling lifecycle conditionals with cohesive, polymorphic state classes.</li>
+    <li>Keep concrete states <strong>stateless</strong> and use default interface methods to fail fast on invalid transitions.</li>
+    <li>Protect <code>setState()</code> from external callers and ensure transitions are atomic under concurrency.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/strategy">Strategy</a> · <a href="#/chapter/design-patterns/flyweight">Flyweight</a> · <a href="#/chapter/design-patterns/observer">Observer</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/strategy">Behavioral: Strategy →</a></li>
+  </ul>
+</div>

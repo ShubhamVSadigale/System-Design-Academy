@@ -1,0 +1,554 @@
+<!-- Phase 4 Design Patterns: Visitor -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Visitor — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Represent an operation to be performed on elements of an object structure. Visitor lets you define a <strong>new operation</strong> without changing the classes of the elements on which it operates.</li>
+      <li><strong>Double Dispatch:</strong> Java only has single dispatch (choosing a method from the receiver's runtime type). Calling <code>element.accept(visitor)</code>, which calls <code>visitor.visit(this)</code>, resolves <strong>both</strong> the runtime Element type AND the runtime Visitor type!</li>
+      <li><strong>Ideal Domain:</strong> Stable element hierarchies (AST nodes, document trees, file systems, shopping cart items) where you frequently add <em>new operations</em> (export, type-check, tax calc, pretty-print).</li>
+      <li><strong>Classic Trade-Off:</strong> Adding a new <strong>Visitor (operation)</strong> is effortless (1 new class). Adding a new <strong>Element type</strong> is painful—you must add a new <code>visitX()</code> method to the <code>Visitor</code> interface and update every concrete visitor!</li>
+      <li><strong>Java 17/21 Alternative:</strong> For closed data trees, <code>sealed interface</code> + pattern matching <code>switch</code> often replaces Visitor with less boilerplate—though Visitor remains classic in compilers and DOM walkers.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain how <strong>double dispatch</strong> works in single-dispatch languages like Java (<code>accept(visitor) → visit(this)</code>).</li>
+    <li>Separate traversal/element structure from cross-cutting operations cleanly across trees and composites.</li>
+    <li>Evaluate the core <strong>Expression Problem trade-off</strong>: easy new operations vs. costly new element types.</li>
+    <li>Compare classic <strong>Visitor</strong> with modern Java <code>sealed</code> hierarchies and pattern matching.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Add New Operations Without Polluting Your Tree</h2>
+
+<div class="deep-dive-only">
+  <p>Suppose you built a clean tree structure—like a compiler's Abstract Syntax Tree (AST), a file system of <code>File</code> and <code>Folder</code> nodes, or a shopping cart of <code>Book</code>, <code>Electronics</code>, and <code>Food</code> items. Today you need a <code>PriceCalculator</code>. Tomorrow you need a <code>TaxCalculator</code>, an <code>XmlExporter</code>, and a <code>ShippingWeightCalculator</code>.</p>
+
+  <p>If you dump every new operation as a method directly onto each element class, those clean domain classes quickly bloat into unmaintainable god-objects mixing business data, JSON formatting, tax math, and shipping rules. The <strong>Visitor Pattern</strong> pulls each operation out into its own cohesive class. Every element simply offers one tiny door—<code>accept(visitor)</code>—and the visitor handles the rest.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🏥 Real-World Analogy — Specialists Visiting Hospital Rooms</div>
+    <p>Patients (<em>Elements</em>) stay in their beds—cardiology patients, orthopedic patients, pediatric patients. Instead of asking every patient to perform their own X-ray, blood test, and billing audit, different <strong>specialists</strong> (<em>Visitors</em>) walk through the ward: a cardiologist checks the heart, a billing officer calculates charges, and a dietitian plans meals. You can add a new specialist to the hospital without retraining every patient!</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You have a stable <strong>File System / Document Tree</strong> (or expression AST) composed of <code>TextFile</code>, <code>ImageFile</code>, and <code>Folder</code> nodes. Your team regularly ships new operations over this tree: calculating total storage size, generating a JSON summary, running a virus scan, and exporting manifests. Every operation behaves differently depending on the exact node type—yet you do not want to edit every node class every time a new report is requested.</p>
+</div>
+
+<h2 id="before-naive">3. Before — Bloated Elements or Brittle <code>instanceof</code> Chains</h2>
+
+<div class="deep-dive-only">
+  <p>Without Visitor, developers either bloat every node class with unrelated methods or write fragile <code>instanceof</code> cascades outside the tree:</p>
+  <pre><code class="language-java">// Approach A: Polluting every node with unrelated operations
+interface NaiveNode {
+    long totalSize();
+    String exportJson();
+    String scanVirus();
+    String renderTree();
+    // Every new report forces editing ALL node classes!
+}
+
+// Approach B: External instanceof cascade
+long computeSize(Object node) {
+    if (node instanceof TextFile tf) {
+        return tf.bytes();
+    } else if (node instanceof ImageFile img) {
+        return img.bytes();
+    } else if (node instanceof Folder f) {
+        return f.children().stream().mapToLong(this::computeSize).sum();
+    }
+    throw new IllegalArgumentException("Unknown node: " + node);
+    // Forget one node type? Only crashes at runtime!
+}</code></pre>
+  <p>Adding a new operation forces either touching every node class (violating SRP &amp; OCP) or writing unchecked casts that silently miss new node types.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern — Double Dispatch Explained</h2>
+
+<div class="deep-dive-only">
+  <p>Why does Visitor need the seemingly weird two-step handshake <code>element.accept(visitor)</code> → <code>visitor.visit(this)</code>? Because Java only supports <strong>single dispatch</strong>—method overload resolution for parameters happens at <em>compile time</em> based on the variable's declared type, not its runtime class!</p>
+  <ol>
+    <li><strong>First dispatch (runtime on Element):</strong> Calling <code>node.accept(visitor)</code> jumps dynamically to the concrete element's method (say <code>ImageFile.accept</code>).</li>
+    <li><strong>Second dispatch (runtime on Visitor + static exact type of <code>this</code>):</strong> Inside <code>ImageFile.accept</code>, the compiler knows with 100% certainty that <code>this</code> is an <code>ImageFile</code>. Calling <code>visitor.visitImage(this)</code> (or overloaded <code>visitor.visit(this)</code>) dynamically selects the concrete visitor's exact method!</li>
+  </ol>
+  <p>The result is full <strong>double dispatch</strong>: the exact code executed depends on the runtime types of <em>both</em> the Element and the Visitor, with compile-time exhaustiveness whenever a new element is added.</p>
+
+  <div class="callout callout-info" style="margin-top:12px;">
+    <div class="callout-title">⚖️ The Classic Element-Change Trade-Off</div>
+    <p>Visitor is unbeatable when your <strong>element classes are stable</strong> and you frequently add <strong>new operations</strong> (just create a new <code>Visitor</code> class). Conversely, if you frequently add <strong>new element classes</strong> (e.g., <code>VideoFile</code>, <code>AudioFile</code>), you must add a new <code>visit...()</code> method to the <code>Visitor</code> interface and update every existing visitor implementation.</p>
+  </div>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Visitor Interface</strong></td>
+        <td><code>FsVisitor</code></td>
+        <td>Declares a dedicated <code>visit(...)</code> method for each concrete Element type.</td>
+      </tr>
+      <tr>
+        <td><strong>Element Interface</strong></td>
+        <td><code>FsNode</code> (<code>sealed interface</code>)</td>
+        <td>Declares <code>accept(FsVisitor visitor)</code> — the single entry point for every operation.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Elements</strong></td>
+        <td><code>TextFile</code>, <code>ImageFile</code>, <code>Folder</code></td>
+        <td>Store domain data and implement <code>accept()</code> by delegating back to the visitor with <code>this</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Visitors</strong></td>
+        <td><code>SizeCalculatorVisitor</code>, <code>TreePrintVisitor</code></td>
+        <td>Each class encapsulates one complete cross-cutting operation over the entire tree.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Visitor Pattern — Double Dispatch Over a Tree",
+      "subtitle": "Click any class to inspect accept() and visit() roles",
+      "classes": [
+        {
+          "id": "visitor",
+          "name": "FsVisitor",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+visitText(file: TextFile): void", "+visitImage(file: ImageFile): void", "+visitFolder(folder: Folder): void"],
+          "responsibility": "Declares one typed visit method per concrete Element in the tree."
+        },
+        {
+          "id": "sizev",
+          "name": "SizeCalculatorVisitor",
+          "layer": "service",
+          "attributes": ["-totalBytes: long"],
+          "methods": ["+visitText(file: TextFile): void", "+visitImage(file: ImageFile): void", "+visitFolder(folder: Folder): void", "+getTotalBytes(): long"],
+          "responsibility": "Accumulates total disk usage across all visited files and folders."
+        },
+        {
+          "id": "printv",
+          "name": "TreePrintVisitor",
+          "layer": "service",
+          "attributes": ["-depth: int"],
+          "methods": ["+visitText(file: TextFile): void", "+visitImage(file: ImageFile): void", "+visitFolder(folder: Folder): void"],
+          "responsibility": "Formats an indented visual tree listing without modifying node classes."
+        },
+        {
+          "id": "node",
+          "name": "FsNode",
+          "stereotype": "sealed interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+accept(visitor: FsVisitor): void"],
+          "responsibility": "Element contract accepting any Visitor via double dispatch."
+        },
+        {
+          "id": "text",
+          "name": "TextFile",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["-name: String", "-bytes: long", "-lines: int"],
+          "methods": ["+accept(visitor: FsVisitor): void"],
+          "responsibility": "Calls visitor.visitText(this) to dispatch its exact concrete type."
+        },
+        {
+          "id": "image",
+          "name": "ImageFile",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["-name: String", "-bytes: long", "-resolution: String"],
+          "methods": ["+accept(visitor: FsVisitor): void"],
+          "responsibility": "Calls visitor.visitImage(this) to dispatch its exact concrete type."
+        },
+        {
+          "id": "folder",
+          "name": "Folder",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["-name: String", "-children: List&lt;FsNode&gt;"],
+          "methods": ["+accept(visitor: FsVisitor): void"],
+          "responsibility": "Calls visitor.visitFolder(this) so visitors can traverse nested children."
+        }
+      ],
+      "relations": [
+        { "from": "sizev", "to": "visitor", "type": "implements" },
+        { "from": "printv", "to": "visitor", "type": "implements" },
+        { "from": "text", "to": "node", "type": "implements" },
+        { "from": "image", "to": "node", "type": "implements" },
+        { "from": "folder", "to": "node", "type": "implements" },
+        { "from": "node", "to": "visitor", "type": "uses", "label": "accept()" },
+        { "from": "folder", "to": "node", "type": "composition", "label": "children 0..*" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Double Dispatch Step-by-Step</h2>
+
+<p>Step through the interactive animation below to trace <code>element.accept(visitor)</code> calling back into <code>visitor.visitX(this)</code> across a nested tree of files and folders.</p>
+
+<div data-widget="anim-dp-visitor"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.List;
+
+public class VisitorDemo {
+
+    // Visitor interface: one method per concrete Element type
+    interface FsVisitor {
+        void visitText(TextFile file);
+        void visitImage(ImageFile file);
+        void visitFolder(Folder folder);
+    }
+
+    // Sealed Element hierarchy (documents the exact node set cleanly)
+    sealed interface FsNode permits TextFile, ImageFile, Folder {
+        void accept(FsVisitor visitor);
+    }
+
+    record TextFile(String name, long bytes, int lines) implements FsNode {
+        @Override
+        public void accept(FsVisitor visitor) {
+            visitor.visitText(this); // Double dispatch!
+        }
+    }
+
+    record ImageFile(String name, long bytes, String resolution) implements FsNode {
+        @Override
+        public void accept(FsVisitor visitor) {
+            visitor.visitImage(this); // Double dispatch!
+        }
+    }
+
+    record Folder(String name, List&lt;FsNode&gt; children) implements FsNode {
+        @Override
+        public void accept(FsVisitor visitor) {
+            visitor.visitFolder(this); // Visitor controls traversal order
+        }
+    }
+
+    // Operation 1: Calculate total storage size
+    static class SizeCalculatorVisitor implements FsVisitor {
+        private long totalBytes = 0;
+
+        @Override
+        public void visitText(TextFile file) {
+            totalBytes += file.bytes();
+        }
+
+        @Override
+        public void visitImage(ImageFile file) {
+            totalBytes += file.bytes();
+        }
+
+        @Override
+        public void visitFolder(Folder folder) {
+            for (FsNode child : folder.children()) {
+                child.accept(this);
+            }
+        }
+
+        public long getTotalBytes() {
+            return totalBytes;
+        }
+    }
+
+    // Operation 2: Pretty-print tree structure (zero changes to node classes!)
+    static class TreePrintVisitor implements FsVisitor {
+        private int depth = 0;
+
+        private String indent() {
+            return "  ".repeat(depth);
+        }
+
+        @Override
+        public void visitText(TextFile file) {
+            System.out.printf("%s- [TXT] %s (%d B, %d lines)%n",
+                    indent(), file.name(), file.bytes(), file.lines());
+        }
+
+        @Override
+        public void visitImage(ImageFile file) {
+            System.out.printf("%s- [IMG] %s (%d B, %s)%n",
+                    indent(), file.name(), file.bytes(), file.resolution());
+        }
+
+        @Override
+        public void visitFolder(Folder folder) {
+            System.out.printf("%s+ [DIR] %s/%n", indent(), folder.name());
+            depth++;
+            for (FsNode child : folder.children()) {
+                child.accept(this);
+            }
+            depth--;
+        }
+    }
+
+    public static void main(String[] args) {
+        FsNode root = new Folder("workspace", List.of(
+                new TextFile("README.md", 1200, 42),
+                new Folder("assets", List.of(
+                        new ImageFile("logo.png", 24000, "512x512"),
+                        new ImageFile("banner.jpg", 85000, "1920x1080")
+                )),
+                new TextFile("notes.txt", 800, 18)
+        ));
+
+        TreePrintVisitor printer = new TreePrintVisitor();
+        root.accept(printer);
+
+        SizeCalculatorVisitor sizeCalc = new SizeCalculatorVisitor();
+        root.accept(sizeCalc);
+        System.out.println("\nTotal storage used: " + sizeCalc.getTotalBytes() + " bytes");
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">+ [DIR] workspace/
+  - [TXT] README.md (1200 B, 42 lines)
+  + [DIR] assets/
+    - [IMG] logo.png (24000 B, 512x512)
+    - [IMG] banner.jpg (85000 B, 1920x1080)
+  - [TXT] notes.txt (800 B, 18 lines)
+
+Total storage used: 111000 bytes</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Adding a new operation is zero-touch on nodes:</strong> Writing a <code>VirusScanVisitor</code> or <code>JsonExportVisitor</code> takes one brand-new class without touching <code>TextFile</code>, <code>ImageFile</code>, or <code>Folder</code>.</li>
+    <li><strong>Visitor owns traversal state:</strong> <code>SizeCalculatorVisitor</code> accumulates <code>totalBytes</code>; <code>TreePrintVisitor</code> tracks indentation <code>depth</code>—the immutable <code>record</code> nodes remain 100% pure data!</li>
+    <li><strong>Java 21 note:</strong> With Java 21 exhaustive pattern matching for <code>switch</code> over <code>sealed interface FsNode</code>, you can often replace Visitor boilerplate with concise <code>switch (node) { case TextFile t -&gt; ... }</code> expressions—still compile-time safe!</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Methods on Nodes / instanceof)</th>
+        <th>After (Visitor Pattern)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Adding a new operation</strong></td>
+        <td>Edit every node class (or fragile <code>instanceof</code>)</td>
+        <td>Create 1 new <code>FsVisitor</code> class</td>
+      </tr>
+      <tr>
+        <td><strong>Adding a new node type</strong></td>
+        <td>Create 1 new node class</td>
+        <td>Must update <code>FsVisitor</code> &amp; all concrete visitors</td>
+      </tr>
+      <tr>
+        <td><strong>Cohesion of operations</strong></td>
+        <td>Scattered across all element files</td>
+        <td>Grouped cleanly inside each visitor class</td>
+      </tr>
+      <tr>
+        <td><strong>State accumulation</strong></td>
+        <td>Awkward return-value plumbing</td>
+        <td>Simple private fields inside the visitor</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Open/Closed (OCP):</strong> Open for adding new <em>operations</em> without modifying existing elements (though closed for adding new element types cleanly).</li>
+  <li><strong>Single Responsibility (SRP):</strong> Elements represent tree structure; each Visitor owns exactly one cross-cutting operation.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Compilers &amp; Static Analyzers:</strong> <code>javac</code>'s <code>TreeVisitor</code>, Eclipse JDT, and ANTLR's <code>ParseTreeVisitor</code> walk ASTs for type-checking, linting, optimization, and code generation.</li>
+  <li><strong>Java NIO File Walking:</strong> <code>Files.walkFileTree(path, FileVisitor&lt;Path&gt;)</code> separates directory traversal from file processing.</li>
+  <li><strong>Bytecode Engineering:</strong> ASM's <code>ClassVisitor</code> and <code>MethodVisitor</code> transform compiled <code>.class</code> files.</li>
+  <li><strong>Document &amp; Query Engines:</strong> Walking HTML/XML DOMs or SQL logical query plans to optimize, estimate cost, or pretty-print.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Adding new operations over complex trees requires zero edits to element classes.</li>
+      <li>Gathers related operational logic cleanly inside one class instead of scattering it.</li>
+      <li>Easily accumulates state across recursive traversal.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li><strong>Painful Element changes:</strong> Adding a new element type breaks the <code>Visitor</code> interface and every concrete visitor.</li>
+      <li><strong>Boilerplate:</strong> Double dispatch looks indirect to newcomers.</li>
+      <li>Can expose internal element details via getters needed by visitors.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Visitor when:</strong> your element hierarchy is stable (ASTs, file trees, expression nodes) and you need to add many independent operations cleanly.</li>
+  <li><strong>Avoid Visitor when:</strong> new element types are added every sprint — put methods directly on the elements or use Java 17/21 <code>sealed</code> classes with exhaustive pattern matching.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/composite">Composite</a>: Visitor is very commonly paired with Composite trees (like our <code>Folder</code>/<code>File</code> structure) to run operations recursively across the whole hierarchy.</li>
+  <li><a href="#/chapter/design-patterns/interpreter">Interpreter</a>: ASTs built by Interpreter frequently use Visitors for evaluation, validation, and pretty-printing.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Using Visitor when element types churn constantly:</strong> You will spend more time updating every visitor than writing features.</li>
+    <li><strong>Forgetting double dispatch:</strong> Writing a single <code>visit(FsNode node)</code> with <code>instanceof</code> inside defeats the entire pattern!</li>
+    <li><strong>Infinite recursion in cyclic graphs:</strong> If your structure can contain cycles (symlinks, graph references), track a <code>Set&lt;FsNode&gt; visited</code> inside the visitor.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does Visitor need double dispatch in Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Java resolves overloaded method parameters at <em>compile time</em> based on the declared reference type (single dispatch). By calling <code>element.accept(visitor)</code>, Java first dispatches dynamically on the runtime Element; inside that method, <code>this</code> has its exact concrete type, so calling <code>visitor.visitX(this)</code> performs a second dynamic dispatch on the runtime Visitor.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. What is the biggest drawback of the Visitor pattern?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Adding a <strong>new Element type</strong> is expensive: you must add a new <code>visitNewType()</code> method to the <code>Visitor</code> interface and update every concrete visitor implementation. Visitor shines only when the element set is stable and new <em>operations</em> are added frequently.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do modern Java sealed interfaces affect the need for Visitor?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>With a <code>sealed interface</code> and Java 21 exhaustive pattern-matching <code>switch</code>, you get the exact same benefit—adding new operations without touching element records, plus compile-time errors if a new element is added—without the <code>accept()</code>/<code>visit()</code> boilerplate. Classic Visitor remains useful on older Java versions, open extensibility hooks, and stateful traversal APIs like <code>Files.walkFileTree</code>.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-visitor">
+  <script type="application/json">
+    {
+      "title": "Visitor Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which operation is EASY when using the Visitor pattern?",
+          "options": [
+            "Adding a brand-new Element subclass to the tree.",
+            "Adding a brand-new operation across all existing Elements by creating a new Visitor class.",
+            "Eliminating all interfaces from the codebase.",
+            "Replacing recursion with SQL queries."
+          ],
+          "answer": 1,
+          "explanation": "Visitor makes adding new operations trivial (1 new class) at the expense of making new Element types harder to add."
+        },
+        {
+          "type": "True / False",
+          "question": "Double dispatch allows the executed method to depend on the runtime types of BOTH the Element and the Visitor.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! First accept() dispatches on the runtime Element; then visitX(this) dispatches on the runtime Visitor."
+        },
+        {
+          "type": "Scenario",
+          "question": "You add a new VideoFile record implementing FsNode. What happens at compile time with our FsVisitor design?",
+          "options": [
+            "Nothing changes; VideoFile is silently skipped.",
+            "Adding visitVideo(VideoFile) to FsVisitor forces every concrete visitor to handle VideoFile explicitly.",
+            "VideoFile automatically behaves like TextFile.",
+            "The JVM deletes old visitors."
+          ],
+          "answer": 1,
+          "explanation": "The Visitor contract forces exhaustive handling of the new node type across all existing operations—catching missed cases at compile time."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which JDK API is a real-world example of the Visitor pattern?",
+          "options": [
+            "Files.walkFileTree(Path, FileVisitor&lt;Path&gt;)",
+            "Math.max(int, int)",
+            "Optional.ofNullable()",
+            "Thread.sleep()"
+          ],
+          "answer": 0,
+          "explanation": "FileVisitor cleanly decouples directory tree traversal from the operation you run on each file and directory."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Add a third operation to our file-system tree <strong>without modifying any node class</strong>:</p>
+  <ol>
+    <li>Implement <code>JsonExportVisitor implements FsVisitor</code> that builds a valid JSON representation of the workspace tree using a <code>StringBuilder</code>.</li>
+    <li>Run <code>root.accept(new JsonExportVisitor())</code> and print the resulting JSON.</li>
+    <li>Reflect: if you next had to add <code>VideoFile</code>, how many files would you have to edit?</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Visitor</strong> separates cross-cutting operations from stable object trees using <strong>double dispatch</strong> (<code>accept</code> → <code>visit</code>).</li>
+    <li>It optimizes for adding <strong>new operations</strong> cleanly, trading off higher cost when adding <strong>new Element types</strong>.</li>
+    <li>Pair with <strong>Composite</strong> or <strong>Interpreter</strong> trees; on Java 21+, also consider <code>sealed</code> hierarchies + exhaustive pattern-matching <code>switch</code>.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/composite">Composite</a> · <a href="#/chapter/design-patterns/interpreter">Interpreter</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/comparisons">16 Pattern Comparisons (Interactive) →</a></li>
+  </ul>
+</div>

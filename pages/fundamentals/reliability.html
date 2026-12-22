@@ -1,0 +1,321 @@
+<!-- Fundamentals Chapter 9: Reliability -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Reliability — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>Definition:</strong> A system is reliable if it continues to perform <em>correctly</em>—returning accurate results, preserving data, and honoring invariants—even in the face of hardware faults, software bugs, or human errors.</li>
+      <li><strong>Reliability vs. Availability:</strong> Availability asks "is it responding?"; Reliability asks "is it responding <em>correctly without corrupting or losing data</em>?" A system returning wrong balances 100% of the time is available yet completely unreliable.</li>
+      <li><strong>Three Fault Sources (DDIA):</strong> Hardware faults (disk/NIC/AZ death), Software faults (systematic bugs, leap-second/GC stalls, runaway retries), Human errors (misconfigs, bad drops).</li>
+      <li><strong>Core Defenses:</strong> Timeouts + bounded retries with exponential backoff &amp; jitter, idempotency, circuit breakers, bulkheads, checksums, backups tested via restores, and chaos drills.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Distinguish cleanly between <strong>reliability</strong>, <strong>availability</strong>, and <strong>durability</strong>.</li>
+    <li>Classify real outages into hardware, software, and human-error faults and apply the right defense to each.</li>
+    <li>Implement defensive resilience primitives: timeouts, exponential backoff with jitter, idempotency, and bulkheads.</li>
+    <li>Explain why testing restores and injecting controlled faults turns paper reliability into real confidence.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Introduction: Responding Isn't Enough If the Answer Is Wrong</h2>
+<div class="deep-dive-only">
+  <p>Imagine an ATM that is powered on and answering buttons 24 hours a day (100% available), yet every tenth withdrawal quietly forgets to print a receipt or deducts $100 while dispensing $40. Nobody would trust that bank—because uptime without correctness is worthless.</p>
+  <p><strong>Reliability</strong> means a system consistently does the <em>right</em> thing at the expected performance level, even when things go wrong underneath. It treats faults—a crashed disk, a bad config, a slow downstream API—as inevitable facts of life rather than rare accidents.</p>
+
+  <h2 id="beginner-explanation">Beginner Explanation</h2>
+  <p>Engineers often contrast three closely related words that sound similar but measure different promises:</p>
+  <ul>
+    <li><strong>Availability:</strong> Can a user reach the service right now?</li>
+    <li><strong>Reliability:</strong> Does the service return the <em>right</em> outcome and execute safely without silent errors or dropped actions?</li>
+    <li><strong>Durability:</strong> Once data is acknowledged as "saved," does it stay safely stored without vanishing even after crashes or disk loss?</li>
+  </ul>
+  <p>Notice the subtle difference between a <strong>fault</strong> (one component misbehaves, e.g., one hard drive dies) and a <strong>failure</strong> (the whole user-facing system stops working properly). Reliable systems are <em>fault-tolerant</em>: they contain faults locally before they turn into failures.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🚆 Real-World Analogy — Reliable Railway Signaling &amp; Braking</div>
+    <p>An available train runs every morning; a <strong>reliable</strong> train never puts two locomotives on the same track segment, arrives within schedule even in rain, keeps emergency fail-safe brakes that automatically engage if power cuts out, and records every switch signal twice so an operator typo cannot cause a collision. Notice how "fail-safe" defaults matter: if a sensor fails, halt safely rather than guessing "all clear."</p>
+  </div>
+</div>
+
+<h2 id="technical-explanation"><span class="level-tag level-2">Level 2 – Technical</span> Fault Classes &amp; Defensive Resilience Patterns</h2>
+<div class="deep-dive-only">
+  <p>Following Martin Kleppmann's classic taxonomy, production faults fall into three buckets—and each demands a different engineering layer:</p>
+  <ol>
+    <li><strong>Hardware Faults (Random &amp; Independent):</strong> Bad RAM bits, failing SSDs, severed fiber cables. Defended with RAID/replication, checksums, multi-AZ placement, and automated replacement.</li>
+    <li><strong>Software Faults (Systematic &amp; Correlated):</strong> Memory leaks, deadlocks, poisoned JSON payloads triggering crash loops across every pod simultaneously. Defended with input validation, isolation (bulkheads), canary rollouts, deterministic state machines, and strict memory/query bounds.</li>
+    <li><strong>Human Errors (The #1 Real-World Cause):</strong> Wrong environment variables, accidental <code>DELETE</code> without <code>WHERE</code>, deleting the wrong bucket. Defended with Infrastructure-as-Code peer review, safe sandboxes, soft-deletes/point-in-time recovery, and instant rollback buttons.</li>
+  </ol>
+
+  <h2 id="internal-working">Internal Working: Anatomy of Safe Retries (Backoff + Jitter)</h2>
+  <p>When a downstream call fails transiently, naive retries at fixed intervals (e.g., every 1 second, ×3) synchronize all clients into synchronized waves that hammer a recovering server back into the ground. Reliable clients combine four guards:</p>
+  <ol>
+    <li><strong>Classify retryable vs. permanent:</strong> Retry HTTP <code>429</code>, <code>503</code>, and network resets; <em>never</em> retry <code>400 Bad Request</code>, <code>401</code>, or <code>404</code>.</li>
+    <li><strong>Require Idempotency:</strong> Write mutations must carry an <code>Idempotency-Key</code> so duplicates never double-execute.</li>
+    <li><strong>Exponential Backoff + Full Jitter:</strong> Sleep <code>random(0, min(cap, base × 2^attempt))</code> to spread retries smoothly across time.</li>
+    <li><strong>Retry Budget &amp; Circuit Breaker:</strong> Cap total retry amplification (e.g., ≤10–20% extra requests). If error rate crosses a threshold, open the circuit breaker and fail fast so upstream threads stay free.</li>
+  </ol>
+</div>
+
+<h2 id="architecture-diagram">Visual Diagram: Fault Containment Layers (Bulkhead + Circuit Breaker)</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 265" width="100%" role="img" aria-label="Diagram showing bulkhead thread pool isolation, timeout, circuit breaker, and idempotent retry protecting core services" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <defs>
+          <marker id="rel-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+          </marker>
+          <marker id="rel-arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-rose)"/>
+          </marker>
+        </defs>
+        <rect x="12" y="12" width="796" height="241" rx="14" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+        <text x="32" y="38" fill="var(--text-muted)" font-size="12" font-weight="600">RELIABILITY BARRIERS — PREVENTING A LOCAL FAULT FROM BECOMING A SYSTEM-WIDE FAILURE</text>
+
+        <!-- Caller -->
+        <rect x="34" y="106" width="104" height="64" rx="10" fill="rgba(6,182,212,0.14)" stroke="var(--accent-cyan)" stroke-width="1.7"/>
+        <text x="86" y="135" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Order API</text>
+        <text x="86" y="152" text-anchor="middle" fill="var(--text-muted)" font-size="10">Inbound Traffic</text>
+
+        <!-- Bulkhead frame -->
+        <rect x="176" y="58" width="234" height="162" rx="12" fill="rgba(168,85,247,0.06)" stroke="var(--accent-purple)" stroke-dasharray="5 4" stroke-width="1.6"/>
+        <text x="293" y="79" text-anchor="middle" fill="var(--accent-purple)" font-size="11" font-weight="700">BULKHEADS (ISOLATED POOLS)</text>
+
+        <rect x="196" y="92" width="194" height="48" rx="8" fill="rgba(16,185,129,0.14)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+        <text x="293" y="113" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Core Checkout Pool (40)</text>
+        <text x="293" y="129" text-anchor="middle" fill="var(--accent-emerald)" font-size="10">Healthy &amp; Protected</text>
+
+        <rect x="196" y="154" width="194" height="50" rx="8" fill="rgba(244,63,94,0.14)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+        <text x="293" y="175" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Shipping Quote Pool (10)</text>
+        <text x="293" y="191" text-anchor="middle" fill="var(--accent-rose)" font-size="10">Saturated — Contained!</text>
+
+        <!-- Guards -->
+        <rect x="448" y="92" width="144" height="48" rx="8" fill="rgba(6,182,212,0.14)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+        <text x="520" y="113" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Timeout + Retry</text>
+        <text x="520" y="129" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Backoff + Jitter + Key</text>
+
+        <rect x="448" y="154" width="144" height="50" rx="8" fill="rgba(245,158,11,0.16)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+        <text x="520" y="175" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Circuit Breaker</text>
+        <text x="520" y="191" text-anchor="middle" fill="var(--accent-amber)" font-size="10">OPEN → Fail Fast</text>
+
+        <!-- Downstreams -->
+        <rect x="630" y="92" width="154" height="48" rx="8" fill="rgba(16,185,129,0.16)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+        <text x="707" y="120" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Postgres Primary</text>
+
+        <rect x="630" y="154" width="154" height="50" rx="8" fill="rgba(244,63,94,0.18)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+        <text x="707" y="175" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Carrier API (Fault)</text>
+        <text x="707" y="191" text-anchor="middle" fill="var(--text-muted)" font-size="10">15s hangs / 503s</text>
+
+        <!-- Arrows -->
+        <line x1="138" y1="126" x2="192" y2="116" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#rel-arr)"/>
+        <line x1="138" y1="150" x2="192" y2="178" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#rel-arr-r)"/>
+        <line x1="390" y1="116" x2="444" y2="116" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#rel-arr)"/>
+        <line x1="592" y1="116" x2="626" y2="116" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#rel-arr)"/>
+        <line x1="390" y1="179" x2="444" y2="179" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#rel-arr-r)"/>
+        <line x1="592" y1="179" x2="626" y2="179" stroke="var(--accent-rose)" stroke-width="1.5" stroke-dasharray="4 4"/>
+        <text x="410" y="240" text-anchor="middle" fill="var(--text-muted)" font-size="10.5">Ship-like bulkhead compartments keep one flooded dependency from sinking the entire service.</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="real-world-examples"><span class="level-tag level-3">Level 3 – Practical</span> Exponential Backoff With Full Jitter in Java</h2>
+<div class="deep-dive-only">
+  <p>This compact helper avoids synchronized retry storms when hundreds of workers hit a briefly overloaded service at the exact same millisecond:</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java</span><span>RetryWithJitter.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>public final class RetryWithJitter {
+    private static final long BASE_MS = 100L;
+    private static final long CAP_MS = 2_000L;
+
+    public static &lt;T&gt; T executeIdempotent(int maxAttempts, Supplier&lt;T&gt; action) {
+        for (int attempt = 1; attempt &lt;= maxAttempts; attempt++) {
+            try {
+                return action.get();
+            } catch (TransientServiceException ex) {
+                if (attempt == maxAttempts) throw ex;
+                long exp = Math.min(CAP_MS, BASE_MS * (1L &lt;&lt; (attempt - 1)));
+                // Full jitter spreads callers evenly across [0, exp) instead of synchronized spikes
+                long sleepMs = ThreadLocalRandom.current().nextLong(exp);
+                sleepQuietly(sleepMs);
+            }
+        }
+        throw new IllegalStateException("Unreachable");
+    }
+
+    private static void sleepQuietly(long ms) {
+        try {
+            Thread.sleep(ms);
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt(); // Never swallow interrupt status!
+            throw new IllegalStateException("Retry interrupted", ie);
+        }
+    }
+}</code></pre>
+  </div>
+  <p>Notice two subtle reliability touches: only retry <code>TransientServiceException</code> (never validation errors), and restore the interrupt flag if a graceful shutdown interrupts the sleep.</p>
+</div>
+
+<h2 id="trade-offs">Comparison Table: Availability vs. Reliability vs. Durability</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Property</th>
+        <th>Question Answered</th>
+        <th>Failure Example</th>
+        <th>Key Mechanism</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Availability</strong></td>
+        <td>Is it responding right now?</td>
+        <td>HTTP 503 outage, dead LB</td>
+        <td>Multi-AZ redundancy, failover, health checks</td>
+      </tr>
+      <tr>
+        <td><strong>Reliability</strong></td>
+        <td>Does it behave correctly under faults?</td>
+        <td>Double charge, dropped job, silent wrong balance</td>
+        <td>Idempotency, ACID/outbox, retries+jitter, circuit breakers</td>
+      </tr>
+      <tr>
+        <td><strong>Durability</strong></td>
+        <td>Does saved data survive crashes?</td>
+        <td>Acknowledged write lost after power cut</td>
+        <td>WAL fsync, multi-AZ replication, verified backups, checksums</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Retrying at every layer:</strong> Frontend retries 3× → API Gateway retries 3× → Service A retries 3× → Service B retries 3× = <strong>81× traffic amplification!</strong> Retry only at one well-defined layer (usually closest to the leaf call or edge, never both).</li>
+    <li><strong>Untested backups:</strong> Teams run nightly snapshots for years only to discover on disaster day that restores fail due to missing decryption keys or corrupted scripts.</li>
+    <li><strong>Swallowing errors silently:</strong> Catching <code>Exception</code> and returning an empty <code>200 OK</code> list masks data corruption and blinds monitoring.</li>
+  </ul>
+</div>
+
+<h2 id="pros-cons">Strengths &amp; Costs of High Reliability Engineering</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Benefits</div>
+    <ul>
+      <li>Prevents silent financial/ledger mistakes and data loss.</li>
+      <li>Contains localized outages instead of cascading platform-wide.</li>
+      <li>Lowers 3 AM on-call stress and builds deep customer trust.</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Costs / Trade-Offs</div>
+    <ul>
+      <li>Idempotency tables, outbox relays, and chaos tests take real build time.</li>
+      <li>Strict synchronous durability (fsync + quorum) adds milliseconds of write latency.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Can a system be 100% available yet have terrible reliability? Give a real example.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Yes. A shopping API that responds in 15 ms with HTTP 200 to every request—yet occasionally drops order confirmations, charges cards twice on retries, or serves stale negative inventory—is highly available while completely unreliable. Reliability encompasses correctness and invariant preservation, not just uptime.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why add "jitter" to exponential backoff retries?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If 5,000 clients time out simultaneously during a 2-second GC stall and all sleep 100 ms → 200 ms → 400 ms, they wake up in lockstep waves that repeatedly crush the recovering server (a retry thundering herd). Randomized jitter spreads attempts uniformly across the window so traffic ramps back smoothly.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does a "retry multiplier" silently trigger catastrophic outages in microservice chains?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If 3 stacked layers each retry 3 times on timeout, one failing leaf call turns into <code>4 × 4 × 4 = 64</code> attempts (including initial tries!). Fix by retrying at a <em>single</em> layer (usually client edge), propagating deadlines, and enforcing a retry budget capping retries to ≤10–20% overhead.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the Bulkhead pattern and where do you apply it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Named after watertight compartments inside a ship hull, bulkheads partition resources—separate thread pools, HTTP connection pools, DB pools, or queues—per dependency or tenant. If an external shipping API stalls, only its tiny 10-thread pool fills up; the 40 threads handling core checkout keep serving customers untouched.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="fundamentals-reliability">
+  <script type="application/json">
+    {
+      "title": "Reliability — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which HTTP status code should a client NEVER automatically retry?",
+          "options": ["503 Service Unavailable", "429 Too Many Requests (after Retry-After)", "400 Bad Request", "Transient TCP connection reset"],
+          "answer": 2,
+          "explanation": "400 Bad Request indicates invalid client input that will fail identically on every retry, wasting resources and masking bugs."
+        },
+        {
+          "type": "True / False",
+          "question": "Adding 3 automatic retries at every layer of a 4-hop microservice chain is recommended for maximum reliability.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Nested retries multiply load exponentially (4⁴ = 256×!) during partial outages, locking degraded systems into persistent cascading failure."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your service accepts a write, returns 200 OK, and crashes 1 second later; on reboot, that write is gone because it only sat in OS RAM cache without fsync or replication. Which property was violated?",
+          "options": ["Maintainability", "Durability (and therefore reliability)", "Horizontal scalability", "Compression"],
+          "answer": 1,
+          "explanation": "Durability guarantees acknowledged writes survive crashes and power loss via fsync'd write-ahead logs and durable replication."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "One slow third-party PDF generator shares the same Tomcat thread pool as user login and checkout, exhausting all 200 threads whenever PDF generation hangs. Which pattern isolates the blast radius?",
+          "options": [
+            "Increase timeout to 5 minutes.",
+            "Bulkhead isolation: move PDF generation to an async queue or dedicated isolated pool with tight timeouts.",
+            "Disable logging to save CPU.",
+            "Switch from REST to XML."
+          ],
+          "answer": 1,
+          "explanation": "Separating slow or flaky workloads into dedicated pools/queues ensures a stalled non-critical feature cannot starve revenue-critical endpoints."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Reliability guarantees <strong>correctness under faults</strong>—distinct from mere uptime (availability) and persistence (durability).</li>
+    <li>Combine tight timeouts, jittered single-layer retries, idempotency keys, circuit breakers, bulkheads, and regularly tested backups.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Concepts:</strong> <a href="#/chapter/fundamentals/availability">Availability</a> · <a href="#/chapter/fundamentals/maintainability">Maintainability</a> · <a href="#/chapter/fundamentals/non-functional-requirements">Non-Functional Requirements</a> · <a href="#/chapter/hld/load-balancing">Load Balancing</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Proceed to <a href="#/chapter/fundamentals/maintainability">Maintainability</a> to learn how teams keep complex systems easy to change, debug, and operate over years.</p>

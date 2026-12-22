@@ -1,0 +1,303 @@
+<!-- Chapter: Replication, High Availability, Backups & Disaster Recovery -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Replication, HA &amp; DR — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Primary-Replica Topology:</strong> All writes hit the <strong>Primary (Leader)</strong>; changes stream via WAL/binlog to <strong>Read Replicas (Followers)</strong> to scale reads and provide failover standbys.</li>
+      <li><strong>Sync vs Async vs Semi-Sync:</strong> <strong>Async</strong> = lowest latency, risks data loss on crash. <strong>Sync</strong> = zero data loss (RPO=0), pays cross-AZ/region RTT latency on every write. <strong>Semi-Sync</strong> = waits for <em>at least 1 replica</em> ACK — sweet spot for high durability + fast writes!</li>
+      <li><strong>Replication Lag:</strong> Delay between Primary commit and Replica replay. Causes <em>read-after-write</em> glitches ("I posted a comment and refreshed — it disappeared!"). Fix via <strong>Read-Your-Writes routing</strong> to Primary or sticky sessions.</li>
+      <li><strong>Failover, Leader Election &amp; Split-Brain:</strong> When Primary dies, quorum consensus (Raft / Paxos / etcd / Orchestrator / Patroni) elects ONE new leader. Without majority quorum + <strong>fencing (STONITH)</strong>, two nodes act as leader simultaneously — <strong>Split-Brain</strong> corrupts data!</li>
+      <li><strong>Backups ≠ Replication:</strong> Replication copies accidental <code>DROP TABLE</code> instantly! Always keep <strong>Full + Incremental Backups + WAL/Binlog archiving</strong> for <strong>Point-in-Time Recovery (PITR)</strong>.</li>
+      <li><strong>RPO vs RTO:</strong> <strong>RPO</strong> = max acceptable <em>data loss</em> (measured in time, e.g. 5 min). <strong>RTO</strong> = max acceptable <em>downtime</em> (e.g. 30 s auto-failover vs 2 h DR restore).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Design a resilient <strong>Primary-Replica</strong> topology and choose intelligently between <strong>async, semi-sync, and sync</strong> replication.</li>
+    <li>Diagnose <strong>replication lag</strong> and eliminate "disappearing write" bugs for end users.</li>
+    <li>Explain how <strong>leader election, quorum, and fencing</strong> achieve automatic failover without catastrophic <strong>split-brain</strong>.</li>
+    <li>Differentiate <strong>HA vs DR</strong>, architect <strong>PITR</strong> backup pipelines, and translate business SLAs into exact <strong>RPO and RTO</strong> targets.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why One Database Server Is a Single Point of Failure</h2>
+
+<div class="deep-dive-only">
+  <p>Imagine your entire startup runs on one powerhouse database server. It handles writes cleanly until Tuesday at 2 PM when a motherboard shorts out — or an AWS availability zone drops power. Instant 100% outage! Worse, even when healthy, 90% of typical web traffic is <strong>reads</strong> (product pages, profiles, feeds) crowding out critical writes.</p>
+
+  <p><strong>Primary-Replica Replication</strong> solves both problems at once: one designated <strong>Primary (Writer / Leader)</strong> accepts all <code>INSERT</code>/<code>UPDATE</code>/<code>DELETE</code> mutations and continuously ships a change log (<strong>binlog</strong> in MySQL, <strong>WAL</strong> in PostgreSQL) to one or more <strong>Read Replicas (Standbys / Followers)</strong>. Replicas offload heavy read traffic AND stand warm in the wings ready to take over if the Primary dies.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">📰 Real-World Analogy — Chief Editor and Branch Printing Presses</div>
+    <p>One chief editor (<strong>Primary</strong>) approves every article edit and immediately sends the approved script down the wire (<strong>binlog / WAL</strong>) to regional printing presses (<strong>Read Replicas</strong>). Readers across the country read fast local copies without crowding the editor's desk. If the chief editor goes offline, the senior deputy press (<strong>elected new Primary</strong>) steps up — but only <em>after</em> everyone agrees who holds the gavel, so two editors never print conflicting front pages (<strong>split-brain</strong>)!</p>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Sync vs Semi-Sync vs Async Replication &amp; Consistency Trade-offs</h2>
+
+<div class="deep-dive-only">
+  <p>How long should the Primary wait before replying <code>COMMIT OK</code> to the user? This single toggle governs your <strong>PACELC latency vs durability trade-off</strong>:</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Mode</th>
+        <th>When Primary Returns ACK</th>
+        <th>Write Latency</th>
+        <th>Data Loss on Primary Crash (RPO)</th>
+        <th>Best Fit</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Asynchronous</strong></td>
+        <td>Immediately after local WAL flush (doesn't wait for replicas)</td>
+        <td>Lowest (~1 ms)</td>
+        <td>Non-zero (recent unshipped commits lost!)</td>
+        <td>Social feeds, analytics, read scaling where speed rules</td>
+      </tr>
+      <tr>
+        <td><strong>Semi-Synchronous</strong> <em>(MySQL plugin / PG 1-sync)</em></td>
+        <td>After <strong>at least 1 replica</strong> receives &amp; fsyncs the log to relay/WAL</td>
+        <td>Moderate (+1–3 ms intra-AZ)</td>
+        <td>Near-zero / Zero for single-node failure</td>
+        <td>Balanced OLTP production (default gold standard!)</td>
+      </tr>
+      <tr>
+        <td><strong>Synchronous (All/Quorum)</strong></td>
+        <td>After <strong>all</strong> (or majority quorum of) replicas confirm flush</td>
+        <td>Highest (+5–80 ms cross-region RTT)</td>
+        <td><strong>RPO = 0</strong> (zero committed data loss)</td>
+        <td>Core banking ledgers, payment rails, lock managers</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <p><strong>Replication Lag — The Silent User-Experience Killer:</strong> Because replicas replay WAL/binlog events asynchronously (or catch up after brief network hiccups), replica state lags behind the Primary by milliseconds — or even <em>minutes</em> during huge batch backfills or unindexed <code>DELETE</code>s! If Alice updates her profile picture (writes to Primary) and immediately reloads the page (routed to a lagging Replica), her old picture reappears. Engineers solve this with:</p>
+  <ul>
+    <li><strong>Read-Your-Own-Writes Routing:</strong> Route a user's reads to the Primary for ~2–5 seconds right after they perform a write (tracked via session flag or cookie timestamp).</li>
+    <li><strong>Monotonic Reads (Sticky Replica):</strong> Hash each user ID to the same replica so they never jump backward in time from a fresher replica to a slower one.</li>
+    <li><strong>LSN / GTID Wait:</strong> Pass the commit LSN/GTID to the read path and wait (or fall back to Primary) if the replica hasn't caught up yet.</li>
+    <li><strong>Parallel Replication:</strong> Enable multi-threaded workers on replicas (<code>replica_parallel_workers</code> in MySQL 8) so independent transactions replay concurrently instead of single-threaded!</li>
+  </ul>
+</div>
+
+<div data-widget="anim-db-replication"></div>
+
+<h2 id="level-3-failover"><span class="level-tag level-3">Level 3 – Practical</span> High Availability (HA), Failover, Leader Election &amp; Split-Brain</h2>
+
+<div class="deep-dive-only">
+  <p><strong>High Availability (HA)</strong> keeps the database serving traffic automatically within seconds when a node or availability zone fails — without waking up an engineer at 3 AM.</p>
+
+  <ol>
+    <li><strong>Health Checks &amp; Failure Detection:</strong> A cluster manager (e.g. <strong>Patroni</strong> for Postgres, <strong>Orchestrator / Group Replication</strong> for MySQL, or AWS RDS Multi-AZ) monitors Primary heartbeats every few seconds.</li>
+    <li><strong>Leader Election (Majority Quorum):</strong> When the Primary misses consecutive heartbeats, surviving nodes run a consensus vote (<strong>Raft / Paxos</strong> via etcd, ZooKeeper, or built-in Group Replication). A node needs a strict majority (<code>⌊N/2⌋ + 1</code> — e.g. 2 of 3, or 3 of 5) to win promotion. That is why HA clusters always use an <strong>odd number of voting nodes (3 or 5)</strong>!</li>
+    <li><strong>Promotion &amp; Routing Cutover:</strong> The replica with the <em>most up-to-date LSN/GTID</em> promotes to Primary, accepts writes, and DNS/proxy (ProxySQL, HAProxy, PgBouncer) flips write traffic over seamlessly.</li>
+    <li><strong>Preventing Split-Brain With Fencing (STONITH):</strong> Suppose the old Primary didn't actually die — it just suffered a 15-second network pause. When connectivity returns, <em>two</em> nodes think they are Primary and accept conflicting writes! Recovery becomes a nightmare. Solution: <strong>Fencing / STONITH</strong> ("Shoot The Other Node In The Head") revokes the old Primary's storage mount, demotes it to read-only via majority quorum lease, or powers it off immediately via cloud API before the new Primary serves writes.</li>
+  </ol>
+</div>
+
+<div data-widget="anim-db-failover"></div>
+
+<h2 id="level-3-backup"><span class="level-tag level-3">Level 3 – Practical</span> Backups, PITR, Disaster Recovery (DR), RPO &amp; RTO</h2>
+
+<div class="deep-dive-only">
+  <p><strong>Replication Is NOT a Backup!</strong> If a developer accidentally runs <code>DELETE FROM users;</code> (missing the <code>WHERE</code> clause) on the Primary, every synchronous and async replica obediently deletes all users milliseconds later! That is why production systems pair <strong>HA</strong> (surviving hardware crashes) with <strong>Backups + Disaster Recovery (DR)</strong> (surviving human error, ransomware, and entire regional outages).</p>
+
+  <ul>
+    <li><strong>Full + Incremental Backups:</strong> Run a nightly/weekly physical base backup (e.g. Percona XtraBackup, <code>pgBackRest</code>, EBS snapshots) plus frequent incremental deltas to durable cross-region object storage (S3 / GCS).</li>
+    <li><strong>Point-in-Time Recovery (PITR):</strong> Continuously ship archived <strong>binlogs (MySQL)</strong> or <strong>WAL segments (Postgres)</strong> to S3 every minute. If someone drops a table at <code>14:07:32 UTC</code>, you restore last night's full backup and replay logs strictly up to <code>14:07:31 UTC</code> — rescuing 99.99% of data!</li>
+    <li><strong>RPO (Recovery Point Objective):</strong> <em>"How much data can we afford to lose?"</em> Measured in time backward from the disaster. Continuous WAL archiving + semi-sync standby → <strong>RPO ≈ 0–5 seconds</strong>. Nightly snapshot only → <strong>RPO = 24 hours</strong>!</li>
+    <li><strong>RTO (Recovery Time Objective):</strong> <em>"How long can we stay offline?"</em> Measured in time forward until healthy traffic resumes. Multi-AZ auto-failover → <strong>RTO ≈ 30–60 seconds</strong>. Restoring a 5 TB backup from S3 → <strong>RTO = 1–4 hours</strong>!</li>
+  </ul>
+</div>
+
+<div class="code-block" data-lang="sql">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">SQL</span><span>MySQL 8+ — Checking GTID Replication Status, Semi-Sync &amp; Lag</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>-- On Replica: inspect IO/SQL threads and real-time lag behind Primary
+SHOW REPLICA STATUS\G
+-- Key fields to monitor in alerts:
+--   Replica_IO_Running: Yes     (network stream fetching binlogs from Primary)
+--   Replica_SQL_Running: Yes    (worker threads replaying events locally)
+--   Seconds_Behind_Source: 0    (replication lag; alert if &gt; 5s on OLTP!)
+--   Retrieved_Gtid_Set vs Executed_Gtid_Set  (exact transaction gap)
+
+-- On Primary: enforce zero-phantom-commit safety with semi-sync replication
+SET GLOBAL rpl_semi_sync_source_enabled = 1;
+SET GLOBAL rpl_semi_sync_source_wait_point = 'AFTER_SYNC'; -- safest mode!
+-- Wait up to 10s for 1 replica ACK before degrading to async (avoids full outage)
+SET GLOBAL rpl_semi_sync_source_timeout = 10000;</code></pre>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> DR Tiers &amp; Common HA Pitfalls</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>DR Strategy</th>
+        <th>Typical RPO</th>
+        <th>Typical RTO</th>
+        <th>Relative Cost</th>
+        <th>How It Works</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Backup &amp; Restore</strong></td>
+        <td>Hours (or mins w/ PITR)</td>
+        <td>Hours</td>
+        <td>$ (Low)</td>
+        <td>Restore snapshots + WAL/binlogs from S3 when disaster hits</td>
+      </tr>
+      <tr>
+        <td><strong>Pilot Light</strong></td>
+        <td>Minutes</td>
+        <td>15–30 min</td>
+        <td>$$ (Moderate)</td>
+        <td>Tiny async replica runs continuously in Region B; scale up during DR</td>
+      </tr>
+      <tr>
+        <td><strong>Warm Standby</strong></td>
+        <td>Seconds</td>
+        <td>2–10 min</td>
+        <td>$$$ (High)</td>
+        <td>Smaller fully-running DR stack ready to promote &amp; receive traffic</td>
+      </tr>
+      <tr>
+        <td><strong>Multi-Region Active-Active / Sync</strong></td>
+        <td>~0 s</td>
+        <td>&lt; 30 s</td>
+        <td>$$$$ (Highest)</td>
+        <td>Full duplicate capacity live across regions (high write latency/complexity!)</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Classic Production Mistakes in HA &amp; Backups</div>
+  <ul>
+    <li><strong>Untested Backups:</strong> A backup you have never practiced restoring is just a hope, not a backup! Automate monthly restore drills into a sandbox environment and verify row counts + checksums.</li>
+    <li><strong>Even Number of Voting Nodes (2 or 4):</strong> A 2-node cluster cannot form a strict majority quorum when the network cuts between them — either both stop (outage) or both promote (split-brain!). Always use <strong>3 or 5 voters</strong> (or add a lightweight witness/arbiter node).</li>
+    <li><strong>Cross-Region Synchronous Replication on Chatty APIs:</strong> 80 ms RTT between US-East and EU-West turns a 10-query request into 800 ms of pure speed-of-light waiting! Keep synchronous replication <strong>intra-region (multi-AZ, ~1–2 ms)</strong> and use async for cross-region DR.</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is database replication NOT a substitute for backups?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Replication mirrors <em>every</em> change — including destructive human mistakes (accidental <code>DROP TABLE</code>, bad migration, missing <code>WHERE</code> clause) and ransomware encryption — across all replicas within milliseconds. Only immutable, offline/versioned <strong>backups combined with continuous WAL/binlog archiving (PITR)</strong> let you rewind time back to the exact second before the mistake.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you prevent Split-Brain during an automatic Primary failover?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Combine two defenses: (1) <strong>Majority Quorum Leader Election</strong> (odd number of voters, e.g. 3 or 5 using Raft/Paxos/etcd) so an isolated minority side can never elect a second leader. (2) <strong>Fencing / STONITH</strong> — forcefully revoke write leases, network routing, or power off the old Primary before allowing the new Primary to accept writes, preventing zombie writes after a pause heals.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. A user edits their bio and refreshes the page, only to see the old bio for 2 seconds. What happened and how do you fix it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>That is a classic <strong>read-after-write anomaly caused by replication lag</strong>: the <code>UPDATE</code> committed on the Primary, and the immediate refresh hit an async Read Replica that hadn't replayed the event yet. Fix it by (a) routing that user's reads to the <strong>Primary for a short window (e.g. 3–5 s)</strong> after a write, or (b) tracking the commit GTID/LSN and only reading from a replica that has caught up to at least that position.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Distinguish RPO from RTO with concrete numbers for a payments system vs an internal analytics dashboard.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>RPO</strong> is maximum tolerable <em>data loss</em> (time back); <strong>RTO</strong> is maximum tolerable <em>downtime</em> (time forward). For a core payments ledger: <strong>RPO = 0 s</strong> (semi-sync/sync multi-AZ) and <strong>RTO &lt; 60 s</strong> (automated failover). For an internal BI dashboard rebuilt nightly from Kafka/warehouse: <strong>RPO = 24 h</strong> and <strong>RTO = 4 h</strong> (cheap Backup &amp; Restore DR).</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="db-replication-ha">
+  <script type="application/json">
+    {
+      "title": "Replication, HA, Backups & DR Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which replication mode offers the best production balance for OLTP: fast intra-AZ writes AND zero committed data loss if the single Primary crashes?",
+          "options": [
+            "Pure Asynchronous replication",
+            "Semi-Synchronous replication (waits for at least 1 replica fsync)",
+            "Cross-region Synchronous replication across 5 continents",
+            "Nightly CSV export"
+          ],
+          "answer": 1,
+          "explanation": "Semi-synchronous replication waits for just one healthy replica to durably receive the log before committing, avoiding multi-region latency while protecting against Primary loss."
+        },
+        {
+          "type": "MCQ",
+          "question": "A company can tolerate at most 5 minutes of lost transactions and 30 minutes of outage during a regional disaster. Which metrics correspond to those numbers?",
+          "options": [
+            "RTO = 5 min, RPO = 30 min",
+            "RPO = 5 min, RTO = 30 min",
+            "SLA = 5 min, MTTR = 30 min",
+            "Lag = 5 min, Quorum = 30"
+          ],
+          "answer": 1,
+          "explanation": "RPO (Recovery Point Objective) bounds maximum data loss (5 min); RTO (Recovery Time Objective) bounds maximum downtime (30 min)."
+        },
+        {
+          "type": "True / False",
+          "question": "A 2-node active-passive cluster without a witness/arbiter node can safely prevent split-brain using majority quorum during a network cut.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! With 2 nodes, neither isolated side has a strict majority (need 2 of 2), so you need at least 3 voting nodes (or a witness) plus fencing."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "An engineer accidentally runs DELETE FROM orders without a WHERE clause at 10:15:00 UTC. Which mechanism recovers the database cleanly to 10:14:59 UTC?",
+          "options": [
+            "Read replica failover",
+            "Point-in-Time Recovery (PITR) using the latest full backup + archived WAL/binlogs",
+            "Enabling semi-synchronous replication after the delete",
+            "Restarting InnoDB crash recovery"
+          ],
+          "answer": 1,
+          "explanation": "Replication propagates the DELETE instantly; PITR restores the base backup and replays archived WAL/binlogs right up to 10:14:59 UTC."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li>Use <strong>Primary-Replica</strong> with <strong>semi-sync intra-AZ</strong> for durable OLTP, and route post-write reads to Primary to hide replication lag.</li>
+    <li>Protect HA failovers with <strong>odd-numbered quorum voting (3/5 nodes) + STONITH fencing</strong> so split-brain never happens.</li>
+    <li>Pair HA with <strong>tested backups + continuous WAL/binlog PITR</strong> driven by explicit business <strong>RPO and RTO</strong> targets.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/sharding-partitioning">Table Partitioning &amp; Database Sharding →</a></li>
+  </ul>
+</div>

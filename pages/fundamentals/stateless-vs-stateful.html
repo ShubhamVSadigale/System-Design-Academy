@@ -1,0 +1,260 @@
+<!-- Chapter: Stateless vs Stateful Applications -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Stateless vs Stateful — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Stateless Service:</strong> Stores <em>zero</em> client session state in local RAM or disk between requests — every request carries what's needed (JWT/ID) or reads shared external storage (Redis/DB). <strong>Any pod can serve any request.</strong></li>
+      <li><strong>Stateful Service:</strong> Remembers client/domain data inside a specific server's memory, local disk, or pinned socket (e.g., databases, Redis, Kafka, WebSocket chat servers, game lobbies).</li>
+      <li><strong>The Session Trap:</strong> Storing <code>HttpSession</code> in JVM RAM breaks horizontal scaling, rolling deploys, and failover — users randomly get logged out unless you pin sticky sessions (which creates hot shards!).</li>
+      <li><strong>Session Fix:</strong> <strong>Externalize to Redis</strong> (instant revocation, small cookie, shared cache) OR use <strong>signed JWTs</strong> (zero lookup, trickier instant revocation).</li>
+      <li><strong>Key Truth:</strong> Systems are rarely 100% stateless — the architectural goal is to <strong>keep compute stateless</strong> and <strong>push state down into specialized stateful tiers</strong> (Postgres, Redis, S3, Kafka).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Clearly distinguish stateless compute from stateful components — and stop assuming "stateless" means "no database."</li>
+    <li>Diagnose the <strong>stateful session trap</strong> when scaling behind a Round Robin load balancer.</li>
+    <li>Compare <strong>Sticky Sessions vs Redis Sessions vs Signed JWTs</strong> across revocation, latency, scaling, and security.</li>
+    <li>Refactor a stateful Spring Boot controller into a horizontally elastic stateless service.</li>
+    <li>Explain how inherently stateful workloads (WebSockets, Kafka, DBs) scale differently (consistent hashing, partitioning, sharding).</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why "Stateless" Unlocks Everything Else</h2>
+
+<div class="deep-dive-only">
+  <p>A common beginner confusion: <em>"If a stateless app cannot store state, where do user accounts and orders live?"</em> Great question! <strong>Stateless does not mean the system has no data.</strong> It means the <em>application server process itself</em> treats every incoming HTTP request as brand-new and remembers nothing about previous requests inside its own RAM or local filesystem.</p>
+
+  <p>The persistent truth — users, carts, sessions, balances, uploaded photos — lives in <strong>shared external stateful stores</strong> (PostgreSQL, Redis, S3). That single separation turns your app servers into interchangeable, disposable workers ("cattle, not pets").</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🍔 Real-World Analogy — Fast-Food Ticket vs Personal Tailor</div>
+    <ul>
+      <li><strong>Stateful (Personal Tailor):</strong> Only your tailor remembers your shoulder measurements in his personal head. You <em>must</em> wait for him specifically; if he goes on vacation, nobody else can finish your suit.</li>
+      <li><strong>Stateless (Fast-Food Kitchen with Ticket Rail):</strong> Every order slip lists the full burger details (request payload) and sits on a shared board (Redis/DB). Any cook on shift can grab the next ticket and produce the exact same meal — doubling staff during lunch rush works instantly!</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="level-2-animation"><span class="level-tag level-2">Level 2 – Interactive</span> Watch the Stateful Session Trap Break in Real Time</h2>
+
+<div class="deep-dive-only">
+  <p>Step through the interactive animation below to see what happens the moment you add a second Spring Boot server behind a Round Robin load balancer while keeping <code>session</code> data inside local JVM memory — and how externalizing that state into Redis instantly fixes scaling and failover.</p>
+</div>
+
+<div data-widget="anim-stateless-vs-stateful"></div>
+
+<div class="deep-dive-only">
+  <h3>Why Sticky Sessions Are Usually a Band-Aid, Not a Cure</h3>
+  <p>Teams stuck with legacy in-memory sessions often flip on <strong>Sticky Sessions (Session Affinity)</strong> at the load balancer — pinning Alice's cookie or IP to App-1 forever. That silences logouts temporarily but creates three painful bugs:</p>
+  <ol>
+    <li><strong>Hot shards &amp; uneven load:</strong> Heavy users or entire corporate NAT offices stick to one server while neighbors sit idle.</li>
+    <li><strong>Broken autoscaling:</strong> When traffic spikes and App-4 boots, all existing logged-in users remain pinned to App-1..3 — the new server gets barely any relief!</li>
+    <li><strong>Abrupt failure impact:</strong> If App-1 crashes or restarts during a deploy, 100% of users pinned to it lose their carts and login state immediately.</li>
+  </ol>
+
+  <h3>Three Ways to Manage Auth State</h3>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Approach</th>
+        <th>Where State Lives</th>
+        <th>Instant Logout / Revoke?</th>
+        <th>Extra Network Hop?</th>
+        <th>Best For</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>In-Memory + Sticky LB</strong></td>
+        <td>Local JVM RAM</td>
+        <td>Yes (on that box only)</td>
+        <td>No</td>
+        <td>Legacy monoliths you cannot refactor yet</td>
+      </tr>
+      <tr>
+        <td><strong>Redis External Session</strong></td>
+        <td>Shared Redis cluster</td>
+        <td><strong>Yes!</strong> Delete key in &lt;1 ms</td>
+        <td>Yes (~0.5–1 ms Redis GET)</td>
+        <td>Banking, dashboards, strict security, server-side carts</td>
+      </tr>
+      <tr>
+        <td><strong>Signed JWT (Access Token)</strong></td>
+        <td>Client browser/app (cryptographically signed)</td>
+        <td>Harder — use short TTL (5–15 min) + refresh token in DB/Redis</td>
+        <td>No (verify signature locally!)</td>
+        <td>APIs, mobile apps, cross-service microservice auth</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Refactoring Stateful → Stateless in Spring Boot</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>Before (Stateful Trap) vs After (Stateless + Shared Redis)</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>// ✕ BEFORE: Local RAM Map — breaks immediately on Server #2 or pod restart!
+@RestController
+public class StatefulCartController {
+    private final Map&lt;String, List&lt;String&gt;&gt; localCarts = new ConcurrentHashMap&lt;&gt;();
+
+    @PostMapping("/cart/{item}")
+    public List&lt;String&gt; add(@RequestHeader("X-User") String user, @PathVariable String item) {
+        localCarts.computeIfAbsent(user, k -&gt; new ArrayList&lt;&gt;()).add(item);
+        return localCarts.get(user); // Server 2 returns a completely different cart!
+    }
+}
+
+// ✓ AFTER: Completely stateless pod — shared Redis holds ephemeral cart state
+@RestController
+public class StatelessCartController {
+    private final StringRedisTemplate redis;
+
+    public StatelessCartController(StringRedisTemplate redis) {
+        this.redis = redis;
+    }
+
+    @PostMapping("/cart/{item}")
+    public List&lt;String&gt; add(@RequestHeader("X-User") String user, @PathVariable String item) {
+        String key = "cart:" + user;
+        redis.opsForList().rightPush(key, item);
+        redis.expire(key, Duration.ofHours(24)); // Auto-cleanup abandoned carts!
+        return redis.opsForList().range(key, 0, -1); // Identical answer on ANY pod!
+    }
+}</code></pre>
+</div>
+
+<div class="callout callout-tip deep-dive-only">
+  <div class="callout-title">💡 Spring Session Zero-Code Upgrade</div>
+  <p>Already using <code>HttpSession</code> across a legacy Spring Boot app? Adding <code>spring-session-data-redis</code> intercepts Servlet session calls transparently and stores them in Redis instead of Tomcat RAM — making the entire app horizontally scalable in minutes without rewriting controllers!</p>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> When Stateful Services Are Unavoidable</h2>
+
+<div class="deep-dive-only">
+  <p>Not every component can be stateless. <strong>PostgreSQL, Redis, Kafka, Elasticsearch, real-time multiplayer game servers, and WebSocket chat gateways</strong> are inherently stateful — they maintain live TCP sockets, disk logs, or hot memory partitions. You scale them using <em>state-aware routing</em> instead of Round Robin:</p>
+  <ul>
+    <li><strong>Consistent Hashing / Partitioning:</strong> Route key <code>roomId=42</code> deterministically to the shard holding Room 42 (minimizing cache/state reshuffling during scaling).</li>
+    <li><strong>Replication + Leader Election:</strong> Keep hot standbys synchronized (e.g., Raft / MySQL binlogs / Redis Sentinel) so a crashed node doesn't lose state.</li>
+    <li><strong>Connection Registry (WebSockets):</strong> Even when a chat gateway holds a user's TCP socket, store the mapping <code>userId → gatewayHost</code> in Redis so other services know which stateful gateway to forward messages to.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Subtle Ways Teams Accidentally Leak State Into "Stateless" Pods</div>
+  <ul>
+    <li><strong>Rate-limit counters in RAM</strong> (Guava <code>RateLimiter</code>) — 10 pods silently multiply your API limit by 10×! Use Redis Lua scripts or API Gateway limits.</li>
+    <li><strong>Unshared CSRF tokens / encryption keys</strong> — generating random signing secrets at JVM startup breaks JWT verification across sibling pods.</li>
+    <li><strong>Temp files left on local disk</strong> during multi-step uploads ("step 1 upload CSV, step 2 confirm import") — store staged files in S3 immediately.</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. My architecture calls Redis and Postgres. Can I still call my Spring Boot API tier "stateless"?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Yes!</strong> "Stateless" always describes a <em>tier or component</em>, not the whole business domain. Because your Spring Boot pods hold zero durable or session state locally, any pod can crash or scale from 2 to 200 transparently — state is safely delegated to Redis and Postgres.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Redis sessions vs signed JWTs — when would you prefer Redis sessions over JWTs?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Prefer <strong>Redis server-side sessions</strong> when you need <em>instant global revocation</em> (e.g., banking logout, banning an attacker immediately, role downgrades), tiny opaque cookies without leaking claims to clients, or mutable session data. Prefer <strong>short-lived JWTs + refresh tokens</strong> for multi-service microservice ecosystems or mobile clients where avoiding a central Redis hop on every call simplifies throughput and cross-domain auth.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do stateful WebSocket chat servers still scale horizontally?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Each gateway holds tens of thousands of open TCP/WebSocket connections in memory. Maintain a <strong>session registry</strong> in Redis (<code>userId → gateway-node-7</code>) and connect gateways via a pub/sub bus (Redis Pub/Sub, Kafka, or internal gRPC). When Alice on Node-2 messages Bob on Node-7, Node-2 checks the registry and publishes directly to Node-7; if Node-7 crashes, clients reconnect cleanly and update the registry.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="fundamentals-stateless-vs-stateful">
+  <script type="application/json">
+    {
+      "title": "Stateless vs Stateful Architecture Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What is the key hallmark of a stateless application server?",
+          "options": [
+            "It never reads or writes a database.",
+            "It stores zero client session state locally between requests, so any server replica can handle any request.",
+            "It only supports GET requests and forbids POST.",
+            "It pins every client IP permanently to one server."
+          ],
+          "answer": 1,
+          "explanation": "Stateless compute delegates persistent/session state to shared external stores (Redis, DB, S3) or self-contained tokens (JWT)."
+        },
+        {
+          "type": "Scenario",
+          "question": "You put a Round Robin load balancer in front of 3 servers storing HttpSession in JVM RAM. Users complain they are randomly logged out every few clicks. What is the cleanest fix?",
+          "options": [
+            "Increase JVM heap size from 4 GB to 32 GB",
+            "Externalize sessions to a shared Redis store (or signed JWTs)",
+            "Switch HTTP/1.1 to HTTP/2",
+            "Disable HTTPS termination"
+          ],
+          "answer": 1,
+          "explanation": "Moving session state to Redis (or signed JWTs) lets all 3 servers validate every user identically without sticky-session bottlenecks."
+        },
+        {
+          "type": "True / False",
+          "question": "A major drawback of sticky sessions is that newly autoscaled servers fail to take load off existing logged-in users.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Because existing sessions stay pinned to old nodes, autoscaling only helps brand-new visitors — leaving old nodes overloaded."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "A fintech app requires immediate logout across all devices and instant suspension of compromised accounts. Which auth model fits BEST?",
+          "options": [
+            "24-hour self-contained stateless JWT with no revocation list",
+            "Local ConcurrentHashMap on each pod",
+            "Opaque session ID backed by shared Redis (instant key deletion)",
+            "Storing user roles in plain client cookies"
+          ],
+          "answer": 2,
+          "explanation": "Deleting a Redis session key invalidates the session across every server within milliseconds — something pure long-lived JWTs cannot do without adding a revocation store anyway."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Push state down, keep compute stateless:</strong> Stateless app tiers unlock horizontal scaling, effortless rolling deploys, and automatic failover.</li>
+    <li>Avoid sticky sessions when possible — prefer <strong>Redis-backed sessions</strong> (instant revoke) or <strong>short-lived JWTs</strong> (zero lookup).</li>
+    <li>Audit for accidental hidden state: local rate limiters, random startup signing keys, local disk uploads, and unguarded cron jobs.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/fundamentals/horizontal-scaling">Horizontal Scaling</a> · <a href="#/chapter/hld/load-balancing">Load Balancing</a> · <a href="#/chapter/fundamentals/single-point-of-failure">Single Point of Failure</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/fundamentals/monolithic-architecture">Monolithic Architecture →</a></li>
+  </ul>
+</div>

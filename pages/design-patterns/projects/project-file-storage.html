@@ -1,0 +1,568 @@
+<!-- Phase 4 Practical Project 5: File Storage Integration -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ File Storage Integration — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Provide one clean API for uploading, downloading, and deleting files across Local Disk, AWS S3, and Google Cloud Storage (GCS) with runtime provider switching, role-based access control, in-memory caching, and audit logging.</li>
+      <li><strong>5 Earned Patterns:</strong> <strong>Adapter</strong> (normalizes S3/GCS/Local SDKs), <strong>Strategy</strong> (interchangeable storage backend selection), <strong>Factory</strong> (creates configured storage pipelines by provider name), <strong>Proxy</strong> (enforces RBAC access control + caches repeated reads), <strong>Decorator</strong> (adds compression/logging around any storage backend).</li>
+      <li><strong>Proxy vs Decorator (Classic Interview Trap):</strong> <em>Proxy</em> controls access or short-circuits reads (RBAC check + cache hit). <em>Decorator</em> transparently enhances behavior (logging/checksum/compression) while always delegating.</li>
+      <li><strong>Cache Invalidation Rule:</strong> Uploading or deleting a key MUST evict its cached bytes immediately inside <code>CachingStorageProxy</code> to prevent stale downloads.</li>
+      <li><strong>Zero Vendor Leakage:</strong> Domain services talk solely to <code>StorageService</code> and never import S3 bucket DTOs or GCS blob APIs.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Build</div>
+  <p>By completing this final project, you will be able to:</p>
+  <ul>
+    <li>Build a cloud-agnostic Java 17 storage abstraction supporting <strong>Local Disk, AWS S3, and GCS</strong> behind one contract.</li>
+    <li>Clearly separate <strong>Adapter</strong> (SDK translation), <strong>Proxy</strong> (access control &amp; caching), and <strong>Decorator</strong> (audit logging) in a single cohesive pipeline.</li>
+    <li>Switch storage providers dynamically using a <strong>Factory</strong> and <strong>Strategy</strong> without rewriting upload/download callers.</li>
+    <li>Handle cache invalidation on writes/deletes and enforce RBAC permissions cleanly before hitting cloud SDKs.</li>
+  </ul>
+</div>
+
+<h2 id="overview"><span class="level-tag level-1">Level 1 – Problem</span> System Overview &amp; Requirements</h2>
+
+<p>Most SaaS backends start saving uploaded avatars and PDFs to local disk. Later, multi-region scaling forces a move to AWS S3 — and an enterprise customer insists on Google Cloud Storage (GCS) for data residency. Without a clean abstraction, cloud SDK calls leak into controllers, unauthorized users can fetch sensitive files, and repeated downloads of hot assets rack up unnecessary cloud egress charges.</p>
+
+<h3 id="requirements">Functional &amp; Non-Functional Requirements</h3>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Category</th>
+        <th>Requirement</th>
+        <th>Acceptance Criterion</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FR-1</strong></td>
+        <td>Core Operations</td>
+        <td>Upload, download, and delete files by logical key across Local, S3, and GCS.</td>
+        <td>Missing key throws <code>IllegalArgumentException</code> (or domain not-found exception).</td>
+      </tr>
+      <tr>
+        <td><strong>FR-2</strong></td>
+        <td>Provider Abstraction</td>
+        <td>Swap between Local, S3, and GCS without modifying application callers.</td>
+        <td>Changing provider key in <code>StorageFactory</code> switches backend transparently.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-3</strong></td>
+        <td>Access Control</td>
+        <td>Restrict uploads and deletes to authorized roles (<code>ADMIN</code>, <code>EDITOR</code>); allow <code>VIEWER</code> read-only.</td>
+        <td>Unauthorized write/delete throws <code>SecurityException</code> before touching cloud SDK.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-4</strong></td>
+        <td>Caching</td>
+        <td>Cache downloaded file bytes to eliminate redundant cloud round-trips.</td>
+        <td>Second download serves from cache; upload/delete invalidates the cached key immediately.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-1</strong></td>
+        <td>Observability</td>
+        <td>Audit every upload, download, and delete operation via Decorator.</td>
+        <td>Structured logs capture operation, key, byte size, and backend name.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-2</strong></td>
+        <td>Extensibility</td>
+        <td>Adding Azure Blob Storage requires one new Adapter + factory entry.</td>
+        <td>Proxies, decorators, and domain services require zero edits.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="design-reasoning"><span class="level-tag level-2">Level 2 – Architecture</span> Design Reasoning: Why Every Pattern Is Earned</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Concrete Problem It Solves Here</th>
+        <th>Why It Matters (Proxy vs Decorator vs Adapter)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Adapter</strong></td>
+        <td>Translates incompatible SDKs (<code>AwsS3Sdk.putObject</code>, <code>GcsSdk.writeBlob</code>, local map/disk) into <code>StorageService</code>.</td>
+        <td><em>Changes</em> incompatible vendor interfaces into our clean domain contract.</td>
+      </tr>
+      <tr>
+        <td><strong>Strategy</strong></td>
+        <td>Treats each backend (Local, S3, GCS) as an interchangeable storage strategy selectable by tenant or environment.</td>
+        <td>Lets callers hold a single <code>StorageService</code> reference and swap implementations freely.</td>
+      </tr>
+      <tr>
+        <td><strong>Factory</strong></td>
+        <td>Constructs the complete storage stack (Adapter → Logging Decorator → Caching Proxy → Access-Control Proxy).</td>
+        <td>Ensures security and caching layers are never accidentally bypassed by callers.</td>
+      </tr>
+      <tr>
+        <td><strong>Proxy</strong></td>
+        <td><code>AccessControlStorageProxy</code> enforces RBAC; <code>CachingStorageProxy</code> short-circuits repeated downloads.</td>
+        <td><em>Controls access</em> and <em>manages lifecycle/caching</em> behind the exact same interface.</td>
+      </tr>
+      <tr>
+        <td><strong>Decorator</strong></td>
+        <td><code>LoggingStorageDecorator</code> records audit entries (bytes, key, backend) transparently.</td>
+        <td><em>Enhances behavior</em> (observability/checksums) without altering access rules or vendor code.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "File Storage Integration — 5-Pattern Architecture",
+      "subtitle": "Click any class to inspect how Adapter, Strategy, Factory, Proxy, and Decorator layer together",
+      "classes": [
+        {
+          "id": "service",
+          "name": "StorageService",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+provider(): String", "+upload(key: String, data: byte[]): void", "+download(key: String): byte[]", "+delete(key: String): void"],
+          "responsibility": "Unified Strategy and Target interface implemented by every adapter, proxy, and decorator."
+        },
+        {
+          "id": "factory",
+          "name": "StorageFactory",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+createStorage(provider: String, userRole: Role): StorageService"],
+          "responsibility": "Factory assembling the full stack: Adapter -&gt; LoggingDecorator -&gt; CachingProxy -&gt; AccessControlProxy."
+        },
+        {
+          "id": "auth",
+          "name": "AccessControlStorageProxy",
+          "layer": "entity",
+          "attributes": ["-delegate: StorageService", "-role: Role"],
+          "methods": ["+upload(key: String, data: byte[]): void", "+download(key: String): byte[]", "+delete(key: String): void"],
+          "responsibility": "Protection Proxy enforcing RBAC: VIEWER is read-only; EDITOR can upload; ADMIN can delete."
+        },
+        {
+          "id": "cache",
+          "name": "CachingStorageProxy",
+          "layer": "entity",
+          "attributes": ["-delegate: StorageService", "-cache: Map&lt;String, byte[]&gt;"],
+          "methods": ["+upload(key: String, data: byte[]): void", "+download(key: String): byte[]", "+delete(key: String): void"],
+          "responsibility": "Caching Proxy serving repeated downloads from memory and evicting stale keys on upload/delete."
+        },
+        {
+          "id": "logging",
+          "name": "LoggingStorageDecorator",
+          "layer": "entity",
+          "attributes": ["-delegate: StorageService"],
+          "methods": ["+upload(key: String, data: byte[]): void", "+download(key: String): byte[]", "+delete(key: String): void"],
+          "responsibility": "Decorator logging structured audit entries for operations hitting the underlying backend."
+        },
+        {
+          "id": "local",
+          "name": "LocalDiskStorage",
+          "layer": "entity",
+          "attributes": ["-files: Map&lt;String, byte[]&gt;"],
+          "methods": ["+upload(...): void", "+download(...): byte[]", "+delete(...): void"],
+          "responsibility": "Local storage Strategy implementation ideal for dev and fast unit tests."
+        },
+        {
+          "id": "s3",
+          "name": "S3StorageAdapter",
+          "layer": "entity",
+          "attributes": ["-sdk: AwsS3Sdk", "-bucket: String"],
+          "methods": ["+upload(...): void", "+download(...): byte[]", "+delete(...): void"],
+          "responsibility": "Adapter translating StorageService calls to AwsS3Sdk bucket object methods."
+        },
+        {
+          "id": "gcs",
+          "name": "GcsStorageAdapter",
+          "layer": "entity",
+          "attributes": ["-sdk: GcsSdk", "-bucket: String"],
+          "methods": ["+upload(...): void", "+download(...): byte[]", "+delete(...): void"],
+          "responsibility": "Adapter translating StorageService calls to GcsSdk blob APIs."
+        }
+      ],
+      "relations": [
+        { "from": "factory", "to": "service", "type": "dependency", "label": "builds stack" },
+        { "from": "auth", "to": "service", "type": "implements", "label": "guards" },
+        { "from": "cache", "to": "service", "type": "implements", "label": "caches" },
+        { "from": "logging", "to": "service", "type": "implements", "label": "decorates" },
+        { "from": "local", "to": "service", "type": "implements", "label": "implements" },
+        { "from": "s3", "to": "service", "type": "implements", "label": "adapts" },
+        { "from": "gcs", "to": "service", "type": "implements", "label": "adapts" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-text">com.academy.storage/
+├── FileStorageDemo.java
+├── model/       Role
+├── storage/     StorageService, LocalDiskStorage
+├── adapter/     AwsS3Sdk, GcsSdk, S3StorageAdapter, GcsStorageAdapter
+├── decorator/   LoggingStorageDecorator
+├── proxy/       CachingStorageProxy, AccessControlStorageProxy
+└── factory/     StorageFactory</code></pre>
+
+<pre><code class="language-java">import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+
+public class FileStorageDemo {
+
+    enum Role { VIEWER, EDITOR, ADMIN }
+
+    // ===== Strategy / Target Contract =====
+    interface StorageService {
+        String provider();
+        void upload(String key, byte[] data);
+        byte[] download(String key);
+        void delete(String key);
+    }
+
+    // ===== Local Strategy (in-memory simulation of local disk) =====
+    static final class LocalDiskStorage implements StorageService {
+        private final Map&lt;String, byte[]&gt; disk = new HashMap&lt;&gt;();
+        @Override public String provider() { return "LOCAL"; }
+        @Override public void upload(String key, byte[] data) { disk.put(key, Arrays.copyOf(data, data.length)); }
+        @Override public byte[] download(String key) {
+            byte[] data = disk.get(key);
+            if (data == null) throw new IllegalArgumentException("File not found locally: " + key);
+            return Arrays.copyOf(data, data.length);
+        }
+        @Override public void delete(String key) { disk.remove(key); }
+    }
+
+    // ===== Simulated Cloud SDKs =====
+    static final class AwsS3Sdk {
+        private final Map&lt;String, byte[]&gt; objects = new HashMap&lt;&gt;();
+        void putObject(String bucket, String objectKey, byte[] payload) {
+            objects.put(bucket + "/" + objectKey, Arrays.copyOf(payload, payload.length));
+        }
+        byte[] getObject(String bucket, String objectKey) {
+            return objects.get(bucket + "/" + objectKey);
+        }
+        void removeObject(String bucket, String objectKey) {
+            objects.remove(bucket + "/" + objectKey);
+        }
+    }
+
+    static final class GcsSdk {
+        private final Map&lt;String, byte[]&gt; blobs = new HashMap&lt;&gt;();
+        void writeBlob(String fullUri, byte[] bytes) { blobs.put(fullUri, Arrays.copyOf(bytes, bytes.length)); }
+        byte[] readBlob(String fullUri) { return blobs.get(fullUri); }
+        void eraseBlob(String fullUri) { blobs.remove(fullUri); }
+    }
+
+    // ===== Adapter Pattern: Normalize Cloud SDKs =====
+    static final class S3StorageAdapter implements StorageService {
+        private final AwsS3Sdk sdk;
+        private final String bucket;
+        S3StorageAdapter(AwsS3Sdk sdk, String bucket) { this.sdk = sdk; this.bucket = bucket; }
+        @Override public String provider() { return "AWS_S3"; }
+        @Override public void upload(String key, byte[] data) { sdk.putObject(bucket, key, data); }
+        @Override public byte[] download(String key) {
+            byte[] obj = sdk.getObject(bucket, key);
+            if (obj == null) throw new IllegalArgumentException("S3 object missing: " + key);
+            return Arrays.copyOf(obj, obj.length);
+        }
+        @Override public void delete(String key) { sdk.removeObject(bucket, key); }
+    }
+
+    static final class GcsStorageAdapter implements StorageService {
+        private final GcsSdk sdk;
+        private final String bucket;
+        GcsStorageAdapter(GcsSdk sdk, String bucket) { this.sdk = sdk; this.bucket = bucket; }
+        @Override public String provider() { return "GCS"; }
+        private String uri(String key) { return "gs://" + bucket + "/" + key; }
+        @Override public void upload(String key, byte[] data) { sdk.writeBlob(uri(key), data); }
+        @Override public byte[] download(String key) {
+            byte[] blob = sdk.readBlob(uri(key));
+            if (blob == null) throw new IllegalArgumentException("GCS blob missing: " + key);
+            return Arrays.copyOf(blob, blob.length);
+        }
+        @Override public void delete(String key) { sdk.eraseBlob(uri(key)); }
+    }
+
+    // ===== Decorator Pattern: Audit Logging =====
+    static final class LoggingStorageDecorator implements StorageService {
+        private final StorageService delegate;
+        LoggingStorageDecorator(StorageService delegate) { this.delegate = delegate; }
+        @Override public String provider() { return delegate.provider(); }
+        @Override public void upload(String key, byte[] data) {
+            System.out.printf("  [AUDIT] %s UPLOAD key=%s bytes=%d%n", provider(), key, data.length);
+            delegate.upload(key, data);
+        }
+        @Override public byte[] download(String key) {
+            System.out.printf("  [AUDIT] %s DOWNLOAD key=%s%n", provider(), key);
+            return delegate.download(key);
+        }
+        @Override public void delete(String key) {
+            System.out.printf("  [AUDIT] %s DELETE key=%s%n", provider(), key);
+            delegate.delete(key);
+        }
+    }
+
+    // ===== Proxy Pattern #1: Caching Proxy with Write/Delete Invalidation =====
+    static final class CachingStorageProxy implements StorageService {
+        private final StorageService delegate;
+        private final Map&lt;String, byte[]&gt; cache = new HashMap&lt;&gt;();
+        CachingStorageProxy(StorageService delegate) { this.delegate = delegate; }
+        @Override public String provider() { return delegate.provider(); }
+        @Override public void upload(String key, byte[] data) {
+            delegate.upload(key, data);
+            cache.remove(key); // Prevent stale reads after overwrite
+        }
+        @Override public byte[] download(String key) {
+            if (cache.containsKey(key)) {
+                System.out.printf("  [CACHE] HIT key=%s (%s)%n", key, provider());
+                byte[] cached = cache.get(key);
+                return Arrays.copyOf(cached, cached.length);
+            }
+            System.out.printf("  [CACHE] MISS key=%s -&gt; fetching from %s%n", key, provider());
+            byte[] fetched = delegate.download(key);
+            cache.put(key, Arrays.copyOf(fetched, fetched.length));
+            return fetched;
+        }
+        @Override public void delete(String key) {
+            delegate.delete(key);
+            cache.remove(key);
+        }
+    }
+
+    // ===== Proxy Pattern #2: Protection Proxy (RBAC) =====
+    static final class AccessControlStorageProxy implements StorageService {
+        private final StorageService delegate;
+        private final Role role;
+        AccessControlStorageProxy(StorageService delegate, Role role) {
+            this.delegate = delegate;
+            this.role = role;
+        }
+        @Override public String provider() { return delegate.provider(); }
+        @Override public void upload(String key, byte[] data) {
+            if (role == Role.VIEWER) {
+                throw new SecurityException("Role VIEWER is not allowed to upload " + key);
+            }
+            delegate.upload(key, data);
+        }
+        @Override public byte[] download(String key) {
+            return delegate.download(key); // All roles may read
+        }
+        @Override public void delete(String key) {
+            if (role != Role.ADMIN) {
+                throw new SecurityException("Role " + role + " is not allowed to delete " + key);
+            }
+            delegate.delete(key);
+        }
+    }
+
+    // ===== Factory Pattern: Layered Stack Assembly =====
+    static final class StorageFactory {
+        private final AwsS3Sdk s3Sdk = new AwsS3Sdk();
+        private final GcsSdk gcsSdk = new GcsSdk();
+
+        StorageService create(String provider, Role role) {
+            StorageService backend = switch (provider.toUpperCase()) {
+                case "S3" -&gt; new S3StorageAdapter(s3Sdk, "prod-assets");
+                case "GCS" -&gt; new GcsStorageAdapter(gcsSdk, "eu-assets");
+                case "LOCAL" -&gt; new LocalDiskStorage();
+                default -&gt; throw new IllegalArgumentException("Unsupported provider: " + provider);
+            };
+            StorageService logged = new LoggingStorageDecorator(backend);
+            StorageService cached = new CachingStorageProxy(logged);
+            return new AccessControlStorageProxy(cached, role);
+        }
+    }
+
+    public static void main(String[] args) {
+        StorageFactory factory = new StorageFactory();
+
+        System.out.println("=== 1. AWS S3 Storage (ADMIN upload, cached downloads, delete) ===");
+        StorageService s3Admin = factory.create("S3", Role.ADMIN);
+        s3Admin.upload("reports/q4.pdf", "Q4-FINANCIAL-REPORT".getBytes(StandardCharsets.UTF_8));
+        System.out.println("Read 1: " + new String(s3Admin.download("reports/q4.pdf"), StandardCharsets.UTF_8));
+        System.out.println("Read 2: " + new String(s3Admin.download("reports/q4.pdf"), StandardCharsets.UTF_8));
+        s3Admin.delete("reports/q4.pdf");
+
+        System.out.println("\n=== 2. Switch to GCS Storage (VIEWER read-only enforcement) ===");
+        StorageService gcsAdmin = factory.create("GCS", Role.ADMIN);
+        gcsAdmin.upload("avatars/asha.png", "PNG-BYTES".getBytes(StandardCharsets.UTF_8));
+
+        StorageService gcsViewer = factory.create("GCS", Role.VIEWER);
+        try {
+            gcsViewer.upload("avatars/evil.png", "BAD".getBytes(StandardCharsets.UTF_8));
+        } catch (SecurityException ex) {
+            System.out.println("  [RBAC] Blocked: " + ex.getMessage());
+        }
+        System.out.println("Viewer Read: " + new String(gcsViewer.download("avatars/asha.png"), StandardCharsets.UTF_8));
+    }
+}</code></pre>
+
+<h3 id="expected-output">Expected Deterministic Output</h3>
+
+<pre><code class="language-text">=== 1. AWS S3 Storage (ADMIN upload, cached downloads, delete) ===
+  [AUDIT] AWS_S3 UPLOAD key=reports/q4.pdf bytes=19
+  [CACHE] MISS key=reports/q4.pdf -&gt; fetching from AWS_S3
+  [AUDIT] AWS_S3 DOWNLOAD key=reports/q4.pdf
+Read 1: Q4-FINANCIAL-REPORT
+  [CACHE] HIT key=reports/q4.pdf (AWS_S3)
+Read 2: Q4-FINANCIAL-REPORT
+  [AUDIT] AWS_S3 DELETE key=reports/q4.pdf
+
+=== 2. Switch to GCS Storage (VIEWER read-only enforcement) ===
+  [AUDIT] GCS UPLOAD key=avatars/asha.png bytes=9
+  [RBAC] Blocked: Role VIEWER is not allowed to upload avatars/evil.png
+  [CACHE] MISS key=avatars/asha.png -&gt; fetching from GCS
+  [AUDIT] GCS DOWNLOAD key=avatars/asha.png
+Viewer Read: PNG-BYTES</code></pre>
+
+<h2 id="execution-walkthrough"><span class="level-tag level-4">Level 4 – Walkthrough</span> Step-by-Step Pattern Cooperation</h2>
+
+<ol>
+  <li><strong>Factory Layering Order Matters:</strong> <code>AccessControlStorageProxy</code> sits at the outermost layer so unauthorized callers are rejected immediately — never hitting cache or audit backend calls. Next sits <code>CachingStorageProxy</code>, then <code>LoggingStorageDecorator</code>, and finally the cloud <code>Adapter</code>.</li>
+  <li><strong>Cache Hit Short-Circuit:</strong> On <code>Read 2</code>, <code>CachingStorageProxy</code> returns a defensive copy from memory without even triggering <code>LoggingStorageDecorator</code>'s backend download call or <code>AwsS3Sdk.getObject()</code>.</li>
+  <li><strong>Consistent Defensive Copying:</strong> Both storage adapters and the cache return <code>Arrays.copyOf(...)</code> so a caller mutating the returned <code>byte[]</code> can never corrupt cached or stored bytes.</li>
+  <li><strong>Seamless Provider Switch:</strong> Switching from <code>"S3"</code> to <code>"GCS"</code> reuses the exact same security, caching, and logging layers with zero code duplication.</li>
+</ol>
+
+<h2 id="testing-edge-cases">Testing Scenarios &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Scenario</th>
+        <th>Input / Setup</th>
+        <th>Expected Behavior</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>VIEWER Upload Attempt</td>
+        <td><code>Role.VIEWER</code> calls <code>upload()</code></td>
+        <td>Throws <code>SecurityException</code>; cache and backend untouched.</td>
+      </tr>
+      <tr>
+        <td>EDITOR Delete Attempt</td>
+        <td><code>Role.EDITOR</code> calls <code>delete()</code></td>
+        <td>Throws <code>SecurityException</code>; only <code>ADMIN</code> may delete.</td>
+      </tr>
+      <tr>
+        <td>Cache Eviction on Overwrite</td>
+        <td>Download → Upload new bytes → Download</td>
+        <td>Cache invalidated on upload; second download fetches fresh bytes.</td>
+      </tr>
+      <tr>
+        <td>Missing File Key</td>
+        <td><code>download("missing.txt")</code></td>
+        <td>Adapter throws <code>IllegalArgumentException</code>; nothing cached.</td>
+      </tr>
+      <tr>
+        <td>Caller Mutates Returned Array</td>
+        <td><code>bytes[0] = 0;</code> after download</td>
+        <td>Defensive copy prevents corrupting cached or stored data.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. In this project, both AccessControlStorageProxy and LoggingStorageDecorator wrap StorageService. What distinguishes Proxy from Decorator?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Intent is the difference:</strong> <code>AccessControlStorageProxy</code> and <code>CachingStorageProxy</code> <em>control access and lifecycle</em> — they can reject a call or return a cached result without calling the delegate. <code>LoggingStorageDecorator</code> <em>enhances behavior</em> transparently while always forwarding the request.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why should AccessControlStorageProxy wrap CachingStorageProxy instead of the reverse?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Security must execute <em>before</em> caching. If caching sat outside access control, a cached response or write check could accidentally bypass authorization rules, leaking data or accepting forbidden mutations.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How would you handle 2 GB video uploads in a production version of this architecture?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Replace <code>byte[]</code> with streaming <code>InputStream</code>/<code>OutputStream</code> (or pre-signed S3/GCS upload URLs) so files never load completely into JVM heap memory, and bypass <code>CachingStorageProxy</code> for objects above a configurable max cache size (e.g., 5 MB).</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-proj-file-storage">
+  <script type="application/json">
+    {
+      "title": "Project 5: File Storage Integration Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which pattern allows S3StorageAdapter and GcsStorageAdapter to expose identical upload/download/delete methods despite different cloud SDK APIs?",
+          "options": ["Proxy", "Adapter", "State", "Command"],
+          "answer": 1,
+          "explanation": "Adapter translates incompatible vendor SDKs (AwsS3Sdk, GcsSdk) into the common StorageService interface."
+        },
+        {
+          "type": "True / False",
+          "question": "CachingStorageProxy should keep the old cached byte[] after a user overwrites the same key with upload().",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Retaining old bytes would serve stale downloads; upload() and delete() must evict the key from the cache."
+        },
+        {
+          "type": "Scenario",
+          "question": "A user with Role.EDITOR attempts to delete a production PDF. Which component stops the request?",
+          "options": ["S3StorageAdapter", "LoggingStorageDecorator", "AccessControlStorageProxy", "LocalDiskStorage"],
+          "answer": 2,
+          "explanation": "AccessControlStorageProxy acts as a Protection Proxy allowing only Role.ADMIN to invoke delete()."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why does StorageService return defensive copies via Arrays.copyOf() in both adapters and the cache?",
+          "options": [
+            "To double memory usage intentionally.",
+            "To prevent callers from mutating the returned byte[] and corrupting stored or cached file contents.",
+            "Because Java 17 forbids returning byte[] directly.",
+            "To convert bytes to UTF-8 strings automatically."
+          ],
+          "answer": 1,
+          "explanation": "Defensive copying preserves immutability of cached and in-memory stored payloads."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Course Complete</h2>
+<div class="card">
+  <ul>
+    <li><strong>Five patterns working as one stack:</strong> Factory wires AccessControl Proxy → Caching Proxy → Logging Decorator → Cloud Adapter/Strategy cleanly.</li>
+    <li><strong>Related Pattern Chapters:</strong> <a href="#/chapter/design-patterns/adapter">Adapter</a> · <a href="#/chapter/design-patterns/proxy">Proxy</a> · <a href="#/chapter/design-patterns/decorator">Decorator</a> · <a href="#/chapter/design-patterns/factory-method">Factory Method</a></li>
+    <li><strong>Navigation:</strong> <a href="#/chapter/design-patterns/project-logging-framework">← Project 4: Logging Framework</a> · <a href="#/chapter/design-patterns/intro">Back to Design Patterns Intro →</a></li>
+  </ul>
+</div>

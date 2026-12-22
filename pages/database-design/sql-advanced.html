@@ -1,0 +1,442 @@
+<!-- Phase 5 Batch 1, Chapter 4: Advanced SQL (MySQL 8+) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Advanced SQL — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>CTEs (<code>WITH</code>):</strong> Named temporary result sets scoped to a single query — dramatically cleaner than deeply nested subqueries. <em>Recursive CTEs</em> walk trees/graphs (org charts, category trees, date spines) using anchor + <code>UNION ALL</code> + recursive member.</li>
+      <li><strong>Window Functions (<code>OVER (...)</code>):</strong> Compute rankings, running totals, and row-to-row comparisons <em>without collapsing rows</em> like <code>GROUP BY</code>. Evaluated after <code>HAVING</code> and before <code>ORDER BY</code>.</li>
+      <li><strong>Ranking Trio (ties of 100, 100, 90):</strong> <code>ROW_NUMBER()</code> → <code>1, 2, 3</code> (unique); <code>RANK()</code> → <code>1, 1, 3</code> (leaves gap); <code>DENSE_RANK()</code> → <code>1, 1, 2</code> (no gap!).</li>
+      <li><strong><code>LAG</code> / <code>LEAD</code>:</strong> Read previous or next row's value inside a partition (day-over-day delta, session gaps, churn detection).</li>
+      <li><strong>Set Operators (MySQL 8.0.31+):</strong> <code>UNION</code> (distinct), <code>UNION ALL</code> (fast, keeps dupes), <code>INTERSECT</code> (common rows), and <code>EXCEPT</code> (rows in first query only). <code>INTERSECT</code> and <code>EXCEPT</code> landed natively in <strong>MySQL 8.0.31</strong>!</li>
+      <li><strong>Programmability Trade-off:</strong> Views simplify reads; Temp Tables hold session-scoped intermediate results; Stored Procedures, Functions, Triggers, and Events add DB-side logic — use sparingly so business rules stay testable in version-controlled application code.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Structure readable multi-step queries with <strong>CTEs</strong> and traverse hierarchies or generate date sequences with <strong>Recursive CTEs</strong>.</li>
+    <li>Master <strong>Window Functions</strong>: <code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>LEAD</code>, <code>LAG</code>, <code>PARTITION BY</code>, <code>OVER</code>, and running aggregates.</li>
+    <li>Write conditional pivots and classifications with <strong><code>CASE</code></strong> and combine datasets with <strong><code>UNION</code>, <code>UNION ALL</code>, <code>INTERSECT</code>, and <code>EXCEPT</code></strong> (MySQL 8.0.31+).</li>
+    <li>Evaluate <strong>Views, Stored Procedures, Functions, Triggers, Events, and Temporary Tables</strong> and know when to use — or avoid — each in production.</li>
+  </ul>
+</div>
+
+<h2 id="ctes"><span class="level-tag level-1">Level 1 – Beginner</span> Common Table Expressions (CTEs) &amp; Recursive CTEs</h2>
+
+<p>A <strong>Common Table Expression (CTE)</strong> introduced in MySQL 8.0 defines a readable, named virtual result set using the <code>WITH</code> clause. Unlike nested derived tables buried inside <code>FROM</code>, CTEs read naturally from top to bottom and can be referenced multiple times within the same query.</p>
+
+<pre><code class="language-sql">-- Non-recursive CTE pipeline: find top-spending customers above the average LTV
+WITH paid_orders AS (
+    SELECT customer_id, total_amount, placed_at
+    FROM orders
+    WHERE status IN ('PAID', 'SHIPPED', 'DELIVERED')
+),
+customer_ltv AS (
+    SELECT
+        customer_id,
+        COUNT(*)                  AS order_count,
+        SUM(total_amount)         AS total_spend
+    FROM paid_orders
+    GROUP BY customer_id
+),
+avg_ltv AS (
+    SELECT AVG(total_spend) AS overall_avg FROM customer_ltv
+)
+SELECT
+    c.full_name,
+    l.order_count,
+    ROUND(l.total_spend, 2) AS total_spend
+FROM customer_ltv l
+JOIN avg_ltv a      ON l.total_spend &gt; a.overall_avg
+JOIN customers c    ON c.customer_id = l.customer_id
+ORDER BY l.total_spend DESC;</code></pre>
+
+<h3>Recursive CTEs (Trees, Hierarchies &amp; Date Spines)</h3>
+<p>A <code>WITH RECURSIVE</code> CTE contains an <strong>anchor query</strong> (base case), a <code>UNION ALL</code>, and a <strong>recursive query</strong> that references the CTE itself until no new rows are produced (MySQL caps recursion depth with <code>cte_max_recursion_depth</code>, defaulting to 1,000).</p>
+
+<pre><code class="language-sql">-- 1. Walk a product category tree (root -&gt; child -&gt; grandchild)
+WITH RECURSIVE category_tree AS (
+    -- Anchor: top-level categories
+    SELECT category_id, name, parent_id, 0 AS depth, CAST(name AS CHAR(500)) AS path
+    FROM categories
+    WHERE parent_id IS NULL
+
+    UNION ALL
+
+    -- Recursive step: attach direct children
+    SELECT c.category_id, c.name, c.parent_id, ct.depth + 1, CONCAT(ct.path, ' &gt; ', c.name)
+    FROM categories c
+    INNER JOIN category_tree ct ON c.parent_id = ct.category_id
+)
+SELECT category_id, depth, path
+FROM category_tree
+ORDER BY path;
+
+-- 2. Generate a 7-day calendar spine (useful to fill zero-order days in charts)
+WITH RECURSIVE date_spine AS (
+    SELECT DATE('2025-05-01') AS dt
+    UNION ALL
+    SELECT DATE_ADD(dt, INTERVAL 1 DAY)
+    FROM date_spine
+    WHERE dt &lt; '2025-05-07'
+)
+SELECT dt FROM date_spine;</code></pre>
+
+<h2 id="window-functions"><span class="level-tag level-2">Level 2 – Technical</span> Window Functions (OVER, PARTITION BY, Ranking, LEAD/LAG)</h2>
+
+<p>Unlike <code>GROUP BY</code>, which collapses rows into one summary row per group, a <strong>window function</strong> computes a value across a "window" of related rows while <strong>keeping every original row intact</strong>.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>Purpose</th>
+        <th>Output on Scores <code>[100, 100, 90]</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>ROW_NUMBER()</code></td>
+        <td>Strict sequential integer per partition (breaks ties arbitrarily unless <code>ORDER BY</code> is unique)</td>
+        <td><code>1, 2, 3</code></td>
+      </tr>
+      <tr>
+        <td><code>RANK()</code></td>
+        <td>Same rank for ties, <strong>skips</strong> subsequent rank numbers (competition ranking)</td>
+        <td><code>1, 1, 3</code></td>
+      </tr>
+      <tr>
+        <td><code>DENSE_RANK()</code></td>
+        <td>Same rank for ties, <strong>no gaps</strong> in ranking numbers (classic "Nth highest" choice!)</td>
+        <td><code>1, 1, 2</code></td>
+      </tr>
+      <tr>
+        <td><code>LAG(col, n, default)</code></td>
+        <td>Reads value from <code>n</code> rows <em>before</em> the current row in the partition</td>
+        <td>Used for previous order / MoM delta</td>
+      </tr>
+      <tr>
+        <td><code>LEAD(col, n, default)</code></td>
+        <td>Reads value from <code>n</code> rows <em>after</em> the current row in the partition</td>
+        <td>Used for next event / session end</td>
+      </tr>
+      <tr>
+        <td><code>SUM / AVG / COUNT OVER(...)</code></td>
+        <td>Running totals, moving averages, or partition share-of-total without self-joins</td>
+        <td>Cumulative revenue, 7-day rolling avg</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre><code class="language-sql">-- Comprehensive Window Functions query on E-commerce orders:
+-- Ranks each customer's orders, computes previous order amount, and running cumulative spend
+SELECT
+    customer_id,
+    order_id,
+    placed_at,
+    total_amount,
+    ROW_NUMBER() OVER (PARTITION BY customer_id ORDER BY placed_at, order_id) AS order_seq,
+    RANK()       OVER (ORDER BY total_amount DESC)                             AS amount_rank,
+    DENSE_RANK() OVER (ORDER BY total_amount DESC)                             AS amount_dense_rank,
+    LAG(total_amount, 1, 0.00) OVER (
+        PARTITION BY customer_id ORDER BY placed_at, order_id
+    )                                                                          AS prev_order_amount,
+    LEAD(placed_at) OVER (
+        PARTITION BY customer_id ORDER BY placed_at, order_id
+    )                                                                          AS next_order_at,
+    SUM(total_amount) OVER (
+        PARTITION BY customer_id ORDER BY placed_at, order_id
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    )                                                                          AS running_spend
+FROM orders
+WHERE status IN ('PAID', 'SHIPPED', 'DELIVERED')
+ORDER BY customer_id, placed_at;</code></pre>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#128161; Why You Cannot Filter a Window Function in <code>WHERE</code></div>
+  <p>Window functions execute <em>after</em> <code>WHERE</code>, <code>GROUP BY</code>, and <code>HAVING</code>. To keep only <code>rn = 1</code> (e.g., Top N per group), wrap the windowed query in a CTE or derived table and filter <code>WHERE rn = 1</code> in the outer query.</p>
+</div>
+
+<h2 id="case-and-set-ops"><span class="level-tag level-3">Level 3 – Deep Dive</span> CASE Expressions &amp; Set Operators (MySQL 8.0.31+)</h2>
+
+<h3>Conditional Logic &amp; Pivoting with <code>CASE</code></h3>
+<p><code>CASE</code> gives SQL inline <code>if / else if / else</code> branching and enables clean <strong>conditional aggregation</strong> (turning row statuses into summary columns in one single table scan):</p>
+
+<pre><code class="language-sql">-- Segment orders AND pivot status counts in a single pass
+SELECT
+    customer_id,
+    COUNT(*)                                                                  AS total_orders,
+    SUM(CASE WHEN status = 'PAID'      THEN 1 ELSE 0 END)                     AS paid_cnt,
+    SUM(CASE WHEN status = 'SHIPPED'   THEN 1 ELSE 0 END)                     AS shipped_cnt,
+    SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END)                     AS cancelled_cnt,
+    CASE
+        WHEN SUM(total_amount) &gt;= 1000 THEN 'VIP'
+        WHEN SUM(total_amount) &gt;= 300  THEN 'REGULAR'
+        ELSE 'NEW'
+    END                                                                       AS customer_tier
+FROM orders
+GROUP BY customer_id;</code></pre>
+
+<h3>Set Operators: UNION, UNION ALL, INTERSECT &amp; EXCEPT</h3>
+<p>Every branch in a set operation must return the <strong>exact same number of columns</strong> with compatible data types. Column names come from the first <code>SELECT</code>.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Operator</th>
+        <th>Behavior</th>
+        <th>MySQL Support</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>UNION</code></td>
+        <td>Combines both result sets and <strong>removes duplicate rows</strong> (triggers sort/hash dedup).</td>
+        <td>All MySQL versions</td>
+      </tr>
+      <tr>
+        <td><code>UNION ALL</code></td>
+        <td>Combines both result sets and <strong>keeps all duplicates</strong> (faster — prefer when disjoint).</td>
+        <td>All MySQL versions</td>
+      </tr>
+      <tr>
+        <td><code>INTERSECT</code></td>
+        <td>Returns only rows present in <strong>both</strong> result sets (deduplicated unless <code>INTERSECT ALL</code>).</td>
+        <td><strong>MySQL 8.0.31+</strong> (older versions used <code>INNER JOIN</code>/<code>EXISTS</code>)</td>
+      </tr>
+      <tr>
+        <td><code>EXCEPT</code></td>
+        <td>Returns rows in the <strong>first</strong> result set that do <strong>not</strong> appear in the second.</td>
+        <td><strong>MySQL 8.0.31+</strong> (older versions used <code>NOT EXISTS</code>/<code>LEFT JOIN IS NULL</code>)</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre><code class="language-sql">-- Customers who ordered in BOTH 2024 AND 2025 (MySQL 8.0.31+)
+SELECT customer_id FROM orders WHERE YEAR(placed_at) = 2024
+INTERSECT
+SELECT customer_id FROM orders WHERE YEAR(placed_at) = 2025;
+
+-- Churned customers: ordered in 2024, did NOT order in 2025 (MySQL 8.0.31+)
+SELECT customer_id FROM orders WHERE YEAR(placed_at) = 2024
+EXCEPT
+SELECT customer_id FROM orders WHERE YEAR(placed_at) = 2025;</code></pre>
+
+<h2 id="programmability"><span class="level-tag level-4">Level 4 – Production</span> Views, Stored Procedures, Functions, Triggers, Events &amp; Temp Tables</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Object</th>
+        <th>What It Does</th>
+        <th>Production Best Practice / Caution</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>View</strong></td>
+        <td>Saved virtual <code>SELECT</code> query treated like a table.</td>
+        <td>Great for hiding PII columns or sharing canonical BI definitions; avoid stacking 5 nested views (hurts optimizer visibility).</td>
+      </tr>
+      <tr>
+        <td><strong>Temporary Table</strong></td>
+        <td>Session-scoped table created via <code>CREATE TEMPORARY TABLE</code>; auto-dropped on disconnect.</td>
+        <td>Useful in complex batch ETL scripts where indexing an intermediate result beats re-evaluating a CTE repeatedly.</td>
+      </tr>
+      <tr>
+        <td><strong>Stored Procedure</strong></td>
+        <td>Precompiled routine called via <code>CALL proc(...)</code>; supports <code>IN/OUT</code> params &amp; transactions.</td>
+        <td>Reduces network round-trips for bulk batch jobs, but harder to unit-test, version, and horizontally scale than app-tier services.</td>
+      </tr>
+      <tr>
+        <td><strong>User-Defined Function (UDF)</strong></td>
+        <td>Scalar routine returning a single value inside <code>SELECT</code>/<code>WHERE</code>.</td>
+        <td>Keep deterministic and side-effect-free; calling a function inside <code>WHERE col = fn(x)</code> is fine, but <code>WHERE fn(col) = x</code> breaks index usage.</td>
+      </tr>
+      <tr>
+        <td><strong>Trigger</strong></td>
+        <td>Runs automatically <code>BEFORE</code>/<code>AFTER</code> <code>INSERT</code>, <code>UPDATE</code>, or <code>DELETE</code>.</td>
+        <td>Useful for lightweight audit logs or updating <code>updated_at</code>; dangerous for hidden cross-table mutations (hard to debug, adds write latency).</td>
+      </tr>
+      <tr>
+        <td><strong>Scheduled Event</strong></td>
+        <td>MySQL's built-in cron (<code>CREATE EVENT</code>) running SQL on a schedule.</td>
+        <td>Handy for expiring old temp tokens/sessions; ensure <code>event_scheduler = ON</code> and monitor failures explicitly.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre><code class="language-sql">-- 1. View: expose customer summary without sensitive fields
+CREATE OR REPLACE VIEW v_customer_order_summary AS
+SELECT
+    c.customer_id,
+    c.full_name,
+    c.country,
+    COUNT(o.order_id)              AS order_count,
+    COALESCE(SUM(o.total_amount), 0) AS lifetime_spend
+FROM customers c
+LEFT JOIN orders o ON c.customer_id = o.customer_id
+GROUP BY c.customer_id, c.full_name, c.country;
+
+-- 2. Temporary Table: session-scoped scratchpad for ETL / analytics
+CREATE TEMPORARY TABLE tmp_high_value_buyers AS
+SELECT customer_id, SUM(total_amount) AS spend
+FROM orders
+WHERE status = 'PAID'
+GROUP BY customer_id
+HAVING spend &gt;= 500;
+
+-- 3. Stored Function: deterministic tax calculator
+DELIMITER //
+CREATE FUNCTION fn_calc_tax(amount DECIMAL(12,2), rate DECIMAL(5,4))
+RETURNS DECIMAL(12,2)
+DETERMINISTIC
+BEGIN
+    RETURN ROUND(amount * rate, 2);
+END //
+DELIMITER ;
+
+-- 4. Stored Procedure: adjust inventory safely with explicit error check
+DELIMITER //
+CREATE PROCEDURE sp_restock_product(IN p_id BIGINT UNSIGNED, IN p_qty INT UNSIGNED)
+BEGIN
+    UPDATE products
+    SET stock_qty = stock_qty + p_qty
+    WHERE product_id = p_id;
+END //
+DELIMITER ;
+
+-- 5. Trigger: audit price changes automatically
+CREATE TABLE price_audit (
+    audit_id    BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    product_id  BIGINT UNSIGNED NOT NULL,
+    old_price   DECIMAL(12,2)   NOT NULL,
+    new_price   DECIMAL(12,2)   NOT NULL,
+    changed_at  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+DELIMITER //
+CREATE TRIGGER trg_product_price_audit
+AFTER UPDATE ON products
+FOR EACH ROW
+BEGIN
+    IF OLD.unit_price &lt;&gt; NEW.unit_price THEN
+        INSERT INTO price_audit (product_id, old_price, new_price)
+        VALUES (NEW.product_id, OLD.unit_price, NEW.unit_price);
+    END IF;
+END //
+DELIMITER ;
+
+-- 6. Event: nightly purge of cancelled orders older than 2 years
+CREATE EVENT IF NOT EXISTS ev_purge_old_cancelled
+ON SCHEDULE EVERY 1 DAY
+STARTS CURRENT_TIMESTAMP + INTERVAL 1 HOUR
+DO
+    DELETE FROM orders
+    WHERE status = 'CANCELLED'
+      AND placed_at &lt; NOW() - INTERVAL 2 YEAR;</code></pre>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Explain the exact difference between ROW_NUMBER(), RANK(), and DENSE_RANK().</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Given ordered values <code>[500, 500, 400, 300]</code>: <code>ROW_NUMBER()</code> assigns strictly unique positions <code>1, 2, 3, 4</code>. <code>RANK()</code> ties identical values and skips the next number (<code>1, 1, 3, 4</code>). <code>DENSE_RANK()</code> ties identical values with <em>no gaps</em> (<code>1, 1, 2, 3</code>) — making it the standard choice for "find the Nth highest salary/price" problems.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why should you prefer UNION ALL over UNION when you know results don't overlap?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>UNION</code> must deduplicate the combined result set, forcing MySQL to sort or hash-materialize all rows in memory or on disk. <code>UNION ALL</code> simply streams rows from each branch sequentially with zero deduplication overhead.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why do modern backend teams minimize business logic in Stored Procedures and Triggers?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Triggers create invisible side effects (an <code>UPDATE</code> unexpectedly inserts/updates other tables, complicating debugging and lock contention). Stored procedures couple compute to the stateful database tier, which is much harder to horizontally scale, code-review, unit-test, and roll back cleanly than stateless application microservices.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="db-sql-advanced">
+  <script type="application/json">
+    {
+      "title": "Advanced SQL Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "For salaries [90000, 90000, 80000], what values does DENSE_RANK() OVER (ORDER BY salary DESC) assign?",
+          "options": [
+            "1, 2, 3",
+            "1, 1, 3",
+            "1, 1, 2",
+            "2, 2, 1"
+          ],
+          "answer": 2,
+          "explanation": "DENSE_RANK() gives equal salaries the same rank without leaving gaps, producing 1, 1, 2."
+        },
+        {
+          "type": "True / False",
+          "question": "MySQL added native support for INTERSECT and EXCEPT set operators starting in MySQL 8.0.31.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Prior to MySQL 8.0.31, developers had to emulate INTERSECT with INNER JOIN/EXISTS and EXCEPT with NOT EXISTS/LEFT JOIN IS NULL."
+        },
+        {
+          "type": "Scenario",
+          "question": "You want to compare each customer's order total to their immediately preceding order total WITHOUT collapsing rows. Which function fits best?",
+          "options": [
+            "GROUP BY order_id",
+            "LAG(total_amount) OVER (PARTITION BY customer_id ORDER BY placed_at)",
+            "FIRST_VALUE(order_id) without PARTITION BY",
+            "COUNT(DISTINCT total_amount)"
+          ],
+          "answer": 1,
+          "explanation": "LAG() accesses the previous row within each customer's chronologically ordered partition while preserving every order row."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which query pattern cleanly solves 'Top 3 most expensive products per category' in MySQL 8+?",
+          "options": [
+            "SELECT * FROM products GROUP BY category LIMIT 3",
+            "Wrap DENSE_RANK() or ROW_NUMBER() OVER (PARTITION BY category ORDER BY unit_price DESC) in a CTE and filter WHERE rnk <= 3",
+            "Use CROSS JOIN products with LIMIT 3",
+            "Put ROW_NUMBER() directly inside the WHERE clause"
+          ],
+          "answer": 1,
+          "explanation": "Window functions cannot appear in WHERE directly, so compute the partition rank in a CTE/derived table and filter in the outer SELECT."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li>Use <strong>CTEs</strong> for readable multi-stage queries and <strong>Recursive CTEs</strong> for hierarchies and date spines.</li>
+    <li>Master <strong>Window Functions</strong> (<code>ROW_NUMBER</code>, <code>RANK</code>, <code>DENSE_RANK</code>, <code>LAG</code>, <code>LEAD</code>, running <code>SUM</code>) — they power the majority of senior SQL interview questions.</li>
+    <li>Use <code>UNION ALL</code> for speed, <code>INTERSECT</code>/<code>EXCEPT</code> on MySQL 8.0.31+, and keep database-side triggers/procedures lean and transparent.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/sql-lab">Interactive SQL Practice Lab &amp; Guided Exercises →</a></li>
+  </ul>
+</div>

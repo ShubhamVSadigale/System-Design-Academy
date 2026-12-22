@@ -1,0 +1,748 @@
+<!-- Phase 4 Practical Project 2: Multi-Channel Notification Framework -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Notification Framework — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Deliver templated Email, SMS, and Push notifications respecting user opt-in preferences, multiple third-party providers (SendGrid/SES, Twilio, FCM), transient retries, and delivery analytics.</li>
+      <li><strong>6 Earned Patterns:</strong> <strong>Chain of Responsibility</strong> (preference, quiet-hours &amp; content validation pipeline), <strong>Strategy</strong> (channel delivery semantics &amp; templating), <strong>Factory</strong> (provider selection &amp; switching), <strong>Adapter</strong> (normalizes SendGrid/Twilio/FCM SDKs), <strong>Decorator</strong> (retry + metrics logging), <strong>Observer</strong> (delivery telemetry &amp; dead-letter alerting).</li>
+      <li><strong>Key Design Win:</strong> Users opt out of SMS marketing without disabling critical OTP alerts — handled cleanly inside the Chain of Responsibility before any provider SDK is ever called.</li>
+      <li><strong>Provider Switching:</strong> Swapping SendGrid for AWS SES is a single factory config change with zero edits to notification handlers or templates.</li>
+      <li><strong>Pitfall to Avoid:</strong> Never render user-supplied HTML unescaped into email bodies, and never retry invalid phone numbers or unsubscribed addresses.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Build</div>
+  <p>By completing this project, you will be able to:</p>
+  <ul>
+    <li>Design a multi-channel notification platform separating <strong>filtering/validation</strong> (Chain of Responsibility) from <strong>delivery</strong> (Strategy + Adapter).</li>
+    <li>Support runtime <strong>provider switching</strong> (e.g., SendGrid ↔ AWS SES) cleanly through a <strong>Factory</strong> registry.</li>
+    <li>Layer retry and audit observability via <strong>Decorator</strong> and broadcast delivery events using <strong>Observer</strong>.</li>
+    <li>Render reusable templates cleanly using immutable Java 17 records and safe placeholder substitution.</li>
+  </ul>
+</div>
+
+<h2 id="overview"><span class="level-tag level-1">Level 1 – Problem</span> System Overview &amp; Requirements</h2>
+
+<p>Every product starts by sending a single welcome email — and within six months it needs order confirmations via Email, OTP codes via SMS, shipping updates via Push, user opt-out settings, quiet hours, reusable templates, provider failover from SendGrid to SES, and retries when Twilio times out. Hardcoding all of those concerns inside one <code>NotificationService</code> guarantees frequent outages whenever marketing tweaks a template or ops swaps an SMS vendor.</p>
+
+<h3 id="requirements">Functional &amp; Non-Functional Requirements</h3>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Category</th>
+        <th>Requirement</th>
+        <th>Acceptance Criterion</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FR-1</strong></td>
+        <td>Multi-Channel</td>
+        <td>Send notifications over Email, SMS, and Push channels.</td>
+        <td>Single <code>dispatch(request)</code> call routes to the requested channel automatically.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-2</strong></td>
+        <td>Templates</td>
+        <td>Render message subjects and bodies from named templates with key-value variables.</td>
+        <td>Missing required template throws <code>IllegalArgumentException</code> clearly.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-3</strong></td>
+        <td>User Preferences</td>
+        <td>Respect per-channel opt-outs and quiet hours for non-critical messages.</td>
+        <td><code>CRITICAL</code> alerts (e.g., OTP) bypass quiet hours; marketing messages are skipped cleanly.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-4</strong></td>
+        <td>Provider Switching</td>
+        <td>Switch between providers (e.g., SendGrid vs SES) via configuration without changing business code.</td>
+        <td>Calling <code>switchProvider(EMAIL, "SES")</code> routes the next email through SES immediately.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-1</strong></td>
+        <td>Resilience</td>
+        <td>Retry transient delivery failures up to configured attempts.</td>
+        <td>Permanent failures (invalid recipient) stop immediately with zero wasted retries.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-2</strong></td>
+        <td>Observability</td>
+        <td>Track sent, skipped, and failed delivery outcomes for analytics and alerting.</td>
+        <td>Observers receive immutable <code>DeliveryEvent</code> objects for every notification outcome.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-3</strong></td>
+        <td>Extensibility</td>
+        <td>Add a new channel (e.g., Slack/WhatsApp) or validation rule independently.</td>
+        <td>No existing handler, adapter, or observer requires modification.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="design-reasoning"><span class="level-tag level-2">Level 2 – Architecture</span> Design Reasoning: Why Every Pattern Is Earned</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Concrete Problem It Solves Here</th>
+        <th>Why It Beats Naive Procedural Code</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Chain of Responsibility</strong></td>
+        <td>Runs sequential pre-delivery gates: Recipient Validation → User Preference Check → Quiet Hours Filter.</td>
+        <td>Each gate can short-circuit cleanly with a typed <code>SKIPPED</code> or <code>REJECTED</code> reason, and new gates (rate limit, dedup) plug in without rewriting the core method.</td>
+      </tr>
+      <tr>
+        <td><strong>Strategy</strong></td>
+        <td>Encapsulates channel-specific formatting and template rendering behavior across Email, SMS, and Push.</td>
+        <td>Prevents giant <code>switch (channel)</code> blocks mixing HTML email headers, 160-char SMS truncation, and push payload titles.</td>
+      </tr>
+      <tr>
+        <td><strong>Factory</strong></td>
+        <td>Resolves the active <code>NotificationProvider</code> per channel (e.g., SendGrid vs SES) and wraps it with decorators.</td>
+        <td>Centralizes vendor selection so provider failover or A/B routing happens in one place.</td>
+      </tr>
+      <tr>
+        <td><strong>Adapter</strong></td>
+        <td>Wraps incompatible SDKs (<code>SendGridClient</code>, <code>SesClient</code>, <code>TwilioClient</code>, <code>FcmClient</code>) behind <code>NotificationProvider</code>.</td>
+        <td>Insulates templates and orchestration from SDK-specific parameters, status codes, and exceptions.</td>
+      </tr>
+      <tr>
+        <td><strong>Decorator</strong></td>
+        <td>Adds retry and delivery logging around any provider adapter dynamically.</td>
+        <td>Reuses one retry implementation across all 4 vendors instead of copy-pasting retry loops into each adapter.</td>
+      </tr>
+      <tr>
+        <td><strong>Observer</strong></td>
+        <td>Broadcasts <code>DeliveryEvent</code> updates to metrics counters, audit logs, and dead-letter alert listeners.</td>
+        <td>Keeps analytics and ops alerting decoupled from notification delivery.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Multi-Channel Notification Framework — 6-Pattern Architecture",
+      "subtitle": "Click any class to inspect how Chain of Responsibility, Strategy, Factory, Adapter, Decorator, and Observer cooperate",
+      "classes": [
+        {
+          "id": "service",
+          "name": "NotificationService",
+          "layer": "service",
+          "attributes": ["-filterChain: NotificationFilter", "-templates: TemplateEngine", "-factory: ProviderFactory", "-publisher: DeliveryEventPublisher"],
+          "methods": ["+send(req: NotificationRequest): DeliveryResult"],
+          "responsibility": "Orchestrates pre-flight filter chain, template rendering, strategy formatting, decorated provider dispatch, and observer notification."
+        },
+        {
+          "id": "filter",
+          "name": "NotificationFilter",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": ["-next: NotificationFilter"],
+          "methods": ["+linkWith(next: NotificationFilter): NotificationFilter", "+check(req: NotificationRequest, prefs: UserPreferences): FilterOutcome"],
+          "responsibility": "Chain of Responsibility base handler executing Recipient, Opt-In Preference, and Quiet-Hours checks."
+        },
+        {
+          "id": "strategy",
+          "name": "ChannelStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+channel(): Channel", "+format(req: NotificationRequest, rendered: String): FormattedMessage"],
+          "responsibility": "Strategy formatting rendered templates for Email, SMS, or Push constraints."
+        },
+        {
+          "id": "factory",
+          "name": "ProviderFactory",
+          "layer": "service",
+          "attributes": ["-activeProviders: Map&lt;Channel, String&gt;"],
+          "methods": ["+switchProvider(channel: Channel, providerId: String): void", "+getProvider(channel: Channel): NotificationProvider"],
+          "responsibility": "Factory supporting runtime provider switching (e.g., SendGrid to SES) and applying Retry + Logging decorators."
+        },
+        {
+          "id": "provider",
+          "name": "NotificationProvider",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+name(): String", "+deliver(msg: FormattedMessage): DeliveryResult"],
+          "responsibility": "Unified Target contract implemented by all external SDK Adapters and Decorators."
+        },
+        {
+          "id": "adapter",
+          "name": "SendGridAdapter",
+          "layer": "entity",
+          "attributes": ["-client: SendGridClient"],
+          "methods": ["+deliver(msg: FormattedMessage): DeliveryResult"],
+          "responsibility": "Adapter translating FormattedMessage into SendGrid SDK calls and mapping errors to DeliveryResult."
+        },
+        {
+          "id": "retry",
+          "name": "RetryProviderDecorator",
+          "layer": "entity",
+          "attributes": ["-delegate: NotificationProvider", "-maxAttempts: int"],
+          "methods": ["+deliver(msg: FormattedMessage): DeliveryResult"],
+          "responsibility": "Decorator retrying transient network failures while stopping on permanent rejections."
+        },
+        {
+          "id": "observer",
+          "name": "DeliveryObserver",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+onDelivery(event: DeliveryEvent): void"],
+          "responsibility": "Observer notified on SENT, SKIPPED, or FAILED outcomes for metrics and dead-letter queues."
+        }
+      ],
+      "relations": [
+        { "from": "service", "to": "filter", "type": "association", "label": "runs pipeline" },
+        { "from": "service", "to": "strategy", "type": "dependency", "label": "formats via" },
+        { "from": "service", "to": "factory", "type": "association", "label": "resolves provider" },
+        { "from": "service", "to": "observer", "type": "association", "label": "publishes" },
+        { "from": "factory", "to": "provider", "type": "dependency", "label": "assembles" },
+        { "from": "adapter", "to": "provider", "type": "implements", "label": "implements" },
+        { "from": "retry", "to": "provider", "type": "implements", "label": "wraps" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-text">com.academy.notification/
+├── NotificationFrameworkDemo.java
+├── model/       Channel, Priority, NotificationRequest, UserPreferences, FormattedMessage, DeliveryResult, DeliveryEvent
+├── template/    TemplateEngine
+├── filter/      NotificationFilter, RecipientValidationFilter, PreferenceFilter, QuietHoursFilter
+├── strategy/    ChannelStrategy, EmailStrategy, SmsStrategy, PushStrategy
+├── provider/    NotificationProvider, SendGridClient, SesClient, TwilioClient, FcmClient, *Adapter
+├── decorator/   RetryProviderDecorator, LoggingProviderDecorator
+├── factory/     ProviderFactory
+├── observer/    DeliveryObserver, DeliveryEventPublisher
+└── service/     NotificationService</code></pre>
+
+<pre><code class="language-java">import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+public class NotificationFrameworkDemo {
+
+    // ===== Models =====
+    enum Channel { EMAIL, SMS, PUSH }
+    enum Priority { MARKETING, TRANSACTIONAL, CRITICAL }
+    enum DeliveryStatus { SENT, SKIPPED, FAILED }
+
+    record UserPreferences(String userId, Map&lt;Channel, Boolean&gt; enabledChannels, boolean quietHoursActive) {
+        boolean isAllowed(Channel channel) { return enabledChannels.getOrDefault(channel, true); }
+    }
+
+    record NotificationRequest(
+            String userId,
+            String recipient,
+            Channel channel,
+            Priority priority,
+            String templateId,
+            Map&lt;String, String&gt; variables,
+            UserPreferences preferences
+    ) {}
+
+    record FormattedMessage(Channel channel, String recipient, String subject, String body) {}
+    record DeliveryResult(DeliveryStatus status, boolean transientError, String provider, String message) {}
+    record DeliveryEvent(String userId, Channel channel, DeliveryStatus status, String provider, String detail) {}
+
+    // ===== Template Engine =====
+    static final class TemplateEngine {
+        private final Map&lt;String, String&gt; templates;
+        TemplateEngine(Map&lt;String, String&gt; templates) { this.templates = Map.copyOf(templates); }
+
+        String render(String templateId, Map&lt;String, String&gt; vars) {
+            String raw = templates.get(templateId);
+            if (raw == null) {
+                throw new IllegalArgumentException("Unknown template: " + templateId);
+            }
+            String result = raw;
+            for (var entry : vars.entrySet()) {
+                result = result.replace("{{" + entry.getKey() + "}}", entry.getValue());
+            }
+            return result;
+        }
+    }
+
+    // ===== Chain of Responsibility: Pre-Delivery Filters =====
+    record FilterResult(boolean allowed, String reason) {
+        static FilterResult pass() { return new FilterResult(true, "OK"); }
+        static FilterResult block(String reason) { return new FilterResult(false, reason); }
+    }
+
+    abstract static class NotificationFilter {
+        private NotificationFilter next;
+        NotificationFilter linkWith(NotificationFilter next) {
+            this.next = next;
+            return next;
+        }
+        final FilterResult check(NotificationRequest req) {
+            FilterResult res = doCheck(req);
+            if (!res.allowed() || next == null) {
+                return res;
+            }
+            return next.check(req);
+        }
+        protected abstract FilterResult doCheck(NotificationRequest req);
+    }
+
+    static final class RecipientValidationFilter extends NotificationFilter {
+        @Override protected FilterResult doCheck(NotificationRequest req) {
+            if (req.recipient() == null || req.recipient().isBlank()) {
+                return FilterResult.block("Missing recipient address");
+            }
+            if (req.channel() == Channel.EMAIL &amp;&amp; !req.recipient().contains("@")) {
+                return FilterResult.block("Invalid email recipient: " + req.recipient());
+            }
+            return FilterResult.pass();
+        }
+    }
+
+    static final class PreferenceFilter extends NotificationFilter {
+        @Override protected FilterResult doCheck(NotificationRequest req) {
+            if (req.priority() == Priority.CRITICAL) {
+                return FilterResult.pass(); // OTP / security alerts override opt-out
+            }
+            if (!req.preferences().isAllowed(req.channel())) {
+                return FilterResult.block("User opted out of " + req.channel());
+            }
+            return FilterResult.pass();
+        }
+    }
+
+    static final class QuietHoursFilter extends NotificationFilter {
+        @Override protected FilterResult doCheck(NotificationRequest req) {
+            if (req.priority() == Priority.MARKETING &amp;&amp; req.preferences().quietHoursActive()) {
+                return FilterResult.block("Suppressed during user quiet hours");
+            }
+            return FilterResult.pass();
+        }
+    }
+
+    // ===== Strategy Pattern: Channel Formatting =====
+    interface ChannelStrategy {
+        Channel channel();
+        FormattedMessage format(NotificationRequest req, String renderedBody);
+    }
+
+    static final class EmailStrategy implements ChannelStrategy {
+        @Override public Channel channel() { return Channel.EMAIL; }
+        @Override public FormattedMessage format(NotificationRequest req, String body) {
+            String subject = req.variables().getOrDefault("subject", "Notification");
+            return new FormattedMessage(Channel.EMAIL, req.recipient(), subject, "[HTML] " + body);
+        }
+    }
+
+    static final class SmsStrategy implements ChannelStrategy {
+        @Override public Channel channel() { return Channel.SMS; }
+        @Override public FormattedMessage format(NotificationRequest req, String body) {
+            String truncated = body.length() &gt; 160 ? body.substring(0, 157) + "..." : body;
+            return new FormattedMessage(Channel.SMS, req.recipient(), "", truncated);
+        }
+    }
+
+    static final class PushStrategy implements ChannelStrategy {
+        @Override public Channel channel() { return Channel.PUSH; }
+        @Override public FormattedMessage format(NotificationRequest req, String body) {
+            String title = req.variables().getOrDefault("title", "App Alert");
+            return new FormattedMessage(Channel.PUSH, req.recipient(), title, body);
+        }
+    }
+
+    // ===== Adapter Pattern: External Vendor SDKs =====
+    interface NotificationProvider {
+        String name();
+        DeliveryResult deliver(FormattedMessage message);
+    }
+
+    static final class SendGridClient {
+        private int tempFailures = 1;
+        int postMail(String to, String subject, String html) {
+            if (tempFailures &gt; 0) { tempFailures--; return 503; }
+            return 202;
+        }
+    }
+
+    static final class SesClient {
+        String sendRawEmail(String destination, String subject, String body) {
+            return "SES_MSG_" + Math.abs((destination + subject).hashCode() % 10000);
+        }
+    }
+
+    static final class TwilioClient {
+        boolean sendSms(String phone, String text) { return phone.startsWith("+"); }
+    }
+
+    static final class FcmClient {
+        String push(String deviceToken, String title, String payload) { return "FCM_OK"; }
+    }
+
+    static final class SendGridAdapter implements NotificationProvider {
+        private final SendGridClient client;
+        SendGridAdapter(SendGridClient client) { this.client = client; }
+        @Override public String name() { return "SENDGRID"; }
+        @Override public DeliveryResult deliver(FormattedMessage msg) {
+            int code = client.postMail(msg.recipient(), msg.subject(), msg.body());
+            if (code == 202) return new DeliveryResult(DeliveryStatus.SENT, false, name(), "Accepted (202)");
+            if (code &gt;= 500) return new DeliveryResult(DeliveryStatus.FAILED, true, name(), "HTTP " + code);
+            return new DeliveryResult(DeliveryStatus.FAILED, false, name(), "Rejected HTTP " + code);
+        }
+    }
+
+    static final class SesAdapter implements NotificationProvider {
+        private final SesClient client;
+        SesAdapter(SesClient client) { this.client = client; }
+        @Override public String name() { return "AWS_SES"; }
+        @Override public DeliveryResult deliver(FormattedMessage msg) {
+            String id = client.sendRawEmail(msg.recipient(), msg.subject(), msg.body());
+            return new DeliveryResult(DeliveryStatus.SENT, false, name(), "Sent id=" + id);
+        }
+    }
+
+    static final class TwilioAdapter implements NotificationProvider {
+        private final TwilioClient client;
+        TwilioAdapter(TwilioClient client) { this.client = client; }
+        @Override public String name() { return "TWILIO"; }
+        @Override public DeliveryResult deliver(FormattedMessage msg) {
+            boolean ok = client.sendSms(msg.recipient(), msg.body());
+            return ok ? new DeliveryResult(DeliveryStatus.SENT, false, name(), "SMS delivered")
+                      : new DeliveryResult(DeliveryStatus.FAILED, false, name(), "Invalid phone format");
+        }
+    }
+
+    static final class FcmAdapter implements NotificationProvider {
+        private final FcmClient client;
+        FcmAdapter(FcmClient client) { this.client = client; }
+        @Override public String name() { return "FCM"; }
+        @Override public DeliveryResult deliver(FormattedMessage msg) {
+            String status = client.push(msg.recipient(), msg.subject(), msg.body());
+            return new DeliveryResult(DeliveryStatus.SENT, false, name(), status);
+        }
+    }
+
+    // ===== Decorator Pattern: Retry &amp; Logging =====
+    static final class RetryProviderDecorator implements NotificationProvider {
+        private final NotificationProvider delegate;
+        private final int maxAttempts;
+        RetryProviderDecorator(NotificationProvider delegate, int maxAttempts) {
+            this.delegate = delegate;
+            this.maxAttempts = maxAttempts;
+        }
+        @Override public String name() { return delegate.name(); }
+        @Override public DeliveryResult deliver(FormattedMessage msg) {
+            DeliveryResult last = null;
+            for (int attempt = 1; attempt &lt;= maxAttempts; attempt++) {
+                last = delegate.deliver(msg);
+                if (last.status() == DeliveryStatus.SENT || !last.transientError()) {
+                    return last;
+                }
+                System.out.printf("  [RETRY] %s attempt %d/%d failed: %s%n",
+                        name(), attempt, maxAttempts, last.message());
+            }
+            return last;
+        }
+    }
+
+    static final class LoggingProviderDecorator implements NotificationProvider {
+        private final NotificationProvider delegate;
+        LoggingProviderDecorator(NotificationProvider delegate) { this.delegate = delegate; }
+        @Override public String name() { return delegate.name(); }
+        @Override public DeliveryResult deliver(FormattedMessage msg) {
+            System.out.printf("  [LOG] Dispatching %s to %s via %s%n", msg.channel(), msg.recipient(), name());
+            DeliveryResult result = delegate.deliver(msg);
+            System.out.printf("  [LOG] Outcome=%s detail=%s%n", result.status(), result.message());
+            return result;
+        }
+    }
+
+    // ===== Factory Pattern: Runtime Provider Switching =====
+    static final class ProviderFactory {
+        private final Map&lt;Channel, String&gt; active = new EnumMap&lt;&gt;(Channel.class);
+        private final SendGridClient sendGrid = new SendGridClient();
+        private final SesClient ses = new SesClient();
+        private final TwilioClient twilio = new TwilioClient();
+        private final FcmClient fcm = new FcmClient();
+
+        ProviderFactory() {
+            active.put(Channel.EMAIL, "SENDGRID");
+            active.put(Channel.SMS, "TWILIO");
+            active.put(Channel.PUSH, "FCM");
+        }
+        void switchProvider(Channel channel, String providerName) {
+            active.put(channel, providerName);
+            System.out.printf("  [CONFIG] Switched %s provider to %s%n", channel, providerName);
+        }
+        NotificationProvider getProvider(Channel channel) {
+            String key = active.get(channel);
+            NotificationProvider base = switch (channel) {
+                case EMAIL -&gt; "SES".equals(key) ? new SesAdapter(ses) : new SendGridAdapter(sendGrid);
+                case SMS -&gt; new TwilioAdapter(twilio);
+                case PUSH -&gt; new FcmAdapter(fcm);
+            };
+            return new LoggingProviderDecorator(new RetryProviderDecorator(base, 3));
+        }
+    }
+
+    // ===== Observer Pattern: Delivery Telemetry =====
+    interface DeliveryObserver { void onDelivery(DeliveryEvent event); }
+
+    static final class DeliveryEventPublisher {
+        private final List&lt;DeliveryObserver&gt; observers = new ArrayList&lt;&gt;();
+        void subscribe(DeliveryObserver o) { observers.add(o); }
+        void publish(DeliveryEvent event) { observers.forEach(o -&gt; o.onDelivery(event)); }
+    }
+
+    // ===== Orchestrator =====
+    static final class NotificationService {
+        private final NotificationFilter filterChain;
+        private final TemplateEngine templates;
+        private final Map&lt;Channel, ChannelStrategy&gt; strategies;
+        private final ProviderFactory factory;
+        private final DeliveryEventPublisher publisher;
+
+        NotificationService(NotificationFilter filterChain, TemplateEngine templates,
+                            List&lt;ChannelStrategy&gt; strategies, ProviderFactory factory,
+                            DeliveryEventPublisher publisher) {
+            this.filterChain = filterChain;
+            this.templates = templates;
+            this.strategies = new EnumMap&lt;&gt;(Channel.class);
+            strategies.forEach(s -&gt; this.strategies.put(s.channel(), s));
+            this.factory = factory;
+            this.publisher = publisher;
+        }
+
+        DeliveryResult send(NotificationRequest req) {
+            FilterResult filter = filterChain.check(req);
+            if (!filter.allowed()) {
+                DeliveryResult skipped = new DeliveryResult(DeliveryStatus.SKIPPED, false, "NONE", filter.reason());
+                publisher.publish(new DeliveryEvent(req.userId(), req.channel(), DeliveryStatus.SKIPPED, "NONE", filter.reason()));
+                return skipped;
+            }
+            String rendered = templates.render(req.templateId(), req.variables());
+            FormattedMessage msg = Objects.requireNonNull(strategies.get(req.channel())).format(req, rendered);
+            NotificationProvider provider = factory.getProvider(req.channel());
+            DeliveryResult result = provider.deliver(msg);
+            publisher.publish(new DeliveryEvent(req.userId(), req.channel(), result.status(), result.provider(), result.message()));
+            return result;
+        }
+    }
+
+    public static void main(String[] args) {
+        NotificationFilter chain = new RecipientValidationFilter();
+        chain.linkWith(new PreferenceFilter()).linkWith(new QuietHoursFilter());
+
+        TemplateEngine templates = new TemplateEngine(Map.of(
+                "order_shipped", "Hi {{name}}, order {{orderId}} has shipped!",
+                "otp_alert", "Your verification code is {{code}}."
+        ));
+
+        DeliveryEventPublisher publisher = new DeliveryEventPublisher();
+        publisher.subscribe(e -&gt; System.out.printf("  [METRICS] user=%s channel=%s status=%s provider=%s (%s)%n",
+                e.userId(), e.channel(), e.status(), e.provider(), e.detail()));
+
+        ProviderFactory factory = new ProviderFactory();
+        NotificationService service = new NotificationService(
+                chain, templates, List.of(new EmailStrategy(), new SmsStrategy(), new PushStrategy()),
+                factory, publisher);
+
+        UserPreferences prefs = new UserPreferences("U-1", Map.of(Channel.EMAIL, true, Channel.SMS, false), true);
+
+        System.out.println("=== 1. Email via SendGrid (retries transient 503) ===");
+        service.send(new NotificationRequest("U-1", "rohan@example.com", Channel.EMAIL,
+                Priority.TRANSACTIONAL, "order_shipped",
+                Map.of("subject", "Order Update", "name", "Rohan", "orderId", "ORD-901"), prefs));
+
+        System.out.println("\n=== 2. Marketing SMS (blocked by opt-out preference) ===");
+        service.send(new NotificationRequest("U-1", "+919876543210", Channel.SMS,
+                Priority.MARKETING, "order_shipped",
+                Map.of("name", "Rohan", "orderId", "ORD-901"), prefs));
+
+        System.out.println("\n=== 3. Critical OTP SMS (bypasses opt-out &amp; quiet hours) ===");
+        service.send(new NotificationRequest("U-1", "+919876543210", Channel.SMS,
+                Priority.CRITICAL, "otp_alert", Map.of("code", "482910"), prefs));
+
+        System.out.println("\n=== 4. Switch EMAIL Provider to AWS SES at Runtime ===");
+        factory.switchProvider(Channel.EMAIL, "SES");
+        service.send(new NotificationRequest("U-1", "rohan@example.com", Channel.EMAIL,
+                Priority.TRANSACTIONAL, "order_shipped",
+                Map.of("subject", "Order Update", "name", "Rohan", "orderId", "ORD-902"), prefs));
+    }
+}</code></pre>
+
+<h3 id="expected-output">Expected Deterministic Output</h3>
+
+<pre><code class="language-text">=== 1. Email via SendGrid (retries transient 503) ===
+  [LOG] Dispatching EMAIL to rohan@example.com via SENDGRID
+  [RETRY] SENDGRID attempt 1/3 failed: HTTP 503
+  [LOG] Outcome=SENT detail=Accepted (202)
+  [METRICS] user=U-1 channel=EMAIL status=SENT provider=SENDGRID (Accepted (202))
+
+=== 2. Marketing SMS (blocked by opt-out preference) ===
+  [METRICS] user=U-1 channel=SMS status=SKIPPED provider=NONE (User opted out of SMS)
+
+=== 3. Critical OTP SMS (bypasses opt-out &amp; quiet hours) ===
+  [LOG] Dispatching SMS to +919876543210 via TWILIO
+  [LOG] Outcome=SENT detail=SMS delivered
+  [METRICS] user=U-1 channel=SMS status=SENT provider=TWILIO (SMS delivered)
+
+=== 4. Switch EMAIL Provider to AWS SES at Runtime ===
+  [CONFIG] Switched EMAIL provider to SES
+  [LOG] Dispatching EMAIL to rohan@example.com via AWS_SES
+  [LOG] Outcome=SENT detail=Sent id=SES_MSG_3772
+  [METRICS] user=U-1 channel=EMAIL status=SENT provider=AWS_SES (Sent id=SES_MSG_3772)</code></pre>
+
+<h2 id="execution-walkthrough"><span class="level-tag level-4">Level 4 – Walkthrough</span> Step-by-Step Pattern Cooperation</h2>
+
+<ol>
+  <li><strong>Filter Chain Short-Circuiting:</strong> Every request enters <code>RecipientValidationFilter → PreferenceFilter → QuietHoursFilter</code>. Marketing SMS fails at <code>PreferenceFilter</code>, returning <code>SKIPPED</code> without rendering templates or calling Twilio.</li>
+  <li><strong>Template &amp; Channel Strategy:</strong> Valid requests render placeholders inside <code>TemplateEngine</code> and hand the body to the channel's <code>ChannelStrategy</code> (e.g., 160-character SMS truncation or Email subject attachment).</li>
+  <li><strong>Factory + Adapter + Decorator Stack:</strong> <code>ProviderFactory.getProvider()</code> selects the active adapter (<code>SendGridAdapter</code> or <code>SesAdapter</code>) and wraps it with <code>RetryProviderDecorator</code> and <code>LoggingProviderDecorator</code>. Switching from SendGrid to SES flips one map entry.</li>
+  <li><strong>Observer Telemetry:</strong> Whether sent, skipped, or failed, <code>DeliveryEventPublisher</code> broadcasts an immutable event so analytics and dead-letter handlers stay completely decoupled.</li>
+</ol>
+
+<h2 id="testing-edge-cases">Testing Scenarios &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Scenario</th>
+        <th>Input / Setup</th>
+        <th>Expected Behavior</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Invalid Email Address</td>
+        <td><code>recipient = "not-an-email"</code></td>
+        <td>Blocked by <code>RecipientValidationFilter</code>; status <code>SKIPPED</code>; zero provider calls.</td>
+      </tr>
+      <tr>
+        <td>Critical OTP During Opt-Out</td>
+        <td><code>Priority.CRITICAL</code>, SMS disabled</td>
+        <td>Bypasses <code>PreferenceFilter</code> and <code>QuietHoursFilter</code>; delivered via Twilio.</td>
+      </tr>
+      <tr>
+        <td>Unknown Template ID</td>
+        <td><code>templateId = "missing"</code></td>
+        <td><code>TemplateEngine.render()</code> throws <code>IllegalArgumentException</code>.</td>
+      </tr>
+      <tr>
+        <td>SendGrid HTTP 503</td>
+        <td>Attempt 1 returns 503, attempt 2 returns 202</td>
+        <td>Retried once transparently; final outcome is <code>SENT</code>.</td>
+      </tr>
+      <tr>
+        <td>Malformed Phone Number</td>
+        <td><code>"9876543210"</code> (missing leading <code>+</code>)</td>
+        <td>Twilio adapter marks <code>transientError = false</code>; no wasted retries.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why put user preference checks in Chain of Responsibility instead of inside each Adapter?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Preferences and quiet hours are <strong>domain policy</strong>, not vendor translation. Placing them in a pre-delivery filter chain prevents duplicating policy checks across SendGrid, SES, Twilio, and FCM adapters and guarantees zero unnecessary SDK calls or billing costs for suppressed notifications.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How would you implement automatic provider failover when SendGrid exhausts all retries?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Add a <code>FailoverProviderDecorator</code> implementing <code>NotificationProvider</code> that holds a primary and fallback provider. If the primary returns a transient failure after exhausting retries, it delegates seamlessly to the fallback (e.g., <code>SesAdapter</code>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does this design handle adding WhatsApp notifications?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Add <code>WHATSAPP</code> to <code>Channel</code>, implement <code>WhatsAppStrategy</code> and <code>WhatsAppAdapter</code>, and register it inside <code>ProviderFactory</code>. The filter chain, template engine, decorators, and observers work immediately without modification.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-proj-notification-framework">
+  <script type="application/json">
+    {
+      "title": "Project 2: Notification Framework Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which pattern allows PreferenceFilter and QuietHoursFilter to short-circuit a marketing notification before hitting any provider SDK?",
+          "options": ["Adapter", "Chain of Responsibility", "Observer", "Factory"],
+          "answer": 1,
+          "explanation": "Chain of Responsibility passes the request through sequential filters, allowing any gate to block delivery early."
+        },
+        {
+          "type": "Scenario",
+          "question": "Operations wants to migrate all Email traffic from SendGrid to AWS SES without restarting callers or editing NotificationService. Which component enables this?",
+          "options": ["TemplateEngine", "ProviderFactory", "SmsStrategy", "QuietHoursFilter"],
+          "answer": 1,
+          "explanation": "ProviderFactory owns the active channel-to-provider mapping, so switchProvider(EMAIL, 'SES') swaps vendors centrally."
+        },
+        {
+          "type": "True / False",
+          "question": "A CRITICAL OTP message should be skipped if the user enabled quiet hours for marketing notifications.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Security-critical notifications like OTPs explicitly bypass preference opt-outs and quiet hours."
+        },
+        {
+          "type": "MCQ",
+          "question": "What role does SendGridAdapter play in this framework?",
+          "options": [
+            "Renders HTML templates.",
+            "Translates FormattedMessage into SendGridClient's API and normalizes HTTP status codes into DeliveryResult.",
+            "Stores user opt-out preferences.",
+            "Publishes delivery metrics to dashboards."
+          ],
+          "answer": 1,
+          "explanation": "Adapter forms an anti-corruption boundary isolating vendor SDK signatures and error codes from domain logic."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Project</h2>
+<div class="card">
+  <ul>
+    <li><strong>Pipeline + Delivery Separation:</strong> Chain of Responsibility enforces policy before templates/adapters ever run; Decorator keeps retry and logging DRY across every vendor.</li>
+    <li><strong>Related Pattern Chapters:</strong> <a href="#/chapter/design-patterns/chain-of-responsibility">Chain of Responsibility</a> · <a href="#/chapter/design-patterns/adapter">Adapter</a> · <a href="#/chapter/design-patterns/decorator">Decorator</a></li>
+    <li><strong>Navigation:</strong> <a href="#/chapter/design-patterns/project-payment-processing">← Project 1: Payment Processing</a> · <a href="#/chapter/design-patterns/project-ecommerce-order">Project 3: E-commerce Order →</a></li>
+  </ul>
+</div>

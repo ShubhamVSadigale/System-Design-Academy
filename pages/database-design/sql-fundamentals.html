@@ -1,0 +1,382 @@
+<!-- Phase 5 Batch 1, Chapter 2: SQL Fundamentals -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; SQL Fundamentals — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Logical Query Execution Order:</strong> <code>FROM</code> → <code>WHERE</code> → <code>GROUP BY</code> → <code>HAVING</code> → <code>SELECT</code> → <code>DISTINCT</code> → <code>ORDER BY</code> → <code>LIMIT / OFFSET</code>. (That is why you cannot reference a <code>SELECT</code> alias inside <code>WHERE</code>!)</li>
+      <li><strong>DDL vs DML:</strong> <em>DDL</em> (<code>CREATE</code>, <code>ALTER</code>, <code>DROP</code>, <code>TRUNCATE</code>) defines/modifies schema and auto-commits in MySQL. <em>DML</em> (<code>SELECT</code>, <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>) reads/mutates rows and participates in transactions.</li>
+      <li><strong>NULL Semantics:</strong> <code>NULL</code> means unknown. <code>NULL = NULL</code> evaluates to <code>UNKNOWN</code> (falsy in <code>WHERE</code>). Always use <code>IS NULL</code> / <code>IS NOT NULL</code>. <code>COUNT(*)</code> counts all rows; <code>COUNT(col)</code> skips <code>NULL</code>s.</li>
+      <li><strong>WHERE vs HAVING:</strong> <code>WHERE</code> filters individual rows <em>before</em> grouping (cannot use aggregates). <code>HAVING</code> filters aggregated groups <em>after</em> <code>GROUP BY</code>.</li>
+      <li><strong>Operator Gotchas:</strong> <code>BETWEEN a AND b</code> is <strong>inclusive</strong> on both ends. <code>LIKE '%term%'</code> with a leading wildcard cannot use a standard B+Tree index.</li>
+      <li><strong>Pagination:</strong> <code>LIMIT 20 OFFSET 40</code> skips 40 rows then returns 20. At huge offsets, prefer keyset pagination (<code>WHERE id &gt; last_id LIMIT 20</code>).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Write clean <strong>DDL</strong> (<code>CREATE</code>, <code>ALTER</code>, <code>DROP</code>) and <strong>DML</strong> (<code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, <code>SELECT</code>) statements on the E-commerce schema in MySQL 8+.</li>
+    <li>Filter, sort, deduplicate, and paginate rows using <code>WHERE</code>, <code>DISTINCT</code>, <code>ORDER BY</code>, <code>LIMIT</code>, <code>OFFSET</code>, aliases, and null-safe checks.</li>
+    <li>Apply every SQL operator category: <strong>arithmetic, comparison, logical, <code>BETWEEN</code>, <code>IN</code>, <code>LIKE</code>, <code>EXISTS</code>, and <code>ANY</code>/<code>ALL</code></strong>.</li>
+    <li>Summarize datasets accurately with <strong><code>COUNT</code>, <code>SUM</code>, <code>AVG</code>, <code>MIN</code>, <code>MAX</code>, <code>GROUP BY</code>, and <code>HAVING</code> vs <code>WHERE</code></strong>.</li>
+  </ul>
+</div>
+
+<h2 id="ddl-dml"><span class="level-tag level-1">Level 1 – Beginner</span> SQL Sub-Languages: DDL vs DML</h2>
+
+<p>Structured Query Language (SQL) is a <strong>declarative</strong> language: you describe <em>what</em> result you want, and the DBMS query optimizer determines <em>how</em> to fetch it efficiently. Commands split into clear families:</p>
+
+<ul>
+  <li><strong>DDL (Data Definition Language):</strong> <code>CREATE DATABASE</code>, <code>CREATE TABLE</code>, <code>ALTER TABLE</code>, <code>DROP TABLE</code>, <code>TRUNCATE TABLE</code>. Defines structure. In MySQL, DDL triggers an implicit commit — it cannot be rolled back inside a normal transaction.</li>
+  <li><strong>DML (Data Manipulation Language):</strong> <code>INSERT</code>, <code>UPDATE</code>, <code>DELETE</code>, and <code>SELECT</code> (often also called DQL — Data Query Language). Mutates or queries data rows inside ACID transactions.</li>
+</ul>
+
+<pre><code class="language-sql">-- DDL: Creating and evolving schema
+CREATE DATABASE IF NOT EXISTS ecommerce_db
+  CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+
+ALTER TABLE products
+  ADD COLUMN weight_grams INT UNSIGNED NULL AFTER stock_qty,
+  ADD INDEX idx_products_category (category);
+
+-- DROP removes both data AND table definition permanently
+-- DROP TABLE IF EXISTS temp_import;
+
+-- DML: Inserting sample rows (batch insert is much faster than 1-row loops)
+INSERT INTO customers (email, full_name, country) VALUES
+  ('alice@shop.io', 'Alice Chen', 'US'),
+  ('bob@shop.io',   'Bob Patel',  'IN'),
+  ('carol@shop.io', 'Carol Diaz', 'US'),
+  ('dave@shop.io',  'Dave Kim',   NULL); -- Wait: if country allows NULL
+
+-- Safe UPDATE: always specify a precise WHERE clause!
+UPDATE products
+SET unit_price = unit_price * 0.90
+WHERE category = 'Electronics' AND stock_qty &gt; 50;
+
+-- Safe DELETE: preview with SELECT first before deleting
+DELETE FROM orders
+WHERE status = 'CANCELLED'
+  AND placed_at &lt; '2024-01-01 00:00:00';</code></pre>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#9888;&#65039; <code>DELETE</code> vs <code>TRUNCATE</code> vs <code>DROP</code></div>
+  <p><code>DELETE FROM orders</code> removes rows one by one, fires triggers, logs undo records, and <strong>can be rolled back</strong> (and accepts a <code>WHERE</code> clause). <code>TRUNCATE TABLE orders</code> deallocates data pages instantaneously, resets <code>AUTO_INCREMENT</code>, cannot use <code>WHERE</code>, and <strong>cannot be rolled back</strong> in MySQL. <code>DROP TABLE orders</code> deletes the entire table definition and data.</p>
+</div>
+
+<h2 id="select-core"><span class="level-tag level-2">Level 2 – Technical</span> SELECT, Filtering, Sorting, Aliases, Pagination &amp; NULL</h2>
+
+<p>Understanding SQL's <strong>logical execution order</strong> makes every querying rule click instantly — even though you <em>write</em> <code>SELECT</code> first, the database evaluates it near the end:</p>
+
+<div class="card" style="text-align:center; font-family:monospace; font-size:0.9rem; margin:16px 0;">
+  <strong>1.</strong> FROM / JOIN &rarr; <strong>2.</strong> WHERE &rarr; <strong>3.</strong> GROUP BY &rarr; <strong>4.</strong> HAVING &rarr; <strong>5.</strong> SELECT &rarr; <strong>6.</strong> DISTINCT &rarr; <strong>7.</strong> ORDER BY &rarr; <strong>8.</strong> LIMIT / OFFSET
+</div>
+
+<pre><code class="language-sql">-- Column aliases (AS), DISTINCT, WHERE, ORDER BY, LIMIT / OFFSET
+SELECT DISTINCT
+    customer_id AS cust_id,
+    full_name   AS customer_name,
+    country
+FROM customers
+WHERE is_active = TRUE
+  AND country IS NOT NULL
+ORDER BY customer_name ASC
+LIMIT 10 OFFSET 20; -- Page 3 when page size is 10 (skips first 20 rows)</code></pre>
+
+<p>Notice three crucial subtleties:</p>
+<ul>
+  <li><strong>Aliases in <code>ORDER BY</code> vs <code>WHERE</code>:</strong> Because <code>ORDER BY</code> executes <em>after</em> <code>SELECT</code>, you can write <code>ORDER BY customer_name</code>. You <strong>cannot</strong> write <code>WHERE customer_name = 'Alice Chen'</code> because <code>WHERE</code> runs before <code>SELECT</code> creates the alias.</li>
+  <li><strong><code>NULL</code> Three-Valued Logic:</strong> Every comparison with <code>NULL</code> (<code>=</code>, <code>&lt;&gt;</code>, <code>&lt;</code>, <code>&gt;</code>) returns <code>UNKNOWN</code>, not <code>TRUE</code> or <code>FALSE</code>. Always check with <code>IS NULL</code> or <code>IS NOT NULL</code> (or MySQL's null-safe equality operator <code>&lt;=&gt;</code>). Use <code>COALESCE(a, b, 'fallback')</code> to substitute default values cleanly.</li>
+  <li><strong>Offset Pagination Cost:</strong> <code>LIMIT 20 OFFSET 100000</code> still makes MySQL scan and discard 100,000 rows! For deep feeds, switch to <strong>keyset (cursor) pagination</strong>: <code>WHERE order_id &lt; 58420 ORDER BY order_id DESC LIMIT 20</code>.</li>
+</ul>
+
+<h2 id="sql-operators">Complete SQL Operators Reference</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Category</th>
+        <th>Operators</th>
+        <th>Example (MySQL 8+)</th>
+        <th>Key Nuance / Gotcha</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Arithmetic</strong></td>
+        <td><code>+</code>, <code>-</code>, <code>*</code>, <code>/</code>, <code>%</code> (<code>MOD</code>)</td>
+        <td><code>quantity * price_at_purchase AS line_total</code></td>
+        <td>Any arithmetic involving <code>NULL</code> evaluates to <code>NULL</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Comparison</strong></td>
+        <td><code>=</code>, <code>!=</code> / <code>&lt;&gt;</code>, <code>&lt;</code>, <code>&gt;</code>, <code>&lt;=</code>, <code>&gt;=</code>, <code>&lt;=&gt;</code></td>
+        <td><code>WHERE unit_price &gt;= 49.99</code></td>
+        <td><code>&lt;=&gt;</code> is MySQL's null-safe equals (<code>NULL &lt;=&gt; NULL</code> is <code>1</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Logical</strong></td>
+        <td><code>AND</code>, <code>OR</code>, <code>NOT</code></td>
+        <td><code>WHERE (status = 'PAID' OR status = 'SHIPPED') AND total_amount &gt; 50</code></td>
+        <td><code>AND</code> binds tighter than <code>OR</code>! Always use parentheses when mixing them.</td>
+      </tr>
+      <tr>
+        <td><strong>Range</strong></td>
+        <td><code>BETWEEN low AND high</code></td>
+        <td><code>WHERE unit_price BETWEEN 20 AND 100</code></td>
+        <td><strong>Inclusive</strong> on both ends (<code>&gt;= 20 AND &lt;= 100</code>). Careful with <code>DATETIME</code> upper bounds (prefer <code>&gt;= start AND &lt; next_day</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Set Membership</strong></td>
+        <td><code>IN (...)</code>, <code>NOT IN (...)</code></td>
+        <td><code>WHERE country IN ('US', 'CA', 'GB')</code></td>
+        <td><strong>Trap:</strong> If a <code>NOT IN (subquery)</code> list contains even one <code>NULL</code>, the entire condition returns zero rows!</td>
+      </tr>
+      <tr>
+        <td><strong>Pattern Match</strong></td>
+        <td><code>LIKE</code>, <code>NOT LIKE</code> (<code>%</code>, <code>_</code>)</td>
+        <td><code>WHERE email LIKE '%@shop.io'</code></td>
+        <td><code>%</code> = 0+ chars; <code>_</code> = exactly 1 char. Prefix patterns (<code>'A%'</code>) use B+Tree indexes; leading <code>'%'</code> forces a full scan.</td>
+      </tr>
+      <tr>
+        <td><strong>Existence</strong></td>
+        <td><code>EXISTS</code>, <code>NOT EXISTS</code></td>
+        <td><code>WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id)</code></td>
+        <td>Short-circuits on the first matching row and is completely immune to the <code>NOT IN</code> + <code>NULL</code> bug.</td>
+      </tr>
+      <tr>
+        <td><strong>Quantified</strong></td>
+        <td><code>ANY</code> / <code>SOME</code>, <code>ALL</code></td>
+        <td><code>WHERE unit_price &gt; ALL (SELECT unit_price FROM products WHERE category = 'Books')</code></td>
+        <td><code>&gt; ANY</code> means greater than at least one (i.e. &gt; MIN). <code>&gt; ALL</code> means greater than every value (i.e. &gt; MAX).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre><code class="language-sql">-- Combining EXISTS, ANY/ALL, BETWEEN, IN, and LIKE in real e-commerce queries
+-- 1. Products more expensive than ANY book in the catalog
+SELECT name, category, unit_price
+FROM products
+WHERE unit_price &gt; ANY (
+    SELECT unit_price FROM products WHERE category = 'Books'
+);
+
+-- 2. Customers who have placed at least one PAID order in 2025
+SELECT c.customer_id, c.full_name, c.email
+FROM customers c
+WHERE EXISTS (
+    SELECT 1
+    FROM orders o
+    WHERE o.customer_id = c.customer_id
+      AND o.status = 'PAID'
+      AND o.placed_at &gt;= '2025-01-01'
+      AND o.placed_at &lt;  '2026-01-01'
+);
+
+-- 3. Pattern matching with escape for literal % or _
+SELECT sku, name
+FROM products
+WHERE name LIKE '%50\%%' ESCAPE '\\';</code></pre>
+
+<h2 id="aggregates-groupby"><span class="level-tag level-3">Level 3 – Deep Dive</span> Aggregate Functions, GROUP BY, and HAVING vs WHERE</h2>
+
+<p>Aggregate functions collapse multiple rows into a single summary value. With the single exception of <code>COUNT(*)</code>, all aggregate functions <strong>ignore <code>NULL</code> values</strong>.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Function</th>
+        <th>Behavior</th>
+        <th>Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>COUNT(*)</code></td>
+        <td>Counts every row in the group, including rows with <code>NULL</code>s.</td>
+        <td><code>COUNT(*) AS total_orders</code></td>
+      </tr>
+      <tr>
+        <td><code>COUNT(col)</code></td>
+        <td>Counts only rows where <code>col IS NOT NULL</code>. Use <code>COUNT(DISTINCT col)</code> for unique values.</td>
+        <td><code>COUNT(DISTINCT customer_id) AS unique_buyers</code></td>
+      </tr>
+      <tr>
+        <td><code>SUM(col)</code></td>
+        <td>Adds all non-null numeric values (returns <code>NULL</code> if all rows are NULL / empty).</td>
+        <td><code>COALESCE(SUM(total_amount), 0) AS revenue</code></td>
+      </tr>
+      <tr>
+        <td><code>AVG(col)</code></td>
+        <td>Computes mean of non-null values (divides by count of non-null rows, NOT total rows!).</td>
+        <td><code>ROUND(AVG(total_amount), 2) AS avg_order_value</code></td>
+      </tr>
+      <tr>
+        <td><code>MIN(col)</code> / <code>MAX(col)</code></td>
+        <td>Returns smallest / largest non-null value (works on numbers, dates, and strings).</td>
+        <td><code>MIN(placed_at) AS first_order, MAX(placed_at) AS last_order</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>HAVING vs WHERE — The Classic Interview Comparison</h3>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Aspect</th>
+        <th><code>WHERE</code></th>
+        <th><code>HAVING</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>When It Runs</strong></td>
+        <td><em>Before</em> <code>GROUP BY</code> and aggregation</td>
+        <td><em>After</em> <code>GROUP BY</code> and aggregation</td>
+      </tr>
+      <tr>
+        <td><strong>Filters What?</strong></td>
+        <td>Individual raw table rows</td>
+        <td>Grouped summary rows</td>
+      </tr>
+      <tr>
+        <td><strong>Aggregate Functions Allowed?</strong></td>
+        <td>No (<code>WHERE COUNT(*) &gt; 5</code> is a syntax/logic error)</td>
+        <td>Yes (<code>HAVING COUNT(*) &gt; 5</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>Performance</strong></td>
+        <td>Always push row filters into <code>WHERE</code> first to shrink the data before grouping and leverage indexes.</td>
+        <td>Evaluated only on post-grouped buckets; do not put non-aggregate filters here unnecessarily.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre><code class="language-sql">-- High-value repeat customers in 2025:
+-- WHERE filters individual PAID/DELIVERED orders from 2025 BEFORE grouping.
+-- HAVING filters customers whose aggregated spend exceeds $500 and have &gt;= 2 orders.
+SELECT
+    customer_id,
+    COUNT(*)                        AS order_count,
+    ROUND(SUM(total_amount), 2)     AS lifetime_spend,
+    ROUND(AVG(total_amount), 2)     AS avg_order_value,
+    MIN(placed_at)                  AS first_order_2025,
+    MAX(placed_at)                  AS latest_order_2025
+FROM orders
+WHERE status IN ('PAID', 'SHIPPED', 'DELIVERED')
+  AND placed_at &gt;= '2025-01-01'
+  AND placed_at &lt;  '2026-01-01'
+GROUP BY customer_id
+HAVING COUNT(*) &gt;= 2
+   AND SUM(total_amount) &gt; 500.00
+ORDER BY lifetime_spend DESC;</code></pre>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#128161; MySQL 8+ Strict Mode: <code>ONLY_FULL_GROUP_BY</code></div>
+  <p>By default in MySQL 8+, every non-aggregated column in the <code>SELECT</code> list must appear in <code>GROUP BY</code> (or be functionally dependent on a primary/unique key in <code>GROUP BY</code>). This protects you from returning arbitrary, nondeterministic column values from grouped rows.</p>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why can't you use a column alias defined in SELECT inside the WHERE clause?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because SQL's logical execution order evaluates <code>FROM</code> and <code>WHERE</code> <em>before</em> <code>SELECT</code>. When <code>WHERE</code> runs, the column alias does not exist yet. By contrast, <code>ORDER BY</code> runs <em>after</em> <code>SELECT</code>, so referencing a <code>SELECT</code> alias inside <code>ORDER BY</code> is completely valid.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why does NOT IN return zero rows when the subquery contains a NULL?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>x NOT IN (1, 2, NULL)</code> expands to <code>x != 1 AND x != 2 AND x != NULL</code>. Because <code>x != NULL</code> evaluates to <code>UNKNOWN</code>, the entire conjunction can never evaluate to <code>TRUE</code> — so zero rows pass. Always use <code>NOT EXISTS</code> or explicitly add <code>WHERE col IS NOT NULL</code> inside the subquery.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. What is the difference between COUNT(*), COUNT(1), and COUNT(column_name)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In MySQL InnoDB, <code>COUNT(*)</code> and <code>COUNT(1)</code> behave identically and count <em>every</em> row (including rows full of <code>NULL</code>s). <code>COUNT(column_name)</code> skips any row where <code>column_name IS NULL</code>. For counting rows, <code>COUNT(*)</code> is idiomatic SQL standard and optimized by the engine.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="db-sql-fundamentals">
+  <script type="application/json">
+    {
+      "title": "SQL Fundamentals Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which clause correctly filters aggregated groups to keep only categories with average price above $100?",
+          "options": [
+            "WHERE AVG(unit_price) &gt; 100",
+            "HAVING AVG(unit_price) &gt; 100",
+            "FILTER AVG(unit_price) &gt; 100",
+            "GROUP BY AVG(unit_price) &gt; 100"
+          ],
+          "answer": 1,
+          "explanation": "HAVING executes after GROUP BY and accepts aggregate functions. WHERE runs before grouping and cannot evaluate AVG()."
+        },
+        {
+          "type": "True / False",
+          "question": "In SQL, the condition 'unit_price BETWEEN 10 AND 50' excludes rows where unit_price is exactly 10 or 50.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. BETWEEN is inclusive on both endpoints, equivalent to unit_price >= 10 AND unit_price <= 50."
+        },
+        {
+          "type": "Scenario",
+          "question": "A table contains 4 rows with discount values: [10, 20, NULL, 30]. What does AVG(discount) return?",
+          "options": [
+            "15 (60 / 4)",
+            "20 (60 / 3)",
+            "NULL",
+            "60"
+          ],
+          "answer": 1,
+          "explanation": "AVG() ignores NULL values in both numerator and denominator, so it computes (10 + 20 + 30) / 3 = 20."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your query 'WHERE status = \"CANCELLED\"' is rewritten using HAVING instead of WHERE. What happens?",
+          "options": [
+            "It runs faster because HAVING always uses primary key indexes.",
+            "It is valid only when grouping by status, and is slower if it misses pre-aggregation row filtering.",
+            "It automatically deletes cancelled rows.",
+            "It causes MySQL to skip NULL checks."
+          ],
+          "answer": 1,
+          "explanation": "Row-level filters belong in WHERE so the database discards irrelevant rows before sorting or grouping and can leverage indexes."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li>Internalize the <strong>logical execution order</strong> (<code>FROM → WHERE → GROUP BY → HAVING → SELECT → DISTINCT → ORDER BY → LIMIT</code>) to avoid alias and aggregation bugs.</li>
+    <li>Always treat <code>NULL</code> carefully: use <code>IS NULL</code>, <code>COALESCE</code>, and prefer <code>NOT EXISTS</code> over <code>NOT IN</code> when nulls are possible.</li>
+    <li>Push row-level filters into <code>WHERE</code> and reserve <code>HAVING</code> strictly for post-aggregation group filters.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/sql-joins-subqueries">SQL JOINs &amp; Subqueries (Interactive Visualizer) →</a></li>
+  </ul>
+</div>

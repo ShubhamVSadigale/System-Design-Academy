@@ -1,0 +1,1330 @@
+<!-- LLD Intermediate Case Study 2: Movie Ticket Booking System -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Movie Ticket Booking LLD — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Manage movies, theatres, screens, physical seats, per-show seat availability, temporary seat locking with TTL, payment idempotency, expiration cleanup, and <strong>zero double-booking</strong>.</li>
+      <li><strong>Crucial Modeling Trick:</strong> Separate physical <code>Seat</code> (immutable row/col/type on a <code>Screen</code>) from per-show <code>ShowSeat</code> (mutable status &amp; price per <code>Show</code>) so one theatre screen safely hosts 6 shows/day!</li>
+      <li><strong>Locking Trade-off:</strong> Temporary hold (TTL, e.g., 5 min) uses atomic per-show locking / Redis <code>SET NX EX</code> in prod; DB checkout backs it with optimistic (<code>@Version</code>) or pessimistic (<code>SELECT ... FOR UPDATE</code>) locks plus a unique constraint on <code>(show_id, seat_id)</code>.</li>
+      <li><strong>Booking FSM:</strong> <code>PENDING_PAYMENT → CONFIRMED</code> (paid before TTL), <code>→ EXPIRED</code> (TTL elapsed), <code>→ CANCELLED</code> (user cancel before showtime), <code>→ FAILED</code> (payment error).</li>
+      <li><strong>Double-Charge Guard:</strong> Require an <strong>idempotency key</strong> on payment calls so network retries return the original receipt instead of charging the card twice.</li>
+      <li><strong>Common Trap:</strong> Running payment gateway HTTP calls inside the seat-lock mutex — lock first (fast), release mutex, charge outside, then confirm with lock-token verification!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Separate static venue layout (<code>Theatre → Screen → Seat</code>) from dynamic show inventory (<code>Show → ShowSeat</code>).</li>
+    <li>Prevent <strong>double-booking race conditions</strong> using atomic seat locks with TTL expiration and injectable clocks.</li>
+    <li>Compare <strong>in-memory locking, optimistic locking, and pessimistic locking</strong> for high-contention blockbuster launches.</li>
+    <li>Implement idempotent checkout, booking expiration sweeping, and strict state transitions in clean <strong>Java 17</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p>A <strong>Movie Ticket Booking System</strong> (similar to BookMyShow or Fandango) lets users browse movies, select a theatre, screen, and showtime, pick specific seats, temporarily hold those seats while paying, and receive confirmed tickets. The hardest engineering challenge is <strong>contention</strong>: when a blockbuster opens, thousands of users click seat <code>B2</code> at the exact same millisecond. The system must guarantee that <strong>exactly one</strong> user acquires the temporary hold, pays within the TTL window (e.g., 5 minutes), and receives a ticket — while abandoned holds automatically expire back to <code>AVAILABLE</code>.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Library Hold vs Permanent Checkout</div>
+  <p>Grabbing movie seats online is like putting a concert ticket in a 5-minute checkout cart: nobody else can snatch it while you type your card number, yet if you close your browser tab and walk away, the timer strikes zero and the seat returns to the open pool for the next fan in line.</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Deliver strong consistency on seat ownership (<strong>zero double-bookings</strong>) with automatic TTL lock reclamation, clean payment idempotency, and fast seat-map reads.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Customer:</strong> Searches shows, views seat map, locks seats, pays, or cancels.</li>
+      <li><strong>Theatre Admin:</strong> Adds movies, screens, seats, and schedules non-overlapping shows.</li>
+      <li><strong>Payment Gateway:</strong> External system charging cards/UPI with idempotency keys.</li>
+      <li><strong>Expiry Sweeper:</strong> Background job expiring overdue <code>PENDING_PAYMENT</code> holds.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>Browse Seat Map:</strong> View live <code>AVAILABLE</code>, <code>LOCKED</code>, and <code>BOOKED</code> status for every seat in a specific showtime (automatically treating expired locks as available).</li>
+  <li><strong>Lock Seats &amp; Create Pending Booking:</strong> Atomically lock 1+ requested seats under a per-show mutex, compute total <code>BigDecimal</code> price, attach a lock token &amp; TTL deadline, and return a <code>PENDING_PAYMENT</code> booking.</li>
+  <li><strong>Confirm Booking &amp; Pay:</strong> Verify lock ownership and TTL validity, call <code>PaymentGateway</code> using an idempotency key <em>outside</em> the show lock, and atomically transition seats from <code>LOCKED → BOOKED</code>.</li>
+  <li><strong>Expire Stale Holds:</strong> Sweep bookings whose lock expired before payment, transitioning them to <code>EXPIRED</code> and returning seats to <code>AVAILABLE</code>.</li>
+  <li><strong>Cancel Confirmed Booking:</strong> Release booked seats back to <code>AVAILABLE</code> prior to showtime and mark booking <code>CANCELLED</code>.</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Model <strong>movies, theatres, screens, physical seats, and showtimes</strong>.</li>
+      <li>Support multiple seat tiers (<code>REGULAR</code>, <code>PREMIUM</code>, <code>VIP</code>) with show-specific pricing.</li>
+      <li>Display accurate real-time seat availability per showtime.</li>
+      <li>Atomically lock <strong>all requested seats or none</strong> (no partial reservations!) with a configurable TTL.</li>
+      <li>Prevent double-booking under concurrent requests from multiple users.</li>
+      <li>Support idempotent payment confirmation (safe retries on network timeout).</li>
+      <li>Automatically expire unpaid holds after TTL and support explicit booking cancellation.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Strong Consistency:</strong> Zero double-booked seats for any <code>(showId, seatId)</code> pair.</li>
+      <li><strong>Atomicity:</strong> Booking <code>[B1, B2]</code> fails entirely if <code>B2</code> is already locked — never leaves <code>B1</code> dangling.</li>
+      <li><strong>Low Contention:</strong> Lock per <code>showId</code>, never globally across unrelated movies, and never hold locks during payment I/O.</li>
+      <li><strong>Monetary Precision:</strong> All ticket prices and totals use <code>BigDecimal</code> scale 2 (<code>HALF_UP</code>).</li>
+      <li><strong>Deterministic Testing:</strong> Inject <code>Instant</code> / clock timestamps so TTL expiry tests run instantaneously without <code>Thread.sleep</code>.</li>
+      <li><strong>Auditability:</strong> Every booking records status, lock token, expiry, and payment transaction ID.</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions</h3>
+<ul>
+  <li>Single JVM process using in-memory repositories; distributed SQL/Redis mapping is covered in Section O.</li>
+  <li>Default seat lock TTL is <strong>5 minutes (300 seconds)</strong>; configurable per <code>BookingService</code> instance.</li>
+  <li>Seats locked in a single booking belong to the same <code>Show</code> and must succeed all-or-nothing.</li>
+  <li>Cancellation refunds are modeled at the domain flag level (full refund math is covered deeply in Hotel Booking!).</li>
+</ul>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>In Scope (This Case Study)</th><th>Out of Scope (Future Extensions)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Venue hierarchy, per-show seat status &amp; tier pricing</td><td>Food &amp; beverage combos, coupons &amp; loyalty wallets</td></tr>
+      <tr><td>Atomic all-or-nothing TTL seat locking &amp; expiry sweep</td><td>Distributed Redis Redlock &amp; multi-region replication</td></tr>
+      <tr><td>Idempotent payment flow &amp; strict Booking FSM</td><td>Virtual waiting room / queue throttling for 100k RPS drops</td></tr>
+      <tr><td>Concurrent double-booking protection in Java 17</td><td>PDF/QR ticket rendering, email/SMS dispatch</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions (Interview Playbook)</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Clarifying Question</th><th>Why It Matters Architecturally</th><th>Decision Adopted Here</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Should two different showtimes on the same screen share seat status?</td>
+        <td>Classic rookie bug! Storing <code>isBooked</code> on <code>Seat</code> breaks multi-show scheduling.</td>
+        <td>Separate immutable <code>Seat</code> from per-show <code>ShowSeat</code>.</td>
+      </tr>
+      <tr>
+        <td>If a user selects 3 seats and 1 is already locked, should we lock the other 2?</td>
+        <td>Dictates whether locking loops per seat (leaving dangling locks) or performs all-or-nothing acquisition.</td>
+        <td>All-or-nothing: pre-validate every seat under the per-show lock before mutating any seat.</td>
+      </tr>
+      <tr>
+        <td>How long should a user's selected seats remain locked before expiring?</td>
+        <td>Determines TTL tracking, lazy expiry checks on read/write, and proactive sweeper design.</td>
+        <td>Configurable TTL (300s default); combine lazy expiry check + explicit <code>expireStaleBookings(now)</code> sweeper.</td>
+      </tr>
+      <tr>
+        <td>What if payment times out on the client, and the user clicks "Pay" again?</td>
+        <td>Without idempotency keys, retries can double-charge or reject a booking that already succeeded.</td>
+        <td>Cache payment outcome by <code>idempotencyKey</code> inside <code>PaymentGateway</code> and check booking state cleanly.</td>
+      </tr>
+      <tr>
+        <td>Should seat locking hold a lock during the external payment API call?</td>
+        <td>Holding locks across 2s HTTP calls destroys throughput for all other customers viewing the same show.</td>
+        <td>Release per-show mutex after creating the TTL lock; charge outside; re-acquire briefly to confirm lock token.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Entity / Type</th><th>Kind</th><th>Why It Exists</th><th>Core Responsibilities</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>SeatType</code> / <code>SeatStatus</code></td><td>Enums</td><td>Seat tier &amp; per-show availability state.</td><td><code>REGULAR/PREMIUM/VIP</code>; <code>AVAILABLE/LOCKED/BOOKED</code>.</td></tr>
+      <tr><td><code>BookingStatus</code> / <code>PaymentStatus</code></td><td>Enums</td><td>Explicit lifecycle vocabulary.</td><td><code>PENDING_PAYMENT, CONFIRMED, EXPIRED, CANCELLED, FAILED</code>.</td></tr>
+      <tr><td><code>Movie</code></td><td>Record</td><td>Catalog metadata independent of venues.</td><td><code>movieId</code>, <code>title</code>, <code>durationMinutes</code>, <code>language</code>.</td></tr>
+      <tr><td><code>Seat</code></td><td>Record</td><td>Physical chair bolted to a screen floor.</td><td><code>seatId</code> (e.g. <code>B2</code>), <code>row</code>, <code>number</code>, <code>type</code>.</td></tr>
+      <tr><td><code>Screen</code></td><td>Entity</td><td>Auditorium inside a theatre.</td><td>Owns list of physical <code>Seat</code>s.</td></tr>
+      <tr><td><code>Theatre</code></td><td>Entity</td><td>Cinema location housing screens.</td><td>Groups <code>Screen</code>s with ID, name, and city.</td></tr>
+      <tr><td><code>Show</code></td><td>Entity</td><td>Specific movie screening on a screen at a time.</td><td>Holds <code>movie</code>, <code>screen</code>, <code>startTime</code>, per-type prices, and per-show <code>ShowSeat</code> inventory.</td></tr>
+      <tr><td><code>ShowSeat</code></td><td>Entity</td><td>One seat's availability for one showtime.</td><td>Links immutable <code>Seat</code> + price + <code>SeatStatus</code>.</td></tr>
+      <tr><td><code>SeatLock</code></td><td>Record</td><td>Time-bounded lease token proving ownership.</td><td><code>showId</code>, <code>seatId</code>, <code>userId</code>, <code>lockToken</code>, <code>expiresAt</code>.</td></tr>
+      <tr><td><code>SeatLockProvider</code></td><td>Interface</td><td>Abstracts Redis/in-memory locking mechanism.</td><td>All-or-nothing <code>lockSeats</code>, <code>releaseLocks</code>, <code>validateOwnership</code>, <code>isLocked</code>.</td></tr>
+      <tr><td><code>PaymentGateway</code></td><td>Interface</td><td>Isolates external charging + idempotency.</td><td><code>charge(bookingId, amount, idempotencyKey)</code>.</td></tr>
+      <tr><td><code>Booking</code></td><td>Entity</td><td>Aggregate tracking user's reservation contract.</td><td>Holds user, show, seats, total, lock token, expiry, txn ID &amp; FSM transitions.</td></tr>
+      <tr><td><code>BookingService</code></td><td>Service</td><td>Facade orchestrating browse, lock, pay, expire &amp; cancel.</td><td>Applies per-show lock striping &amp; coordinates lock provider + gateway.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Locking Strategies &amp; Class Design</h2>
+
+<p>Interviewers <em>love</em> comparing concurrency strategies on Ticket Booking:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Strategy</th><th>Mechanism</th><th>Pros</th><th>Cons</th><th>When to Pick</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>In-Memory Per-Show Lock</strong> (This LLD)</td>
+        <td><code>ConcurrentHashMap&lt;String, ReentrantLock&gt;</code> striped by <code>showId</code></td>
+        <td>Simple, fast, zero cross-show contention, easy unit tests.</td>
+        <td>Works on a single JVM node only.</td>
+        <td>Machine-coding LLD rounds / single-node core.</td>
+      </tr>
+      <tr>
+        <td><strong>Optimistic Locking</strong> (DB <code>@Version</code>)</td>
+        <td><code>UPDATE show_seat SET status='LOCKED', version=v+1 WHERE id=? AND status='AVAILABLE' AND version=v</code></td>
+        <td>Zero held DB locks; high throughput under low-medium contention.</td>
+        <td>High retry storms during blockbuster flash sales (99% rollback rate!).</td>
+        <td>Normal weekday shows / moderate traffic.</td>
+      </tr>
+      <tr>
+        <td><strong>Pessimistic Locking</strong> (<code>SELECT ... FOR UPDATE</code>)</td>
+        <td>Row-level DB lock acquired in sorted <code>seat_id</code> order inside TX.</td>
+        <td>No wasted retries; rock-solid ACID guarantees.</td>
+        <td>Holds DB connections longer; risk of deadlocks if seat IDs aren't sorted!</td>
+        <td>High-contention seat checkout in PostgreSQL/MySQL.</td>
+      </tr>
+      <tr>
+        <td><strong>Distributed Lease</strong> (Redis <code>SET NX EX</code>)</td>
+        <td>Atomic Lua script locks all requested seats with TTL; DB holds unique <code>(show_id, seat_id)</code> backstop.</td>
+        <td>Offloads hot reads/locks from primary SQL; native auto-TTL expiry!</td>
+        <td>Needs fencing token / DB unique constraint to guard GC pauses &amp; failover.</td>
+        <td>Production BookMyShow-scale systems!</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warning">
+  <div class="callout-title">Deadlock Trap — Always Lock Seats in Canonical Sorted Order!</div>
+  <p style="margin-bottom:0;">If User-A locks <code>[B1, B2]</code> while User-B locks <code>[B2, B1]</code> with row-level pessimistic locks, they can deadlock! Sorting requested seat IDs alphabetically (<code>[B1, B2]</code>) before acquiring row locks eliminates circular wait completely.</p>
+</div>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram &amp; Live Simulator</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Movie Ticket Booking — Interactive UML Class Diagram",
+      "subtitle": "Click any class to inspect its fields, methods, lifecycle & double-booking defenses",
+      "classes": [
+        {
+          "id": "lockprov",
+          "name": "SeatLockProvider",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ lockSeats(showId, seatIds, userId, now, ttl): String", "+ validateOwnership(showId, seatIds, token, now): boolean", "+ releaseLocks(showId, seatIds, token): void", "+ isLocked(showId, seatId, now): boolean"],
+          "responsibility": "Abstracts temporary TTL seat locking so Redis or in-memory backends swap cleanly.",
+          "notes": "All-or-nothing contract protects against partial seat locks."
+        },
+        {
+          "id": "paygw",
+          "name": "PaymentGateway",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ charge(bookingId, amount, idempotencyKey): PaymentResult"],
+          "responsibility": "Isolates external card/UPI charging behind an idempotent port.",
+          "notes": "Called outside per-show locks to keep seat map latency crisp."
+        },
+        {
+          "id": "service",
+          "name": "BookingService",
+          "layer": "service",
+          "attributes": ["- shows: Map<String, Show>", "- bookings: ConcurrentHashMap<String, Booking>", "- showLocks: ConcurrentHashMap<String, ReentrantLock>", "- lockTtl: Duration"],
+          "methods": ["+ getAvailableSeats(showId, now): List<String>", "+ createPendingBooking(showId, seatIds, userId, now): Booking", "+ confirmBooking(bookingId, idempKey, now): Booking", "+ expireStaleBookings(now): int", "+ cancelBooking(bookingId, now): Booking"],
+          "responsibility": "Coordinates per-show lock striping, TTL holds, idempotent payments, expiration, and cancellations.",
+          "notes": "Re-verifies lock ownership token after payment completes."
+        },
+        {
+          "id": "memlock",
+          "name": "InMemorySeatLockProvider",
+          "layer": "service",
+          "attributes": ["- locks: Map<String, Map<String, SeatLock>>"],
+          "methods": ["+ lockSeats(...): String", "+ validateOwnership(...): boolean", "+ releaseLocks(...): void", "+ isLocked(...): boolean"],
+          "responsibility": "Stores time-bounded SeatLock leases with lazy expiry checks.",
+          "notes": "In production, replace with Redis Lua script + DB unique index backstop."
+        },
+        {
+          "id": "movie",
+          "name": "Movie",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ movieId: String", "+ title: String", "+ durationMinutes: int", "+ language: String"],
+          "methods": [],
+          "responsibility": "Immutable catalog descriptor referenced by multiple Show instances.",
+          "notes": "Shared independently across theatres."
+        },
+        {
+          "id": "theatre",
+          "name": "Theatre",
+          "layer": "entity",
+          "attributes": ["- theatreId: String", "- name: String", "- city: String", "- screens: List<Screen>"],
+          "methods": ["+ getScreens(): List<Screen>"],
+          "responsibility": "Physical cinema venue owning one or more auditorium Screens.",
+          "notes": "Composition with Screen."
+        },
+        {
+          "id": "screen",
+          "name": "Screen",
+          "layer": "entity",
+          "attributes": ["- screenId: String", "- name: String", "- seats: List<Seat>"],
+          "methods": ["+ getSeats(): List<Seat>"],
+          "responsibility": "Auditorium holding immutable physical Seat definitions.",
+          "notes": "Same Screen serves many Shows without shared mutable state."
+        },
+        {
+          "id": "seat",
+          "name": "Seat",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ seatId: String", "+ row: char", "+ number: int", "+ type: SeatType"],
+          "methods": [],
+          "responsibility": "Physical chair bolted to a Screen floor.",
+          "notes": "Never stores booked/locked booleans!"
+        },
+        {
+          "id": "show",
+          "name": "Show",
+          "layer": "entity",
+          "attributes": ["- showId: String", "- movie: Movie", "- screen: Screen", "- startTime: Instant", "- showSeats: Map<String, ShowSeat>"],
+          "methods": ["+ getShowSeat(seatId): ShowSeat", "+ getAllShowSeats(): Collection<ShowSeat>"],
+          "responsibility": "One screening instantiating independent ShowSeat rows from Screen.seats.",
+          "notes": "Stores show-specific pricing per SeatType."
+        },
+        {
+          "id": "booking",
+          "name": "Booking",
+          "layer": "entity",
+          "attributes": ["- bookingId: String", "- showId: String", "- userId: String", "- seatIds: List<String>", "- totalAmount: BigDecimal", "- lockToken: String", "- expiresAt: Instant", "- status: BookingStatus"],
+          "methods": ["+ confirm(txnId): void", "+ expire(): void", "+ fail(): void", "+ cancel(): void"],
+          "responsibility": "Tracks booking lifecycle, total price, lock fencing token & payment receipt ID.",
+          "notes": "Guards enforce valid state transitions strictly."
+        },
+        {
+          "id": "enums",
+          "name": "SeatStatus / BookingStatus",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["AVAILABLE, LOCKED, BOOKED", "PENDING_PAYMENT, CONFIRMED, EXPIRED, CANCELLED, FAILED"],
+          "methods": [],
+          "responsibility": "Type-safe states for per-show seats and booking contracts.",
+          "notes": "Prevents invalid lifecycle mutations."
+        }
+      ],
+      "relations": [
+        { "from": "memlock", "to": "lockprov", "type": "implements", "label": "implements" },
+        { "from": "service", "to": "lockprov", "type": "aggregation", "label": "locks via", "mult": "1" },
+        { "from": "service", "to": "paygw", "type": "aggregation", "label": "charges via", "mult": "1" },
+        { "from": "service", "to": "show", "type": "association", "label": "manages", "mult": "1..*" },
+        { "from": "service", "to": "booking", "type": "association", "label": "tracks", "mult": "0..*" },
+        { "from": "theatre", "to": "screen", "type": "composition", "label": "contains", "mult": "1..*" },
+        { "from": "screen", "to": "seat", "type": "composition", "label": "contains", "mult": "1..*" },
+        { "from": "show", "to": "movie", "type": "association", "label": "screens", "mult": "1" },
+        { "from": "show", "to": "screen", "type": "association", "label": "hosted on", "mult": "1" },
+        { "from": "booking", "to": "enums", "type": "association", "label": "status" }
+      ]
+    }
+  </script>
+</div>
+
+<h3>Try the Live Seat Locking &amp; Double-Booking Simulator</h3>
+<p>Switch between <strong>User-A</strong> and <strong>User-B</strong>, lock a seat (15-second TTL), watch the competing user get blocked from double-booking, or let the countdown expire so the seat returns to <code>AVAILABLE</code>!</p>
+
+<div data-widget="sim-movie-booking"></div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram — Lock, Pay (Outside Lock) &amp; Confirm</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 860 355" role="img" aria-label="Movie Ticket Booking Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="mb-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="mb-ret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#10b981" stroke-width="1.6"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="11" font-weight="700" text-anchor="middle">
+      <rect x="20" y="14" width="90" height="32" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+      <text x="65" y="34" fill="var(--text-primary)">User-A</text>
+      <line x1="65" y1="46" x2="65" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="166" y="14" width="128" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="230" y="34" fill="var(--text-primary)">BookingService</text>
+      <line x1="230" y1="46" x2="230" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="350" y="14" width="136" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="418" y="34" fill="var(--text-primary)">SeatLockProvider</text>
+      <line x1="418" y1="46" x2="418" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="542" y="14" width="110" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="597" y="34" fill="var(--text-primary)">ShowSeats</text>
+      <line x1="597" y1="46" x2="597" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="706" y="14" width="126" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f43f5e" stroke-width="1.4"></rect>
+      <text x="769" y="34" fill="var(--text-primary)">PaymentGateway</text>
+      <line x1="769" y1="46" x2="769" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <rect x="18" y="58" width="638" height="106" rx="8" fill="rgba(245,158,11,0.06)" stroke="#f59e0b" stroke-dasharray="5 3"></rect>
+    <text x="28" y="73" fill="#f59e0b" font-family="var(--font-mono)" font-size="9" font-weight="700">PHASE 1: ATOMIC HOLD [inside showLock(SH-101)]</text>
+
+    <g font-family="var(--font-mono)" font-size="9.2">
+      <line x1="65" y1="92" x2="226" y2="92" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#mb-arr)"></line>
+      <text x="147" y="86" text-anchor="middle" fill="#22d3ee">1. createPendingBooking([B1,B2])</text>
+
+      <line x1="230" y1="116" x2="414" y2="116" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#mb-arr)"></line>
+      <text x="322" y="110" text-anchor="middle" fill="var(--text-secondary)">2. lockSeats(SH-101, [B1,B2], 5m)</text>
+
+      <line x1="418" y1="138" x2="234" y2="138" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#mb-ret)"></line>
+      <text x="322" y="132" text-anchor="middle" fill="#10b981">3. lockToken (LCK-1)</text>
+
+      <line x1="230" y1="156" x2="69" y2="156" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#mb-ret)"></line>
+      <text x="147" y="151" text-anchor="middle" fill="#10b981">4. Booking(PENDING_PAYMENT, ₹700)</text>
+    </g>
+
+    <rect x="18" y="178" width="820" height="148" rx="8" fill="rgba(16,185,129,0.05)" stroke="#10b981" stroke-dasharray="5 3"></rect>
+    <text x="28" y="193" fill="#10b981" font-family="var(--font-mono)" font-size="9" font-weight="700">PHASE 2: IDEMPOTENT PAY [gateway outside showLock, commit re-acquires]</text>
+
+    <g font-family="var(--font-mono)" font-size="9.2">
+      <line x1="65" y1="214" x2="226" y2="214" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#mb-arr)"></line>
+      <text x="147" y="208" text-anchor="middle" fill="#22d3ee">5. confirmBooking(BK-101, IDEMP-A1)</text>
+
+      <line x1="230" y1="240" x2="765" y2="240" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#mb-arr)"></line>
+      <text x="498" y="234" text-anchor="middle" fill="var(--text-secondary)">6. charge(BK-101, 700.00, IDEMP-A1) [no lock held!]</text>
+
+      <line x1="769" y1="264" x2="234" y2="264" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#mb-ret)"></line>
+      <text x="498" y="258" text-anchor="middle" fill="#10b981">7. PaymentResult(SUCCESS, TXN-1)</text>
+
+      <line x1="230" y1="290" x2="593" y2="290" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#mb-arr)"></line>
+      <text x="412" y="284" text-anchor="middle" fill="var(--text-secondary)">8. validateToken + mark BOOKED + releaseLock</text>
+
+      <line x1="230" y1="314" x2="69" y2="314" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#mb-ret)"></line>
+      <text x="147" y="309" text-anchor="middle" fill="#10b981">9. Booking(CONFIRMED, TXN-1)</text>
+    </g>
+  </svg>
+</div>
+
+<ol>
+  <li><strong>Pre-check + Sort:</strong> Inside <code>showLocks.get(showId)</code>, sort requested seat IDs canonically, verify none are <code>BOOKED</code>, and ask <code>SeatLockProvider.lockSeats()</code> to atomically claim all seats with a unique <code>lockToken</code> and <code>expiresAt = now + ttl</code>.</li>
+  <li><strong>Unlock Before Payment:</strong> Release the per-show lock immediately after creating <code>PENDING_PAYMENT</code> so other buyers can lock <em>other</em> seats smoothly.</li>
+  <li><strong>Token-Fenced Commit:</strong> After <code>PaymentGateway.charge()</code> returns <code>SUCCESS</code>, re-acquire <code>showLock</code>, verify the lock token still belongs to this booking and has not expired (if it expired during a slow payment, fail cleanly and issue a refund in prod!), transition <code>ShowSeat</code> to <code>BOOKED</code>, release the temporary lock, and mark booking <code>CONFIRMED</code>.</li>
+</ol>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> State Management — Booking Lifecycle</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Entity</th><th>From State</th><th>Trigger</th><th>To State</th><th>Invalid / Guard Behavior</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ShowSeat</code></td><td><code>AVAILABLE</code></td><td><code>lockSeats()</code></td><td><code>LOCKED</code> (virtual via lock map)</td><td>Rejected if already <code>BOOKED</code> or actively locked by another user.</td></tr>
+      <tr><td><code>ShowSeat</code></td><td><code>LOCKED</code></td><td><code>confirmBooking()</code> OK</td><td><code>BOOKED</code></td><td>Lock token must match and <code>now &lt; expiresAt</code>.</td></tr>
+      <tr><td><code>ShowSeat</code></td><td><code>LOCKED</code></td><td>TTL elapsed / payment fail</td><td><code>AVAILABLE</code></td><td>Lazy expiry treats expired locks as free automatically.</td></tr>
+      <tr><td><code>ShowSeat</code></td><td><code>BOOKED</code></td><td><code>cancelBooking()</code></td><td><code>AVAILABLE</code></td><td>Allowed only if booking is <code>CONFIRMED</code>.</td></tr>
+      <tr><td><code>Booking</code></td><td><code>PENDING_PAYMENT</code></td><td>Payment <code>SUCCESS</code></td><td><code>CONFIRMED</code></td><td>If called again with same booking ID already <code>CONFIRMED</code>, returns existing booking idempotently!</td></tr>
+      <tr><td><code>Booking</code></td><td><code>PENDING_PAYMENT</code></td><td>Payment <code>FAILED</code></td><td><code>FAILED</code></td><td>Releases lock immediately so other buyers don't wait for TTL.</td></tr>
+      <tr><td><code>Booking</code></td><td><code>PENDING_PAYMENT</code></td><td><code>now &gt;= expiresAt</code></td><td><code>EXPIRED</code></td><td>Sweeper marks <code>EXPIRED</code> and releases lock; payment after expiry throws <code>BookingExpiredException</code>.</td></tr>
+      <tr><td><code>Booking</code></td><td><code>CONFIRMED</code></td><td><code>cancel()</code></td><td><code>CANCELLED</code></td><td>Re-cancelling or expiring a <code>CONFIRMED</code> booking throws <code>InvalidBookingStateException</code>.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">text</span><span>Package Structure — com.sda.booking</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>com/sda/booking/
+├── model/       SeatType, SeatStatus, BookingStatus, PaymentStatus,
+│                Movie, Seat, Screen, Theatre, Show, ShowSeat,
+│                SeatLock, PaymentResult, Booking
+├── exception/   SeatUnavailableException, BookingExpiredException,
+│                InvalidBookingStateException, PaymentFailedException
+├── service/     SeatLockProvider, InMemorySeatLockProvider,
+│                PaymentGateway, StubPaymentGateway, BookingService
+└── MovieBookingDemo.java</code></pre>
+</div>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="mb-model">1. Model &amp; Exceptions</button>
+    <button type="button" class="tab-btn" data-tab="mb-show">2. Show &amp; Booking</button>
+    <button type="button" class="tab-btn" data-tab="mb-lock">3. Lock &amp; Payment</button>
+    <button type="button" class="tab-btn" data-tab="mb-svc">4. BookingService</button>
+    <button type="button" class="tab-btn" data-tab="mb-demo">5. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="mb-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>model/DomainTypes.java + exception/*</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.booking.model;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+
+public enum SeatType { REGULAR, PREMIUM, VIP }
+public enum SeatStatus { AVAILABLE, BOOKED }
+public enum BookingStatus { PENDING_PAYMENT, CONFIRMED, EXPIRED, CANCELLED, FAILED }
+public enum PaymentStatus { SUCCESS, FAILED }
+
+public record Movie(String movieId, String title, int durationMinutes, String language) {
+    public Movie {
+        Objects.requireNonNull(movieId);
+        Objects.requireNonNull(title);
+    }
+}
+
+public record Seat(String seatId, char row, int number, SeatType type) {}
+
+public class Screen {
+    private final String screenId;
+    private final String name;
+    private final List&lt;Seat&gt; seats;
+
+    public Screen(String screenId, String name, List&lt;Seat&gt; seats) {
+        this.screenId = Objects.requireNonNull(screenId);
+        this.name = Objects.requireNonNull(name);
+        this.seats = List.copyOf(seats);
+    }
+
+    public String getScreenId() { return screenId; }
+    public String getName() { return name; }
+    public List&lt;Seat&gt; getSeats() { return seats; }
+}
+
+public class Theatre {
+    private final String theatreId;
+    private final String name;
+    private final String city;
+    private final List&lt;Screen&gt; screens;
+
+    public Theatre(String theatreId, String name, String city, List&lt;Screen&gt; screens) {
+        this.theatreId = Objects.requireNonNull(theatreId);
+        this.name = Objects.requireNonNull(name);
+        this.city = Objects.requireNonNull(city);
+        this.screens = List.copyOf(screens);
+    }
+
+    public String getTheatreId() { return theatreId; }
+    public String getName() { return name; }
+    public String getCity() { return city; }
+    public List&lt;Screen&gt; getScreens() { return screens; }
+}
+
+public record SeatLock(
+        String showId,
+        String seatId,
+        String userId,
+        String lockToken,
+        Instant expiresAt
+) {
+    public boolean isExpired(Instant now) {
+        return !now.isBefore(expiresAt);
+    }
+}
+
+public record PaymentResult(
+        String transactionId,
+        String bookingId,
+        BigDecimal amount,
+        PaymentStatus status
+) {}
+
+// --- package com.sda.booking.exception ---
+public class SeatUnavailableException extends RuntimeException {
+    public SeatUnavailableException(String message) { super(message); }
+}
+
+public class BookingExpiredException extends RuntimeException {
+    public BookingExpiredException(String message) { super(message); }
+}
+
+public class InvalidBookingStateException extends RuntimeException {
+    public InvalidBookingStateException(String message) { super(message); }
+}
+
+public class PaymentFailedException extends RuntimeException {
+    public PaymentFailedException(String message) { super(message); }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="mb-show">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>model/ShowSeat.java, Show.java &amp; Booking.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.booking.model;
+
+import com.sda.booking.exception.InvalidBookingStateException;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Instant;
+import java.util.Collection;
+import java.util.EnumMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+
+public class ShowSeat {
+    private final Seat seat;
+    private final BigDecimal price;
+    private SeatStatus status = SeatStatus.AVAILABLE;
+
+    public ShowSeat(Seat seat, BigDecimal price) {
+        this.seat = Objects.requireNonNull(seat);
+        this.price = price.setScale(2, RoundingMode.HALF_UP);
+    }
+
+    public Seat getSeat() { return seat; }
+    public BigDecimal getPrice() { return price; }
+    public SeatStatus getStatus() { return status; }
+    public void markBooked() { this.status = SeatStatus.BOOKED; }
+    public void markAvailable() { this.status = SeatStatus.AVAILABLE; }
+}
+
+public class Show {
+    private final String showId;
+    private final Movie movie;
+    private final Screen screen;
+    private final Instant startTime;
+    private final Map&lt;String, ShowSeat&gt; showSeats = new LinkedHashMap&lt;&gt;();
+
+    public Show(String showId, Movie movie, Screen screen,
+                Instant startTime, Map&lt;SeatType, BigDecimal&gt; tierPrices) {
+        this.showId = Objects.requireNonNull(showId);
+        this.movie = Objects.requireNonNull(movie);
+        this.screen = Objects.requireNonNull(screen);
+        this.startTime = Objects.requireNonNull(startTime);
+        Map&lt;SeatType, BigDecimal&gt; prices = new EnumMap&lt;&gt;(tierPrices);
+        for (Seat seat : screen.getSeats()) {
+            BigDecimal price = Objects.requireNonNull(prices.get(seat.type()),
+                    "Missing price for seat type " + seat.type());
+            showSeats.put(seat.seatId(), new ShowSeat(seat, price));
+        }
+    }
+
+    public String getShowId() { return showId; }
+    public Movie getMovie() { return movie; }
+    public Screen getScreen() { return screen; }
+    public Instant getStartTime() { return startTime; }
+    public ShowSeat getShowSeat(String seatId) { return showSeats.get(seatId); }
+    public Collection&lt;ShowSeat&gt; getAllShowSeats() { return showSeats.values(); }
+}
+
+public class Booking {
+    private final String bookingId;
+    private final String showId;
+    private final String userId;
+    private final List&lt;String&gt; seatIds;
+    private final BigDecimal totalAmount;
+    private final String lockToken;
+    private final Instant expiresAt;
+
+    private BookingStatus status = BookingStatus.PENDING_PAYMENT;
+    private String paymentTransactionId;
+
+    public Booking(String bookingId, String showId, String userId,
+                   List&lt;String&gt; seatIds, BigDecimal totalAmount,
+                   String lockToken, Instant expiresAt) {
+        this.bookingId = Objects.requireNonNull(bookingId);
+        this.showId = Objects.requireNonNull(showId);
+        this.userId = Objects.requireNonNull(userId);
+        this.seatIds = List.copyOf(seatIds);
+        this.totalAmount = totalAmount.setScale(2, RoundingMode.HALF_UP);
+        this.lockToken = Objects.requireNonNull(lockToken);
+        this.expiresAt = Objects.requireNonNull(expiresAt);
+    }
+
+    public void confirm(String transactionId) {
+        if (status != BookingStatus.PENDING_PAYMENT) {
+            throw new InvalidBookingStateException("Cannot confirm booking in state " + status);
+        }
+        this.status = BookingStatus.CONFIRMED;
+        this.paymentTransactionId = Objects.requireNonNull(transactionId);
+    }
+
+    public void expire() {
+        if (status != BookingStatus.PENDING_PAYMENT) {
+            throw new InvalidBookingStateException("Cannot expire booking in state " + status);
+        }
+        this.status = BookingStatus.EXPIRED;
+    }
+
+    public void fail() {
+        if (status != BookingStatus.PENDING_PAYMENT) {
+            throw new InvalidBookingStateException("Cannot fail booking in state " + status);
+        }
+        this.status = BookingStatus.FAILED;
+    }
+
+    public void cancel() {
+        if (status != BookingStatus.CONFIRMED) {
+            throw new InvalidBookingStateException("Only CONFIRMED bookings can be cancelled; got " + status);
+        }
+        this.status = BookingStatus.CANCELLED;
+    }
+
+    public String getBookingId() { return bookingId; }
+    public String getShowId() { return showId; }
+    public String getUserId() { return userId; }
+    public List&lt;String&gt; getSeatIds() { return seatIds; }
+    public BigDecimal getTotalAmount() { return totalAmount; }
+    public String getLockToken() { return lockToken; }
+    public Instant getExpiresAt() { return expiresAt; }
+    public BookingStatus getStatus() { return status; }
+    public String getPaymentTransactionId() { return paymentTransactionId; }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="mb-lock">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>service/SeatLockProvider.java &amp; PaymentGateway.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.booking.service;
+
+import com.sda.booking.exception.SeatUnavailableException;
+import com.sda.booking.model.PaymentResult;
+import com.sda.booking.model.PaymentStatus;
+import com.sda.booking.model.SeatLock;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+
+public interface SeatLockProvider {
+    String lockSeats(String showId, List&lt;String&gt; seatIds, String userId, Instant now, Duration ttl);
+    boolean validateOwnership(String showId, List&lt;String&gt; seatIds, String lockToken, Instant now);
+    void releaseLocks(String showId, List&lt;String&gt; seatIds, String lockToken);
+    boolean isLocked(String showId, String seatId, Instant now);
+}
+
+public class InMemorySeatLockProvider implements SeatLockProvider {
+    // Callers synchronize mutations per showId via BookingService showLocks.
+    private final Map&lt;String, Map&lt;String, SeatLock&gt;&gt; locksByShow = new HashMap&lt;&gt;();
+    private final AtomicLong tokenSeq = new AtomicLong(1);
+
+    @Override
+    public String lockSeats(String showId, List&lt;String&gt; seatIds, String userId,
+                            Instant now, Duration ttl) {
+        Map&lt;String, SeatLock&gt; showMap = locksByShow.computeIfAbsent(showId, k -&gt; new HashMap&lt;&gt;());
+        // Pre-validate EVERY seat before mutating any seat (all-or-nothing!).
+        for (String seatId : seatIds) {
+            SeatLock existing = showMap.get(seatId);
+            if (existing != null &amp;&amp; !existing.isExpired(now)) {
+                throw new SeatUnavailableException(
+                        "Seat " + seatId + " temporarily locked by " + existing.userId());
+            }
+        }
+        String token = "LCK-" + tokenSeq.getAndIncrement();
+        Instant expiresAt = now.plus(ttl);
+        for (String seatId : seatIds) {
+            showMap.put(seatId, new SeatLock(showId, seatId, userId, token, expiresAt));
+        }
+        return token;
+    }
+
+    @Override
+    public boolean validateOwnership(String showId, List&lt;String&gt; seatIds,
+                                     String lockToken, Instant now) {
+        Map&lt;String, SeatLock&gt; showMap = locksByShow.get(showId);
+        if (showMap == null) return false;
+        for (String seatId : seatIds) {
+            SeatLock lock = showMap.get(seatId);
+            if (lock == null || lock.isExpired(now) || !lock.lockToken().equals(lockToken)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    @Override
+    public void releaseLocks(String showId, List&lt;String&gt; seatIds, String lockToken) {
+        Map&lt;String, SeatLock&gt; showMap = locksByShow.get(showId);
+        if (showMap == null) return;
+        for (String seatId : seatIds) {
+            SeatLock lock = showMap.get(seatId);
+            if (lock != null &amp;&amp; lock.lockToken().equals(lockToken)) {
+                showMap.remove(seatId);
+            }
+        }
+    }
+
+    @Override
+    public boolean isLocked(String showId, String seatId, Instant now) {
+        Map&lt;String, SeatLock&gt; showMap = locksByShow.get(showId);
+        if (showMap == null) return false;
+        SeatLock lock = showMap.get(seatId);
+        if (lock == null) return false;
+        if (lock.isExpired(now)) {
+            showMap.remove(seatId);
+            return false;
+        }
+        return true;
+    }
+}
+
+public interface PaymentGateway {
+    PaymentResult charge(String bookingId, BigDecimal amount, String idempotencyKey);
+}
+
+public class StubPaymentGateway implements PaymentGateway {
+    private final ConcurrentHashMap&lt;String, PaymentResult&gt; idempotencyStore = new ConcurrentHashMap&lt;&gt;();
+    private final AtomicLong txnSeq = new AtomicLong(1);
+    private volatile boolean forceFailure = false;
+
+    public void setForceFailure(boolean forceFailure) {
+        this.forceFailure = forceFailure;
+    }
+
+    @Override
+    public PaymentResult charge(String bookingId, BigDecimal amount, String idempotencyKey) {
+        return idempotencyStore.computeIfAbsent(idempotencyKey, key -&gt; {
+            if (forceFailure || amount.signum() &lt;= 0) {
+                return new PaymentResult("NONE", bookingId, amount, PaymentStatus.FAILED);
+            }
+            return new PaymentResult("TXN-" + txnSeq.getAndIncrement(),
+                    bookingId, amount, PaymentStatus.SUCCESS);
+        });
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="mb-svc">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>service/BookingService.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.booking.service;
+
+import com.sda.booking.exception.BookingExpiredException;
+import com.sda.booking.exception.InvalidBookingStateException;
+import com.sda.booking.exception.PaymentFailedException;
+import com.sda.booking.exception.SeatUnavailableException;
+import com.sda.booking.model.Booking;
+import com.sda.booking.model.BookingStatus;
+import com.sda.booking.model.PaymentResult;
+import com.sda.booking.model.PaymentStatus;
+import com.sda.booking.model.Show;
+import com.sda.booking.model.ShowSeat;
+import com.sda.booking.model.SeatStatus;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class BookingService {
+    private final ConcurrentHashMap&lt;String, Show&gt; shows = new ConcurrentHashMap&lt;&gt;();
+    private final ConcurrentHashMap&lt;String, Booking&gt; bookings = new ConcurrentHashMap&lt;&gt;();
+    private final ConcurrentHashMap&lt;String, ReentrantLock&gt; showLocks = new ConcurrentHashMap&lt;&gt;();
+    private final AtomicLong bookingSeq = new AtomicLong(101);
+
+    private final SeatLockProvider lockProvider;
+    private final PaymentGateway paymentGateway;
+    private final Duration lockTtl;
+
+    public BookingService(SeatLockProvider lockProvider,
+                          PaymentGateway paymentGateway,
+                          Duration lockTtl) {
+        this.lockProvider = Objects.requireNonNull(lockProvider);
+        this.paymentGateway = Objects.requireNonNull(paymentGateway);
+        this.lockTtl = Objects.requireNonNull(lockTtl);
+    }
+
+    public void addShow(Show show) {
+        shows.put(show.getShowId(), show);
+        showLocks.putIfAbsent(show.getShowId(), new ReentrantLock(true));
+    }
+
+    public List&lt;String&gt; getAvailableSeats(String showId, Instant now) {
+        Show show = requireShow(showId);
+        ReentrantLock lock = showLocks.get(showId);
+        lock.lock();
+        try {
+            List&lt;String&gt; free = new ArrayList&lt;&gt;();
+            for (ShowSeat ss : show.getAllShowSeats()) {
+                String seatId = ss.getSeat().seatId();
+                if (ss.getStatus() == SeatStatus.AVAILABLE &amp;&amp; !lockProvider.isLocked(showId, seatId, now)) {
+                    free.add(seatId);
+                }
+            }
+            return free;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public Booking createPendingBooking(String showId, List&lt;String&gt; requestedSeats,
+                                        String userId, Instant now) {
+        if (requestedSeats == null || requestedSeats.isEmpty()) {
+            throw new IllegalArgumentException("Must select at least one seat");
+        }
+        Show show = requireShow(showId);
+        // Canonical sorting eliminates deadlocks if adapted to row-level DB locks.
+        List&lt;String&gt; seatIds = requestedSeats.stream().distinct().sorted().toList();
+        ReentrantLock lock = showLocks.get(showId);
+        lock.lock();
+        try {
+            BigDecimal total = BigDecimal.ZERO;
+            for (String seatId : seatIds) {
+                ShowSeat ss = show.getShowSeat(seatId);
+                if (ss == null) {
+                    throw new IllegalArgumentException("Unknown seat " + seatId + " in show " + showId);
+                }
+                if (ss.getStatus() == SeatStatus.BOOKED) {
+                    throw new SeatUnavailableException("Seat " + seatId + " is already booked");
+                }
+                total = total.add(ss.getPrice());
+            }
+            String token = lockProvider.lockSeats(showId, seatIds, userId, now, lockTtl);
+            String bookingId = "BK-" + bookingSeq.getAndIncrement();
+            Booking booking = new Booking(bookingId, showId, userId, seatIds, total, token, now.plus(lockTtl));
+            bookings.put(bookingId, booking);
+            return booking;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public Booking confirmBooking(String bookingId, String idempotencyKey, Instant now) {
+        Booking booking = requireBooking(bookingId);
+        if (booking.getStatus() == BookingStatus.CONFIRMED) {
+            return booking; // Safe idempotent replay.
+        }
+        if (booking.getStatus() != BookingStatus.PENDING_PAYMENT) {
+            throw new InvalidBookingStateException("Booking " + bookingId + " is " + booking.getStatus());
+        }
+
+        ReentrantLock lock = showLocks.get(booking.getShowId());
+        lock.lock();
+        try {
+            if (!lockProvider.validateOwnership(
+                    booking.getShowId(), booking.getSeatIds(), booking.getLockToken(), now)) {
+                if (booking.getStatus() == BookingStatus.PENDING_PAYMENT) {
+                    booking.expire();
+                }
+                throw new BookingExpiredException("Seat lock expired for booking " + bookingId);
+            }
+        } finally {
+            lock.unlock();
+        }
+
+        // Charge external gateway OUTSIDE per-show lock!
+        PaymentResult result = paymentGateway.charge(bookingId, booking.getTotalAmount(), idempotencyKey);
+
+        lock.lock();
+        try {
+            if (result.status() != PaymentStatus.SUCCESS) {
+                if (booking.getStatus() == BookingStatus.PENDING_PAYMENT) {
+                    booking.fail();
+                }
+                lockProvider.releaseLocks(booking.getShowId(), booking.getSeatIds(), booking.getLockToken());
+                throw new PaymentFailedException("Payment declined for booking " + bookingId);
+            }
+            // Fencing check: confirm token is still valid after network I/O.
+            if (!lockProvider.validateOwnership(
+                    booking.getShowId(), booking.getSeatIds(), booking.getLockToken(), now)) {
+                if (booking.getStatus() == BookingStatus.PENDING_PAYMENT) {
+                    booking.expire();
+                }
+                throw new BookingExpiredException("Lock expired during payment; refund required for "
+                        + result.transactionId());
+            }
+            Show show = requireShow(booking.getShowId());
+            for (String seatId : booking.getSeatIds()) {
+                show.getShowSeat(seatId).markBooked();
+            }
+            lockProvider.releaseLocks(booking.getShowId(), booking.getSeatIds(), booking.getLockToken());
+            booking.confirm(result.transactionId());
+            return booking;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public int expireStaleBookings(Instant now) {
+        int expiredCount = 0;
+        for (Booking booking : bookings.values()) {
+            if (booking.getStatus() == BookingStatus.PENDING_PAYMENT &amp;&amp; !now.isBefore(booking.getExpiresAt())) {
+                ReentrantLock lock = showLocks.get(booking.getShowId());
+                lock.lock();
+                try {
+                    if (booking.getStatus() == BookingStatus.PENDING_PAYMENT
+                            &amp;&amp; !now.isBefore(booking.getExpiresAt())) {
+                        booking.expire();
+                        lockProvider.releaseLocks(
+                                booking.getShowId(), booking.getSeatIds(), booking.getLockToken());
+                        expiredCount++;
+                    }
+                } finally {
+                    lock.unlock();
+                }
+            }
+        }
+        return expiredCount;
+    }
+
+    public Booking cancelBooking(String bookingId) {
+        Booking booking = requireBooking(bookingId);
+        ReentrantLock lock = showLocks.get(booking.getShowId());
+        lock.lock();
+        try {
+            booking.cancel();
+            Show show = requireShow(booking.getShowId());
+            for (String seatId : booking.getSeatIds()) {
+                show.getShowSeat(seatId).markAvailable();
+            }
+            return booking;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private Show requireShow(String showId) {
+        Show show = shows.get(showId);
+        if (show == null) throw new IllegalArgumentException("Unknown show: " + showId);
+        return show;
+    }
+
+    private Booking requireBooking(String bookingId) {
+        Booking booking = bookings.get(bookingId);
+        if (booking == null) throw new IllegalArgumentException("Unknown booking: " + bookingId);
+        return booking;
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="mb-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>MovieBookingDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.booking;
+
+import com.sda.booking.exception.SeatUnavailableException;
+import com.sda.booking.model.*;
+import com.sda.booking.service.BookingService;
+import com.sda.booking.service.InMemorySeatLockProvider;
+import com.sda.booking.service.StubPaymentGateway;
+
+import java.math.BigDecimal;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class MovieBookingDemo {
+    public static void main(String[] args) throws InterruptedException {
+        Movie movie = new Movie("M1", "Interstellar", 169, "EN");
+        Screen s1 = new Screen("SC1", "Audi-1", List.of(
+                new Seat("A1", 'A', 1, SeatType.REGULAR),
+                new Seat("A2", 'A', 2, SeatType.REGULAR),
+                new Seat("B1", 'B', 1, SeatType.PREMIUM),
+                new Seat("B2", 'B', 2, SeatType.PREMIUM),
+                new Seat("C1", 'C', 1, SeatType.VIP),
+                new Seat("C2", 'C', 2, SeatType.VIP)
+        ));
+        new Theatre("T1", "PVR Forum", "Bengaluru", List.of(s1));
+
+        Instant t0 = Instant.parse("2026-06-10T10:00:00Z");
+        Show show = new Show("SH-101", movie, s1, t0.plusSeconds(7200), Map.of(
+                SeatType.REGULAR, new BigDecimal("200"),
+                SeatType.PREMIUM, new BigDecimal("350"),
+                SeatType.VIP, new BigDecimal("500")
+        ));
+
+        BookingService service = new BookingService(
+                new InMemorySeatLockProvider(), new StubPaymentGateway(), Duration.ofMinutes(5)
+        );
+        service.addShow(show);
+
+        // 1. User-A locks [B2, B1] (canonical sort normalizes to [B1, B2])
+        Booking b1 = service.createPendingBooking("SH-101", List.of("B2", "B1"), "User-A", t0);
+        System.out.println(b1.getBookingId() + " created: " + b1.getSeatIds()
+                + " | INR " + b1.getTotalAmount() + " | " + b1.getStatus());
+
+        // 2. User-B tries to grab [B2] while locked -&gt; rejected!
+        try {
+            service.createPendingBooking("SH-101", List.of("B2"), "User-B", t0.plusSeconds(60));
+        } catch (SeatUnavailableException ex) {
+            System.out.println("Double-booking blocked: " + ex.getMessage());
+        }
+
+        // 3. Confirm User-A + idempotent replay
+        Booking confirmed = service.confirmBooking(b1.getBookingId(), "IDEMP-A1", t0.plusSeconds(90));
+        Booking replay = service.confirmBooking(b1.getBookingId(), "IDEMP-A1", t0.plusSeconds(95));
+        System.out.println("Confirmed: " + confirmed.getBookingId() + " | " + confirmed.getStatus()
+                + " | " + confirmed.getPaymentTransactionId() + " (replay=" + replay.getPaymentTransactionId() + ")");
+
+        // 4. User-C abandons C1 lock; sweeper expires it after 5m TTL
+        Booking b2 = service.createPendingBooking("SH-101", List.of("C1"), "User-C", t0.plusSeconds(120));
+        int expired = service.expireStaleBookings(t0.plusSeconds(480));
+        System.out.println("Expired stale bookings: " + expired + " | " + b2.getBookingId() + " -&gt; " + b2.getStatus());
+        System.out.println("Free seats after expiry: " + service.getAvailableSeats("SH-101", t0.plusSeconds(480)));
+
+        // 5. Concurrent race on seat A1: exactly 1 winner, 1 blocked!
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch go = new CountDownLatch(1);
+        AtomicInteger wins = new AtomicInteger();
+        AtomicInteger conflicts = new AtomicInteger();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        for (String user : List.of("User-X", "User-Y")) {
+            pool.submit(() -&gt; {
+                ready.countDown();
+                try {
+                    go.await();
+                    service.createPendingBooking("SH-101", List.of("A1"), user, t0.plusSeconds(500));
+                    wins.incrementAndGet();
+                } catch (SeatUnavailableException ex) {
+                    conflicts.incrementAndGet();
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+        }
+        ready.await();
+        go.countDown();
+        pool.shutdown();
+        pool.awaitTermination(5, TimeUnit.SECONDS);
+        System.out.println("Concurrent race on A1 -&gt; winners=" + wins.get() + ", blocked=" + conflicts.get());
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>BK-101 created: [B1, B2] | INR 700.00 | PENDING_PAYMENT
+Double-booking blocked: Seat B2 temporarily locked by User-A
+Confirmed: BK-101 | CONFIRMED | TXN-1 (replay=TXN-1)
+Expired stale bookings: 1 | BK-102 -&gt; EXPIRED
+Free seats after expiry: [A1, A2, C1, C2]
+Concurrent race on A1 -&gt; winners=1, blocked=1</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong>Canonical Seat Ordering:</strong> User-A passed <code>["B2", "B1"]</code>; <code>createPendingBooking</code> sorted and deduplicated it to <code>["B1", "B2"]</code>, summed <code>350 + 350 = 700.00</code>, locked both atomically under <code>LCK-1</code>, and issued <code>BK-101</code>.</li>
+  <li><strong>Conflict Prevention:</strong> User-B attempted to lock <code>B2</code> at <code>t0 + 60s</code> (&lt; 300s TTL). <code>InMemorySeatLockProvider</code> threw <code>SeatUnavailableException</code> before creating any booking record.</li>
+  <li><strong>Idempotent Replay:</strong> Calling <code>confirmBooking</code> twice with <code>IDEMP-A1</code> returned <code>TXN-1</code> both times without re-charging.</li>
+  <li><strong>TTL Reclamation:</strong> User-C locked <code>C1</code> at <code>t0 + 120s</code> (expires <code>t0 + 420s</code>). At <code>t0 + 480s</code>, <code>expireStaleBookings</code> flipped <code>BK-102</code> to <code>EXPIRED</code> and released <code>C1</code>, restoring free seats to <code>[A1, A2, C1, C2]</code>.</li>
+  <li><strong>Concurrent Race:</strong> Both threads unblocked simultaneously on <code>A1</code>; fair per-show <code>ReentrantLock</code> admitted exactly one thread (<code>winners=1</code>) and rejected the second (<code>blocked=1</code>).</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Principle</th><th>Exact Application in This Design</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong><a href="#/chapter/solid/srp">SRP</a></strong></td><td><code>ShowSeat</code> tracks permanent seat status, <code>SeatLockProvider</code> manages ephemeral TTL leases, <code>PaymentGateway</code> owns charging + idempotency, and <code>BookingService</code> orchestrates workflows.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/ocp">OCP</a></strong></td><td>Swapping <code>InMemorySeatLockProvider</code> for a Redis-backed lock provider or adding Stripe requires zero edits inside <code>BookingService</code>.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/lsp">LSP</a></strong></td><td>Any <code>SeatLockProvider</code> honors all-or-nothing locking and token ownership validation identically.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/isp">ISP</a></strong></td><td><code>PaymentGateway</code> exposes just <code>charge()</code>, while lock operations stay isolated in <code>SeatLockProvider</code>.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/dip">DIP</a></strong></td><td><code>BookingService</code> depends strictly on abstractions injected via constructor — zero concrete lock/gateway coupling.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used (and Avoided!)</h2>
+
+<ul>
+  <li><strong>Ports &amp; Adapters / DI (Used):</strong> <code>SeatLockProvider</code> and <code>PaymentGateway</code> isolate infrastructure volatility (Redis, Razorpay/Stripe) cleanly from domain logic.</li>
+  <li><strong>Lock Striping (Concurrency Pattern):</strong> Per-show <code>ReentrantLock</code> keeps Avengers show traffic from stalling Dune show traffic.</li>
+  <li><strong>State Pattern (Deliberately NOT Forced):</strong> Booking transitions are compact guard checks inside <code>Booking</code> rather than 5 separate state subclasses that obscure payment/fencing logic.</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility — Adding New Requirements</h2>
+
+<ul>
+  <li><strong>Dynamic / Surge Pricing:</strong> Inject a <code>ShowPricingStrategy</code> accepting movie demand, day of week, and seat tier (e.g., recliner surcharge).</li>
+  <li><strong>Group Adjacent-Seat Recommender:</strong> Add a <code>SeatSuggestionService</code> scanning contiguous free runs of length <code>k</code> inside each row.</li>
+  <li><strong>Waitlist Notifications:</strong> Emit domain events (<code>SeatReleasedEvent</code>) when bookings expire or cancel so subscribed users receive instant push notifications.</li>
+  <li><strong>Refund Port for Late Expiry:</strong> In <code>confirmBooking</code>, when the fencing check fails <em>after</em> payment succeeds, publish a compensating <code>RefundCommand</code> to an async outbox queue so customers never lose money.</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Test Scenario</th><th>Input / Setup</th><th>Expected Result</th><th>Guard / Mechanism</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Partial lock rejection</td><td><code>B1</code> free, <code>B2</code> locked; user asks <code>[B1, B2]</code></td><td>Throws <code>SeatUnavailableException</code>; <code>B1</code> stays FREE</td><td>Pre-validation loop in <code>lockSeats()</code></td></tr>
+      <tr><td>Already booked seat</td><td>Request confirmed seat <code>B1</code></td><td>Throws <code>SeatUnavailableException</code></td><td><code>ShowSeat.getStatus() == BOOKED</code></td></tr>
+      <tr><td>Pay after TTL expiry</td><td>Confirm booking at <code>expiresAt + 1s</code></td><td>Marks <code>EXPIRED</code>; throws <code>BookingExpiredException</code></td><td><code>validateOwnership()</code> check</td></tr>
+      <tr><td>Duplicate seat input</td><td>Request <code>["A1", "A1"]</code></td><td>Deduplicates to <code>["A1"]</code>; billed once</td><td><code>.distinct().sorted()</code></td></tr>
+      <tr><td>Payment decline</td><td>Gateway returns <code>FAILED</code></td><td>Booking becomes <code>FAILED</code>; lock released immediately</td><td>Immediate rollback in <code>confirmBooking()</code></td></tr>
+      <tr><td>Cancel unpaid booking</td><td>Cancel <code>PENDING_PAYMENT</code> booking</td><td>Throws <code>InvalidBookingStateException</code></td><td><code>Booking.cancel()</code> guard</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why separate Seat from ShowSeat instead of putting a boolean isBooked on Seat?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A physical theatre screen hosts 4–6 showtimes every single day across weeks. Putting <code>isBooked</code> on <code>Seat</code> means booking seat <code>B2</code> for the 2 PM matinee would mark <code>B2</code> sold out for the 7 PM show too! Separating immutable physical layout (<code>Screen → Seat</code>) from mutable per-show inventory (<code>Show → ShowSeat</code>) is essential.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. What if User-A's payment succeeds at second 301 — right after their 300s lock expired and User-B locked the same seat?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Our <strong>lock-token fencing check</strong> after payment catches this exact race! Because User-B now holds a different token (or the lock vanished), <code>validateOwnership()</code> returns <code>false</code>, refusing to double-book User-A over User-B. In production, the system records the transaction ID and triggers an automatic refund to User-A (plus gives a grace buffer between display timer 5:00 and hard lock expiry 5:30 to make this rare).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How would you prevent double-booking across 20 Spring Boot API servers?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use <strong>two layers</strong>: (1) Redis atomic Lua script setting TTL keys <code>lock:{showId}:{seatId}</code> with <code>NX EX 300</code> so hot contention never crushes SQL; and (2) PostgreSQL/MySQL with a hard <code>UNIQUE (show_id, seat_id)</code> constraint on confirmed tickets inside a transaction using <code>SELECT ... FOR UPDATE</code> (in sorted <code>seat_id</code> order!). Even if Redis fails over mid-checkout, the database constraint makes double-booking mathematically impossible.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why do both lazy expiry checks AND a periodic sweeper job matter?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Lazy expiry</strong> guarantees instant correctness even if the sweeper runs 30 seconds late — a buyer checking availability sees an expired seat as free immediately. The <strong>periodic sweeper</strong> prevents memory leaks in lock maps, updates booking rows to <code>EXPIRED</code> for analytics/audit, and triggers waitlist notifications for freed seats.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-movie-ticket-booking">
+  <script type="application/json">
+    {
+      "title": "Movie Ticket Booking LLD Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "User-A submits seats [B2, B1] and B2 is already locked by User-B while B1 is free. What must createPendingBooking() do?",
+          "options": [
+            "Lock B1 and tell User-A to pick another second seat.",
+            "Fail atomically with SeatUnavailableException and leave B1 unlocked.",
+            "Steal B2 from User-B because User-A asked for 2 seats.",
+            "Book both seats anyway and resolve conflict later."
+          ],
+          "answer": 1,
+          "explanation": "Seat locking must be all-or-nothing: pre-validate every requested seat before acquiring any lock so failed attempts never leave dangling partial holds."
+        },
+        {
+          "type": "True / False",
+          "question": "Calling PaymentGateway.charge() while holding the per-show ReentrantLock is safe and recommended for maximum throughput.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! External payment calls take hundreds of milliseconds to seconds. Holding the per-show lock stalls every other user viewing or booking completely different seats in that show."
+        },
+        {
+          "type": "Scenario",
+          "question": "Why does confirmBooking() re-check validateOwnership(lockToken) right after PaymentGateway.charge() returns SUCCESS?",
+          "options": [
+            "To compute seat pricing a second time.",
+            "To catch the race where the user's TTL lock expired during slow payment I/O and another buyer grabbed the seat.",
+            "Because Java requires validating strings twice.",
+            "To reset the payment idempotency key."
+          ],
+          "answer": 1,
+          "explanation": "Because the lock was released during payment network I/O, the TTL could expire mid-flight. Checking the fencing lockToken guarantees we never overwrite another buyer's reservation."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "When using pessimistic row locks (SELECT ... FOR UPDATE) in SQL to lock multiple seats, what eliminates deadlocks?",
+          "options": [
+            "Sleeping randomly for 10–50ms before each query.",
+            "Always sorting requested seat IDs into a canonical order before locking.",
+            "Running two separate transactions without indexes.",
+            "Removing the UNIQUE constraint on (show_id, seat_id)."
+          ],
+          "answer": 1,
+          "explanation": "Canonical lock ordering prevents circular wait (User-A holding B1 waiting for B2 while User-B holds B2 waiting for B1), eliminating deadlock cycles."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Case Study</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> Immutable <code>Theatre/Screen/Seat</code> separates cleanly from mutable <code>Show/ShowSeat</code>; <code>SeatLockProvider</code> gives atomic all-or-nothing TTL holds; <code>BookingService</code> stripes locks by <code>showId</code>, charges idempotent payments <em>outside</em> locks, and fences commits with a <code>lockToken</code>.</li>
+    <li><strong>Key Design Takeaway:</strong> Combine <em>ephemeral TTL locks</em> for UX fairness, <em>token fencing</em> for slow I/O safety, and <em>canonical lock ordering</em> for deadlock freedom.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/lld-cases/elevator-system">Elevator System LLD</a> · <a href="#/chapter/lld-cases/parking-lot">Parking Lot LLD</a> · <a href="#/chapter/uml/sequence-diagrams">UML Sequence Diagrams</a> · <a href="#/chapter/fundamentals/cap-theorem-intro">CAP Theorem Intro</a></li>
+    <li><strong>Next Intermediate Case Study:</strong> <a href="#/chapter/lld-cases/hotel-booking">Hotel Booking System →</a></li>
+  </ul>
+</div>

@@ -1,0 +1,477 @@
+<!-- Phase 4 Creational Pattern 4: Builder -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Builder — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent:</strong> Separate the construction of a complex object from its representation — ideal when an object has <strong>many optional parameters</strong> or cross-field invariants.</li>
+      <li><strong>Problems Solved:</strong> Eliminates <em>telescoping constructors</em> (6+ overloads), unreadable boolean flags, and half-baked mutable JavaBeans (<code>setX()</code>, <code>setY()</code>).</li>
+      <li><strong>Key Java 17 Idiom:</strong> Fluent static nested <code>Builder</code> class, private outer constructor, <code>final</code> fields, defensive copies (<code>List.copyOf()</code>), and <strong>invariant validation inside <code>build()</code></strong>.</li>
+      <li><strong>Builder vs Factory:</strong> Factory creates an object in <strong>one step</strong> (often choosing a subtype polymorphically). Builder assembles <strong>one complex object step by step</strong> with readable named setters before returning an immutable result.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Replace telescoping constructors and error-prone JavaBeans with a fluent, immutable Java 17 Builder.</li>
+    <li>Validate cross-field invariants inside <code>build()</code> so invalid objects can never exist in memory.</li>
+    <li>Distinguish cleanly between Builder and Factory patterns (and know when a simple Java <code>record</code> is enough).</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Concept</span> 1. Introduction</h2>
+<p><strong>Builder</strong> lets you construct complex, immutable objects step by step using a readable fluent API — passing only the optional fields you care about, keeping mandatory fields explicit, and validating every rule before handing back the finished object.</p>
+
+<h2 id="analogy"><span class="level-tag level-1">Analogy</span> 2. Real-World Analogy</h2>
+<div class="callout callout-analogy">
+  <div class="callout-title">🍔 Custom Burger Order Slip</div>
+  <p>Ordering a burger with 10 possible toppings works badly as a positional list: <em>"Give me a classic, true, false, false, true, null, true."</em> Instead, you start with a required base (<code>brioche, patty</code>), check off optional extras (<code>.cheese().avocado().noOnions()</code>), and say <code>.build()</code>. The kitchen validates your order and hands you one finished, immutable burger.</p>
+</div>
+
+<h2 id="problem-statement">3. Problem Statement</h2>
+<p>You are modeling an outbound <code>HttpRequestConfig</code> with 2 required fields (<code>url</code>, <code>method</code>) and 6 optional fields (<code>timeoutMs</code>, <code>retries</code>, <code>followRedirects</code>, <code>headers</code>, <code>body</code>, <code>authToken</code>). Positional constructors become impossible to read, and mutable setters allow an object to float around half-initialized across threads.</p>
+
+<h2 id="before-applying">4. Before Applying (Telescoping Constructors)</h2>
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>TelescopingHttpConfig.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>public class TelescopingHttpConfig {
+    // Hard to read, easy to swap two ints or booleans silently!
+    public TelescopingHttpConfig(String url, String method) { ... }
+    public TelescopingHttpConfig(String url, String method, int timeoutMs) { ... }
+    public TelescopingHttpConfig(String url, String method, int timeoutMs, int retries) { ... }
+    public TelescopingHttpConfig(String url, String method, int timeoutMs, int retries,
+                                 boolean followRedirects, String authToken) { ... }
+}
+// Caller nightmare: what do 3000, 2, true mean?
+// var cfg = new TelescopingHttpConfig("https://api.x.com", "POST", 3000, 2, true, null);</code></pre>
+</div>
+
+<h2 id="understanding"><span class="level-tag level-2">Level 2 – Comparison</span> 5. Understanding Builder vs Factory vs JavaBean</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Approach</th>
+        <th>Immutability</th>
+        <th>Cross-Field Validation</th>
+        <th>Readability (8+ fields)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Telescoping Constructors</strong></td>
+        <td>Yes</td>
+        <td>Yes</td>
+        <td>Poor (positional soup)</td>
+      </tr>
+      <tr>
+        <td><strong>JavaBean (no-arg + setters)</strong></td>
+        <td><strong>No</strong> (mutable!)</td>
+        <td>Weak (spread across setters)</td>
+        <td>Good</td>
+      </tr>
+      <tr>
+        <td><strong>Builder Pattern</strong></td>
+        <td><strong>Yes</strong> (<code>final</code> fields)</td>
+        <td><strong>Strong</strong> (inside <code>build()</code>)</td>
+        <td><strong>Excellent</strong> (named fluent API)</td>
+      </tr>
+      <tr>
+        <td><strong>Factory Method / Abstract Factory</strong></td>
+        <td>Depends on product</td>
+        <td>Single-step creation</td>
+        <td>Best for choosing subtypes/families</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="structure">6. Pattern Structure (Participants)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Participant</th>
+        <th>Role</th>
+        <th>In Our Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Product</strong></td>
+        <td>The final immutable complex object with a private constructor.</td>
+        <td><code>HttpRequestSpec</code></td>
+      </tr>
+      <tr>
+        <td><strong>Builder</strong></td>
+        <td>Collects required + optional parameters fluently, validates invariants in <code>build()</code>.</td>
+        <td><code>HttpRequestSpec.Builder</code></td>
+      </tr>
+      <tr>
+        <td><strong>Director (Optional)</strong></td>
+        <td>Reusable presets for common configurations (often replaced by static factory helpers like <code>getJson()</code>).</td>
+        <td><code>HttpPresets</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">7. Interactive UML Class Diagram</h2>
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Builder Pattern — Immutable HttpRequestSpec UML",
+      "classes": [
+        {
+          "id": "product",
+          "name": "HttpRequestSpec",
+          "stereotype": "final class",
+          "layer": "entity",
+          "attributes": [
+            "- final url: String",
+            "- final method: String",
+            "- final timeoutMs: int",
+            "- final retries: int",
+            "- final headers: Map<String, String>",
+            "- final body: String"
+          ],
+          "methods": [
+            "- HttpRequestSpec(b: Builder)",
+            "+ builder(url: String, method: String): Builder"
+          ],
+          "responsibility": "Thread-safe immutable request configuration."
+        },
+        {
+          "id": "builder",
+          "name": "HttpRequestSpec.Builder",
+          "stereotype": "static class",
+          "layer": "service",
+          "attributes": [
+            "- final url: String",
+            "- final method: String",
+            "- timeoutMs: int = 3000",
+            "- retries: int = 0",
+            "- headers: Map<String, String>",
+            "- body: String"
+          ],
+          "methods": [
+            "+ timeoutMs(ms: int): Builder",
+            "+ retries(n: int): Builder",
+            "+ header(k: String, v: String): Builder",
+            "+ body(payload: String): Builder",
+            "+ build(): HttpRequestSpec"
+          ],
+          "responsibility": "Fluent mutable staging object that validates invariants inside build()."
+        }
+      ],
+      "relations": [
+        { "from": "builder", "to": "product", "type": "dependency", "label": "validates & builds" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow"><span class="level-tag level-3">Level 3 – Execution Flow</span> 8. Step-by-Step Flow &amp; Animation</h2>
+<ol>
+  <li>Call <code>HttpRequestSpec.builder("https://api.example.com/orders", "POST")</code> — required fields are enforced at compile time!</li>
+  <li>Chain only the optional fields you need (<code>.timeoutMs(2500).retries(2).header(...).body(...)</code>). Each setter returns <code>this</code>.</li>
+  <li>Call <code>.build()</code> — runs cross-field invariant checks (e.g., GET requests cannot carry a body; retries must be 0–5).</li>
+  <li>The private constructor copies mutable collections defensively (<code>Map.copyOf()</code>) and returns an immutable, thread-safe object.</li>
+</ol>
+
+<div data-widget="anim-dp-builder"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Code</span> 9. Complete Java 17 Implementation</h2>
+<pre><code>com.academy.patterns.builder
+├── HttpRequestSpec.java   // Immutable product + static nested Builder
+└── BuilderDemo.java</code></pre>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>BuilderDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>package com.academy.patterns.builder;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+
+final class HttpRequestSpec {
+    private final String url;
+    private final String method;
+    private final int timeoutMs;
+    private final int retries;
+    private final boolean followRedirects;
+    private final Map&lt;String, String&gt; headers;
+    private final String body;
+
+    // Private constructor guarantees creation only via validated Builder
+    private HttpRequestSpec(Builder b) {
+        this.url = b.url;
+        this.method = b.method;
+        this.timeoutMs = b.timeoutMs;
+        this.retries = b.retries;
+        this.followRedirects = b.followRedirects;
+        this.headers = Map.copyOf(b.headers); // Defensive immutable copy
+        this.body = b.body;
+    }
+
+    public static Builder builder(String url, String method) {
+        return new Builder(url, method);
+    }
+
+    public String url() { return url; }
+    public String method() { return method; }
+    public int timeoutMs() { return timeoutMs; }
+    public int retries() { return retries; }
+    public boolean followRedirects() { return followRedirects; }
+    public Map&lt;String, String&gt; headers() { return headers; }
+    public String body() { return body; }
+
+    @Override public String toString() {
+        return method + " " + url + " [timeout=" + timeoutMs + "ms, retries=" + retries
+            + ", headers=" + headers.size() + ", hasBody=" + (body != null) + "]";
+    }
+
+    public static final class Builder {
+        private final String url;
+        private final String method;
+        private int timeoutMs = 3000;
+        private int retries = 0;
+        private boolean followRedirects = true;
+        private final Map&lt;String, String&gt; headers = new LinkedHashMap&lt;&gt;();
+        private String body;
+
+        private Builder(String url, String method) {
+            this.url = Objects.requireNonNull(url, "url must not be null");
+            this.method = Objects.requireNonNull(method, "method must not be null").toUpperCase();
+        }
+
+        public Builder timeoutMs(int timeoutMs) { this.timeoutMs = timeoutMs; return this; }
+        public Builder retries(int retries) { this.retries = retries; return this; }
+        public Builder followRedirects(boolean follow) { this.followRedirects = follow; return this; }
+        public Builder header(String key, String value) {
+            this.headers.put(Objects.requireNonNull(key), Objects.requireNonNull(value));
+            return this;
+        }
+        public Builder body(String body) { this.body = body; return this; }
+
+        public HttpRequestSpec build() {
+            if (!url.startsWith("https://") &amp;&amp; !url.startsWith("http://")) {
+                throw new IllegalArgumentException("URL must start with http:// or https://");
+            }
+            if (timeoutMs &lt;= 0) {
+                throw new IllegalArgumentException("timeoutMs must be &gt; 0");
+            }
+            if (retries &lt; 0 || retries &gt; 5) {
+                throw new IllegalArgumentException("retries must be between 0 and 5");
+            }
+            if ("GET".equals(method) &amp;&amp; body != null) {
+                throw new IllegalStateException("GET request must not include a body");
+            }
+            return new HttpRequestSpec(this);
+        }
+    }
+}
+
+public class BuilderDemo {
+    public static void main(String[] args) {
+        HttpRequestSpec post = HttpRequestSpec.builder("https://api.example.com/v1/orders", "POST")
+            .timeoutMs(2500)
+            .retries(2)
+            .header("Content-Type", "application/json")
+            .header("X-Idempotency-Key", "ord-8812")
+            .body("{\"item\":\"laptop\",\"qty\":1}")
+            .build();
+
+        HttpRequestSpec get = HttpRequestSpec.builder("https://api.example.com/v1/health", "GET")
+            .followRedirects(false)
+            .build();
+
+        System.out.println(post);
+        System.out.println(get);
+    }
+}</code></pre>
+</div>
+<p><strong>Expected output:</strong></p>
+<pre><code>POST https://api.example.com/v1/orders [timeout=2500ms, retries=2, headers=2, hasBody=true]
+GET https://api.example.com/v1/health [timeout=3000ms, retries=0, headers=0, hasBody=false]</code></pre>
+
+<h2 id="code-walkthrough">10. Code Walkthrough</h2>
+<ul>
+  <li><strong>Mandatory fields in <code>builder(url, method)</code>:</strong> Impossible to forget <code>url</code> or <code>method</code> — the compiler catches it before the code even runs!</li>
+  <li><strong>Cross-field validation in <code>build()</code>:</strong> Rejecting a <code>GET</code> request with a body requires seeing both fields together — something individual setters cannot validate reliably.</li>
+  <li><strong><code>Map.copyOf(b.headers)</code>:</strong> Even if someone reuses the <code>Builder</code> object afterwards and adds more headers, previously built <code>HttpRequestSpec</code> instances remain untouched and immutable.</li>
+</ul>
+
+<h2 id="after-vs-before">11. After vs Before Comparison</h2>
+<div class="compare-grid">
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Before — Telescoping / JavaBean</div>
+    <ul>
+      <li>Unreadable positional argument lists.</li>
+      <li>Mutable setters risk partially initialized objects across threads.</li>
+    </ul>
+  </div>
+  <div class="compare-card good">
+    <div class="compare-label">✓ After — Fluent Immutable Builder</div>
+    <ul>
+      <li>Self-documenting named method calls.</li>
+      <li>Thread-safe immutable instance validated once inside <code>build()</code>.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="solid">12. SOLID Principles</h2>
+<ul>
+  <li><strong>SRP:</strong> Step-by-step staging and validation live in <code>Builder</code>; the product class stays focused purely on domain data and invariants.</li>
+  <li><strong>OCP:</strong> New optional fields can be added to the Builder with safe defaults without breaking any existing callers.</li>
+</ul>
+
+<h2 id="real-world">13. Real-World Applications</h2>
+<ul>
+  <li><strong>Java JDK:</strong> <code>java.net.http.HttpRequest.newBuilder()</code>, <code>StringBuilder</code> (mutable fluent builder), <code>Stream.builder()</code>, <code>Locale.Builder</code>.</li>
+  <li><strong>Spring &amp; Enterprise:</strong> <code>UriComponentsBuilder</code>, <code>ResponseEntity.status(200).header(...).body(...)</code>, Lombok <code>@Builder</code> (though be careful to add validation inside a custom <code>build()</code>!).</li>
+</ul>
+
+<h2 id="pros-cons">14. Advantages &amp; Disadvantages</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Advantages</div>
+    <ul>
+      <li>Crystal-clear readability for objects with many optional fields.</li>
+      <li>Enforces immutability and cross-field validation.</li>
+      <li>Zero risk of swapped same-type positional arguments.</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Disadvantages</div>
+    <ul>
+      <li>Extra verbosity/boilerplate compared to a plain constructor or <code>record</code>.</li>
+      <li>Slightly more allocation (the temporary <code>Builder</code> staging object).</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">15. When to Use &amp; Avoid</h2>
+<ul>
+  <li><strong>Use when:</strong> A class has 4+ parameters (especially optional or same-typed fields), needs immutability, or has cross-field validation rules.</li>
+  <li><strong>Avoid when:</strong> A class has 1–3 required fields — a plain constructor or Java 17 <code>record</code> is dramatically cleaner.</li>
+</ul>
+
+<h2 id="related-patterns">16. Related Patterns</h2>
+<p><a href="#/chapter/design-patterns/abstract-factory">Abstract Factory</a> returns a product family immediately; <strong>Builder</strong> assembles a single complex object over multiple calls. <a href="#/chapter/design-patterns/prototype">Prototype</a> can seed a Builder from an existing template instance.</p>
+
+<h2 id="common-mistakes">17. Common Mistakes</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Builder Mistakes</div>
+  <ul>
+    <li><strong>Leaving mutable collections exposed:</strong> Returning <code>b.headers</code> directly instead of <code>Map.copyOf(b.headers)</code> breaks immutability if the caller reuses the builder.</li>
+    <li><strong>Skipping <code>build()</code> validation:</strong> Treating Builder purely as Lombok sugar without validating invariants loses its biggest safety benefit.</li>
+    <li><strong>Putting a Builder on a 2-field DTO:</strong> Pure boilerplate! Use a Java 17 <code>record</code>.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> 18. Interview Questions &amp; Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. (Beginner) What is the difference between Builder and Factory Method?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Factory Method creates an object in a <strong>single call</strong> and focuses on <em>which concrete subtype</em> to instantiate. Builder constructs <strong>one complex object step by step</strong> with named optional parameters and validates invariants in <code>build()</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. (Intermediate) Why should cross-field validation live in build() instead of individual setters?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Callers may chain builder methods in any order. A rule like <code>startDate &lt;= endDate</code> or <em>"GET cannot have a body"</em> can only be verified reliably once all fields have been supplied at <code>build()</code> time.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. (Advanced) How do you enforce mandatory fields at compile time in a Builder?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pass required parameters directly into the <code>Builder(...)</code> constructor (as we did with <code>url</code> and <code>method</code>). For complex multi-stage rules, a <strong>Step Builder</strong> (chained narrow interfaces returning the next mandatory step) makes forgetting any required field a compile error.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-builder">
+  <script type="application/json">
+    {
+      "title": "Builder Pattern — Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Where should cross-field invariant validation (e.g., minPrice <= maxPrice) be placed in a Builder?",
+          "options": [
+            "Only in Javadoc comments.",
+            "Inside the build() method before constructing the immutable product.",
+            "Inside toString().",
+            "Inside a separate background thread."
+          ],
+          "answer": 1,
+          "explanation": "Validating inside build() ensures all fields are set regardless of chaining order and prevents invalid objects from ever being created."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why does HttpRequestSpec use Map.copyOf(b.headers) inside its private constructor?",
+          "options": [
+            "To sort keys alphabetically.",
+            "To make a defensive immutable copy so reusing or mutating the Builder cannot corrupt built objects.",
+            "To bypass Java garbage collection.",
+            "To allow null keys."
+          ],
+          "answer": 1,
+          "explanation": "Defensive copying guarantees true immutability and thread safety even if the caller continues modifying the Builder."
+        },
+        {
+          "type": "True / False",
+          "question": "You should always write a full Builder class for a 2-field Java class like record Point(int x, int y).",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! A plain constructor or Java 17 record is far cleaner when there are only a couple of required fields."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "You have an immutable QuerySpec with 2 required fields and 9 optional filters (sort, limit, cursor, date range, tags, ...). Which pattern fits best?",
+          "options": [
+            "Singleton",
+            "Builder",
+            "Abstract Factory",
+            "Prototype"
+          ],
+          "answer": 1,
+          "explanation": "Builder avoids telescoping constructors, enforces required fields, validates filter combinations in build(), and returns an immutable QuerySpec."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">19. Practice Exercise</h2>
+<div class="card">
+  <p><strong>Task:</strong> Add a static helper <code>HttpRequestSpec.jsonPost(String url, String jsonBody)</code> (acting as a lightweight Director preset) and verify that calling <code>HttpRequestSpec.builder("https://x.com", "GET").body("hi").build()</code> throws an <code>IllegalStateException</code>.</p>
+</div>
+
+<h2 id="summary">20. Key Takeaways &amp; Next Step</h2>
+<div class="card">
+  <ul>
+    <li><strong>Builder</strong> shines for complex, immutable objects with many optional parameters and cross-field validation.</li>
+    <li>Keep mandatory fields in <code>builder(...)</code>, make defensive copies of collections, and validate invariants in <code>build()</code>.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/prototype">Creational: Prototype →</a></li>
+  </ul>
+</div>

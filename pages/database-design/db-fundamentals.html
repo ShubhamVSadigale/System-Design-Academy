@@ -1,0 +1,550 @@
+<!-- Phase 5 Batch 1, Chapter 1: Database Fundamentals & Relational Modeling -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Database Fundamentals — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Database vs DBMS:</strong> A <em>database</em> is the organized collection of persisted data; a <em>DBMS</em> (MySQL, PostgreSQL, Oracle) is the software managing storage, querying, concurrency, transactions, and recovery.</li>
+      <li><strong>Schema vs Instance:</strong> <em>Schema</em> is the logical blueprint (tables, columns, types, constraints) that changes rarely. <em>Instance</em> is the actual snapshot of rows stored at a specific moment in time.</li>
+      <li><strong>Relational vs Non-Relational:</strong> RDBMS stores structured rows in linked tables with ACID transactions and joins (MySQL 8+). NoSQL trades rigid schemas or joins for horizontal scale and flexible shapes (document, key-value, wide-column, graph).</li>
+      <li><strong>Key Hierarchy:</strong> <em>Candidate Key</em> = minimal unique identifier (no redundant columns). <em>Primary Key (PK)</em> = chosen candidate key (NOT NULL, UNIQUE, clustered in InnoDB). <em>Composite Key</em> = PK/unique key spanning multiple columns (e.g., <code>(order_id, product_id)</code>). <em>Foreign Key (FK)</em> = references another table's PK/unique key to enforce referential integrity.</li>
+      <li><strong>Core Constraints:</strong> <code>PRIMARY KEY</code>, <code>FOREIGN KEY</code>, <code>UNIQUE</code>, <code>NOT NULL</code>, <code>CHECK</code> (enforced in MySQL 8.0.16+), and <code>DEFAULT</code>.</li>
+      <li><strong>Cardinalities:</strong> <code>1:1</code> (user ↔ profile), <code>1:N</code> (customer → orders; FK lives on the N side), <code>M:N</code> (orders ↔ products; requires a junction/bridge table like <code>order_items</code>).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Differentiate a <strong>database</strong> from a <strong>DBMS</strong>, classify database types, and compare relational vs non-relational models.</li>
+    <li>Distinguish <strong>schema vs instance</strong> and design tables using idiomatic <strong>MySQL 8+ data types</strong> (<code>BIGINT</code>, <code>DECIMAL</code>, <code>VARCHAR</code>, <code>TIMESTAMP</code>, <code>JSON</code>, <code>ENUM</code>).</li>
+    <li>Apply <strong>Primary, Foreign, Candidate, and Composite keys</strong> alongside <code>UNIQUE</code>, <code>NOT NULL</code>, <code>CHECK</code>, and <code>DEFAULT</code> constraints to guarantee data integrity.</li>
+    <li>Model <strong>1:1, 1:N, and M:N relationships</strong> cleanly using an end-to-end <strong>E-commerce</strong> schema in MySQL 8+.</li>
+  </ul>
+</div>
+
+<h2 id="why-databases"><span class="level-tag level-1">Level 1 – Beginner</span> What Is a Database, Why Do We Need One, and DB vs DBMS?</h2>
+
+<p>A <strong>database</strong> is an organized, persistent collection of structured or semi-structured data stored electronically so applications can create, read, update, and delete (CRUD) records reliably. Before databases, early software stored records in flat files (CSV, custom binary files). Flat files collapse quickly at production scale because they fail on five critical axes:</p>
+
+<ul>
+  <li><strong>Data redundancy &amp; inconsistency:</strong> Repeating a customer's shipping address in ten separate order files causes stale data the moment the customer moves.</li>
+  <li><strong>No concurrent write safety:</strong> Two checkout servers writing to the same file simultaneously overwrite or corrupt bytes.</li>
+  <li><strong>Poor query performance:</strong> Finding every order over $100 for a single user requires scanning the entire file line by line (<code>O(N)</code>).</li>
+  <li><strong>Weak integrity enforcement:</strong> Nothing stops an app bug from saving a negative product price or an order pointing to a nonexistent user ID.</li>
+  <li><strong>Fragile crash recovery:</strong> A power loss mid-write leaves half-written records with no rollback mechanism.</li>
+</ul>
+
+<p>A <strong>Database Management System (DBMS)</strong> is the specialized software layer sitting between your application and raw disk storage. It provides query parsing, indexing, concurrency control (locks/MVCC), transaction durability (write-ahead logging), authentication, and backups.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#128218; Real-World Analogy — Library Books vs the Librarian System</div>
+  <p>Think of the <strong>database</strong> as the actual shelves of books, invoices, and catalog cards holding your information. The <strong>DBMS</strong> (such as MySQL 8+ or PostgreSQL) is the library software and trained librarians: they enforce borrowing rules (constraints), maintain card catalogs for instant lookup (indexes), stop two people from checking out the exact same copy simultaneously (concurrency), and keep backup logs if a page gets torn (recovery).</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Database (DB)</th>
+        <th>Database Management System (DBMS)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Definition</strong></td>
+        <td>The organized repository of actual persisted data and metadata.</td>
+        <td>The software engine that manages, secures, queries, and recovers databases.</td>
+      </tr>
+      <tr>
+        <td><strong>Examples</strong></td>
+        <td><code>ecommerce_db</code>, <code>analytics_warehouse</code>, <code>auth_db</code></td>
+        <td>MySQL 8+, PostgreSQL 16, Oracle, SQL Server, MongoDB, Redis</td>
+      </tr>
+      <tr>
+        <td><strong>Primary Role</strong></td>
+        <td>Holds entities (<code>customers</code>, <code>orders</code>, <code>products</code>) and relationships.</td>
+        <td>Executes SQL, enforces constraints, manages InnoDB buffer pool, WAL, locks, replication.</td>
+      </tr>
+      <tr>
+        <td><strong>Cardinality</strong></td>
+        <td>Many databases can live inside one DBMS instance.</td>
+        <td>One DBMS server software installation hosts and governs multiple databases.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="types-of-databases">Types of Databases &amp; Relational vs Non-Relational</h2>
+
+<p>Modern architectures choose a database model based on <em>data shape</em>, <em>query patterns</em>, and <em>consistency requirements</em> (often called <strong>polyglot persistence</strong>). Here are the major categories:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Category</th>
+        <th>Storage Model</th>
+        <th>Examples</th>
+        <th>Best Fit Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Relational (RDBMS)</strong></td>
+        <td>Tables with strict rows, columns, keys, and SQL joins</td>
+        <td>MySQL 8+, PostgreSQL, Oracle</td>
+        <td>E-commerce orders, banking ledgers, SaaS billing, ERP</td>
+      </tr>
+      <tr>
+        <td><strong>Document (NoSQL)</strong></td>
+        <td>Flexible JSON/BSON documents grouped in collections</td>
+        <td>MongoDB, Couchbase, Firestore</td>
+        <td>Product catalogs with varying attributes, CMS articles</td>
+      </tr>
+      <tr>
+        <td><strong>Key-Value (NoSQL)</strong></td>
+        <td>Hash map mapping opaque keys to values (often in-memory)</td>
+        <td>Redis, DynamoDB, Valkey</td>
+        <td>Sessions, shopping carts, rate-limit counters, caching</td>
+      </tr>
+      <tr>
+        <td><strong>Wide-Column (NoSQL)</strong></td>
+        <td>Partitioned rows with sparse, dynamic column families</td>
+        <td>Apache Cassandra, ScyllaDB, HBase</td>
+        <td>IoT telemetry, write-heavy time-series logs, inbox feeds</td>
+      </tr>
+      <tr>
+        <td><strong>Graph</strong></td>
+        <td>Nodes (entities) connected by typed, property-rich edges</td>
+        <td>Neo4j, Amazon Neptune</td>
+        <td>Social graphs, fraud rings, recommendation engines</td>
+      </tr>
+      <tr>
+        <td><strong>Search / Vector</strong></td>
+        <td>Inverted indexes or high-dimensional embeddings</td>
+        <td>Elasticsearch, OpenSearch, pgvector</td>
+        <td>Full-text search, semantic RAG similarity search</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3 id="relational-vs-nonrelational">Relational vs Non-Relational Trade-offs</h3>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Criterion</th>
+        <th>Relational (RDBMS — MySQL 8+)</th>
+        <th>Non-Relational (NoSQL)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Schema</strong></td>
+        <td>Schema-on-write (strict structure enforced before insert)</td>
+        <td>Schema-on-read (flexible, polymorphic payloads)</td>
+      </tr>
+      <tr>
+        <td><strong>Relationships &amp; Joins</strong></td>
+        <td>First-class FKs and declarative multi-table SQL joins</td>
+        <td>Typically denormalized/embedded; limited or app-level joins</td>
+      </tr>
+      <tr>
+        <td><strong>Transactions</strong></td>
+        <td>Strong multi-row ACID guarantees by default (InnoDB)</td>
+        <td>Often single-document/item atomic; eventual consistency across shards</td>
+      </tr>
+      <tr>
+        <td><strong>Scaling Pattern</strong></td>
+        <td>Vertical first, then read replicas / sharding when needed</td>
+        <td>Built for horizontal scale-out across commodity nodes</td>
+      </tr>
+      <tr>
+        <td><strong>Query Flexibility</strong></td>
+        <td>Ad-hoc SQL queries across any column combination</td>
+        <td>Access patterns must be modeled upfront (especially DynamoDB/Cassandra)</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="schema-instance-tables"><span class="level-tag level-2">Level 2 – Technical</span> Schema vs Instance, Tables, Rows, and Columns</h2>
+
+<p>Two foundational terms interviewers routinely test are <strong>schema</strong> and <strong>instance</strong>:</p>
+
+<ul>
+  <li><strong>Schema (Intension):</strong> The logical definition of your database — table names, column names, data types, keys, indexes, and constraints. In a running e-commerce app, the schema changes infrequently via versioned migrations (e.g., Flyway or Liquibase).</li>
+  <li><strong>Instance (Extension / State):</strong> The actual collection of rows stored in those tables at a specific point in time. Every <code>INSERT</code>, <code>UPDATE</code>, or <code>DELETE</code> changes the database instance immediately while leaving the schema untouched.</li>
+</ul>
+
+<p>Inside a relational database, data lives in <strong>tables</strong> (relations):</p>
+
+<ul>
+  <li><strong>Table (Relation):</strong> Represents one entity type or relationship (e.g., <code>customers</code>, <code>products</code>, <code>orders</code>).</li>
+  <li><strong>Row (Tuple / Record):</strong> One concrete instance of that entity (e.g., customer <code>#101</code>, Alice Chen).</li>
+  <li><strong>Column (Attribute / Field):</strong> One typed property shared by every row in the table (e.g., <code>email</code>, <code>created_at</code>). Every column has a domain (its permitted data type and constraints).</li>
+</ul>
+
+<h2 id="mysql-datatypes">MySQL 8+ Data Types (Practical Engineering Guide)</h2>
+
+<p>Picking the right data type shrinks row size, fits more rows into InnoDB's buffer pool, speeds up B+Tree index lookups, and eliminates entire classes of rounding and encoding bugs.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Category</th>
+        <th>MySQL 8+ Type</th>
+        <th>Storage</th>
+        <th>When to Use &amp; Engineering Notes</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Integers</strong></td>
+        <td><code>TINYINT</code> / <code>INT</code> / <code>BIGINT UNSIGNED</code></td>
+        <td>1 / 4 / 8 B</td>
+        <td>Use <code>BIGINT UNSIGNED</code> for high-growth surrogate PKs (up to 1.8×10<sup>19</sup>). Use <code>INT UNSIGNED</code> for quantities or small reference tables.</td>
+      </tr>
+      <tr>
+        <td><strong>Exact Money</strong></td>
+        <td><code>DECIMAL(12, 2)</code></td>
+        <td>~6 B</td>
+        <td><strong>Always</strong> use <code>DECIMAL</code> for prices, taxes, and balances — <em>never</em> <code>FLOAT</code> or <code>DOUBLE</code> (binary rounding turns <code>0.1 + 0.2</code> into <code>0.30000000000000004</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Strings</strong></td>
+        <td><code>CHAR(n)</code> vs <code>VARCHAR(n)</code></td>
+        <td>Fixed / Var</td>
+        <td><code>CHAR(2)</code> for fixed ISO country codes (<code>'US'</code>, <code>'IN'</code>). <code>VARCHAR(255)</code> for names, emails, SKUs (stores length prefix + bytes).</td>
+      </tr>
+      <tr>
+        <td><strong>Large Text</strong></td>
+        <td><code>TEXT</code> / <code>MEDIUMTEXT</code></td>
+        <td>Var (off-page)</td>
+        <td>Product descriptions, reviews, audit messages. Avoid putting huge <code>TEXT</code> columns in hot tables if you rarely select them.</td>
+      </tr>
+      <tr>
+        <td><strong>Date &amp; Time</strong></td>
+        <td><code>DATE</code> / <code>DATETIME</code> / <code>TIMESTAMP</code></td>
+        <td>3 / 5 / 4 B</td>
+        <td><code>TIMESTAMP</code> converts to/from UTC (range 1970–2038). <code>DATETIME(3)</code> has millisecond precision and range 1000–9999 without 2038 risk; store UTC in application code.</td>
+      </tr>
+      <tr>
+        <td><strong>Boolean</strong></td>
+        <td><code>BOOLEAN</code> (alias <code>TINYINT(1)</code>)</td>
+        <td>1 B</td>
+        <td><code>0</code> = false, <code>1</code> = true. Clearer than storing <code>'Y'/'N'</code> strings.</td>
+      </tr>
+      <tr>
+        <td><strong>Enumerated</strong></td>
+        <td><code>ENUM('PENDING','PAID',...)</code></td>
+        <td>1–2 B</td>
+        <td>Compact, self-documenting fixed state machines — though adding values via <code>ALTER TABLE</code> requires DDL migrations.</td>
+      </tr>
+      <tr>
+        <td><strong>Semi-Structured</strong></td>
+        <td><code>JSON</code></td>
+        <td>Binary BSON-like</td>
+        <td>MySQL 8+ validates JSON syntax natively and supports generated columns + functional indexes for flexible product specs.</td>
+      </tr>
+      <tr>
+        <td><strong>UUID / Binary</strong></td>
+        <td><code>BINARY(16)</code></td>
+        <td>16 B</td>
+        <td>Store UUIDv7/UUIDv4 as <code>BINARY(16)</code> using <code>UUID_TO_BIN(uuid, 1)</code> rather than <code>CHAR(36)</code> to save 20 bytes per index entry.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="keys-and-constraints"><span class="level-tag level-3">Level 3 – Deep Dive</span> Keys &amp; Constraints (Data Integrity Guardrails)</h2>
+
+<p>Keys uniquely identify rows and wire tables together; constraints enforce business invariants directly inside the DBMS so buggy microservices or ad-hoc admin scripts can never corrupt your data.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Key Type</th>
+        <th>Definition</th>
+        <th>E-commerce Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Super Key</strong></td>
+        <td>Any set of columns that uniquely identifies a row (may include extra unnecessary columns).</td>
+        <td><code>(customer_id)</code>, <code>(customer_id, email)</code>, <code>(email, full_name)</code></td>
+      </tr>
+      <tr>
+        <td><strong>Candidate Key</strong></td>
+        <td>A <em>minimal</em> super key — removing any column breaks uniqueness.</td>
+        <td><code>customer_id</code> and <code>email</code> in <code>customers</code>; <code>sku</code> in <code>products</code></td>
+      </tr>
+      <tr>
+        <td><strong>Primary Key (PK)</strong></td>
+        <td>The single candidate key chosen to identify rows. Always <code>NOT NULL</code> and <code>UNIQUE</code>; InnoDB clusters table data by PK.</td>
+        <td><code>customer_id</code> in <code>customers</code>; <code>order_id</code> in <code>orders</code></td>
+      </tr>
+      <tr>
+        <td><strong>Alternate Key</strong></td>
+        <td>Any candidate key <em>not</em> selected as the primary key (usually enforced with <code>UNIQUE</code>).</td>
+        <td><code>email</code> in <code>customers</code>; <code>sku</code> in <code>products</code></td>
+      </tr>
+      <tr>
+        <td><strong>Composite Key</strong></td>
+        <td>A PK or unique key composed of two or more columns together.</td>
+        <td><code>PRIMARY KEY (order_id, product_id)</code> in <code>order_items</code></td>
+      </tr>
+      <tr>
+        <td><strong>Foreign Key (FK)</strong></td>
+        <td>A column (or column set) referencing a PK/unique key in another (or same) table to enforce referential integrity.</td>
+        <td><code>orders.customer_id</code> → <code>customers.customer_id</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Essential SQL Constraints in MySQL 8+</h3>
+<ul>
+  <li><code>NOT NULL</code> — Prohibits missing values (e.g., an order must always have a <code>customer_id</code> and <code>total_amount</code>).</li>
+  <li><code>UNIQUE</code> — Guarantees no two rows share the same non-null value (e.g., <code>email</code>, <code>sku</code>). In MySQL, multiple <code>NULL</code> values are permitted in a <code>UNIQUE</code> column because <code>NULL &lt;&gt; NULL</code>.</li>
+  <li><code>CHECK</code> — Enforces arbitrary row-level boolean expressions (e.g., <code>CHECK (unit_price &gt;= 0)</code>, <code>CHECK (quantity &gt; 0)</code>). Fully enforced starting in <strong>MySQL 8.0.16</strong> (older MySQL 5.7 parsed and silently ignored them!).</li>
+  <li><code>DEFAULT</code> — Supplies an automatic value when omitted on <code>INSERT</code> (e.g., <code>status ENUM(...) DEFAULT 'PENDING'</code>, <code>created_at DATETIME DEFAULT CURRENT_TIMESTAMP</code>).</li>
+  <li><code>FOREIGN KEY ... ON DELETE / ON UPDATE</code> — Controls cascading behavior: <code>RESTRICT</code> (block parent delete if children exist — safest for financial orders), <code>CASCADE</code> (delete children automatically — good for <code>order_items</code> when deleting a draft cart), or <code>SET NULL</code> (detach child reference safely).</li>
+</ul>
+
+<h2 id="relationships-and-viz">Entity Relationships (1:1, 1:N, M:N) — Interactive Explorer</h2>
+
+<p>Every relational schema is built from three fundamental relationship cardinalities:</p>
+
+<ul>
+  <li><strong>One-to-One (1:1):</strong> One row in table A pairs with at most one row in table B. Example: <code>customers</code> ↔ <code>customer_profiles</code> (avatar URL, marketing preferences, loyalty tier). Implemented by placing a <code>UNIQUE</code> foreign key on the child table (or sharing the PK).</li>
+  <li><strong>One-to-Many (1:N):</strong> One row in table A links to zero, one, or many rows in table B, while each row in B belongs to exactly one row in A. Example: one <code>customer</code> places many <code>orders</code>. The FK <strong>always lives on the "Many" side</strong> (<code>orders.customer_id</code>).</li>
+  <li><strong>Many-to-Many (M:N):</strong> Rows in A relate to many rows in B and vice versa. Example: one <code>order</code> contains many <code>products</code>, and one <code>product</code> appears in many <code>orders</code>. Relational databases cannot store arrays of FKs cleanly; instead, introduce a <strong>junction (bridge) table</strong> (<code>order_items</code>) with two FKs decomposing M:N into two 1:N relationships.</li>
+</ul>
+
+<div data-widget="anim-db-table-rels"></div>
+
+<h2 id="ecommerce-schema"><span class="level-tag level-4">Level 4 – Production</span> Complete E-commerce Schema in MySQL 8+</h2>
+
+<p>Below is a production-styled MySQL 8+ schema demonstrating proper data types, surrogate + composite keys, alternate keys, <code>CHECK</code> constraints, defaults, and explicit referential integrity rules. We will reuse this running E-commerce domain across the entire SQL module.</p>
+
+<pre><code class="language-sql">-- Create database using full UTF-8 (supports emojis &amp; international names)
+CREATE DATABASE IF NOT EXISTS ecommerce_db
+  CHARACTER SET utf8mb4
+  COLLATE utf8mb4_0900_ai_ci;
+
+USE ecommerce_db;
+
+-- 1. Customers (Parent table)
+CREATE TABLE customers (
+    customer_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    email       VARCHAR(255) NOT NULL,
+    full_name   VARCHAR(120) NOT NULL,
+    country     CHAR(2)      NOT NULL DEFAULT 'US',
+    is_active   BOOLEAN      NOT NULL DEFAULT TRUE,
+    created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_customers_email UNIQUE (email)
+) ENGINE=InnoDB;
+
+-- 2. Customer Profiles (1:1 with customers — PK is also the FK)
+CREATE TABLE customer_profiles (
+    customer_id    BIGINT UNSIGNED PRIMARY KEY,
+    phone          VARCHAR(25),
+    loyalty_tier   ENUM('BRONZE','SILVER','GOLD','PLATINUM') NOT NULL DEFAULT 'BRONZE',
+    preferences    JSON,
+    CONSTRAINT fk_profile_customer
+      FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+      ON DELETE CASCADE
+) ENGINE=InnoDB;
+
+-- 3. Products (Alternate key: sku; exact DECIMAL price; CHECK constraints)
+CREATE TABLE products (
+    product_id     BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    sku            VARCHAR(40)    NOT NULL,
+    name           VARCHAR(160)   NOT NULL,
+    category       VARCHAR(80)    NOT NULL,
+    unit_price     DECIMAL(12, 2) NOT NULL,
+    stock_qty      INT UNSIGNED   NOT NULL DEFAULT 0,
+    created_at     DATETIME       NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_products_sku   UNIQUE (sku),
+    CONSTRAINT chk_product_price CHECK (unit_price &gt;= 0.00)
+) ENGINE=InnoDB;
+
+-- 4. Orders (1:N with customers — RESTRICT prevents deleting a customer with orders)
+CREATE TABLE orders (
+    order_id       BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+    customer_id    BIGINT UNSIGNED NOT NULL,
+    status         ENUM('PENDING','PAID','SHIPPED','DELIVERED','CANCELLED')
+                   NOT NULL DEFAULT 'PENDING',
+    total_amount   DECIMAL(12, 2)  NOT NULL,
+    placed_at      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_order_total CHECK (total_amount &gt;= 0.00),
+    CONSTRAINT fk_orders_customer
+      FOREIGN KEY (customer_id) REFERENCES customers(customer_id)
+      ON DELETE RESTRICT
+      ON UPDATE CASCADE
+) ENGINE=InnoDB;
+
+-- 5. Order Items (Junction table for M:N between orders &amp; products)
+--    Uses a COMPOSITE PRIMARY KEY (order_id, product_id)
+--    Stores price_at_purchase so later catalog price changes never rewrite history!
+CREATE TABLE order_items (
+    order_id          BIGINT UNSIGNED NOT NULL,
+    product_id        BIGINT UNSIGNED NOT NULL,
+    quantity          INT UNSIGNED    NOT NULL,
+    price_at_purchase DECIMAL(12, 2)  NOT NULL,
+    PRIMARY KEY (order_id, product_id),
+    CONSTRAINT chk_item_qty   CHECK (quantity &gt; 0),
+    CONSTRAINT chk_item_price CHECK (price_at_purchase &gt;= 0.00),
+    CONSTRAINT fk_items_order
+      FOREIGN KEY (order_id) REFERENCES orders(order_id)
+      ON DELETE CASCADE,
+    CONSTRAINT fk_items_product
+      FOREIGN KEY (product_id) REFERENCES products(product_id)
+      ON DELETE RESTRICT
+) ENGINE=InnoDB;</code></pre>
+
+<h2 id="data-integrity-pillars">The Four Pillars of Database Integrity</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0;">1. Entity Integrity</h4>
+    <p style="font-size:0.88rem;">Every table has a valid <code>PRIMARY KEY</code> whose values are unique and <strong>never NULL</strong>, guaranteeing every row is unambiguously addressable.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">2. Referential Integrity</h4>
+    <p style="font-size:0.88rem;">Every non-null <code>FOREIGN KEY</code> must point to an existing PK/unique row in the referenced table — eliminating orphaned orders and dangling links.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">3. Domain Integrity</h4>
+    <p style="font-size:0.88rem;">Columns accept only valid types, formats, ranges, and nullability rules via data types, <code>NOT NULL</code>, <code>ENUM</code>, <code>DEFAULT</code>, and <code>CHECK</code>.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">4. User-Defined (Business) Integrity</h4>
+    <p style="font-size:0.88rem;">Rules spanning multiple rows or tables (e.g., <code>orders.total_amount</code> equals sum of <code>order_items</code>, stock cannot go negative under concurrency) enforced via transactions, triggers, or domain services.</p>
+  </div>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#9888;&#65039; Common Schema Design Mistakes in Production</div>
+  <ul>
+    <li><strong>Using <code>FLOAT</code>/<code>DOUBLE</code> for currency:</strong> Causes subtle penny drift in invoices and accounting reconciliation. Always use <code>DECIMAL(p, s)</code> or integer cents (<code>BIGINT</code>).</li>
+    <li><strong>Storing live prices only in <code>products</code>:</strong> If you omit <code>price_at_purchase</code> in <code>order_items</code>, raising a product's price tomorrow retroactively corrupts last year's revenue reports.</li>
+    <li><strong>Comma-separated IDs inside a column:</strong> Storing <code>product_ids = '12,45,89'</code> violates atomicity, breaks foreign keys, prevents indexing, and makes joins painfully slow. Always use a junction table.</li>
+    <li><strong>Using <code>ON DELETE CASCADE</code> on financial records:</strong> Deleting a customer account should anonymize PII (GDPR soft-delete) rather than wiping historical orders needed for tax audits.</li>
+    <li><strong>Using <code>utf8</code> instead of <code>utf8mb4</code> in MySQL:</strong> Legacy <code>utf8</code> (<code>utf8mb3</code>) only supports 3-byte characters and crashes on emojis and certain CJK characters. Always use <code>utf8mb4</code>.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. What is the difference between a Candidate Key, a Primary Key, and a Super Key?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A <strong>Super Key</strong> is any column combination that uniquely identifies a row, even if it contains extra redundant columns like <code>(customer_id, full_name)</code>. A <strong>Candidate Key</strong> is a <em>minimal</em> super key with zero redundant columns (e.g., <code>customer_id</code> or <code>email</code>). A <strong>Primary Key</strong> is the single candidate key chosen as the table's authoritative identifier (cannot be NULL; InnoDB clusters data around it).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why do MySQL InnoDB tables strongly favor sequential BIGINT PKs over random UUIDv4 strings?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>InnoDB stores table rows inside a <strong>clustered B+Tree index</strong> ordered by the Primary Key. Random UUIDv4 inserts scatter across random leaf pages, causing frequent page splits, buffer pool thrashing, and fragmentation. Furthermore, every secondary index stores a copy of the PK, so a 36-byte UUID string bloats <em>every</em> secondary index compared to an 8-byte <code>BIGINT</code> (or time-ordered <code>BINARY(16)</code> UUIDv7).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you model a Many-to-Many (M:N) relationship in a relational database?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Create a <strong>junction (bridge) table</strong> sitting between the two entities. For <code>orders</code> and <code>products</code>, create <code>order_items</code> containing foreign keys <code>order_id</code> and <code>product_id</code>, typically with a <strong>composite primary key</strong> <code>(order_id, product_id)</code> plus relationship attributes such as <code>quantity</code> and <code>price_at_purchase</code>. This decomposes M:N into two clean 1:N relationships.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Can a UNIQUE column in MySQL contain multiple NULL values?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Yes.</strong> Under standard SQL three-valued logic, <code>NULL</code> represents an unknown value, so two <code>NULL</code>s are not considered equal. MySQL's <code>UNIQUE</code> index allows multiple <code>NULL</code> values while rejecting duplicate non-null values. By contrast, a <code>PRIMARY KEY</code> forbids <code>NULL</code> entirely.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="db-fundamentals">
+  <script type="application/json">
+    {
+      "title": "Database Fundamentals Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which MySQL 8+ data type should you choose for storing monetary prices and invoice totals?",
+          "options": [
+            "FLOAT",
+            "DOUBLE",
+            "DECIMAL(12, 2)",
+            "VARCHAR(20)"
+          ],
+          "answer": 2,
+          "explanation": "DECIMAL stores exact base-10 numeric values without binary floating-point rounding drift, making it essential for financial amounts."
+        },
+        {
+          "type": "True / False",
+          "question": "In a One-to-Many (1:N) relationship between customers and orders, the foreign key customer_id should be placed in the customers table.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. The foreign key always lives on the 'Many' (N) side — orders.customer_id references customers.customer_id."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your e-commerce team needs to record which products belong to each order along with the quantity and price paid at checkout. What is the correct relational design?",
+          "options": [
+            "Store a comma-separated string of product IDs inside the orders table.",
+            "Add columns product_1, product_2, product_3 directly to the orders table.",
+            "Create a junction table order_items with a composite primary key (order_id, product_id), quantity, and price_at_purchase.",
+            "Put order_id as a column inside the products table."
+          ],
+          "answer": 2,
+          "explanation": "A junction table decomposes the M:N relationship cleanly, preserves foreign key integrity, supports arbitrary items per order, and snapshots historical pricing."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "When comparing database schema vs instance, which statement is accurate?",
+          "options": [
+            "Every INSERT statement updates the database schema.",
+            "The schema is the structural blueprint; the instance is the snapshot of data rows at a given moment.",
+            "Schema and instance are interchangeable terms in MySQL.",
+            "An instance can never change after CREATE TABLE runs."
+          ],
+          "answer": 1,
+          "explanation": "Schema defines tables, types, and constraints (rarely changed via DDL migrations). Instance refers to the live data rows mutated by DML statements."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li>A <strong>DBMS</strong> manages storage, concurrency, recovery, and constraints for one or more <strong>databases</strong>.</li>
+    <li>Always pick exact types (<code>DECIMAL</code> for money, <code>utf8mb4</code> for text, <code>BIGINT UNSIGNED</code> for high-growth IDs) and enforce integrity directly with keys and constraints.</li>
+    <li>Model <strong>1:N</strong> with an FK on the N side and <strong>M:N</strong> with a junction table carrying a composite key and snapshot attributes.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/sql-fundamentals">SQL Fundamentals: DDL, DML, Operators &amp; Aggregations →</a></li>
+  </ul>
+</div>

@@ -1,0 +1,306 @@
+<!-- Chapter: Concurrency Control, Isolation Levels & Locking -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Concurrency, Isolation &amp; Locking — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>5 Classic Anomalies:</strong> <strong>Dirty Read</strong> (read uncommitted), <strong>Non-Repeatable Read</strong> (same row changes on re-read), <strong>Phantom Read</strong> (new rows appear in a range), <strong>Lost Update</strong> (two blind read-modify-writes overwrite each other), <strong>Write Skew</strong> (two txns read overlapping snapshot, write <em>disjoint</em> rows, break a global invariant!).</li>
+      <li><strong>4 ANSI Levels:</strong> <code>READ UNCOMMITTED</code> → <code>READ COMMITTED</code> (Postgres default!) → <code>REPEATABLE READ</code> (MySQL InnoDB default!) → <code>SERIALIZABLE</code>.</li>
+      <li><strong>MySQL InnoDB vs PostgreSQL:</strong> InnoDB <code>REPEATABLE READ</code> prevents phantoms in <em>snapshot reads</em> via MVCC and in <em>locking reads</em> via <strong>Next-Key Locks</strong> (but can still suffer Write Skew!). Postgres <code>REPEATABLE READ</code> uses <strong>Snapshot Isolation</strong> (prevents phantoms, rejects concurrent row updates with serialization error, still allows Write Skew unless upgraded to <code>SERIALIZABLE</code> SSI).</li>
+      <li><strong>OCC vs PCC:</strong> <strong>Pessimistic (PCC)</strong> locks rows upfront (<code>SELECT ... FOR UPDATE</code>) — great for high contention (inventory, wallets). <strong>Optimistic (OCC)</strong> uses a <code>version</code> column in <code>WHERE</code> — zero locks held during think time, great for low contention!</li>
+      <li><strong>InnoDB Locks:</strong> <strong>S (Shared)</strong> vs <strong>X (Exclusive)</strong>, <strong>IS/IX Intention Locks</strong> (table-level), <strong>Record Lock</strong>, <strong>Gap Lock</strong> (locks space between keys), <strong>Next-Key Lock</strong> = Record + Gap before it!</li>
+      <li><strong>Deadlocks:</strong> Circular wait (T1 holds A waits B; T2 holds B waits A). Prevent via <strong>consistent lock ordering</strong>; engines resolve via wait-for graph detection + rolling back the smallest victim or <code>innodb_lock_wait_timeout</code>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Reproduce and diagnose all 5 concurrency anomalies: Dirty Read, Non-Repeatable Read, Phantom Read, Lost Update, and Write Skew.</li>
+    <li>Compare the 4 ANSI isolation levels — and articulate exact <strong>MySQL InnoDB vs PostgreSQL</strong> implementation differences (a classic senior interview trap!).</li>
+    <li>Explain how <strong>MVCC</strong> allows lock-free readers while <strong>S/X, Table/Row, Gap, and Next-Key locks</strong> protect concurrent writers.</li>
+    <li>Choose cleanly between <strong>Optimistic (OCC)</strong> and <strong>Pessimistic (PCC)</strong> concurrency control, and prevent/debug deadlocks and lock timeouts.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> The 5 Concurrency Anomalies That Break Real Apps</h2>
+
+<div class="deep-dive-only">
+  <p>Running one user at a time is easy. Running 10,000 concurrent users against the same bank accounts, concert seats, and doctor on-call schedules is where subtle race conditions silently corrupt data — even when every single SQL query passes unit tests!</p>
+
+  <ol>
+    <li><strong>Dirty Read:</strong> Transaction T2 reads data written by T1 <em>before T1 commits</em>. If T1 later rolls back, T2 acted on ghost money that never existed!</li>
+    <li><strong>Non-Repeatable Read (Fuzzy Read):</strong> T1 reads Alice's row (₹5,000). T2 updates Alice to ₹4,000 and commits. T1 re-reads Alice's row and sees ₹4,000 — two different answers for the exact same query inside one transaction!</li>
+    <li><strong>Phantom Read:</strong> T1 runs <code>SELECT COUNT(*) FROM seats WHERE status='OPEN'</code> and gets 10. T2 inserts 2 new open seats and commits. T1 re-runs the same range query and sees 12 — "phantom" rows appeared out of thin air.</li>
+    <li><strong>Lost Update:</strong> Both T1 and T2 read <code>balance = 100</code>. T1 computes <code>100 + 50 = 150</code> and writes 150. T2 computes <code>100 - 20 = 80</code> and overwrites with 80. T1's +50 deposit vanished!</li>
+    <li><strong>Write Skew:</strong> The sneakier cousin of Lost Update! Two doctors are on call (invariant: <em>at least 1 must stay on call</em>). Both T1 (Dr. Alice) and T2 (Dr. Bob) read the same snapshot showing <code>count = 2</code>. T1 sets <code>Alice = OFF</code>; T2 sets <code>Bob = OFF</code>. Because they update <strong>two different rows</strong>, row locks don't conflict — both commit, leaving <strong>0 doctors on call!</strong></li>
+  </ol>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> The 4 ANSI Isolation Levels — MySQL InnoDB vs PostgreSQL</h2>
+
+<div class="deep-dive-only">
+  <p>The SQL-92 ANSI standard defined four isolation levels to let engineers trade <strong>strict correctness</strong> against <strong>concurrent throughput</strong>. Crucially, the ANSI table is only half the story — <strong>real databases implement them differently using MVCC!</strong></p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Isolation Level</th>
+        <th>Dirty Read</th>
+        <th>Non-Repeatable Read</th>
+        <th>Phantom Read</th>
+        <th>Write Skew</th>
+        <th>Performance</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>READ UNCOMMITTED</strong></td>
+        <td>Possible ⚠️</td>
+        <td>Possible ⚠️</td>
+        <td>Possible ⚠️</td>
+        <td>Possible ⚠️</td>
+        <td>Fastest (rarely used)</td>
+      </tr>
+      <tr>
+        <td><strong>READ COMMITTED</strong> <em>(Postgres default)</em></td>
+        <td>Prevented ✅</td>
+        <td>Possible ⚠️</td>
+        <td>Possible ⚠️</td>
+        <td>Possible ⚠️</td>
+        <td>High concurrency</td>
+      </tr>
+      <tr>
+        <td><strong>REPEATABLE READ</strong> <em>(MySQL InnoDB default)</em></td>
+        <td>Prevented ✅</td>
+        <td>Prevented ✅</td>
+        <td>Prevented in MVCC/InnoDB Next-Key ✅*</td>
+        <td><strong>Possible! ⚠️</strong></td>
+        <td>Balanced default</td>
+      </tr>
+      <tr>
+        <td><strong>SERIALIZABLE</strong></td>
+        <td>Prevented ✅</td>
+        <td>Prevented ✅</td>
+        <td>Prevented ✅</td>
+        <td>Prevented ✅</td>
+        <td>Slowest / retries</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">⚖️ MySQL InnoDB vs PostgreSQL — Key Isolation Differences!</div>
+  <ul>
+    <li><strong>Default Level:</strong> MySQL InnoDB defaults to <strong><code>REPEATABLE READ</code></strong>; PostgreSQL defaults to <strong><code>READ COMMITTED</code></strong>.</li>
+    <li><strong><code>READ UNCOMMITTED</code>:</strong> PostgreSQL silently treats it as <code>READ COMMITTED</code> (dirty reads are <em>never</em> possible in Postgres!). MySQL actually lets you read uncommitted rows.</li>
+    <li><strong><code>REPEATABLE READ</code> Phantoms &amp; Lost Updates:</strong> InnoDB uses <strong>Next-Key Locks</strong> (record + gap locks) on locking reads (<code>FOR UPDATE</code>) to block phantom inserts, whereas Postgres uses pure Snapshot Isolation (SI) — if two transactions update the <em>same</em> row concurrently, Postgres immediately aborts the second one with <code>ERROR: could not serialize access due to concurrent update</code>!</li>
+    <li><strong><code>REPEATABLE READ</code> Write Skew Trap:</strong> <em>Neither</em> InnoDB nor Postgres Snapshot Isolation prevents Write Skew on plain reads! In InnoDB, you must lock rows with <code>SELECT ... FOR UPDATE</code> (or use <code>SERIALIZABLE</code>); in Postgres, you switch to <code>SERIALIZABLE</code>.</li>
+    <li><strong><code>SERIALIZABLE</code> Mechanism:</strong> InnoDB silently converts every plain <code>SELECT</code> into <code>SELECT ... FOR SHARE</code> (heavy locking!). PostgreSQL uses <strong>SSI (Serializable Snapshot Isolation)</strong> — reads don't block writes; instead, Postgres tracks dangerous dependency cycles and aborts one transaction on conflict!</li>
+  </ul>
+</div>
+
+<div data-widget="db-iso-sim"></div>
+
+<h2 id="level-2-mvcc"><span class="level-tag level-2">Level 2 – Technical</span> How MVCC Lets Readers Never Block Writers</h2>
+
+<div class="deep-dive-only">
+  <p>Under naive locking, a slow analytics report reading a million rows would freeze every checkout write on the table. <strong>MVCC (Multi-Version Concurrency Control)</strong> solves this brilliantly: <em>writers create a new version of the row rather than overwriting the version readers are viewing</em>. As a result, <strong>readers never block writers, and writers never block readers!</strong></p>
+
+  <ul>
+    <li><strong>MySQL InnoDB MVCC:</strong> Creates a <strong>ReadView</strong> containing the active transaction IDs (<code>m_ids</code>), the lowest active ID (<code>min_trx_id</code>), and the next unassigned ID (<code>max_trx_id</code>). When reading a row, if its <code>DB_TRX_ID</code> is invisible to the ReadView, InnoDB follows <code>DB_ROLL_PTR</code> into the <strong>Undo Log</strong> until it finds a committed version old enough to be visible!
+      <ul>
+        <li>Under <code>READ COMMITTED</code>: a <strong>fresh ReadView</strong> is generated for <em>every SELECT statement</em>.</li>
+        <li>Under <code>REPEATABLE READ</code>: the ReadView is generated <strong>once on the first SELECT</strong> and reused for the rest of the transaction!</li>
+      </ul>
+    </li>
+    <li><strong>PostgreSQL MVCC:</strong> Stores multiple versions directly inside the table heap with <code>xmin</code> (creating txn ID) and <code>xmax</code> (deleting/updating txn ID). No separate undo log exists — instead, background <code>VACUUM</code> cleans up dead tuples after no active snapshot can see them.</li>
+  </ul>
+</div>
+
+<div data-widget="anim-db-mvcc"></div>
+
+<h2 id="level-3-locking"><span class="level-tag level-3">Level 3 – Practical</span> Locking Hierarchy: Table, Row, S/X, Gap &amp; Next-Key Locks</h2>
+
+<div class="deep-dive-only">
+  <p>MVCC makes plain <code>SELECT</code> queries lock-free — but the moment two transactions <strong>write</strong> the same data (or run locking reads like <code>FOR UPDATE</code>), the engine must coordinate them with locks:</p>
+  <ul>
+    <li><strong>Lock Granularity (Table vs Row):</strong> <em>Table locks</em> (coarse) consume tiny memory but serialize the whole table. <em>Row locks</em> (fine, InnoDB default) maximize concurrency by locking only touched index entries.</li>
+    <li><strong>S (Shared) vs X (Exclusive) Locks:</strong> Multiple transactions can hold <strong>S locks</strong> simultaneously (read-read compatible). An <strong>X lock</strong> (acquired by <code>UPDATE</code>/<code>DELETE</code>/<code>FOR UPDATE</code>) blocks every other S and X lock on that row.</li>
+    <li><strong>Intention Locks (IS / IX):</strong> Table-level "heads-up" flags placed automatically before acquiring row-level S/X locks. Lets a DDL command instantly check if any row is locked without scanning millions of rows!</li>
+    <li><strong>Record Lock:</strong> Locks a single exact index record (e.g. <code>id = 20</code>).</li>
+    <li><strong>Gap Lock:</strong> Locks the <em>open interval between</em> two index records (e.g. <code>(10, 20)</code>) — preventing another transaction from inserting <code>id = 15</code> and causing a phantom read! Gap locks coexist peacefully with other gap locks because their sole job is blocking <em>inserts</em>.</li>
+    <li><strong>Next-Key Lock:</strong> InnoDB's default lock unit under <code>REPEATABLE READ</code>! It combines a <strong>Record Lock + the Gap immediately before it</strong> — e.g. <code>(10, 20]</code>. Note: on a unique index equality hit (<code>WHERE id = 20</code>), InnoDB optimizes Next-Key down to a simple Record Lock!</li>
+  </ul>
+</div>
+
+<div data-widget="anim-db-locking"></div>
+
+<h2 id="level-3-occ-pcc"><span class="level-tag level-3">Level 3 – Practical</span> Pessimistic (PCC) vs Optimistic (OCC) Concurrency Control</h2>
+
+<div class="deep-dive-only">
+  <p>How should your application handle Lost Updates on editable records (profiles, orders, inventory, wallets)? You have two proven strategies:</p>
+</div>
+
+<div class="code-block" data-lang="sql">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">SQL</span><span>MySQL 8+ — Pessimistic Locking (PCC) vs Optimistic Locking (OCC)</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>-- Strategy 1: PESSIMISTIC (PCC) — Lock row upfront with Exclusive (X) lock
+-- Best when contention is HIGH (flash sales, wallet debits, seat booking)
+START TRANSACTION;
+  SELECT stock FROM inventory WHERE sku_id = 42 FOR UPDATE;
+  -- Now hold X lock; concurrent buyers wait cleanly in line!
+  UPDATE inventory SET stock = stock - 1 WHERE sku_id = 42 AND stock &gt;= 1;
+COMMIT;
+
+-- Strategy 2: OPTIMISTIC (OCC) — Zero DB locks held during user think-time!
+-- Best when contention is LOW (CMS editing, user profiles, multi-step forms)
+-- Step A: Read row + its current version (NO lock acquired!)
+SELECT stock, version FROM inventory WHERE sku_id = 42;
+-- Suppose DB returns stock = 10, version = 7
+
+-- Step B: On submit, update ONLY if version still equals 7!
+UPDATE inventory
+   SET stock = stock - 1,
+       version = version + 1
+ WHERE sku_id = 42
+   AND version = 7;
+-- If ROW_COUNT() == 0 =&gt; someone else updated first! Retry or show conflict UI.</code></pre>
+</div>
+
+<h2 id="level-4-deadlocks"><span class="level-tag level-4">Level 4 – Trade-offs</span> Deadlocks, Wait-For Graphs &amp; Lock Timeouts</h2>
+
+<div class="deep-dive-only">
+  <p>A <strong>deadlock</strong> occurs when two or more transactions form a circular wait cycle: T1 holds an X-lock on Account 101 and waits for Account 102, while T2 holds an X-lock on Account 102 and waits for Account 101. Neither can ever proceed!</p>
+
+  <p><strong>How Databases Detect &amp; Recover:</strong></p>
+  <ul>
+    <li><strong>Wait-For Graph Detection (Active):</strong> InnoDB maintains a dependency graph of waiting transactions. The instant a cycle closes, InnoDB immediately aborts the <strong>smallest victim transaction</strong> (fewest rows inserted/updated/deleted) with <code>ERROR 1213 (40001): Deadlock found when trying to get lock; try restarting transaction</code>. Your app layer should treat 1213 as retryable!</li>
+    <li><strong>Lock Wait Timeout (Fallback):</strong> If deadlock detection is disabled (<code>innodb_deadlock_detect = OFF</code> at extreme 10,000+ QPS) or there is simply slow blocking without a cycle, transactions bail out after <code>innodb_lock_wait_timeout</code> (default <strong>50 seconds</strong>) with <code>ERROR 1205</code>.</li>
+  </ul>
+
+  <div class="callout callout-warn">
+    <div class="callout-title">⚠️ 4 Ways to Prevent 99% of Production Deadlocks</div>
+    <ul>
+      <li><strong>Consistent Lock Ordering:</strong> Always lock multi-row sets in deterministic ascending key order (e.g. <code>ORDER BY account_id</code> — lock 101 then 102, never 102 then 101!).</li>
+      <li><strong>Index Every <code>WHERE</code> Column in <code>UPDATE</code>/<code>DELETE</code>:</strong> Missing an index forces InnoDB to lock <em>every scanned row and gap</em> across the entire table — instant deadlock storm!</li>
+      <li><strong>Keep Transactions Short &amp; Flat:</strong> Fewer statements + zero network calls = tiny lock window.</li>
+      <li><strong>Switch to <code>READ COMMITTED</code> When Gap Locks Hurt:</strong> High-throughput OLTP apps that don't need repeatable snapshots often switch InnoDB to <code>READ COMMITTED</code> to eliminate unnecessary gap locks (with <code>binlog_format = ROW</code>).</li>
+    </ul>
+  </div>
+</div>
+
+<div data-widget="anim-db-deadlock"></div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why can Write Skew still happen under REPEATABLE READ in both MySQL InnoDB and PostgreSQL?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because under Snapshot Isolation / MVCC <code>REPEATABLE READ</code>, two concurrent transactions read the same older snapshot and then update <strong>disjoint rows</strong> (e.g. Dr. Alice sets herself OFF while Dr. Bob sets himself OFF). Since their row-level write locks touch different keys, neither database sees a direct write-write conflict — both commit and break the cross-row invariant! Fix it with <code>SELECT ... FOR UPDATE</code> (locking the checked set in InnoDB) or upgrading to <code>SERIALIZABLE</code> (SSI in Postgres).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Explain the difference between Record Lock, Gap Lock, and Next-Key Lock in InnoDB.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A <strong>Record Lock</strong> locks one exact index entry (e.g. <code>id = 20</code>). A <strong>Gap Lock</strong> locks the open interval <em>between</em> index entries (e.g. <code>(10, 20)</code>) solely to block new inserts into that range and prevent phantoms. A <strong>Next-Key Lock</strong> combines both: it locks the record <em>plus</em> the gap immediately before it — <code>(10, 20]</code> — and is InnoDB's default locking strategy for range scans under <code>REPEATABLE READ</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does PostgreSQL's SERIALIZABLE differ from MySQL InnoDB's SERIALIZABLE?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>InnoDB</strong> uses pessimistic <strong>Strict Two-Phase Locking (S2PL)</strong>: every plain <code>SELECT</code> silently becomes <code>SELECT ... FOR SHARE</code>, so readers block writers heavily. <strong>PostgreSQL</strong> uses <strong>Serializable Snapshot Isolation (SSI)</strong>: reads never block writes; instead, Postgres tracks read-write dependency cycles in memory and aborts one transaction with a serialization error only when a true cycle forms — delivering far better concurrency on mostly-read workloads!</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. When should you pick Optimistic Concurrency Control (OCC) over Pessimistic Locking (PCC)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pick <strong>OCC (version column)</strong> when conflicts are <em>rare</em> and transactions span user think-time (editing a document, updating a profile) — you hold zero DB locks between read and save. Pick <strong>PCC (<code>SELECT ... FOR UPDATE</code>)</strong> when contention is <em>hot</em> (selling the last 5 concert tickets, debiting a merchant wallet) — otherwise OCC triggers endless retry storms and wasted CPU work.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="db-concurrency-isolation">
+  <script type="application/json">
+    {
+      "title": "Concurrency, Isolation & Locking Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Two doctors check an on-call table under REPEATABLE READ, see 2 doctors on call, and update their OWN separate rows to OFF — leaving 0 doctors on call. What anomaly occurred?",
+          "options": [
+            "Dirty Read",
+            "Phantom Read",
+            "Write Skew",
+            "Torn Page"
+          ],
+          "answer": 2,
+          "explanation": "Write Skew occurs when concurrent transactions read an overlapping snapshot and modify disjoint rows, bypassing row-level write conflicts while violating a cross-row invariant."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the default transaction isolation level in MySQL InnoDB vs PostgreSQL?",
+          "options": [
+            "Both default to READ COMMITTED",
+            "MySQL defaults to REPEATABLE READ; PostgreSQL defaults to READ COMMITTED",
+            "MySQL defaults to SERIALIZABLE; PostgreSQL defaults to REPEATABLE READ",
+            "Both default to READ UNCOMMITTED"
+          ],
+          "answer": 1,
+          "explanation": "MySQL InnoDB defaults to REPEATABLE READ (with Next-Key locks), whereas PostgreSQL defaults to READ COMMITTED."
+        },
+        {
+          "type": "True / False",
+          "question": "Under MVCC, a plain SELECT query must acquire an Exclusive (X) lock before reading committed rows.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! MVCC reads consistent historical snapshots without locking rows, allowing readers and writers to run concurrently without blocking each other."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "What is the simplest application-level rule to eliminate deadlocks when transferring money between arbitrary pairs of accounts?",
+          "options": [
+            "Disable indexes on the accounts table",
+            "Always acquire locks in deterministic ascending account_id order",
+            "Switch to MyISAM storage engine",
+            "Increase innodb_lock_wait_timeout to 10 minutes"
+          ],
+          "answer": 1,
+          "explanation": "Sorting and locking resources in a single consistent global order breaks the circular wait condition required for a deadlock to ever form."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li>Know all 5 anomalies — especially <strong>Lost Update</strong> and <strong>Write Skew</strong>, which hide inside real production apps.</li>
+    <li>Remember <strong>MySQL InnoDB (<code>REPEATABLE READ</code>, Undo Log, Next-Key Locks, lock-based SERIALIZABLE)</strong> vs <strong>PostgreSQL (<code>READ COMMITTED</code>, heap tuples + VACUUM, SSI SERIALIZABLE)</strong>.</li>
+    <li>Use <strong>PCC (<code>FOR UPDATE</code>)</strong> for hot contention, <strong>OCC (<code>version</code>)</strong> for low-contention edits, and <strong>consistent lock ordering + proper indexes</strong> to kill deadlocks.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/replication-ha">Replication, High Availability, Backups &amp; DR →</a></li>
+  </ul>
+</div>

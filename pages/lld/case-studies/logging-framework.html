@@ -1,0 +1,1132 @@
+<!-- LLD Intermediate Case Study 7: Logging Framework -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Logging Framework LLD — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Severity Ladder:</strong> <code>TRACE(10) &lt; DEBUG(20) &lt; INFO(30) &lt; WARN(40) &lt; ERROR(50) &lt; FATAL(60)</code>. Short-circuit disabled levels <em>before</em> formatting strings (lazy <code>Supplier&lt;String&gt;</code>).</li>
+      <li><strong>Broadcast Chain of Responsibility:</strong> <code>ConsoleAppender → FileAppender → AsyncBatchAppender</code> — unlike stop-on-first-match chains, <em>every</em> node checks its own threshold and forwards downstream.</li>
+      <li><strong>Pluggable Formatters (Strategy):</strong> <code>PlainTextFormatter</code> (human dev console) and <code>JsonFormatter</code> (ELK/Datadog structured logs with proper escaping).</li>
+      <li><strong>Size-Based Rotation:</strong> Roll <code>app.log → app.log.1 → app.log.2</code> when <code>currentBytes + entryBytes &gt; maxFileBytes</code>; delete oldest backup beyond <code>maxBackupFiles</code>.</li>
+      <li><strong>Async Backpressure:</strong> Bounded <code>ArrayBlockingQueue</code> + daemon batch worker with explicit <code>BackpressurePolicy</code>: <code>BLOCK</code> (no loss, stalls caller), <code>DROP_NEWEST</code>, or <code>DROP_OLDEST</code> (protect app latency).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Design a modular, Log4j2/SLF4J-inspired <strong>Java 17 logging framework</strong> with level hierarchies, named loggers, and lazy message evaluation.</li>
+    <li>Apply a <strong>broadcast Chain of Responsibility</strong> to route a single log event independently to Console, Rolling File, and Async Batch destinations.</li>
+    <li>Implement <strong>size-based file rotation</strong> and pluggable <code>PlainTextFormatter</code> / <code>JsonFormatter</code> strategies cleanly.</li>
+    <li>Build a thread-safe <strong>bounded async batch worker</strong> with selectable backpressure policies (<code>BLOCK</code>, <code>DROP_NEWEST</code>, <code>DROP_OLDEST</code>) and understand how ring buffers (LMAX Disruptor) push throughput further.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p>Every production service relies on logging for debugging, incident forensics, security auditing, and compliance. Yet poorly designed logging causes two opposite disasters: either <strong>missing critical signals</strong> when an incident strikes, or <strong>killing application latency</strong> because thousands of request threads contend on a single synchronized disk write while building discarded <code>DEBUG</code> strings on the heap.</p>
+
+<p>A clean logging framework separates <strong>capturing an event</strong> (fast, zero-waste level check + lazy string evaluation), <strong>routing it</strong> (threshold-filtered appender chain), <strong>formatting it</strong> (plain text for humans, JSON for log shippers), and <strong>writing it safely</strong> (rolling files and bounded asynchronous batching that never triggers <code>OutOfMemoryError</code>).</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Hospital Triage Clipboard + Pneumatics Tube</div>
+  <p>A nurse writes a single event note and drops it onto a <strong>pneumatic dispatch chute</strong>. As the capsule passes each station, stations inspect the priority sticker (<code>TRACE..FATAL</code>): the <em>Lobby Display</em> copies <code>INFO+</code> lines in plain English; the <em>Permanent Archive Binder</em> prints <code>WARN+</code> entries in structured JSON and grabs a fresh binder whenever a volume fills up; the <em>Central Courier Inbox</em> batches <code>DEBUG+</code> slips on a capped shelf — if the shelf fills during a surge, it follows a strict policy (wait, discard newest, or evict oldest) rather than burying the hallway in paper.</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Deliver thread-safe, extensible, level-routed logging with pluggable formats, bounded disk usage via rotation, and predictable tail latency via asynchronous batching and explicit backpressure.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Application Threads:</strong> Call <code>logger.info(...)</code> or lazy <code>logger.debug(() -&gt; expensive())</code> on hot request paths.</li>
+      <li><strong>LogManager / Configurator:</strong> Registers named loggers, adjusts global/per-logger thresholds, and orchestrates graceful shutdown.</li>
+      <li><strong>Background Flush Worker:</strong> Drains bounded queue into batches and persists events off the request thread.</li>
+      <li><strong>Log Aggregators / SREs:</strong> Consume rotated JSON files or stdout streams.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>Filter by Severity Level:</strong> Support <code>TRACE</code>, <code>DEBUG</code>, <code>INFO</code>, <code>WARN</code>, <code>ERROR</code>, and <code>FATAL</code> with O(1) integer comparison before invoking suppliers or appenders.</li>
+  <li><strong>Route Across Appender Chain:</strong> Pass each qualifying <code>LogEvent</code> through <code>ConsoleAppender</code>, <code>FileAppender</code>, and <code>AsyncBatchAppender</code>, each applying its own independent level threshold.</li>
+  <li><strong>Format Pluggably:</strong> Swap <code>PlainTextFormatter</code> and <code>JsonFormatter</code> per appender without duplicating formatting logic.</li>
+  <li><strong>Rotate Log Files Safely:</strong> Roll active file to <code>.1</code>, <code>.2</code>, ... when size crosses <code>maxFileBytes</code>, capping total disk footprint.</li>
+  <li><strong>Buffer &amp; Handle Backpressure:</strong> Queue events asynchronously into a bounded worker buffer; apply <code>BLOCK</code>, <code>DROP_NEWEST</code>, or <code>DROP_OLDEST</code> when full and expose drop counters.</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Six ordered levels: <code>TRACE</code>, <code>DEBUG</code>, <code>INFO</code>, <code>WARN</code>, <code>ERROR</code>, <code>FATAL</code>.</li>
+      <li>Both eager string methods and lazy <code>Supplier&lt;String&gt;</code> overloads to skip heavy serialization when disabled.</li>
+      <li><strong>Broadcast Chain of Responsibility</strong> appenders with per-appender minimum level thresholds.</li>
+      <li>Concrete appenders: <code>ConsoleAppender</code>, <code>FileAppender</code> (with size-based rotation), and <code>AsyncBatchAppender</code> (bounded queue + batch worker).</li>
+      <li>Pluggable <code>LogFormatter</code> strategy with <code>PlainTextFormatter</code> and RFC-8259-escaped <code>JsonFormatter</code>.</li>
+      <li>Configurable backpressure policy (<code>BLOCK</code>, <code>DROP_NEWEST</code>, <code>DROP_OLDEST</code>) with atomic counters for enqueued, flushed, and dropped events.</li>
+      <li>Graceful <code>flush()</code> and <code>close()</code> draining remaining buffered events before JVM exit.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Zero OOM Risk:</strong> Async queue must be strictly bounded — never an unbounded <code>LinkedBlockingQueue</code>.</li>
+      <li><strong>Thread Safety:</strong> Multiple application threads can log concurrently without interleaving partial lines or corrupting rotation indices.</li>
+      <li><strong>Low Hot-Path Overhead:</strong> Disabled log calls perform a single volatile int comparison and allocate zero objects.</li>
+      <li><strong>Extensibility (OCP):</strong> Adding a <code>KafkaAppender</code>, <code>SyslogAppender</code>, or <code>LogfmtFormatter</code> requires zero edits to <code>Logger</code>.</li>
+      <li><strong>Deterministic Testing:</strong> Injectable <code>Clock</code> and thread-name supplier produce reproducible output and rotation boundaries.</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions &amp; Scope Boundaries</h3>
+<ul>
+  <li>In-JVM logging engine for Java 17; centralized ingestion pipelines (FluentBit, Kafka, Elasticsearch) live outside this library (see <a href="#/chapter/microservices/config-observability">Centralized Config, Tracing &amp; Logging</a>).</li>
+  <li><code>FileAppender</code> uses a pluggable <code>RollingStorage</code> / real UTF-8 byte accounting for rotation; gzip compression of archived chunks and time-based cron rollover are covered in Section M.</li>
+  <li><code>AsyncBatchAppender</code> uses JDK <code>ArrayBlockingQueue</code> for rock-solid simplicity; we compare it directly against a lock-free power-of-two Ring Buffer (LMAX Disruptor) in Sections E and O.</li>
+</ul>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Question</th><th>Why It Matters</th><th>Our Design Decision</th></tr></thead>
+    <tbody>
+      <tr><td>In the appender chain, should a matching appender stop propagation or pass the event on?</td><td><code>ERROR</code> logs usually need to appear on console <em>and</em> in files <em>and</em> in alerting sinks simultaneously.</td><td><strong>Broadcast chain</strong>: every node checks <code>event.level &gt;= minLevel</code>, handles if matched, and always forwards to <code>next</code>.</td></tr>
+      <tr><td>Should an appender buffer drop logs or block request threads when saturated?</td><td>Audit/financial logs cannot lose events; latency-sensitive APIs cannot stall forever on disk lag.</td><td>Explicit <code>BackpressurePolicy</code> enum: <code>BLOCK</code> (audit safety), <code>DROP_NEWEST</code> (fast tail-drop), or <code>DROP_OLDEST</code> (preserve freshest errors).</td></tr>
+      <tr><td>Should <code>ConsoleAppender</code> write <code>ERROR</code>/<code>FATAL</code> to <code>stderr</code>?</td><td>Container orchestrators route stdout and stderr streams separately.</td><td>Support configurable output streams; default to stdout (or route <code>ERROR+</code> to stderr in prod config).</td></tr>
+      <tr><td>How do we prevent concurrent threads from rotating the same file twice?</td><td>Two threads seeing <code>bytes &gt; max</code> simultaneously would clobber <code>app.log.1</code>.</td><td>Serialize <code>write()</code> and <code>rotate()</code> under a dedicated per-appender monitor/lock so check-rotate-write is atomic.</td></tr>
+      <tr><td>What happens if the JVM shuts down with 50 events still queued in <code>AsyncBatchAppender</code>?</td><td>Crash forensics are lost right when you need them most.</td><td>Implement <code>AutoCloseable</code>, register a JVM shutdown hook in <code>LogManager</code>, and drain all remaining queued events before stopping the worker thread.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Entity / Type</th><th>Kind</th><th>Why It Exists &amp; Responsibilities</th></tr></thead>
+    <tbody>
+      <tr><td><code>LogLevel</code></td><td>Enum</td><td>Ordered severity levels <code>TRACE(10) .. FATAL(60)</code> with <code>isAtLeast(LogLevel)</code> helper.</td></tr>
+      <tr><td><code>BackpressurePolicy</code></td><td>Enum</td><td>Queue saturation behavior: <code>BLOCK</code>, <code>DROP_NEWEST</code>, <code>DROP_OLDEST</code>.</td></tr>
+      <tr><td><code>LogEvent</code></td><td>Record</td><td>Immutable event snapshot: timestamp, level, logger name, thread name, message, optional error summary, and MDC context map.</td></tr>
+      <tr><td><code>LogFormatter</code></td><td>Interface</td><td>Strategy converting a <code>LogEvent</code> into a single formatted string line.</td></tr>
+      <tr><td><code>PlainTextFormatter</code></td><td>Strategy</td><td>Human-friendly log format for terminals and local debugging.</td></tr>
+      <tr><td><code>JsonFormatter</code></td><td>Strategy</td><td>Structured JSON line formatter with full string escaping for ingestion pipelines.</td></tr>
+      <tr><td><code>LogAppender</code></td><td>Interface</td><td>Chain node contract: <code>setNext</code>, <code>handle</code>, <code>getMinLevel</code>, <code>close</code>.</td></tr>
+      <tr><td><code>AbstractLogAppender</code></td><td>Abstract Class</td><td>Template Method + Chain of Responsibility base performing threshold filter, formatting, error isolation, and forwarding.</td></tr>
+      <tr><td><code>ConsoleAppender</code></td><td>Appender</td><td>Thread-safe writer printing formatted lines to an injected <code>PrintStream</code> (e.g., <code>System.out</code>).</td></tr>
+      <tr><td><code>FileAppender</code></td><td>Appender</td><td>Atomic size-based rolling file sink tracking UTF-8 byte counts and backup indices <code>.1 .. .N</code>.</td></tr>
+      <tr><td><code>AsyncBatchAppender</code></td><td>Appender</td><td>Bounded <code>ArrayBlockingQueue</code> + daemon batch worker draining up to <code>batchSize</code> events per flush.</td></tr>
+      <tr><td><code>Logger</code></td><td>Service</td><td>Caller-facing API with volatile logger-level gate, lazy <code>Supplier&lt;String&gt;</code> overloads, and event creation.</td></tr>
+      <tr><td><code>LogManager</code></td><td>Service</td><td>Registry of named <code>Logger</code> instances sharing root appender configuration and clean shutdown lifecycle.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Class Design: BlockingQueue vs. Lock-Free Ring Buffer</h2>
+
+<p>A frequent senior interview follow-up is: <em>"How do Log4j2 AsyncLoggers achieve millions of events/sec compared to Logback's <code>ArrayBlockingQueue</code>?"</em> Here is the exact trade-off:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Dimension</th><th><code>ArrayBlockingQueue</code> (Used Here)</th><th>Pre-Allocated Ring Buffer (LMAX Disruptor)</th></tr></thead>
+    <tbody>
+      <tr><td>Synchronization</td><td>Single <code>ReentrantLock</code> shared by producers &amp; consumer</td><td>Lock-free CAS sequence counter + CPU cache-line padding</td></tr>
+      <tr><td>GC Pressure</td><td>Allocates a fresh <code>LogEvent</code> object per log call</td><td>Pre-allocated fixed slots mutated in place (near-zero GC)</td></tr>
+      <tr><td>Throughput Ceiling</td><td>~1–3M msgs/sec (ample for 95% of apps)</td><td>~15–20M+ msgs/sec under heavy multi-core contention</td></tr>
+      <tr><td>Implementation Risk</td><td>Low — battle-tested JDK primitive</td><td>High — subtle memory-barrier &amp; slot-wrapping hazards</td></tr>
+      <tr><td>Backpressure Modes</td><td>Trivial via <code>put()</code>, <code>offer()</code>, <code>poll()+offer()</code></td><td>Wait strategies (<code>BlockingWait</code>, <code>YieldingWait</code>, <code>BusySpin</code>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Notice our <code>AsyncBatchAppender</code> keeps producer contention minimal by draining events in batches (<code>queue.drainTo(batch, batchSize - 1)</code> after waiting for the first item), acquiring the downstream sink I/O cost once per batch rather than once per line!</p>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Logging Framework — Broadcast Chain, Formatters & Async Buffer UML",
+      "subtitle": "Click any class to inspect level filtering, Strategy formatters, file rotation, and bounded async batching",
+      "classes": [
+        {
+          "id": "appender",
+          "name": "LogAppender",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ setNext(next: LogAppender): LogAppender", "+ handle(event: LogEvent)", "+ getMinLevel(): LogLevel", "+ close()"],
+          "responsibility": "Chain of Responsibility contract extending AutoCloseable for graceful buffer flushing.",
+          "notes": "Supports fluent wiring: console.setNext(file).setNext(async)."
+        },
+        {
+          "id": "formatter",
+          "name": "LogFormatter",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ format(event: LogEvent): String"],
+          "responsibility": "Strategy interface decoupling serialization format from destination transport.",
+          "notes": "Must be stateless and thread-safe."
+        },
+        {
+          "id": "abstractapp",
+          "name": "AbstractLogAppender",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": ["# minLevel: LogLevel", "# formatter: LogFormatter", "# next: LogAppender"],
+          "methods": ["+ handle(event: LogEvent)", "# writeEvent(event: LogEvent)", "+ close()"],
+          "responsibility": "Template Method enforcing threshold check, delegation to writeEvent(), and unconditional forwarding.",
+          "notes": "Isolates sink failures so one broken appender never stops downstream nodes."
+        },
+        {
+          "id": "logger",
+          "name": "Logger",
+          "layer": "service",
+          "attributes": ["- name: String", "- level: volatile LogLevel", "- headAppender: LogAppender", "- clock: Clock"],
+          "methods": ["+ trace/debug/info/warn/error/fatal(...)", "+ debug(Supplier<String>)", "+ error(msg, Throwable)", "+ setLevel(LogLevel)"],
+          "responsibility": "Primary client API performing fast level filtering before building LogEvent instances.",
+          "notes": "Volatile level allows live runtime tuning (e.g., INFO -> DEBUG during incident)."
+        },
+        {
+          "id": "logmgr",
+          "name": "LogManager",
+          "layer": "service",
+          "attributes": ["- loggers: ConcurrentHashMap<String, Logger>", "- rootAppender: LogAppender", "- rootLevel: LogLevel"],
+          "methods": ["+ getLogger(name: String): Logger", "+ shutdown()"],
+          "responsibility": "Singleton/factory registry managing shared root pipeline and clean close ordering.",
+          "notes": "ConcurrentHashMap.computeIfAbsent ensures one Logger per name."
+        },
+        {
+          "id": "console",
+          "name": "ConsoleAppender",
+          "layer": "service",
+          "attributes": ["- out: PrintStream"],
+          "methods": ["# writeEvent(event: LogEvent)"],
+          "responsibility": "Synchronizes line writes to stdout/stderr to prevent torn multi-thread lines.",
+          "notes": "Extends AbstractLogAppender."
+        },
+        {
+          "id": "file",
+          "name": "FileAppender",
+          "layer": "service",
+          "attributes": ["- baseName: String", "- maxBytes: long", "- maxBackups: int", "- currentBytes: long", "- activeBuffer: StringBuilder"],
+          "methods": ["# writeEvent(event: LogEvent)", "- rotate()", "+ getRotationCount(): int"],
+          "responsibility": "Writes formatted entries and atomically rolls app.log -> app.log.1 -> app.log.2 on size cap.",
+          "notes": "Computes exact UTF-8 byte length before appending."
+        },
+        {
+          "id": "async",
+          "name": "AsyncBatchAppender",
+          "layer": "service",
+          "attributes": ["- queue: ArrayBlockingQueue<LogEvent>", "- batchSize: int", "- policy: BackpressurePolicy", "- worker: Thread", "- droppedCount: AtomicLong"],
+          "methods": ["# writeEvent(event: LogEvent)", "+ start()", "+ close()", "- flushBatch(List<LogEvent>)"],
+          "responsibility": "Decouples callers from slow I/O using bounded buffering, batch draining & backpressure.",
+          "notes": "Supports BLOCK, DROP_NEWEST, and DROP_OLDEST."
+        },
+        {
+          "id": "plaintext",
+          "name": "PlainTextFormatter",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ format(event: LogEvent): String"],
+          "responsibility": "Formats ISO-8601 timestamp, level, thread, logger, message, and error summary.",
+          "notes": "Implements LogFormatter."
+        },
+        {
+          "id": "jsonfmt",
+          "name": "JsonFormatter",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ format(event: LogEvent): String", "- escapeJson(s: String): String"],
+          "responsibility": "Produces escaped single-line NDJSON ready for Splunk, Loki, or Elasticsearch.",
+          "notes": "Implements LogFormatter."
+        },
+        {
+          "id": "event",
+          "name": "LogEvent",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ timestamp: Instant", "+ level: LogLevel", "+ loggerName: String", "+ threadName: String", "+ message: String", "+ errorSummary: String"],
+          "methods": ["+ LogEvent(...)"],
+          "responsibility": "Immutable data payload shared safely across appenders and background worker threads.",
+          "notes": "Immutability guarantees zero mutation races across async queues."
+        },
+        {
+          "id": "enums",
+          "name": "LogLevel / BackpressurePolicy",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["TRACE(10), DEBUG(20), INFO(30), WARN(40), ERROR(50), FATAL(60)", "BLOCK, DROP_NEWEST, DROP_OLDEST"],
+          "methods": ["+ isAtLeast(other: LogLevel): boolean"],
+          "responsibility": "Type-safe severity ordering and saturation strategies.",
+          "notes": "Zero magic integer constants in callers."
+        }
+      ],
+      "relations": [
+        { "from": "abstractapp", "to": "appender", "type": "implements" },
+        { "from": "console", "to": "abstractapp", "type": "extends" },
+        { "from": "file", "to": "abstractapp", "type": "extends" },
+        { "from": "async", "to": "abstractapp", "type": "extends" },
+        { "from": "plaintext", "to": "formatter", "type": "implements" },
+        { "from": "jsonfmt", "to": "formatter", "type": "implements" },
+        { "from": "abstractapp", "to": "formatter", "type": "aggregation", "label": "formats with" },
+        { "from": "abstractapp", "to": "appender", "type": "association", "label": "next" },
+        { "from": "logmgr", "to": "logger", "type": "composition", "label": "manages", "mult": "0..*" },
+        { "from": "logger", "to": "appender", "type": "association", "label": "head chain" },
+        { "from": "logger", "to": "event", "type": "dependency", "label": "emits" },
+        { "from": "event", "to": "enums", "type": "dependency", "label": "severity" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram — Broadcast Appender Chain &amp; Async Batch Flush</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 880 355" role="img" aria-label="Logging Framework Broadcast Appender Chain Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="lg-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="lg-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#10b981" stroke-width="1.8"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="10.6" font-weight="700" text-anchor="middle">
+      <rect x="16" y="14" width="102" height="32" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+      <text x="67" y="34" fill="var(--text-primary)">App Thread</text>
+      <line x1="67" y1="46" x2="67" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="150" y="14" width="104" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="202" y="34" fill="var(--text-primary)">Logger</text>
+      <line x1="202" y1="46" x2="202" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="288" y="14" width="118" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="347" y="34" fill="var(--text-primary)">Console (INFO+)</text>
+      <line x1="347" y1="46" x2="347" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="440" y="14" width="122" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="501" y="34" fill="var(--text-primary)">File (WARN+, JSON)</text>
+      <line x1="501" y1="46" x2="501" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="596" y="14" width="128" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="1.4"></rect>
+      <text x="660" y="34" fill="var(--text-primary)">AsyncQueue (cap=3)</text>
+      <line x1="660" y1="46" x2="660" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="756" y="14" width="110" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.4"></rect>
+      <text x="811" y="34" fill="var(--text-primary)">Batch Worker</text>
+      <line x1="811" y1="46" x2="811" y2="338" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="9.1">
+      <line x1="67" y1="78" x2="198" y2="78" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#lg-arr)"></line>
+      <text x="133" y="72" text-anchor="middle" fill="#22d3ee">1. error("DB down")</text>
+
+      <line x1="202" y1="108" x2="343" y2="108" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#lg-arr)"></line>
+      <text x="273" y="102" text-anchor="middle" fill="var(--text-secondary)">2. handle(event) [ERROR &gt;= INFO]</text>
+      <text x="347" y="128" text-anchor="middle" fill="#10b981" font-size="8.7">PlainText → stdout</text>
+
+      <line x1="347" y1="152" x2="497" y2="152" stroke="#f59e0b" stroke-width="1.6" marker-end="url(#lg-arr)"></line>
+      <text x="422" y="146" text-anchor="middle" fill="var(--text-secondary)">3. next.handle() [ERROR &gt;= WARN]</text>
+      <text x="501" y="172" text-anchor="middle" fill="#f59e0b" font-size="8.7">check size → rotate? → JSON write</text>
+
+      <line x1="501" y1="196" x2="656" y2="196" stroke="#10b981" stroke-width="1.6" marker-end="url(#lg-em)"></line>
+      <text x="578" y="190" text-anchor="middle" fill="var(--text-secondary)">4. enqueue(event) w/ backpressure</text>
+
+      <line x1="660" y1="224" x2="71" y2="224" stroke="#10b981" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#lg-em)"></line>
+      <text x="365" y="218" text-anchor="middle" fill="#10b981">5. App thread returns immediately (non-blocking!)</text>
+
+      <rect x="612" y="246" width="246" height="72" rx="8" fill="rgba(139,92,246,0.08)" stroke="#8b5cf6" stroke-dasharray="5 3"></rect>
+      <text x="624" y="262" fill="#8b5cf6" font-weight="700">BACKGROUND THREAD</text>
+      <line x1="811" y1="282" x2="664" y2="282" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#lg-arr)"></line>
+      <text x="738" y="276" text-anchor="middle" fill="var(--text-secondary)">6. drainTo(batch, 2)</text>
+      <text x="738" y="305" text-anchor="middle" fill="#10b981">7. flush batch in single I/O call</text>
+    </g>
+  </svg>
+</div>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> Async Buffer &amp; File Rotation State Transitions</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Component</th><th>Current State</th><th>Event / Trigger</th><th>Next State</th><th>Action / Invariant</th></tr></thead>
+    <tbody>
+      <tr><td><strong>AsyncBatchAppender</strong></td><td><code>CREATED</code></td><td><code>start()</code></td><td><code>RUNNING</code></td><td>Spawns daemon worker thread draining batches</td></tr>
+      <tr><td><strong>AsyncBatchAppender</strong></td><td><code>RUNNING</code></td><td><code>offer()</code> succeeds</td><td><code>RUNNING</code></td><td><code>enqueuedCount++</code>; worker wakes to flush</td></tr>
+      <tr><td><strong>AsyncBatchAppender</strong></td><td><code>RUNNING</code> (Full)</td><td><code>writeEvent()</code> under <code>BLOCK</code></td><td><code>RUNNING</code></td><td>Caller blocks on <code>queue.put()</code>; zero data loss</td></tr>
+      <tr><td><strong>AsyncBatchAppender</strong></td><td><code>RUNNING</code> (Full)</td><td><code>writeEvent()</code> under <code>DROP_NEWEST</code></td><td><code>RUNNING</code></td><td>New event discarded immediately; <code>droppedCount++</code></td></tr>
+      <tr><td><strong>AsyncBatchAppender</strong></td><td><code>RUNNING</code> (Full)</td><td><code>writeEvent()</code> under <code>DROP_OLDEST</code></td><td><code>RUNNING</code></td><td><code>poll()</code> evicts oldest, inserts newest; <code>droppedCount++</code></td></tr>
+      <tr><td><strong>AsyncBatchAppender</strong></td><td><code>RUNNING</code></td><td><code>close()</code> / shutdown hook</td><td><code>DRAINING → CLOSED</code></td><td>Rejects new writes, interrupts idle poll, joins worker until queue empty</td></tr>
+      <tr><td><strong>FileAppender</strong></td><td><code>ACTIVE</code></td><td><code>currentBytes + entryBytes &gt; maxBytes</code></td><td><code>ROTATING → ACTIVE</code></td><td>Shifts <code>.1 → .2</code>, renames <code>app.log → app.log.1</code>, resets byte counter to <code>0</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">text</span><span>Package Structure</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>com.sda.logging
+├── model/      LogLevel, BackpressurePolicy, LogEvent
+├── format/     LogFormatter, PlainTextFormatter, JsonFormatter
+├── appender/   LogAppender, AbstractLogAppender, ConsoleAppender, FileAppender, AsyncBatchAppender
+├── core/       Logger, LogManager
+└── LoggingDemo</code></pre>
+</div>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="lg-model">1. Model &amp; Formatters</button>
+    <button type="button" class="tab-btn" data-tab="lg-appenders">2. Console &amp; Rolling File</button>
+    <button type="button" class="tab-btn" data-tab="lg-async">3. AsyncBatch &amp; Core</button>
+    <button type="button" class="tab-btn" data-tab="lg-demo">4. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="lg-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>model/* &amp; format/*</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">// --- package com.sda.logging.model ---
+package com.sda.logging.model;
+
+import java.time.Instant;
+import java.util.Objects;
+
+public enum LogLevel {
+    TRACE(10),
+    DEBUG(20),
+    INFO(30),
+    WARN(40),
+    ERROR(50),
+    FATAL(60);
+
+    private final int severity;
+
+    LogLevel(int severity) { this.severity = severity; }
+
+    public int severity() { return severity; }
+
+    public boolean isAtLeast(LogLevel threshold) {
+        return this.severity &gt;= threshold.severity;
+    }
+}
+
+public enum BackpressurePolicy {
+    BLOCK,
+    DROP_NEWEST,
+    DROP_OLDEST
+}
+
+public record LogEvent(
+        Instant timestamp,
+        LogLevel level,
+        String loggerName,
+        String threadName,
+        String message,
+        String errorSummary
+) {
+    public LogEvent {
+        Objects.requireNonNull(timestamp, "timestamp required");
+        Objects.requireNonNull(level, "level required");
+        Objects.requireNonNull(loggerName, "loggerName required");
+        Objects.requireNonNull(threadName, "threadName required");
+        Objects.requireNonNull(message, "message required");
+    }
+}
+
+// --- package com.sda.logging.format ---
+package com.sda.logging.format;
+
+import com.sda.logging.model.LogEvent;
+
+public interface LogFormatter {
+    String format(LogEvent event);
+}
+
+public class PlainTextFormatter implements LogFormatter {
+    @Override
+    public String format(LogEvent e) {
+        StringBuilder sb = new StringBuilder(96);
+        sb.append(e.timestamp())
+          .append(" [").append(e.threadName()).append("] ")
+          .append(e.level()).append(' ')
+          .append(e.loggerName()).append(" - ")
+          .append(e.message());
+        if (e.errorSummary() != null &amp;&amp; !e.errorSummary().isEmpty()) {
+            sb.append(" | err=").append(e.errorSummary());
+        }
+        return sb.toString();
+    }
+}
+
+public class JsonFormatter implements LogFormatter {
+    @Override
+    public String format(LogEvent e) {
+        StringBuilder sb = new StringBuilder(128);
+        sb.append("{\"ts\":\"").append(e.timestamp())
+          .append("\",\"level\":\"").append(e.level())
+          .append("\",\"logger\":\"").append(escape(e.loggerName()))
+          .append("\",\"thread\":\"").append(escape(e.threadName()))
+          .append("\",\"msg\":\"").append(escape(e.message())).append('"');
+        if (e.errorSummary() != null &amp;&amp; !e.errorSummary().isEmpty()) {
+            sb.append(",\"err\":\"").append(escape(e.errorSummary())).append('"');
+        }
+        sb.append('}');
+        return sb.toString();
+    }
+
+    private String escape(String input) {
+        StringBuilder out = new StringBuilder(input.length() + 8);
+        for (int i = 0; i &lt; input.length(); i++) {
+            char c = input.charAt(i);
+            switch (c) {
+                case '"' -&gt; out.append("\\\"");
+                case '\\' -&gt; out.append("\\\\");
+                case '\n' -&gt; out.append("\\n");
+                case '\r' -&gt; out.append("\\r");
+                case '\t' -&gt; out.append("\\t");
+                default -&gt; out.append(c);
+            }
+        }
+        return out.toString();
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="lg-appenders">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>LogAppender, AbstractLogAppender, ConsoleAppender &amp; FileAppender</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.logging.appender;
+
+import com.sda.logging.format.LogFormatter;
+import com.sda.logging.model.LogEvent;
+import com.sda.logging.model.LogLevel;
+
+import java.io.PrintStream;
+import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Objects;
+
+public interface LogAppender extends AutoCloseable {
+    LogAppender setNext(LogAppender next);
+    void handle(LogEvent event);
+    LogLevel getMinLevel();
+
+    @Override
+    void close();
+}
+
+public abstract class AbstractLogAppender implements LogAppender {
+    protected final LogLevel minLevel;
+    protected final LogFormatter formatter;
+    protected LogAppender next;
+
+    protected AbstractLogAppender(LogLevel minLevel, LogFormatter formatter) {
+        this.minLevel = Objects.requireNonNull(minLevel);
+        this.formatter = Objects.requireNonNull(formatter);
+    }
+
+    @Override
+    public LogAppender setNext(LogAppender next) {
+        this.next = next;
+        return next;
+    }
+
+    @Override
+    public LogLevel getMinLevel() { return minLevel; }
+
+    // Broadcast Chain of Responsibility: handle if eligible, ALWAYS forward downstream
+    @Override
+    public final void handle(LogEvent event) {
+        if (event.level().isAtLeast(minLevel)) {
+            writeEvent(event);
+        }
+        if (next != null) {
+            next.handle(event);
+        }
+    }
+
+    protected abstract void writeEvent(LogEvent event);
+
+    @Override
+    public void close() {
+        if (next != null) {
+            next.close();
+        }
+    }
+}
+
+public class ConsoleAppender extends AbstractLogAppender {
+    private final PrintStream out;
+
+    public ConsoleAppender(LogLevel minLevel, LogFormatter formatter, PrintStream out) {
+        super(minLevel, formatter);
+        this.out = Objects.requireNonNull(out);
+    }
+
+    @Override
+    protected void writeEvent(LogEvent event) {
+        String line = formatter.format(event);
+        synchronized (out) {
+            out.println("[CONSOLE] " + line);
+        }
+    }
+}
+
+// Size-based rolling file appender (in-memory store keeps demo portable; swap writeBytes for FileChannel)
+public class FileAppender extends AbstractLogAppender {
+    private final String baseName;
+    private final long maxFileBytes;
+    private final int maxBackupFiles;
+    private final Map&lt;String, StringBuilder&gt; segments = new LinkedHashMap&lt;&gt;();
+    private long currentBytes = 0;
+    private int rotationCount = 0;
+
+    public FileAppender(LogLevel minLevel, LogFormatter formatter, String baseName,
+                        long maxFileBytes, int maxBackupFiles) {
+        super(minLevel, formatter);
+        if (maxFileBytes &lt;= 0 || maxBackupFiles &lt; 1) {
+            throw new IllegalArgumentException("Invalid rotation configuration");
+        }
+        this.baseName = Objects.requireNonNull(baseName);
+        this.maxFileBytes = maxFileBytes;
+        this.maxBackupFiles = maxBackupFiles;
+        this.segments.put(baseName, new StringBuilder());
+    }
+
+    @Override
+    protected synchronized void writeEvent(LogEvent event) {
+        String line = formatter.format(event) + "\n";
+        long entryBytes = line.getBytes(StandardCharsets.UTF_8).length;
+        if (currentBytes &gt; 0 &amp;&amp; currentBytes + entryBytes &gt; maxFileBytes) {
+            rotate();
+        }
+        segments.computeIfAbsent(baseName, k -&gt; new StringBuilder()).append(line);
+        currentBytes += entryBytes;
+    }
+
+    private void rotate() {
+        // Delete oldest backup beyond maxBackupFiles
+        segments.remove(baseName + "." + maxBackupFiles);
+        for (int i = maxBackupFiles - 1; i &gt;= 1; i--) {
+            String src = baseName + "." + i;
+            String dst = baseName + "." + (i + 1);
+            StringBuilder moved = segments.remove(src);
+            if (moved != null) {
+                segments.put(dst, moved);
+            }
+        }
+        StringBuilder active = segments.remove(baseName);
+        if (active != null) {
+            segments.put(baseName + ".1", active);
+        }
+        segments.put(baseName, new StringBuilder());
+        currentBytes = 0;
+        rotationCount++;
+    }
+
+    public synchronized int getRotationCount() { return rotationCount; }
+
+    public synchronized Map&lt;String, String&gt; snapshotFiles() {
+        Map&lt;String, String&gt; copy = new LinkedHashMap&lt;&gt;();
+        for (var e : segments.entrySet()) {
+            copy.put(e.getKey(), e.getValue().toString());
+        }
+        return copy;
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="lg-async">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>AsyncBatchAppender.java, Logger.java &amp; LogManager.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">// --- package com.sda.logging.appender ---
+package com.sda.logging.appender;
+
+import com.sda.logging.format.LogFormatter;
+import com.sda.logging.model.BackpressurePolicy;
+import com.sda.logging.model.LogEvent;
+import com.sda.logging.model.LogLevel;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
+
+public class AsyncBatchAppender extends AbstractLogAppender {
+    private final ArrayBlockingQueue&lt;LogEvent&gt; queue;
+    private final int batchSize;
+    private final BackpressurePolicy policy;
+    private final Consumer&lt;List&lt;String&gt;&gt; batchSink;
+    private final AtomicBoolean accepting = new AtomicBoolean(true);
+    private final AtomicBoolean started = new AtomicBoolean(false);
+    private final AtomicLong enqueuedCount = new AtomicLong();
+    private final AtomicLong flushedCount = new AtomicLong();
+    private final AtomicLong droppedCount = new AtomicLong();
+    private final AtomicInteger batchesFlushed = new AtomicInteger();
+    private final Thread worker;
+
+    public AsyncBatchAppender(
+            LogLevel minLevel,
+            LogFormatter formatter,
+            int capacity,
+            int batchSize,
+            BackpressurePolicy policy,
+            Consumer&lt;List&lt;String&gt;&gt; batchSink,
+            boolean autoStart
+    ) {
+        super(minLevel, formatter);
+        if (capacity &lt; 1 || batchSize &lt; 1) {
+            throw new IllegalArgumentException("capacity and batchSize must be &gt;= 1");
+        }
+        this.queue = new ArrayBlockingQueue&lt;&gt;(capacity);
+        this.batchSize = batchSize;
+        this.policy = Objects.requireNonNull(policy);
+        this.batchSink = Objects.requireNonNull(batchSink);
+        this.worker = new Thread(this::runLoop, "async-log-worker");
+        this.worker.setDaemon(true);
+        if (autoStart) {
+            start();
+        }
+    }
+
+    public void start() {
+        if (started.compareAndSet(false, true)) {
+            worker.start();
+        }
+    }
+
+    @Override
+    protected void writeEvent(LogEvent event) {
+        if (!accepting.get()) {
+            droppedCount.incrementAndGet();
+            return;
+        }
+        switch (policy) {
+            case BLOCK -&gt; {
+                try {
+                    queue.put(event);
+                    enqueuedCount.incrementAndGet();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    droppedCount.incrementAndGet();
+                }
+            }
+            case DROP_NEWEST -&gt; {
+                if (queue.offer(event)) {
+                    enqueuedCount.incrementAndGet();
+                } else {
+                    droppedCount.incrementAndGet();
+                }
+            }
+            case DROP_OLDEST -&gt; {
+                synchronized (queue) {
+                    if (queue.remainingCapacity() == 0 &amp;&amp; queue.poll() != null) {
+                        droppedCount.incrementAndGet();
+                    }
+                    if (queue.offer(event)) {
+                        enqueuedCount.incrementAndGet();
+                    } else {
+                        droppedCount.incrementAndGet();
+                    }
+                }
+            }
+        }
+    }
+
+    private void runLoop() {
+        List&lt;LogEvent&gt; batch = new ArrayList&lt;&gt;(batchSize);
+        while (accepting.get() || !queue.isEmpty()) {
+            try {
+                LogEvent first = queue.poll(25, TimeUnit.MILLISECONDS);
+                if (first == null) continue;
+                batch.add(first);
+                if (batchSize &gt; 1) {
+                    queue.drainTo(batch, batchSize - 1);
+                }
+                List&lt;String&gt; formatted = new ArrayList&lt;&gt;(batch.size());
+                for (LogEvent e : batch) {
+                    formatted.add(formatter.format(e));
+                }
+                batchSink.accept(formatted);
+                flushedCount.addAndGet(batch.size());
+                batchesFlushed.incrementAndGet();
+                batch.clear();
+            } catch (InterruptedException e) {
+                if (!accepting.get() &amp;&amp; queue.isEmpty()) break;
+            }
+        }
+    }
+
+    @Override
+    public void close() {
+        accepting.set(false);
+        start(); // ensure worker drains even if created with autoStart=false
+        try {
+            worker.join(2000);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        super.close();
+    }
+
+    public long getEnqueuedCount() { return enqueuedCount.get(); }
+    public long getFlushedCount() { return flushedCount.get(); }
+    public long getDroppedCount() { return droppedCount.get(); }
+    public int getBatchesFlushed() { return batchesFlushed.get(); }
+}
+
+// --- package com.sda.logging.core ---
+package com.sda.logging.core;
+
+import com.sda.logging.appender.LogAppender;
+import com.sda.logging.model.LogEvent;
+import com.sda.logging.model.LogLevel;
+
+import java.time.Clock;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Supplier;
+
+public class Logger {
+    private final String name;
+    private volatile LogLevel level;
+    private final LogAppender headAppender;
+    private final Clock clock;
+
+    public Logger(String name, LogLevel level, LogAppender headAppender, Clock clock) {
+        this.name = Objects.requireNonNull(name);
+        this.level = Objects.requireNonNull(level);
+        this.headAppender = Objects.requireNonNull(headAppender);
+        this.clock = Objects.requireNonNull(clock);
+    }
+
+    public void setLevel(LogLevel level) { this.level = Objects.requireNonNull(level); }
+    public LogLevel getLevel() { return level; }
+
+    public void log(LogLevel msgLevel, String message, String errorSummary) {
+        if (!msgLevel.isAtLeast(level)) return;
+        LogEvent event = new LogEvent(
+                clock.instant(), msgLevel, name, Thread.currentThread().getName(),
+                message, errorSummary);
+        headAppender.handle(event);
+    }
+
+    public void log(LogLevel msgLevel, Supplier&lt;String&gt; messageSupplier) {
+        if (!msgLevel.isAtLeast(level)) return; // supplier NEVER runs when filtered!
+        log(msgLevel, messageSupplier.get(), null);
+    }
+
+    public void trace(String msg) { log(LogLevel.TRACE, msg, null); }
+    public void debug(String msg) { log(LogLevel.DEBUG, msg, null); }
+    public void debug(Supplier&lt;String&gt; supplier) { log(LogLevel.DEBUG, supplier); }
+    public void info(String msg)  { log(LogLevel.INFO, msg, null); }
+    public void warn(String msg)  { log(LogLevel.WARN, msg, null); }
+    public void error(String msg, Throwable t) {
+        log(LogLevel.ERROR, msg, t == null ? null : t.getClass().getSimpleName() + ": " + t.getMessage());
+    }
+    public void fatal(String msg) { log(LogLevel.FATAL, msg, null); }
+}
+
+public class LogManager {
+    private final ConcurrentHashMap&lt;String, Logger&gt; loggers = new ConcurrentHashMap&lt;&gt;();
+    private final LogAppender rootAppender;
+    private final LogLevel rootLevel;
+    private final Clock clock;
+
+    public LogManager(LogLevel rootLevel, LogAppender rootAppender, Clock clock) {
+        this.rootLevel = Objects.requireNonNull(rootLevel);
+        this.rootAppender = Objects.requireNonNull(rootAppender);
+        this.clock = Objects.requireNonNull(clock);
+    }
+
+    public Logger getLogger(String name) {
+        return loggers.computeIfAbsent(name, n -&gt; new Logger(n, rootLevel, rootAppender, clock));
+    }
+
+    public void shutdown() {
+        rootAppender.close();
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="lg-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>LoggingDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.logging;
+
+import com.sda.logging.appender.*;
+import com.sda.logging.core.*;
+import com.sda.logging.format.*;
+import com.sda.logging.model.*;
+
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class LoggingDemo {
+    public static void main(String[] args) {
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-21T10:15:30Z"), ZoneOffset.UTC);
+        List&lt;List&lt;String&gt;&gt; capturedBatches = new ArrayList&lt;&gt;();
+
+        ConsoleAppender console = new ConsoleAppender(LogLevel.INFO, new PlainTextFormatter(), System.out);
+        FileAppender file = new FileAppender(LogLevel.WARN, new JsonFormatter(), "app.log", 180, 2);
+        // autoStart=false lets demo deterministically trigger DROP_OLDEST (cap=3, batch=2)
+        AsyncBatchAppender async = new AsyncBatchAppender(
+                LogLevel.DEBUG, new PlainTextFormatter(),
+                3, 2, BackpressurePolicy.DROP_OLDEST,
+                batch -&gt; capturedBatches.add(List.copyOf(batch)),
+                false);
+
+        console.setNext(file).setNext(async);
+        LogManager manager = new LogManager(LogLevel.DEBUG, console, fixedClock);
+        Logger logger = manager.getLogger("OrderSvc");
+
+        // 1. TRACE filtered out; lazy supplier NOT evaluated
+        AtomicInteger supplierCalls = new AtomicInteger();
+        logger.trace("ignored trace");
+        logger.setLevel(LogLevel.INFO);
+        logger.debug(() -&gt; { supplierCalls.incrementAndGet(); return "expensive json dump"; });
+        System.out.println("Lazy supplier evaluated count: " + supplierCalls.get());
+
+        // 2. Restore DEBUG and emit 4 events across broadcast chain (async cap=3!)
+        logger.setLevel(LogLevel.DEBUG);
+        logger.debug("Cache warm");                                         // Async only (dropped later!)
+        logger.info("Order #42 created");                                   // Console + Async
+        logger.warn("Retry 1 on payment \"gw\"");                           // Console + File + Async
+        logger.error("Checkout failed", new IllegalStateException("timeout")); // Console + File (rotates!) + Async
+
+        // 3. Gracefully start worker, flush remaining 3 events in batches of 2
+        manager.shutdown();
+
+        System.out.println("File rotations: " + file.getRotationCount()
+                + ", files=" + file.snapshotFiles().keySet());
+        file.snapshotFiles().forEach((name, content) -&gt;
+                System.out.print("  [" + name + "] " + content));
+        System.out.println("Async stats: enqueued=" + async.getEnqueuedCount()
+                + ", dropped=" + async.getDroppedCount()
+                + ", flushed=" + async.getFlushedCount()
+                + ", batches=" + async.getBatchesFlushed());
+        for (int i = 0; i &lt; capturedBatches.size(); i++) {
+            System.out.println("  Batch " + (i + 1) + " size=" + capturedBatches.get(i).size()
+                    + " -&gt; " + capturedBatches.get(i));
+        }
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>Lazy supplier evaluated count: 0
+[CONSOLE] 2026-12-21T10:15:30Z [main] INFO OrderSvc - Order #42 created
+[CONSOLE] 2026-12-21T10:15:30Z [main] WARN OrderSvc - Retry 1 on payment "gw"
+[CONSOLE] 2026-12-21T10:15:30Z [main] ERROR OrderSvc - Checkout failed | err=IllegalStateException: timeout
+File rotations: 1, files=[app.log.1, app.log]
+  [app.log.1] {"ts":"2026-12-21T10:15:30Z","level":"WARN","logger":"OrderSvc","thread":"main","msg":"Retry 1 on payment \"gw\""}
+  [app.log] {"ts":"2026-12-21T10:15:30Z","level":"ERROR","logger":"OrderSvc","thread":"main","msg":"Checkout failed","err":"IllegalStateException: timeout"}
+Async stats: enqueued=4, dropped=1, flushed=3, batches=2
+  Batch 1 size=2 -&gt; [2026-12-21T10:15:30Z [main] INFO OrderSvc - Order #42 created, 2026-12-21T10:15:30Z [main] WARN OrderSvc - Retry 1 on payment "gw"]
+  Batch 2 size=1 -&gt; [2026-12-21T10:15:30Z [main] ERROR OrderSvc - Checkout failed | err=IllegalStateException: timeout]</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong>Zero-Cost Filtering &amp; Lazy Evaluation:</strong> <code>TRACE</code> is dropped instantly because <code>10 &lt; 20 (DEBUG)</code>. Raising logger level to <code>INFO</code> prevents the <code>Supplier&lt;String&gt;</code> lambda from running at all (<code>supplierCalls = 0</code>), avoiding costly JSON serialization on hot paths.</li>
+  <li><strong>Broadcast Chain Routing:</strong> Notice each event passes through all three appenders independently: <code>DEBUG "Cache warm"</code> is ignored by <code>Console (INFO+)</code> and <code>File (WARN+)</code>, yet enters <code>Async (DEBUG+)</code>. <code>INFO</code> reaches Console + Async. <code>WARN</code> and <code>ERROR</code> reach all three destinations simultaneously.</li>
+  <li><strong>Exact JSON Escaping &amp; File Rotation:</strong> The <code>WARN</code> line escapes quotes (<code>\"gw\"</code>) producing <strong>125 bytes</strong> (incl. newline). The <code>ERROR</code> line is <strong>148 bytes</strong> (incl. newline). Because <code>125 + 148 = 273 &gt; 180 (maxFileBytes)</code>, <code>FileAppender</code> atomically shifts <code>app.log → app.log.1</code> and writes the fresh <code>ERROR</code> record into the new <code>app.log</code> (<code>rotationCount = 1</code>).</li>
+  <li><strong>DROP_OLDEST Backpressure &amp; Batch Drain:</strong> When the 4th event (<code>ERROR</code>) enters the capacity-<code>3</code> queue, <code>DROP_OLDEST</code> polls and discards the oldest item (<code>DEBUG "Cache warm"</code>, <code>dropped = 1</code>). On <code>manager.shutdown()</code>, the daemon worker drains <code>batchSize = 2</code> first (<code>INFO</code> + <code>WARN</code>), then drains the remaining <code>ERROR</code> in Batch 2!</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<ul>
+  <li><strong><a href="#/chapter/solid/srp">SRP</a>:</strong> <code>Logger</code> gates levels and builds events; <code>LogFormatter</code> formats strings; <code>ConsoleAppender</code>, <code>FileAppender</code>, and <code>AsyncBatchAppender</code> handle I/O transport, rotation, and buffering respectively.</li>
+  <li><strong><a href="#/chapter/solid/ocp">OCP</a>:</strong> Adding <code>KafkaAppender</code>, <code>LogfmtFormatter</code>, or <code>SlackAlertAppender</code> requires zero edits to <code>Logger</code> or <code>AbstractLogAppender</code>.</li>
+  <li><strong><a href="#/chapter/solid/lsp">LSP</a>:</strong> Every subclass of <code>AbstractLogAppender</code> participates cleanly in any position of the chain without breaking <code>handle()</code> or <code>close()</code>.</li>
+  <li><strong><a href="#/chapter/solid/dip">DIP</a>:</strong> <code>Logger</code> depends solely on the <code>LogAppender</code> interface; appenders depend solely on the <code>LogFormatter</code> interface.</li>
+</ul>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used</h2>
+
+<ul>
+  <li><strong>Chain of Responsibility (Broadcast) (<a href="#/chapter/design-patterns/chain-of-responsibility">deep dive</a>):</strong> Links multiple independent log sinks with distinct severity thresholds in one fluent pipeline.</li>
+  <li><strong>Strategy Pattern (<a href="#/chapter/design-patterns/strategy">deep dive</a>):</strong> Interchangeable <code>LogFormatter</code> implementations (<code>PlainTextFormatter</code>, <code>JsonFormatter</code>) and configurable <code>BackpressurePolicy</code>.</li>
+  <li><strong>Template Method (<a href="#/chapter/design-patterns/template-method">deep dive</a>):</strong> <code>AbstractLogAppender.handle()</code> defines the invariant check → write → forward skeleton.</li>
+  <li><strong>Producer-Consumer:</strong> <code>AsyncBatchAppender</code> decouples fast request threads from slow disk/network sinks via bounded queue + batch consumer thread.</li>
+  <li><strong>Factory / Registry (<code>LogManager</code>):</strong> Centralizes logger instances by name so classes reuse identical pipelines.</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility</h2>
+
+<ul>
+  <li><strong>MDC (Mapped Diagnostic Context):</strong> Attach a <code>ThreadLocal&lt;Map&lt;String, String&gt;&gt;</code> storing <code>traceId</code> / <code>userId</code> and snapshot an immutable copy inside <code>LogEvent</code> on the caller thread before enqueuing into <code>AsyncBatchAppender</code> (so the worker thread prints the caller's <code>traceId</code>!).</li>
+  <li><strong>Hybrid Time + Size Rotation:</strong> Combine <code>maxFileBytes</code> with a <code>LocalDate</code> rollover check (<code>app-2026-12-21.1.log</code>) and compress archived segments asynchronously with <code>GZIPOutputStream</code>.</li>
+  <li><strong>Level-Aware Backpressure:</strong> Never drop <code>ERROR</code> or <code>FATAL</code> during a surge — apply <code>DROP_NEWEST</code> selectively to <code>TRACE</code>/<code>DEBUG</code>/<code>INFO</code> while guaranteeing queue headroom for critical errors (classic Log4j2 <code>BurstFilter</code> pattern).</li>
+  <li><strong>Real Disk Persistence:</strong> Replace <code>Map&lt;String, StringBuilder&gt;</code> in <code>FileAppender</code> with NIO <code>Files.move(..., ATOMIC_MOVE)</code> and buffered <code>OutputStream</code> flushed on <code>ERROR+</code> or periodically.</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Scenario</th><th>Input / Condition</th><th>Expected Outcome</th></tr></thead>
+    <tbody>
+      <tr><td>Disabled level lazy supplier</td><td>Logger at <code>INFO</code>, call <code>logger.debug(supplier)</code></td><td>Supplier invoked <code>0</code> times; zero allocations</td></tr>
+      <tr><td>Single entry exceeds maxFileBytes</td><td>Empty file (<code>currentBytes = 0</code>), 300B line on 180B limit</td><td><code>currentBytes &gt; 0</code> guard prevents spurious rotation creating an empty <code>.1</code> file</td></tr>
+      <tr><td>Max backup pruning</td><td>3 rotations with <code>maxBackupFiles = 2</code></td><td><code>app.log.2</code> kept, oldest backup deleted automatically</td></tr>
+      <tr><td>JSON special characters</td><td>Quotes <code>"</code>, backslashes <code>\</code>, newlines <code>\n</code> in message</td><td>Properly escaped valid single-line JSON</td></tr>
+      <tr><td><code>DROP_NEWEST</code> saturation</td><td>4 events pushed into cap-3 queue before worker drains</td><td>First 3 kept, 4th dropped; <code>droppedCount = 1</code></td></tr>
+      <tr><td><code>BLOCK</code> policy safety</td><td>Producer exceeds cap-3 while slow worker drains</td><td>Producer waits until space opens; <code>droppedCount = 0</code></td></tr>
+      <tr><td>Graceful shutdown flush</td><td>Events buffered when <code>close()</code> invoked</td><td><code>worker.join()</code> flushes all remaining queued events before exit</td></tr>
+      <tr><td>Appenders throw exception</td><td>Downstream disk sink fails</td><td>Production <code>AbstractLogAppender</code> catches and prints internal diagnostic without crashing app thread</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is ThreadLocal MDC broken with AsyncBatchAppender if you read it inside the formatter?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because formatting runs on the <strong>background worker thread</strong>, not the HTTP request thread! Reading <code>MDC.get("traceId")</code> inside the formatter returns <code>null</code> or the wrong value. Always capture an immutable copy of MDC (and <code>threadName</code> and <code>timestamp</code>) on the <strong>caller thread</strong> inside the <code>LogEvent</code> record before placing it onto the queue.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why must an async logging queue NEVER be unbounded?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If disk I/O stalls or a tight retry loop prints 100,000 <code>ERROR</code> stack traces per second, an unbounded <code>LinkedBlockingQueue</code> silently absorbs gigabytes of heap until the entire JVM crashes with <code>OutOfMemoryError</code> — losing both the service and its final crash logs. A bounded queue forces an explicit engineering choice: shed load (<code>DROP_*</code>) or slow producers (<code>BLOCK</code>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does our broadcast Chain of Responsibility differ from the ATM CashDispenser chain?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The ATM chain stops/consumes portion by portion until remainder hits 0. The logging chain is a <strong>broadcast pipeline</strong> (similar to servlet filters or middleware): even when <code>ConsoleAppender</code> prints an <code>ERROR</code>, it unconditionally forwards the immutable <code>LogEvent</code> to <code>FileAppender</code> and <code>AsyncBatchAppender</code> so every destination receives the events matching its own level filter.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Note a subtle flaw in FileAppender rotation: we wrote <code>"Retry 1"</code> in WARN and rotated before ERROR — what about multi-byte UTF-8 characters?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Never measure file size with <code>line.length()</code> (UTF-16 char count)! An emoji or CJK character occupies 1–2 chars in Java strings but <strong>3–4 bytes</strong> on disk in UTF-8. Measuring <code>line.getBytes(StandardCharsets.UTF_8).length</code> guarantees rotation triggers match real OS file sizes accurately.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-logging-framework">
+  <script type="application/json">
+    {
+      "title": "Logging Framework LLD Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A service receives a massive burst of DEBUG logs while disk I/O slows down. Which AsyncBatchAppender policy guarantees zero lost ERROR events while keeping memory bounded?",
+          "options": [
+            "Switch to an unbounded LinkedBlockingQueue.",
+            "Use DROP_NEWEST for all levels including ERROR.",
+            "Use BLOCK (or level-aware shedding that drops DEBUG first while blocking/reserving space for ERROR+).",
+            "Disable thread synchronization on FileAppender."
+          ],
+          "answer": 2,
+          "explanation": "BLOCK applies backpressure without losing any event; level-aware shedding improves on it by dropping noisy DEBUG logs so ERROR/FATAL logs keep flowing without stalling latency."
+        },
+        {
+          "type": "True / False",
+          "question": "Calling logger.debug(\"User=\" + serializeHugeObject(user)) skips serializeHugeObject(user) when the logger level is INFO.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Java evaluates method arguments eagerly before entering debug(). Use the lazy Supplier overload logger.debug(() -> \"User=\" + serializeHugeObject(user)) to skip the work."
+        },
+        {
+          "type": "Scenario",
+          "question": "FileAppender has maxFileBytes = 180 and currentBytes = 0 (brand-new file). A single 240-byte log line arrives. What should happen?",
+          "options": [
+            "Rotate immediately into an empty app.log.1 and drop the line.",
+            "Write the line into app.log without rotating an empty file first; the next line will trigger rotation.",
+            "Truncate the log line silently at 180 bytes.",
+            "Throw OutOfMemoryError."
+          ],
+          "answer": 1,
+          "explanation": "Guarding rotation with currentBytes > 0 avoids creating useless 0-byte archive files while ensuring oversized individual events are never silently lost."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why does Log4j2 AsyncLogger outperform ArrayBlockingQueue-based async appenders under extreme multi-core load?",
+          "options": [
+            "It writes directly to stdout without formatting.",
+            "It uses a pre-allocated lock-free ring buffer (LMAX Disruptor) to minimize lock contention and GC allocation.",
+            "It runs synchronously on the caller thread.",
+            "It ignores log levels entirely."
+          ],
+          "answer": 1,
+          "explanation": "Pre-allocated ring buffer slots eliminate per-event lock acquisition and heavy GC churn compared to a single-lock ArrayBlockingQueue."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Case Study</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> <code>Logger</code> enforces fast level gates and lazy suppliers, feeding immutable <code>LogEvent</code> records into a broadcast <code>AbstractLogAppender</code> chain (<code>ConsoleAppender → FileAppender → AsyncBatchAppender</code>) paired with pluggable <code>LogFormatter</code> strategies and explicit backpressure policies.</li>
+    <li><strong>Key Takeaway:</strong> Capture context eagerly on the caller thread, format lazily, bound every async queue, rotate by UTF-8 bytes, and always flush gracefully on shutdown.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/chain-of-responsibility">Chain of Responsibility</a> · <a href="#/chapter/design-patterns/strategy">Strategy Pattern</a> · <a href="#/chapter/scalability/backpressure-load-leveling">Backpressure &amp; Load Leveling</a> · <a href="#/chapter/microservices/config-observability">Observability &amp; Logging</a></li>
+    <li><strong>Next Intermediate Case Study:</strong> <a href="#/chapter/lld-cases/rate-limiter">Rate Limiter (Token Bucket, Leaky Bucket, Fixed &amp; Sliding Window) →</a></li>
+  </ul>
+</div>

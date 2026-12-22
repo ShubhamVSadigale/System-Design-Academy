@@ -1,0 +1,343 @@
+<!-- HLD Case Study 3: Food Delivery Platform (DoorDash / Swiggy / Uber Eats) -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Food Delivery Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Three-Sided Marketplace:</strong> Customers (discovery, ordering, tracking), Restaurants (menu, prep time, acceptance), Couriers (GPS pings, dispatch, pickup/dropoff).</li>
+      <li><strong>Discovery:</strong> Geo-index (H3/Geohash) + Elasticsearch for restaurants open <em>now</em> within delivery radius, filtered by live ETA &amp; cuisine.</li>
+      <li><strong>Order Lifecycle = Saga + State Machine:</strong> <code>CREATED → PAYMENT_AUTHORIZED → RESTAURANT_ACCEPTED → PREPARING → COURIER_ASSIGNED → PICKED_UP → DELIVERED</code> (with compensating refunds/cancellations).</li>
+      <li><strong>Dispatch Timing:</strong> Match couriers with <em>just-in-time</em> scheduling relative to estimated food prep time — don't send a courier 20 minutes early to stand idle!</li>
+      <li><strong>Live Tracking:</strong> Couriers stream GPS every 4–5s → Location Ingestion → Redis GEO / H3 + Kafka → fan out via WebSocket/SSE to active order viewers only.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Model a <strong>three-sided real-time marketplace</strong> balancing discovery, order orchestration, and geospatial dispatch.</li>
+    <li>Design a fault-tolerant <strong>Order Saga</strong> with idempotency, state-machine guards, and compensating actions.</li>
+    <li>Compare <strong>H3 / Geohash</strong> proximity indexing for restaurants (static) vs couriers (high-churn moving objects).</li>
+    <li>Architect <strong>live courier tracking</strong> and multi-stage <strong>ETA prediction</strong> (prep + travel + handoff).</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🍽️ Real-World Analogy — The City Kitchen Dispatcher</div>
+  <p>Think of an air-traffic controller coordinating three moving clocks at once: a hungry diner ordering pasta, a kitchen that needs 18 minutes to cook it, and a courier riding 7 minutes away. Calling the courier too early wastes their time; calling too late lets the pasta get cold. Great food delivery architecture synchronizes all three clocks with live telemetry.</p>
+</div>
+
+<!-- SECTION A -->
+<h2 id="a-problem-understanding">A. Problem Understanding</h2>
+<p>A food delivery platform connects customers, local restaurants, and couriers in real time. Unlike standard e-commerce (where fulfillment takes days in a warehouse), food is <strong>perishable</strong> and hyper-local: discovery depends on open hours and live courier supply, ordering coordinates asynchronous third-party acceptance, and delivery requires continuous GPS tracking and minute-level ETA updates across lunch/dinner peaks.</p>
+
+<!-- SECTION B -->
+<h2 id="b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Discovery &amp; Search:</strong> Browse nearby open restaurants filtered by cuisine, rating, price, and estimated delivery time.</li>
+      <li><strong>Cart &amp; Checkout:</strong> Build cart from one restaurant, apply promos, authorize payment, and place order idempotently.</li>
+      <li><strong>Order State Machine:</strong> Restaurant accept/reject, prep-time updates, courier offer/accept, pickup, and dropoff proof.</li>
+      <li><strong>Courier Dispatch:</strong> Match optimal nearby courier based on ETA to restaurant, current batch/load, and vehicle type.</li>
+      <li><strong>Live Tracking &amp; ETA:</strong> Push real-time courier location and recalculated ETA to customer's active order screen.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Low Latency:</strong> Discovery/search p99 &lt; 250 ms; live GPS fan-out lag &lt; 2 s.</li>
+      <li><strong>Strong Order Consistency:</strong> No double-charging, duplicate orders, or assigning two couriers to the same unbatched order.</li>
+      <li><strong>High Availability:</strong> 99.95% for discovery and checkout during meal-time spikes (3–5× daily avg).</li>
+      <li><strong>Scalability:</strong> Handle high-frequency courier GPS pings separately from transactional order databases.</li>
+    </ul>
+  </div>
+</div>
+<p><strong>Scope &amp; Assumptions:</strong> Covers discovery, order saga, dispatch, live tracking, and ETA architecture. Merchant payout accounting, tip taxation, and ads bidding are out of scope. Metrics in Section C are <em>hypothetical estimates</em>.</p>
+
+<!-- SECTION C -->
+<h2 id="c-capacity-estimation">C. Capacity Estimation (Hypothetical Estimates)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Step-by-Step Formula</th><th>Result (Hypothetical)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Orders / day</td><td>Baseline city-network platform</td><td>2M orders / day</td></tr>
+      <tr><td>Avg / Peak Order QPS</td><td><code>2,000,000 / 86,400 s = 23/s</code>; dinner peak ~5×</td><td>~23 avg / ~115 peak orders/s</td></tr>
+      <tr><td>Discovery / Search QPS</td><td>~50:1 browse-to-order ratio</td><td>~1,150 avg / ~5,750 peak QPS</td></tr>
+      <tr><td>Active Couriers (Peak)</td><td>Average ~100k couriers online at dinner peak</td><td>100k active couriers</td></tr>
+      <tr><td>Courier GPS Pings / sec</td><td>1 ping every 4 s: <code>100,000 / 4</code></td><td><strong>~25,000 writes/s</strong></td></tr>
+      <tr><td>GPS Bandwidth</td><td>25k × ~120 B JSON/Protobuf payload</td><td>~3 MB/s (~24 Mbps)</td></tr>
+      <tr><td>Order Storage (5 yrs)</td><td><code>2M × 365 × 5 = 3.65B orders × ~2 KB</code></td><td>~7.3 TB raw (~22 TB replicated)</td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Key Takeaway:</strong> Order writes are modest (~115/s peak), so a relational DB handles them easily with strict ACID guarantees. The heavy high-throughput stream is <strong>courier GPS ingestion (25k/s)</strong> and <strong>discovery search (5.7k/s peak)</strong>.</p>
+
+<!-- SECTION D -->
+<h2 id="d-api-design">D. API Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Endpoint</th><th>Method</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/api/v1/restaurants/nearby?lat=&amp;lng=&amp;q=</code></td><td><code>GET</code></td><td>Geo-filtered search returning open restaurants, menus preview, delivery fee, and ETA.</td></tr>
+      <tr><td><code>/api/v1/orders</code></td><td><code>POST</code></td><td>Create order with <code>Idempotency-Key</code> header. Starts order saga and payment auth.</td></tr>
+      <tr><td><code>/api/v1/orders/{id}/merchant-decision</code></td><td><code>POST</code></td><td>Restaurant accepts (with <code>prep_minutes</code>) or rejects (triggers refund).</td></tr>
+      <tr><td><code>/api/v1/courier/location</code></td><td><code>POST / WS</code></td><td>High-frequency GPS stream: <code>{courier_id, lat, lng, heading, ts}</code>.</td></tr>
+      <tr><td><code>/api/v1/orders/{id}/track</code></td><td><code>GET (WS/SSE)</code></td><td>Subscribes customer to order state transitions + live courier coordinates + ETA.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION E -->
+<h2 id="e-data-model">E. Data Model (Schema, DB Choice &amp; Indexes)</h2>
+<p>Use <strong>PostgreSQL</strong> (with PostGIS or indexed lat/lng + H3 cells) as the source of truth for restaurants, menus, and orders (ACID state transitions). Mirror searchable restaurant docs into <strong>Elasticsearch / OpenSearch</strong>. Store ephemeral courier locations in <strong>Redis GEO / in-memory H3 shards</strong> (never write 25k GPS updates/sec to Postgres!).</p>
+<pre><code>CREATE TABLE orders (
+  order_id          UUID PRIMARY KEY,
+  idempotency_key   VARCHAR(64) UNIQUE NOT NULL,
+  customer_id       UUID NOT NULL,
+  restaurant_id     UUID NOT NULL,
+  courier_id        UUID NULL,
+  state             VARCHAR(32) NOT NULL,  -- FSM state
+  version           INT NOT NULL DEFAULT 1, -- optimistic locking
+  total_cents       INT NOT NULL,
+  est_prep_minutes  SMALLINT NULL,
+  promised_eta_at   TIMESTAMPTZ NULL,
+  created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_orders_customer ON orders (customer_id, created_at DESC);
+CREATE INDEX idx_orders_active_rest ON orders (restaurant_id, state) WHERE state NOT IN ('DELIVERED','CANCELLED');
+
+CREATE TABLE order_events (
+  event_id     UUID PRIMARY KEY,
+  order_id     UUID NOT NULL REFERENCES orders(order_id),
+  from_state   VARCHAR(32),
+  to_state     VARCHAR(32) NOT NULL,
+  actor_type   VARCHAR(16) NOT NULL, -- CUSTOMER, MERCHANT, COURIER, SYSTEM
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);</code></pre>
+
+<!-- SECTION F -->
+<h2 id="f-high-level-architecture">F. High-Level Architecture</h2>
+<div style="margin:20px 0; padding:16px; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:var(--radius-md); overflow-x:auto;">
+  <svg viewBox="0 0 920 390" width="100%" style="max-width:920px; display:block; margin:0 auto; font-family:var(--font-sans);" role="img" aria-label="Food Delivery Platform High-Level Architecture">
+    <defs>
+      <marker id="arr-fd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L10,5 L0,9 z" fill="var(--text-muted)"/>
+      </marker>
+    </defs>
+    <!-- Clients -->
+    <rect x="20" y="55" width="120" height="58" rx="8" fill="var(--accent-blue-soft)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="80" y="81" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Customer App</text>
+    <text x="80" y="97" text-anchor="middle" fill="var(--text-muted)" font-size="10">Browse · Order · Track</text>
+
+    <rect x="20" y="155" width="120" height="58" rx="8" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="80" y="181" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Restaurant App</text>
+    <text x="80" y="197" text-anchor="middle" fill="var(--text-muted)" font-size="10">Accept · Prep Time</text>
+
+    <rect x="20" y="255" width="120" height="58" rx="8" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="80" y="281" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Courier App</text>
+    <text x="80" y="297" text-anchor="middle" fill="var(--text-muted)" font-size="10">GPS 4s · Deliver</text>
+
+    <!-- Gateway -->
+    <rect x="185" y="140" width="115" height="90" rx="10" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="242" y="179" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">API Gateway</text>
+    <text x="242" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="10">+ WS/SSE Edge</text>
+
+    <!-- Core Services -->
+    <rect x="345" y="30" width="160" height="62" rx="8" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="425" y="57" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Discovery &amp; Search</text>
+    <text x="425" y="74" text-anchor="middle" fill="var(--text-muted)" font-size="10">Elasticsearch · Geo Filter</text>
+
+    <rect x="345" y="114" width="160" height="62" rx="8" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="425" y="141" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Order Saga Service</text>
+    <text x="425" y="158" text-anchor="middle" fill="var(--text-muted)" font-size="10">FSM · Payment · Notify</text>
+
+    <rect x="345" y="198" width="160" height="62" rx="8" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="425" y="225" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Dispatch &amp; ETA</text>
+    <text x="425" y="242" text-anchor="middle" fill="var(--text-muted)" font-size="10">Matching · Prep Clock</text>
+
+    <rect x="345" y="282" width="160" height="62" rx="8" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="425" y="309" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Location Ingestion</text>
+    <text x="425" y="326" text-anchor="middle" fill="var(--text-muted)" font-size="10">25k pings/s · Dedup</text>
+
+    <!-- Data & Async Layer -->
+    <rect x="560" y="30" width="155" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="637" y="57" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">OpenSearch Index</text>
+    <text x="637" y="74" text-anchor="middle" fill="var(--text-muted)" font-size="10">Menus · Hours · Geo</text>
+
+    <rect x="560" y="114" width="155" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="637" y="141" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Postgres (Orders)</text>
+    <text x="637" y="158" text-anchor="middle" fill="var(--text-muted)" font-size="10">ACID + Outbox Table</text>
+
+    <rect x="560" y="198" width="155" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="637" y="225" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Kafka Event Bus</text>
+    <text x="637" y="242" text-anchor="middle" fill="var(--text-muted)" font-size="10">orders · locations · eta</text>
+
+    <rect x="560" y="282" width="155" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="637" y="309" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redis GEO / H3</text>
+    <text x="637" y="326" text-anchor="middle" fill="var(--text-muted)" font-size="10">Live Courier Positions</text>
+
+    <rect x="755" y="155" width="140" height="80" rx="10" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="825" y="187" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">WS / Push Fan-out</text>
+    <text x="825" y="205" text-anchor="middle" fill="var(--text-muted)" font-size="10">Active Order Viewers</text>
+    <text x="825" y="220" text-anchor="middle" fill="var(--text-muted)" font-size="9">FCM / APNs Alerts</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="84" x2="183" y2="165" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="140" y1="184" x2="183" y2="184" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="140" y1="284" x2="183" y2="210" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="300" y1="155" x2="343" y2="65" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="300" y1="175" x2="343" y2="145" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="300" y1="195" x2="343" y2="225" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="300" y1="215" x2="343" y2="305" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="505" y1="61" x2="558" y2="61" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="505" y1="145" x2="558" y2="145" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="505" y1="229" x2="558" y2="229" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="505" y1="313" x2="558" y2="313" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="505" y1="300" x2="558" y2="245" stroke="var(--accent-amber)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-fd)"/>
+    <line x1="715" y1="220" x2="753" y2="195" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-fd)"/>
+    <line x1="505" y1="245" x2="558" y2="295" stroke="var(--text-muted)" stroke-width="1.2" marker-end="url(#arr-fd)"/>
+  </svg>
+</div>
+
+<!-- SECTION G -->
+<h2 id="g-request-and-data-flow">G. Request &amp; Data Flow</h2>
+<ol>
+  <li><strong>Discovery:</strong> Customer opens app → Discovery queries OpenSearch filtered by <code>geo_distance</code> + <code>is_open=true</code> → enriches top 30 restaurants with cached prep-time + live courier supply multiplier to compute estimated ETA.</li>
+  <li><strong>Order Placement (Saga):</strong> Client submits <code>POST /orders</code> with <code>Idempotency-Key</code>. Order Service persists order as <code>PAYMENT_PENDING</code> (with transactional outbox event), authorizes payment via <a href="#/chapter/case-studies/payment-gateway">Payment Gateway</a>, moves to <code>AWAITING_MERCHANT</code>, and pushes an order alert to the restaurant tablet.</li>
+  <li><strong>Merchant Decision:</strong> If accepted with <code>prep_minutes=20</code>, schedule dispatch timer; if rejected or unacknowledged after timeout (e.g., 3 min), automatically transition to <code>CANCELLED</code> and trigger compensating refund.</li>
+  <li><strong>Courier Dispatch:</strong> Dispatch Service queries Redis GEO / H3 cells around the restaurant, scores candidates on <em>(time to arrive − remaining prep time)</em>, and sends an offer with a 30s TTL lock. On accept, atomically assign <code>courier_id</code> using optimistic locking (<code>version</code> column).</li>
+  <li><strong>Live Tracking:</strong> As the courier rides, Location Ingestion updates Redis GEO and publishes to Kafka; WebSocket/SSE fan-out pushes smooth coordinates + recalculated ETA to the customer tracking this specific order.</li>
+</ol>
+
+<!-- SECTION H -->
+<h2 id="h-deep-dives">H. Deep Dives</h2>
+<h3>1. Just-in-Time Dispatch &amp; Order Batching</h3>
+<p>Assigning a courier the instant an order is placed wastes courier minutes waiting at the counter. Instead, trigger dispatch when <code>remaining_prep_time ≈ avg_courier_pickup_eta</code>. During heavy rain/peaks, batching (1 courier picking up 2 nearby orders along the same corridor) raises throughput — guarded by a maximum detour/freshness constraint.</p>
+
+<h3>2. ETA Estimation Formula</h3>
+<p>Total ETA is decomposed into additive, continuously updated components: <code>ETA = kitchen_prep_remaining + courier_to_restaurant + pickup_buffer + restaurant_to_customer + dropoff_buffer</code>. Initially, prep time comes from historical restaurant-and-item medians (adjusted for current kitchen load); road travel uses cached routing-graph estimates refined by live GPS speed.</p>
+
+<h3>3. Handling Duplicate Restaurant Alerts &amp; Unaccepted Orders</h3>
+<p>Use the <strong>Transactional Outbox Pattern</strong> so Kafka never drops an <code>OrderCreated</code> event after a DB commit. Run a delayed timeout scheduler (e.g., 3 minutes): if the restaurant tablet lost Wi-Fi and never responded, escalate via automated voice call, then cancel + refund cleanly.</p>
+
+<!-- SECTION I -->
+<h2 id="i-scalability">I. Scalability</h2>
+<ul>
+  <li><strong>City / Region Sharding:</strong> Because food delivery is strictly hyper-local, shard Redis GEO, dispatch workers, and Postgres partitions by <strong>city/metro zone</strong>. A dinner surge in Mumbai cannot affect dispatch latency in London.</li>
+  <li><strong>Search Offload:</strong> Menu updates publish events asynchronously to OpenSearch, keeping hot discovery reads completely off the transactional DB.</li>
+</ul>
+
+<!-- SECTION J -->
+<h2 id="j-reliability">J. Reliability</h2>
+<ul>
+  <li><strong>Optimistic Locking on Assignment:</strong> Prevents two couriers from accepting the same order simultaneously under concurrent race conditions.</li>
+  <li><strong>Graceful Tracking Degradation:</strong> If WebSocket fan-out drops, the customer app transparently falls back to 5-second HTTP polling against cached order status.</li>
+  <li><strong>Circuit Breakers on Payments &amp; Maps:</strong> Fall back to straight-line Haversine distance × city-speed factor if the external routing API times out.</li>
+</ul>
+
+<!-- SECTION K -->
+<h2 id="k-security">K. Security</h2>
+<ul>
+  <li><strong>Server-Side Price Validation:</strong> Never trust client-submitted totals/discounts; recompute cart totals from authoritative menu DB prices at checkout.</li>
+  <li><strong>Phone Masking &amp; Ephemeral PII:</strong> Route customer–courier calls/chats through relay numbers; revoke courier access to customer address immediately after <code>DELIVERED</code>.</li>
+  <li><strong>Fraud Guards:</strong> Detect fake GPS spoofing, promo abuse, and impossible delivery speeds.</li>
+</ul>
+
+<!-- SECTION L -->
+<h2 id="l-tradeoffs">L. Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Order Coordination</td><td>2PC across services</td><td>Orchestrated Saga + Outbox</td><td>2PC holds locks across external payment/restaurant calls; Saga embraces async retries and compensating refunds.</td></tr>
+      <tr><td>Courier Location Store</td><td>Postgres PostGIS</td><td>Redis GEO / in-memory H3</td><td>Redis handles 25k+ ephemeral writes/s with sub-ms radius queries; periodic snapshots go to Kafka/OLAP for history.</td></tr>
+      <tr><td>Dispatch Timing</td><td>Immediate on order</td><td>Just-in-time vs prep clock</td><td>Just-in-time cuts courier wait time dramatically, though sudden fast prep can add 1–2 min pickup lag if poorly predicted.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION M -->
+<h2 id="m-interview-summary">M. Interview Summary</h2>
+<p>Close crisply: <em>"Food delivery separates hyper-local read-heavy discovery (OpenSearch + geo), ACID transactional order orchestration (Postgres + Saga + Outbox), and high-churn real-time telemetry (Location Ingestion → Redis GEO/H3 + Kafka → WebSocket fan-out). Sharding by metro region isolates dinner-rush spikes, and just-in-time dispatch aligns courier arrival with kitchen prep time."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why shouldn't you store live courier GPS coordinates directly in PostgreSQL?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>100k couriers pinging every 4 seconds creates 25,000 updates/sec of ephemeral data that overwrites itself continuously. On Postgres MVCC, that causes massive WAL write amplification, vacuum pressure, and bloat that starves transactional order queries. Store live positions in Redis GEO / in-memory H3 cells and stream historical breadcrumbs asynchronously to Kafka/OLAP.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you prevent two couriers from being assigned to the same order at the same time?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Use an atomic conditional update on the order row with optimistic locking: <code>UPDATE orders SET courier_id = ?, state = 'COURIER_ASSIGNED', version = version + 1 WHERE order_id = ? AND state = 'AWAITING_COURIER' AND courier_id IS NULL</code>. Exactly one courier sees 1 affected row; any racing courier receives <code>409 Conflict</code>.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. Why is the restaurant's prep time critical to the dispatch algorithm?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Sending a courier 3 minutes away to pick up food that takes 25 minutes to cook wastes 22 minutes of courier earnings and capacity. Just-in-time dispatch delays courier assignment until predicted pickup ETA closely matches remaining kitchen prep time — optimizing both food freshness and courier utilization.</p>
+  </div>
+</div>
+
+<div data-quiz-id="hld-cs-food-delivery">
+  <script type="application/json">
+    {
+      "title": "Food Delivery Platform Architecture Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which component is best suited for storing live, constantly overwritten courier GPS locations for nearby radius lookups?",
+          "options": ["PostgreSQL primary orders table", "Redis GEO / in-memory H3 shards", "Amazon S3", "ClickHouse OLAP"],
+          "answer": 1,
+          "explanation": "Courier GPS pings are high-churn, ephemeral, and queried by geographic radius. Redis GEO or in-memory H3 shards handle tens of thousands of writes/sec with sub-ms lookups."
+        },
+        {
+          "type": "Scenario",
+          "question": "A customer's payment succeeds, and 3 minutes later the restaurant rejects the order because an item sold out. How should the system handle this?",
+          "options": ["Leave the payment captured permanently", "Run a compensating saga action to cancel the order and refund/void the payment authorization", "Use 2PC rollback across the bank", "Ignore the rejection and dispatch a courier anyway"],
+          "answer": 1,
+          "explanation": "In a distributed Order Saga, a restaurant rejection triggers a compensating transaction: transition order to CANCELLED, void/refund payment, and notify the customer."
+        },
+        {
+          "type": "True / False",
+          "question": "Sharding dispatch and location services by metro/city region works well because food delivery interactions are strictly hyper-local.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Orders rarely cross city boundaries, so regional/city sharding yields clean fault isolation and keeps matching queries small and fast."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "If the external road-routing/maps API temporarily times out during ETA calculation, what is the best fallback?",
+          "options": ["Reject all checkout requests with 500", "Wait indefinitely for the API to recover", "Fall back to Haversine straight-line distance divided by historical city speed", "Return ETA = 0 minutes"],
+          "answer": 2,
+          "explanation": "Circuit-breaking to a fast mathematical approximation keeps discovery and ordering available with only slightly reduced ETA precision."
+        }
+      ]
+    }
+  </script>
+</div>

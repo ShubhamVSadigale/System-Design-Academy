@@ -1,0 +1,374 @@
+<!-- Phase 5: Database Design & Internals — Case Studies Part 1 (1–5) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ DB Case Studies Part 1 (1–5) — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>1. E-commerce:</strong> Snapshot <code>unit_price</code> on <code>order_items</code>; use atomic conditional decrement (<code>WHERE stock &gt;= ?</code>) to prevent overselling; store SKUs separately from base products.</li>
+      <li><strong>2. Banking:</strong> Double-entry immutable ledger (every transfer inserts balanced debit + credit rows); <code>DECIMAL(18,4)</code> never floats; order row locks by ascending <code>account_id</code> to prevent deadlocks; idempotency keys mandatory.</li>
+      <li><strong>3. Social Media:</strong> Separate hot counters (likes/comments) from core posts; hybrid fan-out-on-write for regular users and fan-out-on-read for celebrities; keyset pagination over <code>OFFSET</code>.</li>
+      <li><strong>4. Food Delivery:</strong> Strict order state machine (<code>PLACED → ACCEPTED → PREPARING → PICKED_UP → DELIVERED</code>); menu item price snapshots; live GPS telemetry in Redis GEO/time-series, not transactional MySQL.</li>
+      <li><strong>5. Ride Booking:</strong> Atomic ride-offer acceptance with conditional <code>UPDATE ... WHERE status='SEARCHING'</code>; geospatial indexing (Geohash / H3 / Redis GEO); immutable trip fare ledger.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Translate ambiguous product requirements into normalized MySQL 8+ DDL schemas with PK/FK constraints, CHECKs, and composite indexes.</li>
+    <li>Inspect interactive ER diagrams to reason about cardinality, junction tables, and hot-path relationships.</li>
+    <li>Write concurrency-safe transactions for inventory reservation, double-entry banking transfers, and ride matching.</li>
+    <li>Defend normalization vs. denormalization trade-offs, scaling strategies, and failure modes in system design interviews.</li>
+  </ul>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 1: E-COMMERCE -->
+<!-- ===================================================================== -->
+<h2 id="cs-ecommerce"><span class="level-tag level-2">Case Study 1</span> E-commerce Platform (Catalog, Cart, Orders &amp; Inventory)</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Multi-vendor product catalog with variants (size/color SKUs), persistent shopping cart, atomic checkout with stock reservation, immutable order history, and payment tracking. Target: 50K orders/day peaking at 500 writes/sec during flash sales.</p>
+
+  <div data-widget="db-er-inspector">
+    <script type="application/json">
+      {
+        "title": "E-commerce Core ER Diagram",
+        "entities": [
+          { "id": "users", "name": "users", "columns": ["PK id BIGINT", "UQ email VARCHAR(255)", "password_hash CHAR(60)", "created_at DATETIME"] },
+          { "id": "products", "name": "products", "columns": ["PK id BIGINT", "UQ slug VARCHAR(160)", "name VARCHAR(200)", "category_id BIGINT", "is_active TINYINT"] },
+          { "id": "skus", "name": "product_skus", "columns": ["PK id BIGINT", "FK product_id", "UQ sku_code VARCHAR(64)", "price DECIMAL(12,2)", "stock_qty INT CHECK>=0"] },
+          { "id": "orders", "name": "orders", "columns": ["PK id BIGINT", "FK user_id", "UQ idempotency_key", "status ENUM", "total_amount DECIMAL(12,2)"] },
+          { "id": "order_items", "name": "order_items", "columns": ["PK id BIGINT", "FK order_id", "FK sku_id", "qty INT CHECK>0", "unit_price_snapshot DECIMAL(12,2)"] },
+          { "id": "payments", "name": "payments", "columns": ["PK id BIGINT", "FK order_id", "provider_ref VARCHAR(128)", "status ENUM", "paid_at DATETIME"] }
+        ],
+        "relations": [
+          { "from": "products", "to": "skus", "card": "1:N", "label": "variants" },
+          { "from": "users", "to": "orders", "card": "1:N", "label": "places" },
+          { "from": "orders", "to": "order_items", "card": "1:N", "label": "contains" },
+          { "from": "skus", "to": "order_items", "card": "1:N", "label": "referenced by" },
+          { "from": "orders", "to": "payments", "card": "1:N", "label": "attempts" }
+        ]
+      }
+    </script>
+  </div>
+
+  <pre><code>CREATE TABLE product_skus (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  product_id  BIGINT UNSIGNED NOT NULL,
+  sku_code    VARCHAR(64)     NOT NULL UNIQUE,
+  price       DECIMAL(12,2)   NOT NULL CHECK (price &gt;= 0),
+  stock_qty   INT             NOT NULL DEFAULT 0 CHECK (stock_qty &gt;= 0),
+  version     INT UNSIGNED    NOT NULL DEFAULT 0,
+  updated_at  DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+  INDEX idx_sku_product (product_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE orders (
+  id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id         BIGINT UNSIGNED NOT NULL,
+  idempotency_key VARCHAR(64)     NOT NULL UNIQUE,
+  status          ENUM('PENDING','PAID','PACKED','SHIPPED','CANCELLED') NOT NULL DEFAULT 'PENDING',
+  total_amount    DECIMAL(12,2)   NOT NULL CHECK (total_amount &gt;= 0),
+  shipping_addr   JSON            NOT NULL,  -- immutable address snapshot
+  created_at      DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  INDEX idx_orders_user_created (user_id, created_at DESC),
+  INDEX idx_orders_status_created (status, created_at),
+  CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES users(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE order_items (
+  id                  BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  order_id            BIGINT UNSIGNED NOT NULL,
+  sku_id              BIGINT UNSIGNED NOT NULL,
+  qty                 INT UNSIGNED    NOT NULL CHECK (qty &gt; 0),
+  unit_price_snapshot DECIMAL(12,2)   NOT NULL CHECK (unit_price_snapshot &gt;= 0),
+  UNIQUE KEY uq_order_sku (order_id, sku_id),
+  CONSTRAINT fk_oi_order FOREIGN KEY (order_id) REFERENCES orders(id),
+  CONSTRAINT fk_oi_sku   FOREIGN KEY (sku_id)   REFERENCES product_skus(id)
+) ENGINE=InnoDB;
+
+-- Atomic flash-sale checkout transaction (prevents overselling)
+START TRANSACTION;
+UPDATE product_skus
+   SET stock_qty = stock_qty - 2, version = version + 1
+ WHERE id = 501 AND stock_qty &gt;= 2;
+-- Application checks ROW_COUNT() === 1; otherwise ROLLBACK &amp; return 409 Conflict
+INSERT INTO orders (user_id, idempotency_key, status, total_amount, shipping_addr)
+VALUES (1001, 'idem-9a8f12', 'PENDING', 199.98, JSON_OBJECT('city','Bengaluru','pin','560001'));
+INSERT INTO order_items (order_id, sku_id, qty, unit_price_snapshot)
+VALUES (LAST_INSERT_ID(), 501, 2, 99.99);
+COMMIT;</code></pre>
+
+  <ul>
+    <li><strong>Normalization vs. Denormalization:</strong> Normalize catalog/SKUs to 3NF so price updates happen once; deliberately <em>snapshot</em> <code>unit_price_snapshot</code> and <code>shipping_addr</code> into orders so historical invoices never mutate.</li>
+    <li><strong>Scaling Strategy:</strong> Search/facets move to Elasticsearch; product pages cached in Redis; read replicas serve order history; shard <code>orders</code> by <code>user_id</code> beyond ~500M rows.</li>
+    <li><strong>Common Mistake &amp; Interview Note:</strong> Checking <code>SELECT stock_qty</code> in app code then running <code>UPDATE stock_qty = newVal</code> causes classic lost-update overselling. Always guard stock inside the <code>WHERE stock_qty &gt;= ?</code> predicate.</li>
+  </ul>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 2: BANKING -->
+<!-- ===================================================================== -->
+<h2 id="cs-banking"><span class="level-tag level-3">Case Study 2</span> Core Banking &amp; Double-Entry Ledger</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Checking/savings accounts, atomic peer-to-peer transfers with zero money lost or duplicated, full audit trail, idempotent API retries, and regulatory reconciliation. Consistency strictly trumps availability (CP).</p>
+
+  <div data-widget="db-er-inspector">
+    <script type="application/json">
+      {
+        "title": "Banking Double-Entry Ledger ER Diagram",
+        "entities": [
+          { "id": "customers", "name": "customers", "columns": ["PK id BIGINT", "UQ national_id_hash", "kyc_status ENUM", "created_at DATETIME"] },
+          { "id": "accounts", "name": "accounts", "columns": ["PK id BIGINT", "FK customer_id", "UQ account_no", "currency CHAR(3)", "balance DECIMAL(18,4) >=0"] },
+          { "id": "transfers", "name": "transfers", "columns": ["PK id BIGINT", "UQ idempotency_key", "FK from_acct", "FK to_acct", "amount DECIMAL(18,4) >0", "status ENUM"] },
+          { "id": "ledger", "name": "ledger_entries", "columns": ["PK id BIGINT", "FK transfer_id", "FK account_id", "entry_type ENUM(DR,CR)", "amount DECIMAL(18,4)", "created_at DATETIME"] }
+        ],
+        "relations": [
+          { "from": "customers", "to": "accounts", "card": "1:N", "label": "owns" },
+          { "from": "accounts", "to": "transfers", "card": "1:N", "label": "from/to" },
+          { "from": "transfers", "to": "ledger", "card": "1:2", "label": "balanced pair" },
+          { "from": "accounts", "to": "ledger", "card": "1:N", "label": "statement" }
+        ]
+      }
+    </script>
+  </div>
+
+  <pre><code>CREATE TABLE accounts (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  customer_id BIGINT UNSIGNED NOT NULL,
+  account_no  VARCHAR(34)     NOT NULL UNIQUE,
+  currency    CHAR(3)         NOT NULL DEFAULT 'INR',
+  balance     DECIMAL(18,4)   NOT NULL DEFAULT 0.0000 CHECK (balance &gt;= 0),
+  status      ENUM('ACTIVE','FROZEN','CLOSED') NOT NULL DEFAULT 'ACTIVE',
+  INDEX idx_acct_customer (customer_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE transfers (
+  id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  idempotency_key VARCHAR(64)     NOT NULL UNIQUE,
+  from_account_id BIGINT UNSIGNED NOT NULL,
+  to_account_id   BIGINT UNSIGNED NOT NULL,
+  amount          DECIMAL(18,4)   NOT NULL CHECK (amount &gt; 0),
+  status          ENUM('COMPLETED','REVERSED') NOT NULL DEFAULT 'COMPLETED',
+  created_at      DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  CHECK (from_account_id &lt;&gt; to_account_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE ledger_entries (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  transfer_id BIGINT UNSIGNED NOT NULL,
+  account_id  BIGINT UNSIGNED NOT NULL,
+  entry_type  ENUM('DEBIT','CREDIT') NOT NULL,
+  amount      DECIMAL(18,4)   NOT NULL CHECK (amount &gt; 0),
+  created_at  DATETIME(6)     NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  INDEX idx_ledger_acct_time (account_id, created_at DESC),
+  CONSTRAINT fk_ledger_tx   FOREIGN KEY (transfer_id) REFERENCES transfers(id),
+  CONSTRAINT fk_ledger_acct FOREIGN KEY (account_id)  REFERENCES accounts(id)
+) ENGINE=InnoDB;
+
+-- Deadlock-free transfer: always lock smaller account_id FIRST!
+START TRANSACTION;
+SELECT id, balance FROM accounts WHERE id IN (101, 205) ORDER BY id ASC FOR UPDATE;
+-- Verify account 101 balance &gt;= 500.0000 and both ACTIVE
+UPDATE accounts SET balance = balance - 500.0000 WHERE id = 101 AND balance &gt;= 500.0000;
+UPDATE accounts SET balance = balance + 500.0000 WHERE id = 205;
+INSERT INTO transfers (idempotency_key, from_account_id, to_account_id, amount)
+VALUES ('tx-uuid-7712', 101, 205, 500.0000);
+SET @tid = LAST_INSERT_ID();
+INSERT INTO ledger_entries (transfer_id, account_id, entry_type, amount) VALUES
+  (@tid, 101, 'DEBIT',  500.0000),
+  (@tid, 205, 'CREDIT', 500.0000);
+COMMIT;</code></pre>
+
+  <ul>
+    <li><strong>Why Double-Entry?</strong> Never delete or mutate <code>ledger_entries</code>. Corrections are new reversing entries. Every night, reconciliation asserts <code>SUM(DEBIT) = SUM(CREDIT)</code> and compares cached <code>accounts.balance</code> against the ledger sum.</li>
+    <li><strong>Common Mistake &amp; Interview Note:</strong> Two simultaneous transfers (<code>A→B</code> and <code>B→A</code>) deadlock unless both lock rows in canonical order (<code>ORDER BY id ASC FOR UPDATE</code>). And never use <code>FLOAT</code>/<code>DOUBLE</code> for money.</li>
+  </ul>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 3: SOCIAL MEDIA -->
+<!-- ===================================================================== -->
+<h2 id="cs-social-media"><span class="level-tag level-2">Case Study 3</span> Social Media Platform (Posts, Follows, Likes &amp; Feeds)</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Users publish posts, follow/unfollow each other, like/comment, and scroll a chronological/ranked home feed. Read-heavy (100:1 read:write ratio) with extreme skew (celebrities have 50M followers).</p>
+
+  <pre><code>CREATE TABLE follows (
+  follower_id BIGINT UNSIGNED NOT NULL,
+  followee_id BIGINT UNSIGNED NOT NULL,
+  created_at  DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (follower_id, followee_id),         -- "who I follow"
+  INDEX idx_followee (followee_id, created_at),   -- "my followers"
+  CHECK (follower_id &lt;&gt; followee_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE posts (
+  id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  author_id      BIGINT UNSIGNED NOT NULL,
+  body           VARCHAR(2000)   NOT NULL,
+  media_urls     JSON            NULL,
+  like_count     INT UNSIGNED    NOT NULL DEFAULT 0,   -- denormalized counter
+  comment_count  INT UNSIGNED    NOT NULL DEFAULT 0,
+  created_at     DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  INDEX idx_posts_author_time (author_id, created_at DESC, id DESC)
+) ENGINE=InnoDB;
+
+CREATE TABLE post_likes (
+  post_id    BIGINT UNSIGNED NOT NULL,
+  user_id    BIGINT UNSIGNED NOT NULL,
+  created_at DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (post_id, user_id),   -- enforces 1 like per user per post
+  INDEX idx_likes_user (user_id, created_at DESC)
+) ENGINE=InnoDB;
+
+-- Keyset pagination (O(log N) forever, never slow OFFSET 100000)
+SELECT id, author_id, body, like_count, created_at
+FROM posts
+WHERE author_id = 42 AND (created_at, id) &lt; ('2026-05-01 09:00:00.000', 98421)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;</code></pre>
+
+  <ul>
+    <li><strong>Denormalization &amp; Scaling:</strong> Store <code>like_count</code> on <code>posts</code> (flushed asynchronously from Redis counters in batches to avoid row-lock contention on viral posts). Precompute home feeds in Redis Sorted Sets (<em>fan-out-on-write</em>) for normal users, and merge celebrity posts at read time (<em>fan-out-on-read</em>).</li>
+    <li><strong>Common Mistake:</strong> Using <code>SELECT COUNT(*) FROM post_likes WHERE post_id = ?</code> on every timeline render, or using <code>LIMIT 20 OFFSET 50000</code> during infinite scroll.</li>
+  </ul>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 4: FOOD DELIVERY -->
+<!-- ===================================================================== -->
+<h2 id="cs-food-delivery"><span class="level-tag level-2">Case Study 4</span> Food Delivery Platform (Restaurants, Menus &amp; Tracking)</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Restaurants publish versioned menus with customizable add-ons; customers place orders with strict lifecycle state transitions; couriers receive assignments and emit GPS pings every 4 seconds.</p>
+
+  <pre><code>CREATE TABLE restaurants (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  name        VARCHAR(160) NOT NULL,
+  cuisine     VARCHAR(60)  NOT NULL,
+  lat         DECIMAL(9,6) NOT NULL,
+  lng         DECIMAL(9,6) NOT NULL,
+  is_open     TINYINT(1)   NOT NULL DEFAULT 1,
+  rating_avg  DECIMAL(3,2) NOT NULL DEFAULT 0.00,
+  INDEX idx_rest_open_cuisine (is_open, cuisine)
+) ENGINE=InnoDB;
+
+CREATE TABLE delivery_orders (
+  id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  customer_id    BIGINT UNSIGNED NOT NULL,
+  restaurant_id  BIGINT UNSIGNED NOT NULL,
+  courier_id     BIGINT UNSIGNED NULL,
+  status         ENUM('PLACED','ACCEPTED','PREPARING','READY','PICKED_UP','DELIVERED','CANCELLED') NOT NULL DEFAULT 'PLACED',
+  subtotal       DECIMAL(10,2) NOT NULL,
+  delivery_fee   DECIMAL(10,2) NOT NULL,
+  total_amount   DECIMAL(10,2) NOT NULL,
+  items_snapshot JSON          NOT NULL,  -- items + add-ons + exact prices at checkout
+  placed_at      DATETIME(3)   NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  INDEX idx_do_cust (customer_id, placed_at DESC),
+  INDEX idx_do_rest_status (restaurant_id, status, placed_at),
+  INDEX idx_do_courier_active (courier_id, status)
+) ENGINE=InnoDB;
+
+-- State-transition guard: prevents duplicate/illegal jumps
+UPDATE delivery_orders
+   SET status = 'PREPARING'
+ WHERE id = 77102 AND restaurant_id = 19 AND status = 'ACCEPTED';</code></pre>
+
+  <ul>
+    <li><strong>Polyglot Persistence:</strong> Do <em>not</em> write courier GPS updates every 4 seconds into InnoDB. Stream live coordinates into <strong>Redis GEO</strong> (<code>GEOADD couriers:online lng lat courierId</code>) for proximity search and optionally archive breadcrumbs into Cassandra/TimescaleDB for ETA analytics.</li>
+    <li><strong>Common Mistake:</strong> Allowing arbitrary status updates (<code>UPDATE ... SET status = ? WHERE id = ?</code>) without checking the previous state in the <code>WHERE</code> clause—race conditions between "Cancel" and "Picked Up" cause refunds on delivered meals.</li>
+  </ul>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 5: RIDE BOOKING -->
+<!-- ===================================================================== -->
+<h2 id="cs-ride-booking"><span class="level-tag level-3">Case Study 5</span> Ride Booking Platform (Drivers, Matching &amp; Trip Fares)</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Riders request trips with pickup/dropoff coordinates; dispatch matches the nearest available driver with zero double-assignment; trips track state transitions, surge pricing multiplier, distance, and immutable fare settlement.</p>
+
+  <pre><code>CREATE TABLE drivers (
+  id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  vehicle_no     VARCHAR(20)  NOT NULL UNIQUE,
+  vehicle_type   ENUM('BIKE','AUTO','SEDAN','SUV') NOT NULL,
+  status         ENUM('OFFLINE','AVAILABLE','ON_TRIP') NOT NULL DEFAULT 'OFFLINE',
+  active_trip_id BIGINT UNSIGNED NULL,
+  INDEX idx_driver_type_status (vehicle_type, status)
+) ENGINE=InnoDB;
+
+CREATE TABLE trips (
+  id               BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  rider_id         BIGINT UNSIGNED NOT NULL,
+  driver_id        BIGINT UNSIGNED NULL,
+  status           ENUM('SEARCHING','ASSIGNED','ARRIVED','IN_PROGRESS','COMPLETED','CANCELLED') NOT NULL DEFAULT 'SEARCHING',
+  pickup_lat       DECIMAL(9,6) NOT NULL,
+  pickup_lng       DECIMAL(9,6) NOT NULL,
+  dropoff_lat      DECIMAL(9,6) NOT NULL,
+  dropoff_lng      DECIMAL(9,6) NOT NULL,
+  surge_multiplier DECIMAL(4,2) NOT NULL DEFAULT 1.00,
+  estimated_fare   DECIMAL(10,2) NOT NULL,
+  final_fare       DECIMAL(10,2) NULL,
+  requested_at     DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  INDEX idx_trip_rider (rider_id, requested_at DESC),
+  INDEX idx_trip_driver_status (driver_id, status),
+  INDEX idx_trip_searching (status, requested_at)
+) ENGINE=InnoDB;
+
+-- Atomic driver acceptance (guarantees ONLY one driver wins the trip)
+START TRANSACTION;
+UPDATE trips
+   SET driver_id = 8841, status = 'ASSIGNED'
+ WHERE id = 99014 AND status = 'SEARCHING' AND driver_id IS NULL;
+-- If ROW_COUNT() = 0, another driver accepted first -&gt; ROLLBACK!
+UPDATE drivers
+   SET status = 'ON_TRIP', active_trip_id = 99014
+ WHERE id = 8841 AND status = 'AVAILABLE';
+-- If ROW_COUNT() = 0, driver already took another ride -&gt; ROLLBACK!
+COMMIT;</code></pre>
+
+  <ul>
+    <li><strong>Scaling Strategy:</strong> Partition matching cells geographically using <strong>Uber H3</strong> hexagons or Geohashes in Redis. Keep hot active trips in a regional shard and archive completed trips older than 90 days to cold analytical storage (S3/Parquet + ClickHouse).</li>
+    <li><strong>Interview Note:</strong> Dispatch always uses two separate atomic guards—one on the trip (<code>status = 'SEARCHING'</code>) and one on the driver (<code>status = 'AVAILABLE'</code>)—so neither a rider gets two drivers nor a driver gets two simultaneous rides.</li>
+  </ul>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="db-case-studies-1">
+  <script type="application/json">
+    {
+      "title": "Database Case Studies Part 1 — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why should order_items store unit_price_snapshot instead of always joining product_skus.price?",
+          "options": ["Joins are impossible in InnoDB", "So future catalog price changes never alter historical invoices", "To avoid using DECIMAL columns", "To bypass foreign key checks"],
+          "answer": 1,
+          "explanation": "Historical orders must preserve the exact price paid at checkout even after the seller updates the catalog price."
+        },
+        {
+          "type": "Scenario",
+          "question": "Two concurrent transfers run: Account 101 -> 205 and Account 205 -> 101. How do you eliminate deadlocks in MySQL?",
+          "options": ["Disable transactions", "Lock both rows with SELECT ... FOR UPDATE ordered by ascending account_id", "Use FLOAT instead of DECIMAL", "Delete and re-insert rows"],
+          "answer": 1,
+          "explanation": "Consistent global lock ordering (min id first, then max id) breaks the circular wait condition required for deadlocks."
+        },
+        {
+          "type": "MCQ",
+          "question": "Where should a food delivery or ride-booking system store live driver GPS pings arriving every 4 seconds?",
+          "options": ["Inside the primary orders table with a full table index", "In Redis GEO / an in-memory spatial index (plus optional time-series archive)", "In JSON columns on the users table", "In a normalized SQL table joined on every map refresh"],
+          "answer": 1,
+          "explanation": "High-churn ephemeral location updates overwhelm relational write logs and buffer pools; Redis GEO handles low-latency spatial queries effortlessly."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Always pair optimistic/conditional SQL predicates (<code>WHERE stock &gt;= ?</code>, <code>WHERE status = 'SEARCHING'</code>) with unique idempotency keys on money- and inventory-mutating flows.</li>
+    <li>Snapshot historical commercial facts (prices, addresses, add-ons), enforce canonical lock ordering for transfers, and offload ephemeral telemetry and hot counters to Redis.</li>
+  </ul>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/database-design/db-case-studies-2">Database Case Studies (Part 2: Library, Hospital, Employee, Ticket Booking &amp; Chat)</a>.</p>

@@ -1,0 +1,349 @@
+<!-- Phase 3 LLD Fundamentals Chapter 14: Dependency in LLD -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Dependency in LLD — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Rule:</strong> Transient <strong>USES-A</strong> relationship where class A briefly uses class B via a <strong>method parameter, return type, or local variable</strong> — without storing B as a field.</li>
+      <li><strong>UML Notation:</strong> Dashed open arrow (<code>- - &gt;</code>) pointing from the user to the dependency.</li>
+      <li><strong>Biggest LLD Danger:</strong> <strong>Hidden dependencies</strong> created by calling <code>new StripeClient()</code>, <code>LocalDateTime.now()</code>, or <code>Singleton.getInstance()</code> inside a method body — making unit tests flaky and slow!</li>
+      <li><strong>Acyclic Dependencies Principle (ADP):</strong> Dependency arrows between packages must form a <strong>DAG</strong> (no <code>booking ↔ notification</code> cycles). Break cycles with a port interface or domain event.</li>
+      <li><strong>DI Hygiene:</strong> Pass volatile per-request inputs (<code>FareRequest</code>, <code>Clock</code> instant) via method parameters; inject long-lived policy/port collaborators via constructor.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Spot both <strong>explicit</strong> (parameter/return) and <strong>hidden</strong> (<code>new</code>, static clock/UUID, singletons) dependencies in LLD code.</li>
+    <li>Decide cleanly between <strong>method-parameter dependency</strong> vs <strong>constructor-injected field</strong>.</li>
+    <li>Break circular package dependencies using narrow interfaces and domain events (<strong>ADP</strong>).</li>
+    <li>Write deterministic, fast unit tests in machine-coding rounds by injecting <code>java.time.Clock</code> and pure DTO boundaries.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Keeping Collaborations Light &amp; Honest</h2>
+
+<div class="deep-dive-only">
+  <p>From <a href="#/chapter/oop/dependency">OOP Dependency</a>, you know a dependency is the lightest UML relationship: one class temporarily interacts with another without holding a permanent field reference. In real LLD design reviews, however, unmanaged dependencies are the silent reason "simple" classes turn untestable.</p>
+
+  <p>Think of a <code>FareCalculator</code> method that quietly calls <code>LocalDateTime.now()</code> to apply peak-hour surge pricing and <code>new CurrencyConverter()</code> to reach an external API. Looking at its class signature, it looks completely standalone! Yet running a JUnit test at 10 AM vs 6 PM produces different fares — and running offline fails outright. <strong>Honest LLD designs push every external dependency to the surface</strong> (parameters or constructor).</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🔌 Real-World Analogy — Borrowing a Power Drill vs Plumbing Your House</div>
+    <p>When a carpenter briefly borrows a colleague's laser level to check one shelf, that's a <strong>Dependency</strong> — they hand it straight back when the method returns. If they had to knock out the concrete wall every time to build a custom battery inside the room (hidden <code>new</code>), they could never finish a shelf on another job site.</p>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Hidden Dependencies, Field vs Parameter &amp; Breaking Cycles</h2>
+
+<div class="deep-dive-only">
+  <h3>1. Constructor Field vs Method Parameter: The LLD Rule</h3>
+  <ul>
+    <li><strong>Put in the Constructor (Association/Composition):</strong> Collaborators representing stable infrastructure or policies that live for the whole service lifetime (<code>PricePolicy</code>, <code>TripRepository</code>, <code>Clock</code>).</li>
+    <li><strong>Pass as a Method Parameter (Dependency):</strong> Per-call data objects and transient helpers that change on every invocation (<code>TripRequest</code>, <code>DiscountCoupon</code>, <code>ReceiptFormatter</code> for a one-off export).</li>
+    <li><strong>Never Hide Inside Method Bodies:</strong> Hard-coded <code>new</code> calls for I/O clients, static mutable singletons, and ambient system time (<code>System.currentTimeMillis()</code>) conceal your dependency graph and prevent deterministic testing.</li>
+  </ul>
+
+  <h3>2. Acyclic Dependencies Principle (ADP) in Layered Java</h3>
+  <p>Suppose package <code>booking</code> calls <code>notification.sendConfirmation(booking)</code>, and <code>notification</code> imports <code>booking.BookingService</code> to look up guest contact details. You now have a <strong>bidirectional cycle</strong> — neither package can be compiled, reasoned about, or extracted independently! Fix it cleanly using <a href="#/chapter/solid/dip">Dependency Inversion (DIP)</a>:</p>
+  <ul>
+    <li>Define a narrow output record/port inside <code>booking</code> (e.g., <code>interface BookingNotifier { void notifyConfirmed(BookingConfirmationEvent event); }</code>).</li>
+    <li>Make <code>notification</code> implement <code>BookingNotifier</code> (arrows now flow <em>one way</em> from <code>notification → booking</code> contract, or both point inward to a shared <code>events</code> module).</li>
+  </ul>
+</div>
+
+<h2 id="diagram-dependency">UML Dependency &amp; Cycle-Breaking Diagram</h2>
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 780 245" role="img" aria-label="UML diagram contrasting a hidden cyclic dependency against clean acyclic dashed dependencies using a port interface">
+    <defs>
+      <marker id="dep-lld-dash" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9" fill="none" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+      </marker>
+      <marker id="dep-lld-err" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9" fill="none" stroke="var(--accent-rose)" stroke-width="1.6"/>
+      </marker>
+      <marker id="dep-lld-impl" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="9" markerHeight="9" orient="auto">
+        <path d="M 1 1 L 11 6 L 1 11 z" fill="var(--bg-canvas)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      </marker>
+    </defs>
+
+    <!-- LEFT: Cyclic Bad -->
+    <rect x="16" y="16" width="320" height="214" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+    <text x="176" y="39" text-anchor="middle" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">✕ CYCLE + HIDDEN DEPENDENCY</text>
+
+    <rect x="34" y="88" width="122" height="58" rx="7" fill="var(--bg-canvas)" stroke="var(--accent-rose)"/>
+    <text x="95" y="114" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11" font-weight="700">booking pkg</text>
+    <text x="95" y="131" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">new Emailer()</text>
+
+    <rect x="196" y="88" width="122" height="58" rx="7" fill="var(--bg-canvas)" stroke="var(--accent-rose)"/>
+    <text x="257" y="114" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11" font-weight="700">notify pkg</text>
+    <text x="257" y="131" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">reads BookingSvc</text>
+
+    <path d="M 156 102 Q 176 80 194 102" fill="none" stroke="var(--accent-rose)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#dep-lld-err)"/>
+    <path d="M 196 134 Q 176 156 158 134" fill="none" stroke="var(--accent-rose)" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#dep-lld-err)"/>
+    <text x="176" y="182" text-anchor="middle" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9">Cannot test or deploy separately</text>
+    <text x="176" y="198" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">+ LocalDateTime.now() hidden inside</text>
+
+    <!-- RIGHT: Clean DAG -->
+    <rect x="358" y="16" width="406" height="214" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+    <text x="561" y="39" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">✓ ACYCLIC DAG + EXPLICIT PORTS</text>
+
+    <rect x="378" y="72" width="136" height="62" rx="7" fill="var(--bg-canvas)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="446" y="99" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">FareCalculator</text>
+    <text x="446" y="117" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">uses(req, clock)</text>
+
+    <rect x="576" y="54" width="166" height="46" rx="6" fill="var(--bg-canvas)" stroke="var(--accent-purple)"/>
+    <text x="659" y="74" text-anchor="middle" fill="var(--accent-purple)" font-family="var(--font-mono)" font-size="9">«record DTO»</text>
+    <text x="659" y="89" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">FareRequest</text>
+
+    <rect x="576" y="114" width="166" height="46" rx="6" fill="var(--bg-canvas)" stroke="var(--accent-cyan)"/>
+    <text x="659" y="134" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9">«interface / port»</text>
+    <text x="659" y="149" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">BookingNotifier</text>
+
+    <rect x="576" y="174" width="166" height="42" rx="6" fill="var(--bg-canvas)" stroke="var(--accent-emerald)"/>
+    <text x="659" y="199" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">EmailNotifierAdapter</text>
+
+    <!-- Explicit dashed dependency arrows -->
+    <line x1="514" y1="88" x2="574" y2="77" stroke="var(--accent-cyan)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#dep-lld-dash)"/>
+    <line x1="514" y1="118" x2="574" y2="136" stroke="var(--accent-cyan)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#dep-lld-dash)"/>
+    <text x="546" y="72" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.2">param</text>
+    <text x="545" y="142" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.2">uses</text>
+
+    <!-- Adapter implements port upward -->
+    <line x1="659" y1="174" x2="659" y2="162" stroke="var(--accent-emerald)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#dep-lld-impl)"/>
+
+    <!-- Clock param -->
+    <rect x="378" y="170" width="136" height="46" rx="6" fill="var(--bg-canvas)" stroke="var(--accent-amber)"/>
+    <text x="446" y="197" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">java.time.Clock</text>
+    <line x1="446" y1="134" x2="446" y2="168" stroke="var(--accent-cyan)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#dep-lld-dash)"/>
+  </svg>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Before &amp; After: Surfacing Hidden Dependencies in Java 17</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>ExplicitDependencyDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.time.*;
+import java.util.Objects;
+
+record FareRequest(String rideId, double distanceKm, String riderEmail) {}
+record FareBreakdown(String rideId, long baseCents, long surgeCents, long totalCents) {}
+
+// Narrow event port breaks the booking &lt;-&gt; notification cycle!
+@FunctionalInterface
+interface BookingNotifier {
+    void onFareQuoted(FareBreakdown quote, String recipientEmail);
+}
+
+// BAD: hides LocalDateTime.now() and hard-codes EmailSender via `new`
+class HiddenDepFareService {
+    FareBreakdown quote(String rideId, double km) {
+        int hour = LocalDateTime.now().getHour(); // non-deterministic in tests!
+        long base = Math.round(km * 1200);
+        long surge = (hour &gt;= 18 &amp;&amp; hour &lt;= 21) ? Math.round(base * 0.5) : 0;
+        return new FareBreakdown(rideId, base, surge, base + surge);
+    }
+}
+
+// GOOD: honest, acyclic, deterministic dependencies
+final class FareCalculator {
+    private static final long RATE_PER_KM_CENTS = 1200;
+
+    // Transient method-parameter dependencies: no mutable state stored!
+    public FareBreakdown calculate(FareRequest request, Clock clock, BookingNotifier notifier) {
+        Objects.requireNonNull(request, "request required");
+        Objects.requireNonNull(clock, "clock required");
+        Objects.requireNonNull(notifier, "notifier required");
+
+        int hour = ZonedDateTime.now(clock).getHour();
+        long base = Math.round(request.distanceKm() * RATE_PER_KM_CENTS);
+        long surge = (hour &gt;= 18 &amp;&amp; hour &lt;= 21) ? Math.round(base * 0.5) : 0;
+        FareBreakdown breakdown = new FareBreakdown(request.rideId(), base, surge, base + surge);
+
+        notifier.onFareQuoted(breakdown, request.riderEmail());
+        return breakdown;
+    }
+}
+
+public class ExplicitDependencyDemo {
+    public static void main(String[] args) {
+        FareCalculator calc = new FareCalculator();
+        FareRequest req = new FareRequest("RIDE-7", 10.0, "ananya@example.com");
+
+        // Deterministic unit-test clocks — passes at 3 AM or 6 PM every time!
+        Clock offPeak = Clock.fixed(Instant.parse("2026-06-01T10:00:00Z"), ZoneOffset.UTC);
+        Clock eveningPeak = Clock.fixed(Instant.parse("2026-06-01T19:00:00Z"), ZoneOffset.UTC);
+
+        BookingNotifier spy = (quote, email) -&gt;
+            System.out.println("  [SPY] notified " + email + " -&gt; " + quote.totalCents() + " cents");
+
+        System.out.println("Off-peak: " + calc.calculate(req, offPeak, spy));
+        System.out.println("Peak:     " + calc.calculate(req, eveningPeak, spy));
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>  [SPY] notified ananya@example.com -&gt; 12000 cents
+Off-peak: FareBreakdown[rideId=RIDE-7, baseCents=12000, surgeCents=0, totalCents=12000]
+  [SPY] notified ananya@example.com -&gt; 18000 cents
+Peak:     FareBreakdown[rideId=RIDE-7, baseCents=12000, surgeCents=6000, totalCents=18000]</code></pre>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Comparing Ways a Class Acquires Dependencies</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>Visibility to Callers</th>
+        <th>Testability</th>
+        <th>LLD Verdict</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Method Parameter (<code>USES-A</code>)</strong></td>
+        <td>Explicit per call</td>
+        <td>Excellent — pass fake directly</td>
+        <td>Best for per-request inputs &amp; transient formatters</td>
+      </tr>
+      <tr>
+        <td><strong>Constructor Field Injection</strong></td>
+        <td>Explicit at wiring</td>
+        <td>Excellent — inject mock once</td>
+        <td>Best for long-lived ports &amp; policies</td>
+      </tr>
+      <tr>
+        <td><strong>Static Pure Utility (<code>Math.max</code>)</strong></td>
+        <td>Implicit but deterministic</td>
+        <td>Good (no side effects)</td>
+        <td>Fine strictly for stateless pure math/strings</td>
+      </tr>
+      <tr>
+        <td><strong>Hidden <code>new</code> / Singleton / <code>now()</code></strong></td>
+        <td>Invisible until runtime crash</td>
+        <td>Poor — requires hacks/reflection</td>
+        <td><strong>Avoid</strong> for I/O, randomness, UUIDs, clocks</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes with Dependencies</div>
+  <ul>
+    <li><strong>Parameter bloat (passing 7 dependencies to every method):</strong> If every method on <code>OrderService</code> accepts the same <code>PaymentClient</code> and <code>Clock</code>, promote them to constructor fields instead of cluttering call sites.</li>
+    <li><strong>Passing the whole domain entity when you only need 2 values:</strong> Accepting <code>Customer</code> just to read <code>customer.email()</code> and <code>customer.tier()</code> couples a formatter to the entire <code>Customer</code> graph (stamp coupling!).</li>
+    <li><strong>Ignoring transitive dependencies:</strong> Depending on a class that exposes <code>getDatabaseConnection().getPool()</code> couples your business layer to JDBC internals (Law of Demeter violation!).</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Answers</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why do senior engineers inject java.time.Clock in Rate Limiter and Movie Ticket TTL lock designs?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Calling <code>Instant.now()</code> directly forces unit tests to run <code>Thread.sleep(5000)</code> to verify token-bucket refills or 5-minute seat-lock expirations (<a href="#/chapter/lld-cases/rate-limiter">Rate Limiter</a>, <a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking</a>). Injecting a controllable <code>Clock</code> lets tests jump forward 5 minutes in <strong>0.1 milliseconds</strong> with zero flakiness!</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you detect and fix a circular dependency between two LLD packages?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Trace your UML arrows for closed loops (e.g., <code>orders → payments → orders</code>). Break the cycle either by (a) extracting a minimal <strong>port interface</strong> or immutable event record owned by the caller so the second module depends inward (DIP), or (b) moving shared value objects (<code>Money</code>, <code>OrderId</code>) into a leaf <code>common</code> / <code>kernel</code> package with zero outward dependencies.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When is passing a dependency as a method parameter better than storing it as a field?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When the collaborator varies <em>per invocation</em> (like a user-selected <code>ExportFormatter</code> or request-scoped <code>DiscountCoupon</code>), or when keeping a domain entity stateless and serializable matters — for example, passing <code>PricingPolicy</code> into <code>cart.estimate(policy)</code> instead of storing a service bean inside a JPA entity.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="lld-dependency-lld">
+  <script type="application/json">
+    {
+      "title": "Dependency in LLD Mastery Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which code snippet represents a transient Dependency (USES-A) rather than Association or Composition?",
+          "options": [
+            "private final PaymentGateway gateway;",
+            "private final List<OrderLineItem> items = new ArrayList<>();",
+            "public byte[] export(Order order, PdfFormatter formatter)",
+            "public class SavingsAccount extends BankAccount"
+          ],
+          "answer": 2,
+          "explanation": "PdfFormatter enters solely as a method parameter, is used temporarily during export(), and is never stored as a field."
+        },
+        {
+          "type": "True / False",
+          "question": "Calling LocalDateTime.now() directly inside a RateLimiter method creates no dependency because java.time is part of the JDK.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! It creates a hidden dependency on the ambient wall clock, causing non-deterministic behavior and slow sleep-based tests."
+        },
+        {
+          "type": "Scenario",
+          "question": "Package `billing` directly calls `notifications.send()`, and package `notifications` imports `billing.InvoiceService` to read customer preferences. What is the cleanest fix?",
+          "options": [
+            "Merge every class in the system into one default package",
+            "Introduce a narrow `InvoiceEventNotifier` port or immutable DTO event to break the bidirectional cycle",
+            "Make InvoiceService a global public static singleton",
+            "Suppress compiler warnings using reflection"
+          ],
+          "answer": 1,
+          "explanation": "Introducing a narrow interface/event DTO enforces the Acyclic Dependencies Principle so packages stay independently testable and evolvable."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Where should a JPA/domain entity like ShoppingCart receive a seasonal DiscountStrategy for computing a checkout estimate?",
+          "options": [
+            "Inject the Spring bean inside the ShoppingCart entity field",
+            "Pass DiscountStrategy as a method parameter to cart.estimate(strategy)",
+            "Call DiscountService.getInstance() statically inside getTotal()",
+            "Duplicate the discount math inside every getter"
+          ],
+          "answer": 1,
+          "explanation": "Keeping domain entities free of service-bean fields preserves clean serialization and makes discount calculations effortless to test."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Dependency (<code>- - &gt;</code>)</strong> is transient method-level collaboration — surface hidden dependencies (clocks, UUIDs, I/O clients) explicitly.</li>
+    <li>Keep package dependency graphs strictly <strong>acyclic (DAG)</strong> by breaking cycles with narrow port interfaces and immutable event records.</li>
+    <li>Use method parameters for per-request inputs or entity operations; use constructor fields for stable infrastructure collaborators.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/dependency">OOP Dependency</a> · <a href="#/chapter/solid/dip">Dependency Inversion (DIP)</a> · <a href="#/chapter/lld-cases/rate-limiter">Rate Limiter Case Study</a> · <a href="#/chapter/lld-cases/notification-service">Notification Service Case Study</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/lld/coupling-cohesion-lld">Coupling &amp; Cohesion in LLD</a></li>
+  </ul>
+</div>

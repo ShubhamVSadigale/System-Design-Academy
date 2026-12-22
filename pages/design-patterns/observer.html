@@ -1,0 +1,580 @@
+<!-- Phase 4 Design Patterns: Observer -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Observer — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Define a one-to-many dependency between objects so that when one object (<em>Subject</em>) changes state, all its dependents (<em>Observers</em>) are notified and updated automatically.</li>
+      <li><strong>Core Roles:</strong> <strong>Subject</strong> (manages subscriber list &amp; fires notifications), <strong>Observer</strong> (callback interface), <strong>ConcreteSubject</strong> (domain state), and <strong>ConcreteObserver</strong> (reacts to updates).</li>
+      <li><strong>Push vs. Pull Model:</strong> <em>Push</em> sends rich event payloads directly to observers (simple, potentially wasteful). <em>Pull</em> sends a lightweight notification so observers query only the fields they need (flexible, tighter coupling to Subject).</li>
+      <li><strong>Observer vs. Pub/Sub:</strong> <em>Observer</em> is synchronous/in-process with direct references from Subject to Observers. <em>Pub/Sub</em> inserts a <strong>Broker/Event Bus</strong> so publishers and subscribers never know each other exist and can scale asynchronously across services.</li>
+      <li><strong>Production Gotcha:</strong> Unsubscribing is mandatory—otherwise the Subject retains dead listeners (<em>lapsed listener memory leak</em>). Use <code>CopyOnWriteArrayList</code> for read-heavy thread-safe fan-out.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Decouple event producers from multiple independent consumers using a one-to-many <strong>Subject–Observer</strong> contract.</li>
+    <li>Choose deliberately between the <strong>Push</strong> and <strong>Pull</strong> notification models based on payload size and coupling.</li>
+    <li>Prevent common production bugs: <code>ConcurrentModificationException</code> during notify, slow-observer blocking, and lapsed listener memory leaks.</li>
+    <li>Articulate the exact architectural boundary between in-process <strong>Observer</strong> and brokered <strong>Publish–Subscribe</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Reactive Fan-Out Without Hard-Coded Dependencies</h2>
+
+<div class="deep-dive-only">
+  <p>Whenever a single state change must trigger multiple independent reactions—updating a price dashboard, firing an SMS alert, writing an audit log, or refreshing a trading bot—naive code hard-codes every downstream call inside the state owner. Every new consumer forces you to modify the core domain class, violating Open/Closed and creating a brittle tangle of imports.</p>
+
+  <p>The <strong>Observer Pattern</strong> flips that dependency. The state owner (called the <strong>Subject</strong> or <em>Observable</em>) maintains a dynamic registry of listeners implementing a tiny <strong>Observer</strong> interface. When something noteworthy happens, the Subject loops through its registered observers and broadcasts the update. Observers can subscribe or unsubscribe at runtime without the Subject knowing what any concrete observer actually does.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">📰 Real-World Analogy — YouTube Channel Bell Notification</div>
+    <p>When a creator publishes a new video, they do not keep a personal phone book of every viewer's address and call each one individually. Instead, YouTube tracks the channel's <strong>subscribers</strong> (Observers). Clicking <em>Subscribe</em> adds you to the list; clicking <em>Unsubscribe</em> removes you. The moment a video goes live, every subscriber gets notified automatically—and the creator never needs to change how they upload.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You are building a real-time <code>StockTicker</code> service. Initially, only a terminal dashboard displays price updates. Next sprint, Product requests threshold-based alert notifications. The sprint after, Compliance demands an append-only audit logger. If <code>StockTicker</code> holds direct fields for <code>Dashboard</code>, <code>AlertService</code>, and <code>AuditLogger</code>, you cannot add, remove, or unit-test consumers independently without editing and recompiling <code>StockTicker</code>.</p>
+</div>
+
+<h2 id="before-naive">3. Before — Tightly Coupled Fan-Out</h2>
+
+<div class="deep-dive-only">
+  <p>Without Observer, every new downstream reaction bloats the core <code>StockTicker</code> class:</p>
+  <pre><code class="language-java">public class NaiveStockTicker {
+    private final DashboardDisplay dashboard;
+    private final AlertService alertService;
+    private final AuditLogger auditLogger;
+
+    public NaiveStockTicker(DashboardDisplay dashboard,
+                            AlertService alertService,
+                            AuditLogger auditLogger) {
+        this.dashboard = dashboard;
+        this.alertService = alertService;
+        this.auditLogger = auditLogger;
+    }
+
+    public void updatePrice(String symbol, double price) {
+        // Core ticker is hard-wired to every consumer!
+        dashboard.refresh(symbol, price);
+        alertService.checkThreshold(symbol, price);
+        auditLogger.record(symbol, price);
+        // Adding a TradingBot requires modifying this class!
+    }
+}</code></pre>
+  <p>You cannot dynamically attach a temporary listener for a single user session, you cannot disable alerts at runtime, and testing price logic alone forces you to mock three unrelated concrete classes.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern — Push vs. Pull &amp; Observer vs. Pub/Sub</h2>
+
+<div class="deep-dive-only">
+  <p>Two design choices define every real-world Observer implementation:</p>
+  <ul>
+    <li><strong>Push Model:</strong> The Subject passes an immutable event object (e.g., <code>record StockQuote(String symbol, double price, Instant updatedAt)</code>) directly to <code>onUpdate(StockQuote quote)</code>. Observers stay decoupled from the Subject class, though every observer receives the full payload even if it only uses one field.</li>
+    <li><strong>Pull Model:</strong> The Subject calls a zero-arg or minimal <code>onUpdate(StockTicker subject)</code> signal, and each Observer calls getters like <code>subject.getPrice()</code> to fetch only what it needs. This avoids building fat event objects but couples observers to the Subject's public API.</li>
+  </ul>
+
+  <h3>Observer vs. Publish–Subscribe (Pub/Sub)</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Dimension</th>
+          <th>Observer Pattern</th>
+          <th>Publish–Subscribe (Pub/Sub)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Coupling</strong></td>
+          <td>Subject directly holds references to Observer objects</td>
+          <td>Fully decoupled via an intermediary <strong>Message Broker / Event Bus</strong></td>
+        </tr>
+        <tr>
+          <td><strong>Execution Model</strong></td>
+          <td>Typically synchronous, same-JVM method calls</td>
+          <td>Usually asynchronous across threads, processes, or microservices</td>
+        </tr>
+        <tr>
+          <td><strong>Filtering</strong></td>
+          <td>Observers usually inspect events themselves (or subscribe per-subject)</td>
+          <td>Broker routes by topic, partition, or content filter (e.g., Kafka, RabbitMQ)</td>
+        </tr>
+        <tr>
+          <td><strong>Example</strong></td>
+          <td>Swing listeners, reactive UI bindings, <code>StockTicker</code></td>
+          <td>Apache Kafka, AWS SNS/SQS, Redis Pub/Sub, Guava EventBus</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Observer</strong></td>
+        <td><code>StockObserver</code> (functional interface)</td>
+        <td>Defines the update callback invoked when a new <code>StockQuote</code> is published.</td>
+      </tr>
+      <tr>
+        <td><strong>Event Payload</strong></td>
+        <td><code>StockQuote</code> (Java 17 <code>record</code>)</td>
+        <td>Immutable snapshot pushed to every subscriber so one observer cannot corrupt another's view.</td>
+      </tr>
+      <tr>
+        <td><strong>Subject / Observable</strong></td>
+        <td><code>StockTicker</code></td>
+        <td>Maintains thread-safe subscriber list, supports <code>subscribe</code>/<code>unsubscribe</code>, and broadcasts updates.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Observers</strong></td>
+        <td><code>PriceDisplay</code>, <code>AlertNotifier</code>, <code>AuditLogger</code></td>
+        <td>Independent reactions that subscribe/unsubscribe dynamically without changing <code>StockTicker</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Observer Pattern — One-to-Many Event Notification",
+      "subtitle": "Click any class to inspect its subscription role",
+      "classes": [
+        {
+          "id": "observer",
+          "name": "StockObserver",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+onPriceUpdate(quote: StockQuote): void"],
+          "responsibility": "Uniform notification contract implemented by all subscribers."
+        },
+        {
+          "id": "quote",
+          "name": "StockQuote",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["-symbol: String", "-price: double", "-timestamp: Instant"],
+          "methods": ["+symbol(): String", "+price(): double", "+timestamp(): Instant"],
+          "responsibility": "Immutable push payload shared safely across all notified observers."
+        },
+        {
+          "id": "subject",
+          "name": "StockTicker",
+          "layer": "service",
+          "attributes": ["-observers: List&lt;StockObserver&gt;", "-latestQuotes: Map&lt;String, StockQuote&gt;"],
+          "methods": ["+subscribe(o: StockObserver): void", "+unsubscribe(o: StockObserver): void", "+updatePrice(symbol: String, price: double): void", "-notifyObservers(quote: StockQuote): void"],
+          "responsibility": "Subject managing subscriber lifecycle and broadcasting immutable quotes."
+        },
+        {
+          "id": "display",
+          "name": "PriceDisplay",
+          "layer": "component",
+          "attributes": ["-label: String"],
+          "methods": ["+onPriceUpdate(quote: StockQuote): void"],
+          "responsibility": "Concrete observer that renders latest stock quotes to the dashboard."
+        },
+        {
+          "id": "alert",
+          "name": "AlertNotifier",
+          "layer": "component",
+          "attributes": ["-targetSymbol: String", "-threshold: double"],
+          "methods": ["+onPriceUpdate(quote: StockQuote): void"],
+          "responsibility": "Concrete observer that triggers alerts when a price crosses its threshold."
+        },
+        {
+          "id": "audit",
+          "name": "AuditLogger",
+          "layer": "component",
+          "attributes": ["-entries: List&lt;String&gt;"],
+          "methods": ["+onPriceUpdate(quote: StockQuote): void"],
+          "responsibility": "Concrete observer recording an immutable compliance log of price events."
+        }
+      ],
+      "relations": [
+        { "from": "display", "to": "observer", "type": "implements" },
+        { "from": "alert", "to": "observer", "type": "implements" },
+        { "from": "audit", "to": "observer", "type": "implements" },
+        { "from": "subject", "to": "observer", "type": "aggregation", "label": "notifies 0..*" },
+        { "from": "subject", "to": "quote", "type": "uses", "label": "pushes" },
+        { "from": "observer", "to": "quote", "type": "uses", "label": "receives" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Dynamic Subscribe, Broadcast &amp; Unsubscribe</h2>
+
+<p>Step through the interactive animation below to watch <code>StockTicker</code> push a live price update to all currently subscribed observers—and verify how unsubscribing stops future deliveries cleanly.</p>
+
+<div data-widget="anim-dp-observer"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+
+public class ObserverDemo {
+
+    // Immutable push event payload
+    record StockQuote(String symbol, double price, Instant updatedAt) {
+        StockQuote {
+            Objects.requireNonNull(symbol, "symbol must not be null");
+            Objects.requireNonNull(updatedAt, "updatedAt must not be null");
+        }
+    }
+
+    // Functional Observer interface (enables lambda subscribers too!)
+    @FunctionalInterface
+    interface StockObserver {
+        void onPriceUpdate(StockQuote quote);
+    }
+
+    // Subject / Observable
+    static class StockTicker {
+        // CopyOnWriteArrayList avoids ConcurrentModificationException if an observer
+        // subscribes or unsubscribes during notification
+        private final List&lt;StockObserver&gt; observers = new CopyOnWriteArrayList&lt;&gt;();
+        private final Map&lt;String, StockQuote&gt; latestQuotes = new ConcurrentHashMap&lt;&gt;();
+
+        public void subscribe(StockObserver observer) {
+            Objects.requireNonNull(observer);
+            if (!observers.contains(observer)) {
+                observers.add(observer);
+            }
+        }
+
+        public void unsubscribe(StockObserver observer) {
+            observers.remove(observer);
+        }
+
+        public void updatePrice(String symbol, double price) {
+            StockQuote quote = new StockQuote(symbol, price, Instant.now());
+            latestQuotes.put(symbol, quote);
+            notifyObservers(quote);
+        }
+
+        private void notifyObservers(StockQuote quote) {
+            for (StockObserver observer : observers) {
+                try {
+                    observer.onPriceUpdate(quote);
+                } catch (RuntimeException ex) {
+                    // Isolate failing observer so other subscribers still receive updates
+                    System.err.println("Observer failed: " + ex.getMessage());
+                }
+            }
+        }
+    }
+
+    // Concrete Observer 1
+    static class PriceDisplay implements StockObserver {
+        private final String name;
+
+        PriceDisplay(String name) {
+            this.name = name;
+        }
+
+        @Override
+        public void onPriceUpdate(StockQuote quote) {
+            System.out.printf("[%s] %s -&gt; %.2f%n", name, quote.symbol(), quote.price());
+        }
+    }
+
+    // Concrete Observer 2
+    static class AlertNotifier implements StockObserver {
+        private final String symbol;
+        private final double threshold;
+
+        AlertNotifier(String symbol, double threshold) {
+            this.symbol = symbol;
+            this.threshold = threshold;
+        }
+
+        @Override
+        public void onPriceUpdate(StockQuote quote) {
+            if (quote.symbol().equals(symbol) &amp;&amp; quote.price() &gt;= threshold) {
+                System.out.printf("[ALERT] %s crossed %.2f (now %.2f)!%n",
+                        symbol, threshold, quote.price());
+            }
+        }
+    }
+
+    public static void main(String[] args) {
+        StockTicker ticker = new StockTicker();
+
+        StockObserver dashboard = new PriceDisplay("WebDashboard");
+        StockObserver alert = new AlertNotifier("ACME", 150.00);
+        // Lambda observer enabled by @FunctionalInterface
+        StockObserver auditLog = q -&gt;
+                System.out.printf("[AUDIT] Recorded %s @ %.2f%n", q.symbol(), q.price());
+
+        ticker.subscribe(dashboard);
+        ticker.subscribe(alert);
+        ticker.subscribe(auditLog);
+
+        System.out.println("--- Tick 1 ---");
+        ticker.updatePrice("ACME", 142.50);
+
+        System.out.println("--- Tick 2 (crosses threshold) ---");
+        ticker.updatePrice("ACME", 155.00);
+
+        // Unsubscribe alert dynamically
+        ticker.unsubscribe(alert);
+        System.out.println("--- Tick 3 (after unsubscribe) ---");
+        ticker.updatePrice("ACME", 160.25);
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">--- Tick 1 ---
+[WebDashboard] ACME -&gt; 142.50
+[AUDIT] Recorded ACME @ 142.50
+--- Tick 2 (crosses threshold) ---
+[WebDashboard] ACME -&gt; 155.00
+[ALERT] ACME crossed 150.00 (now 155.00)!
+[AUDIT] Recorded ACME @ 155.00
+--- Tick 3 (after unsubscribe) ---
+[WebDashboard] ACME -&gt; 160.25
+[AUDIT] Recorded ACME @ 160.25</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Thread-safe fan-out:</strong> Using <code>CopyOnWriteArrayList</code> means iterating inside <code>notifyObservers</code> never throws <code>ConcurrentModificationException</code> even if an observer unsubscribes itself mid-callback.</li>
+    <li><strong>Fault isolation:</strong> Wrapping each callback in <code>try/catch (RuntimeException)</code> ensures one buggy observer cannot silently starve every remaining subscriber on the list.</li>
+    <li><strong>Modern Java 17 ergonomics:</strong> Annotating <code>StockObserver</code> with <code>@FunctionalInterface</code> lets callers subscribe concise lambdas alongside full concrete classes, while <code>record StockQuote</code> guarantees immutability across listeners.</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Direct Calls)</th>
+        <th>After (Observer Pattern)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Adding a new consumer</strong></td>
+        <td>Edit constructor &amp; <code>updatePrice()</code></td>
+        <td>Implement <code>StockObserver</code> and call <code>subscribe()</code></td>
+      </tr>
+      <tr>
+        <td><strong>Runtime flexibility</strong></td>
+        <td>Fixed at compile time</td>
+        <td>Subscribe/unsubscribe anytime dynamically</td>
+      </tr>
+      <tr>
+        <td><strong>Testability</strong></td>
+        <td>Must wire/mock all concrete sinks</td>
+        <td>Attach a single lambda capturing emitted quotes</td>
+      </tr>
+      <tr>
+        <td><strong>Fault isolation</strong></td>
+        <td>First exception halts remaining calls</td>
+        <td>Per-observer isolation keeps fan-out resilient</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Open/Closed (OCP):</strong> New subscribers extend the system without modifying <code>StockTicker</code>.</li>
+  <li><strong>Dependency Inversion (DIP):</strong> <code>StockTicker</code> depends on the <code>StockObserver</code> abstraction rather than concrete dashboards or alert services.</li>
+  <li><strong>Single Responsibility (SRP):</strong> The Subject manages state changes and delivery; each Observer handles its own reaction.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Java GUI &amp; Event Listeners:</strong> Swing/JavaFX <code>ActionListener</code>, <code>ChangeListener</code>, and <code>ObservableList</code>.</li>
+  <li><strong>Spring Framework Events:</strong> <code>ApplicationEventPublisher</code> and <code>@EventListener</code> for in-process domain event fan-out.</li>
+  <li><strong>Reactive Streams (Flow API):</strong> Java 9+ <code>java.util.concurrent.Flow.Publisher</code> / <code>Subscriber</code> (adds backpressure on top of Observer!).</li>
+  <li><strong>Browser DOM Events:</strong> <code>element.addEventListener("click", handler)</code>.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Loose coupling between Subject and any number of Observers.</li>
+      <li>Runtime subscription management supports plugins and dynamic UI widgets.</li>
+      <li>Simple, zero-dependency in-process event broadcasting.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li><strong>Lapsed listener leaks:</strong> Forgetting to unsubscribe pins dead objects in memory.</li>
+      <li><strong>No ordering guarantee:</strong> Observers shouldn't rely on notification sequence.</li>
+      <li><strong>Cascading updates:</strong> Observer A updating Subject B can trigger infinite loops or slow synchronous chains.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Observer when:</strong> a single state change must notify an open-ended, dynamically changing set of in-process listeners.</li>
+  <li><strong>Avoid Observer when:</strong> you need durable delivery, retries, cross-service scaling, or backpressure — use a message broker (<strong>Pub/Sub</strong> like Kafka/RabbitMQ) or Reactive Streams with explicit backpressure instead.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/mediator">Mediator</a>: Centralizes many-to-many communication between colleagues, whereas Observer broadcasts one-to-many from a Subject.</li>
+  <li><a href="#/chapter/design-patterns/singleton">Singleton</a>: Event buses are occasionally singletons, though dependency injection is preferred for testability.</li>
+  <li><a href="#/chapter/design-patterns/state">State</a>: State transitions frequently emit Observer notifications (e.g., an Order entering <code>SHIPPED</code> triggers email + analytics observers).</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Forgetting to unsubscribe:</strong> Short-lived listeners (UI dialogs, per-request handlers) leak permanently if attached to a long-lived Subject without cleanup (consider <code>AutoCloseable</code> subscription handles).</li>
+    <li><strong>Blocking I/O inside synchronous callbacks:</strong> One observer making a 2-second HTTP call stalls the Subject thread for every other observer. Offload slow work to an <code>ExecutorService</code>.</li>
+    <li><strong>Using deprecated <code>java.util.Observable</code>:</strong> Deprecated since Java 9 because it was a class (not an interface) and had awkward synchronization. Define your own typed interface instead.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. What is the difference between Observer and Pub/Sub?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In <strong>Observer</strong>, the Subject holds direct references to Observers and typically notifies them synchronously in the same process. In <strong>Pub/Sub</strong>, publishers and subscribers never know about each other—they communicate through an intermediary broker or event bus (e.g., Kafka, SNS) that handles routing, persistence, retries, and asynchronous delivery.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you prevent memory leaks and ConcurrentModificationException in Observer?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>For <code>ConcurrentModificationException</code>, store observers in a <code>CopyOnWriteArrayList</code> (for read/notify-heavy workloads) or iterate over a snapshot copy. For <em>lapsed listener</em> memory leaks, always pair <code>subscribe()</code> with <code>unsubscribe()</code> (e.g., return an <code>AutoCloseable</code> handle) or use weak references cautiously when explicit lifecycle hooks aren't available.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When would you choose the Pull model over the Push model?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Choose <strong>Push</strong> when the event payload is small and self-contained (like a <code>StockQuote</code> record) so observers stay decoupled from the Subject. Choose <strong>Pull</strong> when the Subject has massive state and different observers need tiny, disjoint subsets—sending just a lightweight change signal lets each observer fetch only what it actually cares about.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-observer">
+  <script type="application/json">
+    {
+      "title": "Observer Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which data structure best prevents ConcurrentModificationException when observers frequently unsubscribe during notification in a read-heavy Subject?",
+          "options": [
+            "ArrayList without synchronization",
+            "LinkedList",
+            "CopyOnWriteArrayList",
+            "TreeSet"
+          ],
+          "answer": 2,
+          "explanation": "CopyOnWriteArrayList iterates over an immutable snapshot array, allowing safe concurrent add/remove during fan-out."
+        },
+        {
+          "type": "True / False",
+          "question": "In the classic Observer pattern, the Subject and Observers communicate strictly through an external message broker like Apache Kafka.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! That describes Pub/Sub. In classic Observer, the Subject directly maintains references to Observer objects."
+        },
+        {
+          "type": "Scenario",
+          "question": "A short-lived dashboard widget subscribes to a singleton StockTicker and is closed without calling unsubscribe(). What bug occurs?",
+          "options": [
+            "StackOverflowError",
+            "Lapsed listener memory leak — the widget stays reachable from StockTicker forever",
+            "ClassCastException",
+            "Deadlock"
+          ],
+          "answer": 1,
+          "explanation": "Because the long-lived Subject holds a strong reference to the widget, garbage collection can never reclaim it."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why should each observer invocation inside notifyObservers() be wrapped in exception handling?",
+          "options": [
+            "To make the code run faster.",
+            "So a single failing observer does not abort notifications for all subsequent subscribers.",
+            "To convert checked exceptions into NullPointerException.",
+            "To guarantee strict alphabetical notification order."
+          ],
+          "answer": 1,
+          "explanation": "Fault isolation ensures one buggy listener cannot starve healthy observers."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Enhance <code>StockTicker</code> to support <strong>per-symbol subscriptions</strong> and automatic cleanup:</p>
+  <ol>
+    <li>Change <code>subscribe(String symbol, StockObserver observer)</code> to return an <code>AutoCloseable</code> handle whose <code>close()</code> unsubscribes automatically (enabling <code>try-with-resources</code>!).</li>
+    <li>Store observers in a <code>Map&lt;String, List&lt;StockObserver&gt;&gt;</code> so an observer watching <code>"ACME"</code> is never woken up by <code>"GOOG"</code> ticks.</li>
+    <li>Dispatch slow observer callbacks onto a bounded <code>ExecutorService</code> and verify non-blocking throughput.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Observer</strong> decouples one-to-many in-process notifications via <strong>Subject</strong> and <strong>Observer</strong> interfaces.</li>
+    <li>Use immutable Java <code>record</code> payloads for the <strong>Push</strong> model; use <code>CopyOnWriteArrayList</code> and fault isolation in production.</li>
+    <li>Always unsubscribe to avoid lapsed listener leaks, and switch to brokered <strong>Pub/Sub</strong> when crossing service boundaries.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/mediator">Mediator</a> · <a href="#/chapter/design-patterns/state">State</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/state">Behavioral: State →</a></li>
+  </ul>
+</div>

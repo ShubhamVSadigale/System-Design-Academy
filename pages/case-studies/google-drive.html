@@ -1,0 +1,329 @@
+<!-- HLD Case Study 7: Google Drive-like File Storage & Sync -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Google Drive-like Storage — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Metadata vs Block Storage Split:</strong> File metadata, folders, versions, and ACLs live in a strongly consistent SQL DB (Postgres/Spanner). Actual file bytes live in S3-style <strong>chunked object storage</strong>.</li>
+      <li><strong>Chunking &amp; Deduplication:</strong> Split files into fixed (4 MB) or content-defined chunks, hash each chunk with <code>SHA-256</code>. Only upload chunks missing from the block store — enabling resumable uploads, delta sync, and massive deduplication!</li>
+      <li><strong>Delta Sync:</strong> Editing 1 line in a 500 MB file only uploads 1 changed chunk (~4 MB) instead of re-uploading all 500 MB.</li>
+      <li><strong>Real-Time Sync Notifications:</strong> Long-polling / WebSocket Notification Service alerts other online devices immediately when metadata version advances.</li>
+      <li><strong>Conflict Resolution:</strong> Optimistic concurrency via <code>base_version</code>. On conflict, keep both versions (e.g., <code>report (conflicted copy).pdf</code>) — never silently overwrite user data!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Separate <strong>Metadata DB</strong>, <strong>Block/Chunk Store</strong>, and <strong>Notification Sync Service</strong> cleanly.</li>
+    <li>Design <strong>chunked resumable uploads</strong>, <strong>content-addressed deduplication (SHA-256)</strong>, and <strong>delta sync</strong>.</li>
+    <li>Model <strong>hierarchical folder ACL sharing</strong> and versioned file history.</li>
+    <li>Handle <strong>offline edits and sync conflicts</strong> safely across multiple user devices.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🧩 Real-World Analogy — LEGO Instruction Manual</div>
+  <p>Instead of shipping an entire pre-assembled castle every time you change one tower, a smart builder stores each unique LEGO brick once in a warehouse (<strong>deduplicated block store</strong>) and only emails you a tiny updated blueprint listing which bricks connect where (<strong>metadata + ordered chunk list</strong>). When you swap one red brick for blue, only that single brick travels over the wire (<strong>delta sync</strong>).</p>
+</div>
+
+<!-- SECTION A -->
+<h2 id="a-problem-understanding">A. Problem Understanding</h2>
+<p>A Google Drive / Dropbox-class cloud storage platform lets users upload, organize, version, share, and continuously synchronize arbitrary files across laptops, phones, and browsers. The hard engineering challenges are <strong>large-file reliability</strong> (resuming interrupted 10 GB uploads), <strong>bandwidth efficiency</strong> (only syncing changed bytes), <strong>strong metadata consistency</strong> (never losing a file or breaking folder hierarchies), and <strong>multi-device conflict handling</strong>.</p>
+
+<!-- SECTION B -->
+<h2 id="b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Upload / Download:</strong> Support small and multi-GB files with resumable chunked transfers.</li>
+      <li><strong>Multi-Device Sync:</strong> Automatically propagate changes across a user's linked devices.</li>
+      <li><strong>Version History:</strong> Preserve previous revisions of files for rollback.</li>
+      <li><strong>Folder &amp; File Sharing (ACLs):</strong> Share with specific users/groups (viewer, commenter, editor) or signed link.</li>
+      <li><strong>Offline Edits:</strong> Local client queues changes offline and syncs safely on reconnect.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Durability:</strong> 99.999999999% (11 nines) for committed file blocks (multi-AZ erasure-coded object store).</li>
+      <li><strong>Metadata Consistency:</strong> Strong consistency for file versions, rename/move, and ACL permission checks.</li>
+      <li><strong>Low Bandwidth Usage:</strong> Chunk-level deduplication and delta sync minimize upload/download bytes.</li>
+      <li><strong>Fast Sync Notification:</strong> Connected clients learn of remote changes within 1–3 seconds.</li>
+    </ul>
+  </div>
+</div>
+<p><strong>Scope &amp; Assumptions:</strong> Covers file sync, chunking, dedup, metadata, ACLs, and conflict resolution. Real-time collaborative rich-text CRDT editing (Google Docs) is out of scope. Section C metrics are <em>hypothetical estimates</em>.</p>
+
+<!-- SECTION C -->
+<h2 id="c-capacity-estimation">C. Capacity Estimation (Hypothetical Estimates)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Step-by-Step Formula</th><th>Result (Hypothetical)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Total Users / DAU</td><td>50M registered; ~20% daily active</td><td>10M DAU</td></tr>
+      <tr><td>Uploads / day</td><td>Avg 2 files/DAU/day × ~1 MB avg (before dedup)</td><td>20M files / day (~230 uploads/s)</td></tr>
+      <tr><td>Daily New Block Data</td><td><code>20M × 1 MB = 20 TB/day</code> (after ~40% dedup → ~12 TB/day)</td><td>~12 TB / day (~4.4 PB / year)</td></tr>
+      <tr><td>Metadata Storage (5 yrs)</td><td>~1B files × ~1 KB metadata/ACL/chunk-list</td><td>~1 TB hot metadata (+ version rows)</td></tr>
+      <tr><td>Concurrent Sync Clients</td><td>Online desktop/mobile sync daemons</td><td>~5M persistent connections</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION D -->
+<h2 id="d-api-design">D. API Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Endpoint</th><th>Method</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/api/v1/files/init-upload</code></td><td><code>POST</code></td><td>Sends file metadata + array of chunk <code>SHA-256</code> hashes. Returns list of <em>missing</em> hashes + presigned upload URLs.</td></tr>
+      <tr><td><code>/api/v1/files/commit</code></td><td><code>POST</code></td><td>Finalizes new file version once all chunks exist in block store (checks <code>base_version</code> for conflict!).</td></tr>
+      <tr><td><code>/api/v1/sync/changes?cursor=</code></td><td><code>GET</code></td><td>Returns incremental metadata delta since device's last cursor token.</td></tr>
+      <tr><td><code>/api/v1/files/{id}/download</code></td><td><code>GET</code></td><td>Checks ACL; returns ordered chunk manifest + short-lived signed CDN/S3 URLs.</td></tr>
+      <tr><td><code>/api/v1/files/{id}/share</code></td><td><code>POST</code></td><td>Grants/revokes ACL role (<code>VIEWER</code>, <code>EDITOR</code>) for user/group.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION E -->
+<h2 id="e-data-model">E. Data Model (Schema, DB Choice &amp; Indexes)</h2>
+<p><strong>Database Choice:</strong> Strongly consistent relational SQL (<strong>PostgreSQL / CockroachDB / Spanner</strong>) for files, versions, ordered chunk mappings, and ACLs; <strong>S3-compatible object storage</strong> for immutable content-addressed blocks (<code>sha256</code>).</p>
+<pre><code>CREATE TABLE files (
+  file_id         UUID PRIMARY KEY,
+  parent_folder_id UUID NULL,
+  owner_id        UUID NOT NULL,
+  name            VARCHAR(255) NOT NULL,
+  is_folder       BOOLEAN NOT NULL DEFAULT FALSE,
+  latest_version  INT NOT NULL DEFAULT 1,
+  is_deleted      BOOLEAN NOT NULL DEFAULT FALSE,
+  updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE file_versions (
+  version_id      UUID PRIMARY KEY,
+  file_id         UUID NOT NULL REFERENCES files(file_id),
+  version_num     INT NOT NULL,
+  size_bytes      BIGINT NOT NULL,
+  content_hash    CHAR(64) NOT NULL,
+  chunk_hashes    JSONB NOT NULL,      -- ordered list of SHA-256 block IDs
+  created_by      UUID NOT NULL,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (file_id, version_num)
+);
+
+CREATE TABLE file_acl (
+  file_id         UUID NOT NULL REFERENCES files(file_id),
+  principal_id    UUID NOT NULL,       -- user_id or group_id
+  role            VARCHAR(16) NOT NULL CHECK (role IN ('VIEWER','COMMENTER','EDITOR')),
+  PRIMARY KEY (file_id, principal_id)
+);
+
+-- Sync cursor log (append-only per workspace/user)
+CREATE TABLE sync_events (
+  seq_id          BIGSERIAL PRIMARY KEY,
+  user_id         UUID NOT NULL,
+  file_id         UUID NOT NULL,
+  version_num     INT NOT NULL,
+  event_type      VARCHAR(16) NOT NULL -- CREATED, UPDATED, MOVED, DELETED, SHARED
+);</code></pre>
+
+<!-- SECTION F -->
+<h2 id="f-high-level-architecture">F. High-Level Architecture</h2>
+<div style="margin:20px 0; padding:16px; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:var(--radius-md); overflow-x:auto;">
+  <svg viewBox="0 0 920 380" width="100%" style="max-width:920px; display:block; margin:0 auto; font-family:var(--font-sans);" role="img" aria-label="Google Drive-like File Storage Architecture">
+    <defs>
+      <marker id="arr-gd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L10,5 L0,9 z" fill="var(--text-muted)"/>
+      </marker>
+    </defs>
+    <rect x="20" y="135" width="135" height="90" rx="10" fill="var(--accent-blue-soft)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="87" y="168" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Sync Client</text>
+    <text x="87" y="186" text-anchor="middle" fill="var(--text-muted)" font-size="10">Watcher · Chunker</text>
+    <text x="87" y="201" text-anchor="middle" fill="var(--text-muted)" font-size="9">Local SQLite + SHA-256</text>
+
+    <rect x="195" y="140" width="120" height="80" rx="10" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="255" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">API Gateway</text>
+    <text x="255" y="193" text-anchor="middle" fill="var(--text-muted)" font-size="10">Auth · ACL Gate</text>
+
+    <rect x="360" y="40" width="165" height="68" rx="8" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="442" y="69" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Metadata Service</text>
+    <text x="442" y="86" text-anchor="middle" fill="var(--text-muted)" font-size="10">Versions · ACL · Conflicts</text>
+
+    <rect x="360" y="146" width="165" height="68" rx="8" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="442" y="175" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Block Service</text>
+    <text x="442" y="192" text-anchor="middle" fill="var(--text-muted)" font-size="10">Dedup · Presigned URLs</text>
+
+    <rect x="360" y="252" width="165" height="68" rx="8" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="442" y="281" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Notification Service</text>
+    <text x="442" y="298" text-anchor="middle" fill="var(--text-muted)" font-size="10">Long-Poll / WebSocket</text>
+
+    <rect x="575" y="40" width="155" height="68" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="652" y="69" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Metadata DB</text>
+    <text x="652" y="86" text-anchor="middle" fill="var(--text-muted)" font-size="10">Postgres / Spanner</text>
+
+    <rect x="575" y="146" width="155" height="68" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="652" y="175" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Object Store (S3)</text>
+    <text x="652" y="192" text-anchor="middle" fill="var(--text-muted)" font-size="10">Encrypted Blocks (CAS)</text>
+
+    <rect x="575" y="252" width="155" height="68" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="652" y="281" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redis + Kafka</text>
+    <text x="652" y="298" text-anchor="middle" fill="var(--text-muted)" font-size="10">Presence · Sync Fan-out</text>
+
+    <rect x="765" y="146" width="130" height="68" rx="8" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="830" y="175" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Cloud CDN</text>
+    <text x="830" y="192" text-anchor="middle" fill="var(--text-muted)" font-size="10">Fast Block Reads</text>
+
+    <!-- Arrows -->
+    <line x1="155" y1="168" x2="193" y2="168" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-gd)"/>
+    <line x1="315" y1="155" x2="358" y2="80" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-gd)"/>
+    <line x1="315" y1="180" x2="358" y2="180" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-gd)"/>
+    <line x1="315" y1="205" x2="358" y2="280" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-gd)"/>
+    <line x1="525" y1="74" x2="573" y2="74" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-gd)"/>
+    <line x1="525" y1="180" x2="573" y2="180" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-gd)"/>
+    <line x1="525" y1="286" x2="573" y2="286" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-gd)"/>
+    <line x1="730" y1="180" x2="763" y2="180" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-gd)"/>
+    <line x1="652" y1="108" x2="652" y2="250" stroke="var(--accent-amber)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr-gd)"/>
+    <!-- Direct Presigned Upload -->
+    <path d="M87,135 Q300,10 640,144" fill="none" stroke="var(--accent-cyan)" stroke-width="1.4" stroke-dasharray="5 3" marker-end="url(#arr-gd)"/>
+    <text x="345" y="26" fill="var(--accent-cyan)" font-size="9">direct presigned chunk upload (bypasses app servers)</text>
+  </svg>
+</div>
+
+<!-- SECTION G -->
+<h2 id="g-request-and-data-flow">G. Request &amp; Data Flow</h2>
+<ol>
+  <li><strong>Client-Side Chunking &amp; Hash:</strong> Local sync agent splits a modified file into 4 MB chunks (or variable-size content-defined chunks via Rabin fingerprinting) and computes <code>SHA-256</code> per chunk.</li>
+  <li><strong>Upload Init &amp; Dedup:</strong> Client sends chunk hashes to <code>init-upload</code>. Block Service checks which hashes already exist in the store and returns <em>only missing chunks</em> with presigned S3 upload URLs.</li>
+  <li><strong>Direct Parallel Upload:</strong> Client uploads missing compressed, encrypted chunks straight to S3 (resumable per chunk; never bottlenecks API servers!).</li>
+  <li><strong>Atomic Metadata Commit:</strong> Client calls <code>commit</code> with <code>base_version</code>. Inside a DB transaction, Metadata Service checks <code>latest_version == base_version</code>. If it matches, it increments version, records <code>file_versions</code>, appends a <code>sync_events</code> row, and notifies Kafka → Notification Service.</li>
+  <li><strong>Device Sync &amp; Delta Download:</strong> Other devices receive a lightweight ping, call <code>GET /sync/changes?cursor=</code>, fetch only chunks they don't already have locally, and reassemble atomically.</li>
+</ol>
+
+<!-- SECTION H -->
+<h2 id="h-deep-dives">H. Deep Dives</h2>
+<h3>1. Fixed-Size vs Content-Defined Chunking (CDC)</h3>
+<p>With fixed 4 MB chunks, inserting 1 byte at the beginning of a file shifts <em>every</em> chunk boundary — invalidating all downstream hashes and forcing a full re-upload! <strong>Content-defined chunking</strong> (Rabin/FastCDC rolling hash) aligns boundaries to byte content, so inserting a paragraph only changes 1 chunk.</p>
+
+<h3>2. Conflict Resolution &amp; Offline Safety</h3>
+<p>Suppose Alice edits <code>budget.xlsx</code> offline on both her laptop and phone (both starting at <code>v4</code>). Her laptop syncs first → server advances file to <code>v5</code>. When her phone reconnects and sends <code>commit(base_version=4)</code>, the server detects <code>4 != 5</code> and returns <code>409 Conflict</code>. The phone saves its copy as <code>budget (Alice's phone conflicted copy).xlsx</code> — zero silent data loss.</p>
+
+<h3>3. Cross-User Deduplication Privacy Caveat</h3>
+<p>Cross-user dedup (sharing identical chunk hashes globally) saves huge storage, <em>but</em> creates a side-channel: if <code>init-upload</code> skips uploading a chunk you hashed, an attacker could probe whether a sensitive file exists in Drive! Always verify <strong>proof of possession</strong> or scope dedup strictly within a user/tenant boundary (recommended for enterprise security).</p>
+
+<!-- SECTION I -->
+<h2 id="i-scalability">I. Scalability</h2>
+<ul>
+  <li><strong>Presigned Direct S3 Transfers:</strong> Keeps multi-GB file bytes completely off stateless Metadata/API servers.</li>
+  <li><strong>Sharded Metadata DB:</strong> Shard by <code>user_id</code> or <code>workspace_id</code> (or use globally distributed SQL like Spanner/CockroachDB for cross-user shared folders).</li>
+  <li><strong>Garbage Collection:</strong> Reference-count blocks asynchronously and sweep orphaned chunks after retention/trash window expires.</li>
+</ul>
+
+<!-- SECTION J -->
+<h2 id="j-reliability">J. Reliability</h2>
+<ul>
+  <li><strong>Upload-Before-Commit Ordering:</strong> Never publish a new <code>file_versions</code> row until all referenced chunks are durably stored in S3.</li>
+  <li><strong>Transactional Sync Log:</strong> Devices always poll <code>sync_events</code> using monotonic cursors, so missed WebSocket pings self-heal cleanly on reconnect.</li>
+</ul>
+
+<!-- SECTION K -->
+<h2 id="k-security">K. Security</h2>
+<ul>
+  <li><strong>Encryption:</strong> TLS 1.3 in transit + envelope encryption (AES-256) at rest using KMS-managed per-file/per-tenant keys.</li>
+  <li><strong>ACL Inheritance &amp; Revocation:</strong> Check effective permissions (file + parent folder chain) before issuing short-lived presigned download URLs.</li>
+</ul>
+
+<!-- SECTION L -->
+<h2 id="l-tradeoffs">L. Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Chunking</td><td>Fixed 4 MB</td><td>Content-defined (CDC)</td><td>Fixed is trivial; CDC dramatically improves delta sync on insertions/deletions.</td></tr>
+      <tr><td>Dedup Scope</td><td>Global cross-user</td><td>Per-user / per-tenant</td><td>Global saves more storage; per-tenant eliminates side-channel probing and simplifies encryption keys.</td></tr>
+      <tr><td>Conflict Strategy</td><td>Last-Write-Wins (LWW)</td><td>Forked conflicted copy</td><td>Forking keeps both edits safely instead of silently deleting user work.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION M -->
+<h2 id="m-interview-summary">M. Interview Summary</h2>
+<p>Summarize crisply: <em>"Split Metadata (strongly consistent SQL for versions, folders, ACLs) from Block Storage (S3 content-addressed chunks uploaded directly via presigned URLs). Chunking + SHA-256 hashing powers resumable uploads, deduplication, and delta sync. Optimistic <code>base_version</code> checks create safe conflicted copies instead of losing offline edits, while cursor-based sync events + long-polling keep all devices fresh."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. How does chunking enable both resumable uploads and delta sync?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Each chunk is uploaded independently and identified by its <code>SHA-256</code> hash. If Wi-Fi drops at 75% of a 4 GB file, only the remaining 25% of chunks need to upload. And if a single paragraph changes later, only the chunk(s) whose hash changed are transmitted — saving huge bandwidth.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. Why do we prefer presigned URLs over streaming file bytes through our API servers?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Routing gigabytes of binary streams through application servers ties up threads, doubles ingress/egress network bandwidth costs, and creates a scaling bottleneck. Short-lived presigned URLs let clients upload/download directly against S3/CDN while the Metadata Service handles only tiny JSON payloads and ACL checks.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. How do you resolve conflicting offline edits from two different devices?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Use optimistic concurrency control with <code>base_version</code>. Whichever device commits first advances the file version (e.g., v4 → v5). When the second device commits with stale <code>base_version=4</code>, the server rejects overwrite with <code>409 Conflict</code>, and the client preserves its local edit as a separate conflicted copy so nothing is lost.</p>
+  </div>
+</div>
+
+<div data-quiz-id="hld-cs-google-drive">
+  <script type="application/json">
+    {
+      "title": "Google Drive-like Storage Architecture Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why is Content-Defined Chunking (CDC) superior to fixed-size chunking for delta sync on edited files?",
+          "options": ["It skips SHA-256 hashing", "Inserting bytes near the start of a file only changes nearby chunk boundaries instead of shifting every subsequent chunk", "It compresses videos better than AV1", "It removes the need for object storage"],
+          "answer": 1,
+          "explanation": "Rolling-hash boundaries stay aligned with file content, preventing a 1-byte insertion from forcing a complete re-upload of all remaining chunks."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Two devices edit the same binary PDF offline and both reconnect to sync. What is the safest conflict resolution policy?",
+          "options": ["Silently overwrite with the latest timestamp", "Delete the older version immediately", "Detect the base_version mismatch and save the second edit as a conflicted copy", "Block the user's account"],
+          "answer": 2,
+          "explanation": "For arbitrary binary files, optimistic concurrency plus preserving a conflicted copy ensures zero silent data loss."
+        },
+        {
+          "type": "True / False",
+          "question": "Global cross-user deduplication can introduce a privacy side-channel if the server reveals whether another user already uploaded the exact same file hash.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Probing hashes lets attackers test whether a known sensitive file exists. Per-tenant deduplication or proof-of-possession checks mitigate this risk."
+        },
+        {
+          "type": "Scenario",
+          "question": "To minimize load on your Metadata/API servers during a 10 GB upload, how should the client transfer file bytes?",
+          "options": ["Base64-encode the 10 GB file in one JSON POST", "Store the file inside PostgreSQL BYTEA", "Fetch short-lived presigned URLs and upload chunks directly to object storage (S3)", "Send bytes over WebSocket heartbeats"],
+          "answer": 2,
+          "explanation": "Presigned URLs offload heavy binary I/O directly to S3/object storage while API servers stay fast and lightweight."
+        }
+      ]
+    }
+  </script>
+</div>

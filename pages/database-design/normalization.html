@@ -1,0 +1,452 @@
+<!-- Phase 5 Database Design: Normalization & Denormalization -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#x26A1; Normalization &amp; Denormalization — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Normalize?</strong> Eliminate redundant copies of facts so each fact lives in one authoritative place, preventing <em>Insert</em>, <em>Update</em>, and <em>Delete</em> anomalies.</li>
+      <li><strong>Core Dependencies:</strong> <em>Functional</em> (<code>A &rarr; B</code>), <em>Partial</em> (non-key depends on part of a composite PK), <em>Transitive</em> (non-key &rarr; non-key), <em>Multivalued</em> (<code>A &rarr;&rarr; B</code> independent repeating sets).</li>
+      <li><strong>Normal Forms Ladder:</strong> <strong>1NF</strong> (atomic cells, no repeating groups) &rarr; <strong>2NF</strong> (no partial dependencies) &rarr; <strong>3NF</strong> (no transitive dependencies) &rarr; <strong>BCNF</strong> (every determinant is a candidate key) &rarr; <strong>4NF</strong> (no non-trivial MVDs) &rarr; <strong>5NF</strong> (lossless join dependency decomposition).</li>
+      <li><strong>Production Sweet Spot:</strong> Most OLTP schemas target <strong>3NF / BCNF</strong>. Going to 4NF/5NF helps only when genuinely independent multi-valued or ternary facts exist.</li>
+      <li><strong>Denormalization:</strong> Deliberately duplicating data, precomputing aggregates, or storing JSON snapshots to eliminate expensive joins on <strong>read-heavy</strong> hot paths — paid for by extra storage and sync complexity on writes.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#x1F3AF; Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Diagnose <strong>data redundancy</strong> and demonstrate <strong>Insert, Update, and Delete anomalies</strong> with concrete SQL examples.</li>
+    <li>Identify <strong>functional, partial, transitive, and multivalued dependencies</strong> on any relational table.</li>
+    <li>Step cleanly through <strong>1NF, 2NF, 3NF, BCNF, 4NF, and 5NF</strong> — showing the bad table, anomaly, normalized schema, and trade-offs at each stage.</li>
+    <li>Decide when to <strong>denormalize</strong> in production by weighing read-heavy vs write-heavy workloads, caching, materialized views, and write-time consistency.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> What Is Normalization &amp; Why Does It Matter?</h2>
+
+<p><strong>Database normalization</strong> is a systematic design process that organizes relational tables and columns to minimize <strong>data redundancy</strong> and prevent integrity bugs called <strong>anomalies</strong>. Invented by Edgar F. Codd in the 1970s, normalization decomposes wide, catch-all tables into smaller, single-purpose relations connected by foreign keys.</p>
+
+<p>When a database stores the same fact in fifty rows — say, a customer's city, a course's instructor email, or a product's category description — every write must keep all fifty copies synchronized. If even one row is missed during an update or a bug crashes mid-batch, the database contradicts itself. Normalization enforces a <strong>single source of truth</strong> for every entity and relationship.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#x1F4DA; Real-World Analogy — Library Index Cards vs Copying the Book</div>
+  <p>Imagine writing a university directory where, on every single student enrollment slip, you re-typed the professor's full name, office building, phone number, and department budget. When one professor switches offices, a clerk would have to hunt down 400 enrollment slips and erase the old room number. Instead, you keep <strong>one master card per professor</strong> and write only the professor's ID on each enrollment slip. Updating the office takes one edit, not 400.</p>
+</div>
+
+<h2 id="redundancy-anomalies">Data Redundancy &amp; The Three Classic Anomalies</h2>
+
+<p>Consider a naive <code>order_flat</code> table used by an early-stage e-commerce startup:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>order_id</th>
+        <th>order_date</th>
+        <th>customer_id</th>
+        <th>customer_name</th>
+        <th>customer_city</th>
+        <th>product_id</th>
+        <th>product_name</th>
+        <th>unit_price</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>1001</td><td>2026-01-10</td><td>501</td><td>Asha Rao</td><td>Bengaluru</td><td>P10</td><td>Mechanical Keyboard</td><td>89.00</td></tr>
+      <tr><td>1001</td><td>2026-01-10</td><td>501</td><td>Asha Rao</td><td>Bengaluru</td><td>P22</td><td>USB-C Hub</td><td>39.00</td></tr>
+      <tr><td>1002</td><td>2026-01-11</td><td>501</td><td>Asha Rao</td><td>Bengaluru</td><td>P10</td><td>Mechanical Keyboard</td><td>89.00</td></tr>
+      <tr><td>1003</td><td>2026-01-12</td><td>502</td><td>Liam Chen</td><td>Austin</td><td>P35</td><td>4K Webcam</td><td>129.00</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p>Repeating <code>customer_name</code>, <code>customer_city</code>, and <code>product_name</code> on every line item triggers three destructive anomalies:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Anomaly</th>
+        <th>What Goes Wrong in <code>order_flat</code></th>
+        <th>Business Impact</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Insert Anomaly</strong></td>
+        <td>You cannot add a brand-new product (<code>P99 - Standing Desk</code>) or a new customer until someone actually places an order, because <code>order_id</code> is part of the primary key and cannot be <code>NULL</code>.</td>
+        <td>Blocks catalog management and customer sign-ups before first purchase.</td>
+      </tr>
+      <tr>
+        <td><strong>Update Anomaly</strong></td>
+        <td>Asha Rao moves from <code>Bengaluru</code> to <code>Pune</code>. You must update every historical row for <code>customer_id = 501</code>. Missing row <code>1002</code> leaves Asha living in two cities at once.</td>
+        <td>Silent data corruption, broken analytics, inconsistent shipping addresses.</td>
+      </tr>
+      <tr>
+        <td><strong>Delete Anomaly</strong></td>
+        <td>Order <code>1003</code> is canceled and deleted. Because Liam Chen and product <code>P35 (4K Webcam)</code> existed nowhere else, deleting that order wipes out the customer and product records completely.</td>
+        <td>Unintended permanent loss of master entity data.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="dependencies"><span class="level-tag level-2">Level 2 – Technical</span> Functional, Partial, Transitive &amp; Multivalued Dependencies</h2>
+
+<p>Normal forms are defined strictly in terms of <strong>dependencies</strong> between columns. Before transforming any table, identify which attributes uniquely determine others:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dependency Type</th>
+        <th>Notation &amp; Definition</th>
+        <th>Concrete Example</th>
+        <th>Violates</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Functional Dependency (FD)</strong></td>
+        <td><code>X &rarr; Y</code>: Knowing the value of <code>X</code> uniquely determines the value of <code>Y</code>.</td>
+        <td><code>customer_id &rarr; customer_name, email</code></td>
+        <td>Foundation of all normal forms.</td>
+      </tr>
+      <tr>
+        <td><strong>Partial Dependency</strong></td>
+        <td>In a table with a composite primary key <code>(A, B)</code>, a non-key column <code>Y</code> depends on only <em>part</em> of the key (<code>A &rarr; Y</code>).</td>
+        <td>PK <code>(order_id, product_id)</code> where <code>product_id &rarr; product_name</code></td>
+        <td><strong>2NF</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Transitive Dependency</strong></td>
+        <td>A non-key column determines another non-key column: <code>PK &rarr; X</code> and <code>X &rarr; Y</code> (so <code>PK &rarr; Y</code> indirectly).</td>
+        <td><code>order_id &rarr; customer_id &rarr; customer_city</code></td>
+        <td><strong>3NF</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Multivalued Dependency (MVD)</strong></td>
+        <td><code>A &rarr;&rarr; B</code>: For a single value of <code>A</code>, a set of values for <code>B</code> exists completely independently of any third attribute <code>C</code>.</td>
+        <td><code>employee_id &rarr;&rarr; skill</code> and <code>employee_id &rarr;&rarr; language</code></td>
+        <td><strong>4NF</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interactive-sim">Interactive Normalization Simulator</h2>
+<p>Walk step-by-step from an unnormalized spreadsheet table through <strong>1NF, 2NF, 3NF, and BCNF</strong> and inspect how anomalies disappear as tables split:</p>
+
+<div data-widget="db-norm-sim"></div>
+
+<h2 id="normal-forms"><span class="level-tag level-3">Level 3 – Deep Dive</span> The Six Normal Forms (1NF &rarr; 5NF)</h2>
+
+<p>Every normal form below follows the same diagnostic loop: <strong>Bad Table &rarr; Problem &rarr; Normalized Schema &rarr; Trade-offs</strong>.</p>
+
+<h3 id="1nf">First Normal Form (1NF) — Atomic Values &amp; No Repeating Groups</h3>
+<p><strong>Rule:</strong> Every column must hold a single, atomic (indivisible) value, every row must be uniquely identifiable by a primary key, and there must be no repeating column groups (like <code>phone_1, phone_2, phone_3</code>).</p>
+
+<p><strong>Bad Table:</strong></p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>student_id</th><th>name</th><th>phone_numbers</th><th>courses</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td>Meera</td><td>555-0101, 555-0199</td><td>CS101, MATH202</td></tr>
+      <tr><td>2</td><td>Noah</td><td>555-0144</td><td>CS101</td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Problem:</strong> You cannot index individual phone numbers, enforce uniqueness, or run reliable SQL joins on comma-separated strings (<code>LIKE '%CS101%'</code> falsely matches <code>CS1010</code>).</p>
+
+<p><strong>Normalized Schema (1NF):</strong></p>
+<pre><code class="language-sql">CREATE TABLE student (
+    student_id BIGINT PRIMARY KEY,
+    name       VARCHAR(100) NOT NULL
+);
+
+CREATE TABLE student_phone (
+    student_id   BIGINT NOT NULL REFERENCES student(student_id),
+    phone_number VARCHAR(20) NOT NULL,
+    PRIMARY KEY (student_id, phone_number)
+);
+
+CREATE TABLE student_course (
+    student_id  BIGINT NOT NULL REFERENCES student(student_id),
+    course_code VARCHAR(20) NOT NULL,
+    PRIMARY KEY (student_id, course_code)
+);</code></pre>
+<p><strong>Trade-offs:</strong> Clean filtering, indexing, and constraints per value, but fetching a student's complete profile now requires joining or running multiple queries.</p>
+
+<h3 id="2nf">Second Normal Form (2NF) — Eliminate Partial Dependencies</h3>
+<p><strong>Rule:</strong> Table must be in 1NF, and <em>every</em> non-key attribute must depend on the <strong>entire</strong> composite primary key, never just part of it. (Tables with a single-column PK are automatically in 2NF.)</p>
+
+<p><strong>Bad Table:</strong> <code>enrollment(student_id, course_id, course_title, credits, grade)</code> where PK = <code>(student_id, course_id)</code>.</p>
+<p><strong>Problem:</strong> <code>grade</code> depends on both <code>(student_id, course_id)</code>, but <code>course_title</code> and <code>credits</code> depend only on <code>course_id</code>. Every student taking <code>CS101</code> duplicates the title and credits (update/delete anomalies), and you cannot insert a new course with zero students.</p>
+
+<p><strong>Normalized Schema (2NF):</strong></p>
+<pre><code class="language-sql">CREATE TABLE course (
+    course_id    VARCHAR(20) PRIMARY KEY,
+    course_title VARCHAR(120) NOT NULL,
+    credits      SMALLINT NOT NULL
+);
+
+CREATE TABLE enrollment (
+    student_id BIGINT NOT NULL,
+    course_id  VARCHAR(20) NOT NULL REFERENCES course(course_id),
+    grade      CHAR(2),
+    PRIMARY KEY (student_id, course_id)
+);</code></pre>
+<p><strong>Trade-offs:</strong> Adding or renaming a course touches a single row. Reading transcripts with course titles requires a fast PK join from <code>enrollment</code> to <code>course</code>.</p>
+
+<h3 id="3nf">Third Normal Form (3NF) — Eliminate Transitive Dependencies</h3>
+<p><strong>Rule:</strong> Table must be in 2NF, and no non-key attribute may depend on another non-key attribute. Informally: <em>"Every non-key column must depend on the key, the whole key, and nothing but the key."</em></p>
+
+<p><strong>Bad Table:</strong> <code>employee(emp_id, emp_name, dept_id, dept_name, dept_location)</code> where PK = <code>emp_id</code>.</p>
+<p><strong>Problem:</strong> Transitive dependency: <code>emp_id &rarr; dept_id &rarr; (dept_name, dept_location)</code>. Moving the Engineering department to a new building forces updating thousands of employee rows, and deleting the last employee in a new department deletes the department itself.</p>
+
+<p><strong>Normalized Schema (3NF):</strong></p>
+<pre><code class="language-sql">CREATE TABLE department (
+    dept_id       INT PRIMARY KEY,
+    dept_name     VARCHAR(80) NOT NULL,
+    dept_location VARCHAR(80) NOT NULL
+);
+
+CREATE TABLE employee (
+    emp_id   BIGINT PRIMARY KEY,
+    emp_name VARCHAR(100) NOT NULL,
+    dept_id  INT NOT NULL REFERENCES department(dept_id)
+);</code></pre>
+<p><strong>Trade-offs:</strong> Strong integrity and compact <code>employee</code> rows. Slight read cost from joining <code>department</code> (usually cached in InnoDB buffer pool because the table is tiny).</p>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#x1F4A1; Historical Point-in-Time Exception (Unit Price on Order Items)</div>
+  <p>Storing <code>unit_price_at_purchase</code> on <code>order_items</code> looks like it duplicates <code>products.current_price</code>, but it is <strong>not</strong> a 3NF violation! They are two distinct facts: today's catalog price vs the historical price locked in when the order was placed. Never normalize away immutable historical snapshots.</p>
+</div>
+
+<h3 id="bcnf">Boyce-Codd Normal Form (BCNF) — Every Determinant Is a Candidate Key</h3>
+<p><strong>Rule:</strong> A stricter version of 3NF. For <em>every</em> non-trivial functional dependency <code>X &rarr; Y</code>, <code>X</code> must be a <strong>superkey / candidate key</strong>. This catches edge cases where a table has multiple overlapping composite candidate keys.</p>
+
+<p><strong>Bad Table:</strong> <code>student_tutor_subject(student_id, subject, tutor)</code>. Rules: (1) A student can have only one tutor per subject: <code>(student_id, subject) &rarr; tutor</code>. (2) Each tutor teaches <em>only one</em> subject: <code>tutor &rarr; subject</code>.</p>
+<p><strong>Problem:</strong> The table is technically in 3NF (because <code>subject</code> is a prime attribute belonging to a candidate key), yet <code>tutor</code> is <em>not</em> a candidate key and determines <code>subject</code>. If Dr. Roy moves from Physics to Math or loses her last student, redundancy and anomalies occur.</p>
+
+<p><strong>Normalized Schema (BCNF):</strong></p>
+<pre><code class="language-sql">CREATE TABLE tutor_subject (
+    tutor   VARCHAR(80) PRIMARY KEY,
+    subject VARCHAR(80) NOT NULL
+);
+
+CREATE TABLE student_tutor (
+    student_id BIGINT NOT NULL,
+    tutor      VARCHAR(80) NOT NULL REFERENCES tutor_subject(tutor),
+    PRIMARY KEY (student_id, tutor)
+);</code></pre>
+<p><strong>Trade-offs:</strong> Eliminates all FD-based redundancy. Occasionally BCNF decomposition cannot preserve a single cross-table functional dependency constraint (enforcing "one tutor per subject per student" now requires a trigger or composite FK with <code>UNIQUE (tutor, subject)</code>), which is why engineers sometimes stop at 3NF.</p>
+
+<h3 id="4nf">Fourth Normal Form (4NF) — Eliminate Independent Multivalued Dependencies</h3>
+<p><strong>Rule:</strong> Table must be in BCNF and contain no non-trivial <strong>multivalued dependencies (MVDs)</strong>. In plain English, never cram two independent 1:N lists for the same entity into one table.</p>
+
+<p><strong>Bad Table:</strong> <code>consultant_capability(consultant_id, skill, language)</code> where a consultant with 3 skills (<code>Java, SQL, Kafka</code>) and 2 spoken languages (<code>English, Hindi</code>) creates <strong>3 &times; 2 = 6 Cartesian-product rows</strong>.</p>
+<p><strong>Problem:</strong> Adding a 3rd language requires inserting 3 new rows (one per existing skill). Forgetting one row silently corrupts the query "Does this consultant know Java and Spanish?"</p>
+
+<p><strong>Normalized Schema (4NF):</strong></p>
+<pre><code class="language-sql">CREATE TABLE consultant_skill (
+    consultant_id BIGINT NOT NULL,
+    skill         VARCHAR(60) NOT NULL,
+    PRIMARY KEY (consultant_id, skill)
+);
+
+CREATE TABLE consultant_language (
+    consultant_id BIGINT NOT NULL,
+    language      VARCHAR(40) NOT NULL,
+    PRIMARY KEY (consultant_id, language)
+);</code></pre>
+<p><strong>Trade-offs:</strong> Rows grow <em>additively</em> (<code>3 + 2 = 5</code>) instead of <em>multiplicatively</em> (<code>3 &times; 2 = 6</code>). Reading both lists requires two small queries or a union rather than one wide scan.</p>
+
+<h3 id="5nf">Fifth Normal Form (5NF / PJNF) — Eliminate Join Dependencies</h3>
+<p><strong>Rule:</strong> A table is in 5NF (Project-Join Normal Form) if it cannot be losslessly decomposed into three or more smaller tables without losing or inventing spurious rows when joined back together. It addresses cyclic three-way relationships.</p>
+
+<p><strong>Bad Table:</strong> <code>supply_chain(supplier, part, project)</code> where a supplier sells part <code>P</code> to project <code>J</code> <em>whenever</em>: (1) supplier supplies part <code>P</code>, (2) supplier works with project <code>J</code>, and (3) project <code>J</code> uses part <code>P</code>.</p>
+<p><strong>Problem:</strong> If Acme supplies Bolt to Alpha and Beta, adding a new project Gamma that uses Bolts from Acme forces redundant tuples across every valid combination, risking missing rows.</p>
+
+<p><strong>Normalized Schema (5NF):</strong></p>
+<pre><code class="language-sql">CREATE TABLE supplier_part (
+    supplier VARCHAR(60) NOT NULL,
+    part     VARCHAR(60) NOT NULL,
+    PRIMARY KEY (supplier, part)
+);
+
+CREATE TABLE supplier_project (
+    supplier VARCHAR(60) NOT NULL,
+    project  VARCHAR(60) NOT NULL,
+    PRIMARY KEY (supplier, project)
+);
+
+CREATE TABLE project_part (
+    project VARCHAR(60) NOT NULL,
+    part    VARCHAR(60) NOT NULL,
+    PRIMARY KEY (project, part)
+);</code></pre>
+<p><strong>Trade-offs:</strong> Strictly prevents subtle cyclic redundancy, <em>only</em> when the real-world business rule truly behaves as a symmetric three-way join. In most apps, a ternary relationship carries its own attribute (like <code>quantity_shipped</code> or <code>contract_date</code>) and should stay as a single table — decomposing it would actually create false rows on join! Rare in everyday OLTP schemas.</p>
+
+<h2 id="denormalization"><span class="level-tag level-4">Level 4 – Architecture</span> Denormalization &amp; The Production Balance</h2>
+
+<p><strong>Denormalization</strong> is the <em>intentional, measured</em> introduction of redundancy back into a normalized schema to accelerate critical read queries. It is <strong>not</strong> sloppy design — you normalize first to understand the true data invariants, then selectively denormalize only where profiling proves joins or aggregations bottleneck latency.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Normalized (OLTP / Write-Heavy)</th>
+        <th>Denormalized (Read-Heavy / Analytics)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Best Workload</strong></td>
+        <td>Banking ledgers, order creation, inventory updates, SaaS CRUD.</td>
+        <td>Social feeds, product catalogs, dashboards, OLAP star schemas.</td>
+      </tr>
+      <tr>
+        <td><strong>Write Speed</strong></td>
+        <td><strong>Fast:</strong> update one row in one table; small lock footprint.</td>
+        <td><strong>Slower:</strong> must fan-out updates or trigger async workers to sync copies.</td>
+      </tr>
+      <tr>
+        <td><strong>Read Speed</strong></td>
+        <td>Requires multi-table joins (fast with PK indexes, costlier at massive scale).</td>
+        <td><strong>Very Fast:</strong> single-table index seek returns pre-joined display fields.</td>
+      </tr>
+      <tr>
+        <td><strong>Consistency Risk</strong></td>
+        <td>Low — single source of truth enforced by foreign keys.</td>
+        <td>Higher — stale caches, drift between source table and summary columns.</td>
+      </tr>
+      <tr>
+        <td><strong>Storage Footprint</strong></td>
+        <td>Minimal.</td>
+        <td>Larger (duplicated strings, pre-aggregated rollups, JSON snapshots).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Common Safe Denormalization Techniques</h3>
+<ul>
+  <li><strong>Counter Caches / Summary Columns:</strong> Storing <code>likes_count</code> or <code>comment_count</code> directly on the <code>posts</code> table instead of running <code>SELECT COUNT(*) FROM likes WHERE post_id = ?</code> on every feed render.</li>
+  <li><strong>Read-Through Snapshots:</strong> Copying <code>author_name</code> onto a <code>feed_items</code> projection table when profile renames are rare, updated asynchronously via an event bus or outbox pattern.</li>
+  <li><strong>Materialized Views / CQRS Read Models:</strong> Keeping PostgreSQL/MySQL normalized as the authoritative write store while serving heavy search and dashboards from a materialized view, Redis, or Elasticsearch.</li>
+  <li><strong>JSON Columns for Truly Dynamic Attributes:</strong> Storing sparse product specs (<code>{"battery_mah": 5000, "color": "black"}</code>) in <code>JSON</code>/<code>JSONB</code> alongside normalized core columns (<code>product_id, price, sku</code>).</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#x26A0;&#xFE0F; Production Warning — Never Denormalize Blindly</div>
+  <p>Before duplicating a column into another table, verify three things: (1) You have <code>EXPLAIN ANALYZE</code> evidence that the join or aggregation actually misses your latency SLA; (2) A Redis cache or covering index cannot solve it more cheaply; and (3) You have an explicit write/reconciliation path so duplicated data cannot silently drift forever.</p>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why do most production OLTP databases stop at 3NF or BCNF instead of 5NF?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>3NF/BCNF eliminates virtually all everyday Insert, Update, and Delete anomalies</strong> while keeping join depth manageable (2–4 tables per query). 4NF and 5NF only fix rare structural edge cases — independent Cartesian MVDs and symmetric cyclic ternary joins. Over-decomposing schemas when those mathematical constraints do not hold increases join latency and code complexity with zero integrity gain.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Is storing unit_price inside order_items a violation of 3NF?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>No.</strong> It captures a <em>different temporal fact</em>: <code>products.price</code> is the <strong>current</strong> catalog price, whereas <code>order_items.unit_price_at_purchase</code> is the immutable historical price agreed upon at checkout. If you removed it and joined to <code>products.price</code>, raising a product's price next month would retroactively alter last year's invoices.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Explain the difference between 3NF and BCNF in one concrete example.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In 3NF, a non-key attribute cannot depend on another non-key attribute — but a <em>prime</em> attribute (part of a candidate key) is allowed to depend on a non-key attribute. In BCNF, <strong>every determinant must be a candidate key</strong> with no exceptions. In <code>(student, subject, tutor)</code> where each tutor teaches only one subject, <code>tutor &rarr; subject</code> violates BCNF even though 3NF allows it because <code>subject</code> is part of candidate key <code>(student, subject)</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. You have a social feed with 50k reads/sec and 200 writes/sec. How do you balance normalization and denormalization?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Keep the <strong>system of record</strong> (users, posts, follows, likes) strictly normalized in 3NF so writes are simple and bug-free. Then maintain <strong>denormalized read projections</strong> (counter columns like <code>likes_count</code>, materialized fan-out timelines in Redis/read tables) updated asynchronously on write. Add a periodic reconciliation job to catch any counter drift.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="db-normalization">
+  <script type="application/json">
+    {
+      "title": "Normalization & Denormalization Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A table order_items has composite PK (order_id, product_id) and columns (quantity, product_weight_kg). Which normal form is violated?",
+          "options": [
+            "1NF — atomic value violation.",
+            "2NF — partial dependency because product_weight_kg depends only on product_id.",
+            "3NF — transitive dependency between non-key columns.",
+            "4NF — independent multivalued dependency."
+          ],
+          "answer": 1,
+          "explanation": "product_weight_kg depends on only half of the composite primary key (product_id), which is a classic partial dependency violating 2NF."
+        },
+        {
+          "type": "True / False",
+          "question": "A normalized table with a single-column primary key can still violate Third Normal Form (3NF).",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Single-column PKs guarantee 2NF (no partial dependencies), but transitive dependencies like emp_id -> zip_code -> city still violate 3NF."
+        },
+        {
+          "type": "Scenario",
+          "question": "A consultant table stores (consultant_id, programming_skill, spoken_language) where skills and languages are independent sets. Which normal form fixes the Cartesian row explosion?",
+          "options": [
+            "1NF",
+            "2NF",
+            "BCNF",
+            "4NF"
+          ],
+          "answer": 3,
+          "explanation": "Independent multivalued dependencies (consultant_id ->> skill and consultant_id ->> language) are resolved by decomposing into two separate tables under 4NF."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "When is denormalizing a counter column like posts.comment_count most appropriate?",
+          "options": [
+            "Immediately during initial schema design before any queries exist.",
+            "When profiling shows repeated COUNT(*) joins on a high-read, low-write feed miss latency SLAs.",
+            "When the table has fewer than 1,000 rows.",
+            "Whenever you want to remove foreign keys from a banking ledger."
+          ],
+          "answer": 1,
+          "explanation": "Denormalize selectively when real profiling proves a read-heavy bottleneck, and ensure you maintain an explicit update/reconciliation strategy."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Normalize to eliminate anomalies:</strong> 1NF (atomic) &rarr; 2NF (no partial deps) &rarr; 3NF (no transitive deps) &rarr; BCNF (every determinant is a key) &rarr; 4NF (no MVDs) &rarr; 5NF (join deps).</li>
+    <li><strong>OLTP default:</strong> Target <strong>3NF / BCNF</strong> as the source of truth; preserve genuine historical snapshots (like <code>unit_price_at_purchase</code>).</li>
+    <li><strong>Denormalize intentionally:</strong> Add counter caches, read models, or materialized views strictly for proven read-heavy bottlenecks.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/database-design/er-modeling">ER Modeling</a> · <a href="#/chapter/database-design/indexing-internals">Indexing Internals</a> · <a href="#/chapter/database-design/query-optimization">Query Optimization</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/er-modeling">ER Modeling &amp; 6 Real-World Schemas &rarr;</a></li>
+  </ul>
+</div>

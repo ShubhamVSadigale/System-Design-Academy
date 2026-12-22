@@ -1,0 +1,484 @@
+<!-- Phase 4 Structural Pattern 2: Bridge -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Bridge Pattern — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Decouple an <strong>abstraction</strong> from its <strong>implementation</strong> so the two can vary independently.</li>
+      <li><strong>Core Problem:</strong> <em>Cartesian product class explosion</em> — combining M high-level types with N low-level drivers via inheritance produces <strong>M × N</strong> subclasses instead of <strong>M + N</strong>.</li>
+      <li><strong>The "Bridge":</strong> The abstraction holds a <strong>composition reference</strong> (<code>protected final MessageSender sender</code>) to an implementor interface and delegates low-level work across it.</li>
+      <li><strong>Math That Sells It:</strong> 3 alert types × 4 delivery channels = <strong>12 subclasses</strong> with inheritance, vs <strong>3 + 4 = 7 classes</strong> with Bridge!</li>
+      <li><strong>Bridge vs Adapter:</strong> <strong>Bridge</strong> is designed <em>upfront</em> to split two independent dimensions of change. <strong>Adapter</strong> is applied <em>after the fact</em> to make two existing incompatible APIs cooperate.</li>
+      <li><strong>JDK / Real-World Examples:</strong> JDBC (<code>Connection</code>/<code>Statement</code> abstractions bridged to MySQL/PostgreSQL vendor drivers), SLF4J (logging API bridged to Logback/Log4j2).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Identify two independent axes of change early and prevent <strong>M × N subclass explosion</strong> using composition.</li>
+    <li>Structure the <strong>Abstraction / RefinedAbstraction / Implementor / ConcreteImplementor</strong> hierarchy cleanly in Java 17.</li>
+    <li>Explain why <strong>Bridge</strong> differs fundamentally from <strong>Adapter</strong> and <strong>Strategy</strong> even though their UML diagrams look similar.</li>
+    <li>Apply Bridge to real architectures like multi-channel notification engines, JDBC drivers, and cross-platform rendering.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> Escaping the M × N Subclass Explosion</h2>
+
+<p>Imagine you are building an enterprise alerting system. Today you support two alert styles: <code>NormalAlert</code> and <code>UrgentAlert</code>. You deliver them over two channels: <code>Email</code> and <code>Slack</code>. If you reach for inheritance, you write four subclasses: <code>NormalEmailAlert</code>, <code>NormalSlackAlert</code>, <code>UrgentEmailAlert</code>, and <code>UrgentSlackAlert</code>.</p>
+
+<p>Now Product adds <code>DigestAlert</code>, and Platform adds <code>Sms</code> and <code>PagerDuty</code>. Suddenly you need <strong>3 × 4 = 12 subclasses</strong> — and every new alert type forces four new classes, while every new delivery channel forces three new classes! The <strong>Bridge Pattern</strong> collapses that multiplicative matrix into an additive one (<strong>M + N</strong>) by splitting the two independent dimensions into separate hierarchies connected by a composition reference (the <em>bridge</em>).</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📺 Real-World Analogy — Universal Remote Controls &amp; Devices</div>
+  <p>Think of a <strong>Remote Control</strong> (Basic Remote, Advanced Voice Remote) and a <strong>Device</strong> (Sony TV, LG TV, Soundbar). You do not manufacture a hardcoded <code>BasicSonyRemote</code>, <code>VoiceSonyRemote</code>, <code>BasicLgRemote</code>, and <code>VoiceLgRemote</code>. Instead, the remote holds a reference to a generic <em>Device</em> interface (volume up, power toggle) and sends signals across that bridge. Manufacturers can invent new remote layouts and new TV brands completely independently.</p>
+</div>
+
+<h2 id="problem-statement">Problem Statement &amp; Before (Naive Java)</h2>
+
+<p>When both <em>what you are notifying</em> (urgency/formatting policy) and <em>how you deliver it</em> (SMTP, Slack webhook, SMS) are baked into one inheritance tree, every combination becomes its own class:</p>
+
+<pre><code class="language-java">// Naive approach: 2 alert types × 2 channels = 4 rigid subclasses (M × N explosion!)
+abstract class NaiveAlert {
+    abstract void send(String recipient, String body);
+}
+
+class NormalEmailAlert extends NaiveAlert {
+    @Override void send(String recipient, String body) {
+        System.out.println("[Email] " + recipient + ": " + body);
+    }
+}
+
+class UrgentEmailAlert extends NaiveAlert {
+    @Override void send(String recipient, String body) {
+        System.out.println("[Email] [URGENT] " + recipient + ": " + body.toUpperCase());
+    }
+}
+
+class NormalSlackAlert extends NaiveAlert {
+    @Override void send(String recipient, String body) {
+        System.out.println("[Slack] #" + recipient + ": " + body);
+    }
+}
+
+class UrgentSlackAlert extends NaiveAlert {
+    @Override void send(String recipient, String body) {
+        System.out.println("[Slack] @channel [URGENT] #" + recipient + ": " + body.toUpperCase());
+    }
+}</code></pre>
+
+<p>Adding a single <code>Sms</code> channel forces you to create <code>NormalSmsAlert</code> and <code>UrgentSmsAlert</code>. Changing the urgent formatting rule forces you to edit <em>every</em> urgent subclass across every channel.</p>
+
+<h2 id="understanding-pattern"><span class="level-tag level-2">Level 2 – Technical</span> Understanding the Bridge Pattern</h2>
+
+<p>Bridge favors <strong>composition over inheritance</strong> by turning the secondary dimension into an injected interface:</p>
+
+<ul>
+  <li><strong>Dimension 1 — Abstraction Hierarchy (Urgency/Policy):</strong> <code>AlertNotification</code> defines the high-level contract and holds <code>protected final MessageSender sender</code>. Refined abstractions (<code>NormalAlert</code>, <code>UrgentAlert</code>) add formatting, retries, or escalation rules.</li>
+  <li><strong>Dimension 2 — Implementor Hierarchy (Delivery Channel):</strong> <code>MessageSender</code> defines primitive delivery operations. Concrete implementors (<code>EmailSender</code>, <code>SlackSender</code>, <code>SmsSender</code>) handle protocol specifics.</li>
+  <li><strong>Bridge vs Adapter:</strong> Both wrap an object and delegate calls, but <em>timing and intent</em> differ completely. You design <strong>Bridge</strong> proactively so two hierarchies can grow freely; you apply <strong>Adapter</strong> retroactively to reconcile incompatible existing APIs.</li>
+</ul>
+
+<h2 id="participants">Pattern Participants</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Java Element</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Abstraction</strong></td>
+        <td><code>AlertNotification</code></td>
+        <td>Holds the bridge reference to <code>MessageSender</code> and defines high-level notification behavior.</td>
+      </tr>
+      <tr>
+        <td><strong>Refined Abstraction</strong></td>
+        <td><code>NormalAlert</code>, <code>UrgentAlert</code></td>
+        <td>Extends alert semantics (e.g., uppercasing, adding priority headers, repeating critical alerts).</td>
+      </tr>
+      <tr>
+        <td><strong>Implementor</strong></td>
+        <td><code>MessageSender</code></td>
+        <td>Interface for low-level channel delivery primitives (<code>deliver(target, subject, body)</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Implementor</strong></td>
+        <td><code>EmailSender</code>, <code>SlackSender</code>, <code>SmsSender</code></td>
+        <td>Implements channel-specific transport logic independently of alert types.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Bridge Pattern — Alert Urgency × Delivery Channel",
+      "subtitle": "Click any class to see how composition bridges AlertNotification to MessageSender without M × N subclasses",
+      "classes": [
+        {
+          "id": "sender",
+          "name": "MessageSender",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+deliver(recipient: String, title: String, body: String): void"],
+          "responsibility": "Implementor interface representing the delivery channel axis."
+        },
+        {
+          "id": "abs",
+          "name": "AlertNotification",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": ["#sender: MessageSender"],
+          "methods": ["+notify(recipient: String, message: String): void"],
+          "responsibility": "Abstraction holding the composition bridge to MessageSender."
+        },
+        {
+          "id": "normal",
+          "name": "NormalAlert",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+notify(recipient: String, message: String): void"],
+          "responsibility": "Refined Abstraction sending standard informational alerts."
+        },
+        {
+          "id": "urgent",
+          "name": "UrgentAlert",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+notify(recipient: String, message: String): void"],
+          "responsibility": "Refined Abstraction escalating critical alerts with [URGENT] tag and retry behavior."
+        },
+        {
+          "id": "email",
+          "name": "EmailSender",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+deliver(recipient: String, title: String, body: String): void"],
+          "responsibility": "Concrete Implementor sending alerts over SMTP email."
+        },
+        {
+          "id": "slack",
+          "name": "SlackSender",
+          "layer": "entity",
+          "attributes": [],
+          "methods": ["+deliver(recipient: String, title: String, body: String): void"],
+          "responsibility": "Concrete Implementor posting alerts to Slack channels via webhook."
+        }
+      ],
+      "relations": [
+        { "from": "abs", "to": "sender", "type": "aggregation", "label": "bridge" },
+        { "from": "normal", "to": "abs", "type": "extends", "label": "extends" },
+        { "from": "urgent", "to": "abs", "type": "extends", "label": "extends" },
+        { "from": "email", "to": "sender", "type": "implements", "label": "implements" },
+        { "from": "slack", "to": "sender", "type": "implements", "label": "implements" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">Execution Flow &amp; Step-by-Step Animation</h2>
+
+<p>Watch how an <code>UrgentAlert</code> delegates across the <code>MessageSender</code> bridge to either <code>EmailSender</code> or <code>SlackSender</code> with zero subclass multiplication:</p>
+
+<div data-widget="anim-dp-bridge"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.Objects;
+
+public class BridgePatternDemo {
+
+    // Implementor hierarchy: HOW the message is delivered
+    interface MessageSender {
+        void deliver(String recipient, String title, String body);
+    }
+
+    static class EmailSender implements MessageSender {
+        @Override
+        public void deliver(String recipient, String title, String body) {
+            System.out.println("  [SMTP Email] To=" + recipient + " | Subject=\"" + title + "\" | Body=\"" + body + "\"");
+        }
+    }
+
+    static class SlackSender implements MessageSender {
+        @Override
+        public void deliver(String recipient, String title, String body) {
+            System.out.println("  [Slack Webhook] #" + recipient + " | *" + title + "* " + body);
+        }
+    }
+
+    static class SmsSender implements MessageSender {
+        @Override
+        public void deliver(String recipient, String title, String body) {
+            System.out.println("  [Twilio SMS] " + recipient + " =&gt; " + title + ": " + body);
+        }
+    }
+
+    // Abstraction hierarchy: WHAT the alert means &amp; its policy
+    static abstract class AlertNotification {
+        protected final MessageSender sender; // &lt;-- THE BRIDGE
+
+        protected AlertNotification(MessageSender sender) {
+            this.sender = Objects.requireNonNull(sender, "sender must not be null");
+        }
+
+        public abstract void notify(String recipient, String message);
+    }
+
+    static class NormalAlert extends AlertNotification {
+        NormalAlert(MessageSender sender) {
+            super(sender);
+        }
+
+        @Override
+        public void notify(String recipient, String message) {
+            sender.deliver(recipient, "Info", message);
+        }
+    }
+
+    static class UrgentAlert extends AlertNotification {
+        UrgentAlert(MessageSender sender) {
+            super(sender);
+        }
+
+        @Override
+        public void notify(String recipient, String message) {
+            String escalated = message.toUpperCase() + " — immediate action required";
+            sender.deliver(recipient, "URGENT", escalated);
+        }
+    }
+
+    public static void main(String[] args) {
+        AlertNotification normalEmail = new NormalAlert(new EmailSender());
+        AlertNotification urgentEmail = new UrgentAlert(new EmailSender());
+        AlertNotification urgentSlack = new UrgentAlert(new SlackSender());
+        AlertNotification urgentSms   = new UrgentAlert(new SmsSender());
+
+        System.out.println("1. Normal alert via Email:");
+        normalEmail.notify("ops@acme.io", "Nightly backup completed.");
+
+        System.out.println("2. Urgent alert via Email:");
+        urgentEmail.notify("oncall@acme.io", "Payment DB CPU at 98%");
+
+        System.out.println("3. Same Urgent alert bridged to Slack:");
+        urgentSlack.notify("incidents", "Payment DB CPU at 98%");
+
+        System.out.println("4. Same Urgent alert bridged to SMS:");
+        urgentSms.notify("+1-555-0199", "Payment DB CPU at 98%");
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code>1. Normal alert via Email:
+  [SMTP Email] To=ops@acme.io | Subject="Info" | Body="Nightly backup completed."
+2. Urgent alert via Email:
+  [SMTP Email] To=oncall@acme.io | Subject="URGENT" | Body="PAYMENT DB CPU AT 98% — immediate action required"
+3. Same Urgent alert bridged to Slack:
+  [Slack Webhook] #incidents | *URGENT* PAYMENT DB CPU AT 98% — immediate action required
+4. Same Urgent alert bridged to SMS:
+  [Twilio SMS] +1-555-0199 =&gt; URGENT: PAYMENT DB CPU AT 98% — immediate action required</code></pre>
+
+<h2 id="walkthrough">Code Walkthrough &amp; After vs Before Comparison</h2>
+
+<p>Notice how clean the growth curve becomes: adding <code>SmsSender</code> required <strong>one class</strong> — zero edits to <code>NormalAlert</code> or <code>UrgentAlert</code>. Adding a future <code>DigestAlert</code> requires <strong>one class</strong> — it immediately works across Email, Slack, and SMS.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric (M Alert Types, N Channels)</th>
+        <th>Before (Inheritance)</th>
+        <th>After (Bridge)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Class Count (M=3, N=4)</strong></td>
+        <td>12 concrete subclasses (M × N)</td>
+        <td>7 classes (M + N)</td>
+      </tr>
+      <tr>
+        <td><strong>Adding a 5th Channel</strong></td>
+        <td>Write 3 new subclasses</td>
+        <td>Write 1 <code>MessageSender</code> class</td>
+      </tr>
+      <tr>
+        <td><strong>Runtime Swapping</strong></td>
+        <td>Impossible (bound at compile time)</td>
+        <td>Pass any <code>MessageSender</code> at runtime</td>
+      </tr>
+      <tr>
+        <td><strong>Editing Urgent Policy</strong></td>
+        <td>Edit every <code>Urgent*Alert</code> class</td>
+        <td>Edit <code>UrgentAlert</code> once</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid-principles">How Bridge Aligns with SOLID Principles</h2>
+
+<ul>
+  <li><strong>Single Responsibility Principle (SRP):</strong> High-level alert semantics live in <code>AlertNotification</code>; transport details live in <code>MessageSender</code>.</li>
+  <li><strong>Open/Closed Principle (OCP):</strong> New alert types and new delivery channels can both be introduced independently without modifying existing classes.</li>
+  <li><strong>Dependency Inversion Principle (DIP):</strong> High-level alert policy depends on the <code>MessageSender</code> abstraction, never concrete SMTP or Slack code.</li>
+</ul>
+
+<h2 id="real-world">Real-World Applications (JDK &amp; Enterprise)</h2>
+
+<ul>
+  <li><strong>Java JDBC API:</strong> <code>java.sql.Connection</code>, <code>Statement</code>, and <code>PreparedStatement</code> form the abstraction side; vendor drivers (<code>mysql-connector-j</code>, PostgreSQL JDBC, Oracle JDBC) implement the bridge side independently.</li>
+  <li><strong>SLF4J Logging Facade/Bridge:</strong> Application code calls SLF4J's <code>Logger</code> abstraction while Logback, Log4j2, or <code>java.util.logging</code> provide the underlying backend implementation.</li>
+  <li><strong>Cross-Platform UI Toolkits (AWT Peer Architecture):</strong> Abstract widgets (<code>Button</code>, <code>Window</code>) delegate native OS drawing to platform-specific peer implementations (Windows, macOS, X11).</li>
+  <li><strong>Multi-Region Cloud Storage SDKs:</strong> High-level storage policies (versioned, encrypted, archival) bridged over concrete S3, GCS, or Azure Blob transport clients.</li>
+</ul>
+
+<h2 id="pros-cons">Advantages, Trade-offs &amp; When to Use / Avoid</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Pros &amp; When to Use</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Eliminates <strong>M × N class explosion</strong> when two orthogonal dimensions evolve independently.</li>
+      <li>Hides concrete platform/driver details from client code.</li>
+      <li>Lets you bind or switch implementations at runtime.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Cons &amp; When to Avoid</h4>
+    <ul style="font-size:0.88rem;">
+      <li>Adds design complexity and an extra level of indirection.</li>
+      <li><strong>Avoid</strong> if a class only varies along <em>one</em> dimension — a simple interface or Strategy suffices.</li>
+      <li><strong>Avoid</strong> premature abstraction when you only have one concrete implementation and no clear second axis.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="related-patterns">Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/adapter"><strong>Adapter:</strong></a> Reconciles <em>existing incompatible</em> interfaces after the fact; Bridge separates two dimensions <em>by design upfront</em>.</li>
+  <li><a href="#/chapter/design-patterns/strategy"><strong>Strategy:</strong></a> Similar UML composition, but Strategy swaps an <em>interchangeable algorithm</em> inside a single context class; Bridge connects two full <em>class hierarchies</em> (RefinedAbstractions × ConcreteImplementors).</li>
+  <li><a href="#/chapter/design-patterns/abstract-factory"><strong>Abstract Factory:</strong></a> Often used to construct and wire compatible Bridge abstractions and implementors together.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Bridge Mistakes</div>
+  <ul>
+    <li><strong>Confusing Bridge with Adapter:</strong> In interviews, emphasize <em>when</em> each is applied: Bridge is upfront architectural decoupling; Adapter is retroactive compatibility.</li>
+    <li><strong>Splitting tightly coupled concerns:</strong> If the two dimensions always change together in the same PR, splitting them into a Bridge adds indirection without decoupling benefit.</li>
+    <li><strong>Letting channel specifics leak upward:</strong> Avoid adding <code>getSlackThreadId()</code> to <code>MessageSender</code>; keep the Implementor contract minimal and generic.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. What is the single biggest difference between Bridge and Adapter?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Intent and lifecycle timing.</strong> <strong>Bridge</strong> is designed <em>upfront</em> to split two independent dimensions of change (e.g., alert urgency × delivery channel) so both hierarchies can evolve without M × N subclasses. <strong>Adapter</strong> is applied <em>retroactively</em> to wrap an existing incompatible class so it matches an interface your client already expects.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. If you have 4 report formats and 5 export targets, how many concrete classes do you need with Inheritance vs Bridge?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>With naive inheritance you need <strong>4 × 5 = 20 subclasses</strong> (every combination hardcoded). With Bridge you need only <strong>4 + 5 = 9 concrete classes</strong> (4 refined report abstractions + 5 concrete exporters), connected via one composition reference.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How is Bridge different from Strategy if both use composition and delegate to an interface?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Structurally they look alike, but <strong>Strategy</strong> (Behavioral) swaps an interchangeable algorithm inside a typically single Context class (e.g., <code>CheckoutService</code> choosing a discount formula). <strong>Bridge</strong> (Structural) decouples <em>two parallel hierarchies</em> (abstraction subclasses AND implementor subclasses) that both evolve independently.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-bridge">
+  <script type="application/json">
+    {
+      "title": "Bridge Pattern Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "You have 3 payment workflows and 4 regional bank drivers. Using the Bridge pattern instead of inheritance reduces concrete subclasses from:",
+          "options": [
+            "12 down to 7",
+            "12 down to 4",
+            "7 down to 3",
+            "16 down to 8"
+          ],
+          "answer": 0,
+          "explanation": "Bridge turns M × N (3 × 4 = 12) multiplicative subclasses into M + N (3 + 4 = 7) additive classes."
+        },
+        {
+          "type": "True / False",
+          "question": "The Bridge pattern is primarily used to make two already-written, incompatible legacy libraries work together.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Making incompatible existing libraries work together is the Adapter pattern. Bridge is designed upfront to separate two independent dimensions of change."
+        },
+        {
+          "type": "Scenario",
+          "question": "In Java's JDBC architecture, PreparedStatement/Connection represent the abstraction side while MySQL and PostgreSQL drivers supply the implementation side. Which pattern enables this separation?",
+          "options": [
+            "Singleton",
+            "Bridge",
+            "Memento",
+            "Flyweight"
+          ],
+          "answer": 1,
+          "explanation": "JDBC bridges high-level SQL APIs to vendor-specific database drivers so application code and database drivers evolve independently."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "When should you AVOID introducing the Bridge pattern?",
+          "options": [
+            "When you have two clearly orthogonal axes like UI Theme × OS Platform.",
+            "When there is only one implementation and only one axis of change.",
+            "When subclass counts are growing multiplicatively (M × N).",
+            "When you need to swap transport channels independently of alert urgency."
+          ],
+          "answer": 1,
+          "explanation": "With only one axis of change and one implementation, Bridge adds unnecessary indirection. Wait until two genuinely independent axes exist."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">Practice Exercise</h2>
+<div class="card">
+  <p><strong>Challenge:</strong> Design a cross-platform Shape drawing engine with two independent axes: <code>Shape</code> (<code>Circle</code>, <code>Rectangle</code>) and <code>Renderer</code> (<code>VectorRenderer</code>, <code>RasterRenderer</code>). Write the Java 17 classes using Bridge so calling <code>new Circle(new VectorRenderer(), 5).draw()</code> prints vector drawing instructions, and switching to <code>RasterRenderer</code> requires zero changes to <code>Circle</code>.</p>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Bridge splits two independent dimensions</strong> via composition, turning <strong>M × N</strong> class explosion into <strong>M + N</strong>.</li>
+    <li>Use Bridge <em>upfront</em> for orthogonal hierarchies; use <a href="#/chapter/design-patterns/adapter">Adapter</a> <em>retroactively</em> for incompatible legacy APIs.</li>
+    <li>Keep the Implementor interface focused on primitive operations so new refined abstractions stay expressive and clean.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/adapter">Adapter</a> · <a href="#/chapter/design-patterns/strategy">Strategy</a> · <a href="#/chapter/design-patterns/abstract-factory">Abstract Factory</a> · <a href="#/chapter/oop/composition-vs-inheritance">Composition vs Inheritance</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/composite">Structural: Composite →</a></li>
+  </ul>
+</div>

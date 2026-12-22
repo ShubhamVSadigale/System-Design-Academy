@@ -1,0 +1,297 @@
+<!-- Fundamentals Chapter 10: Maintainability -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Maintainability — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>Why It Dominates Cost:</strong> The majority of a software system's total cost happens <em>after</em> initial launch—fixing bugs, adapting to new rules, upgrading dependencies, and investigating incidents.</li>
+      <li><strong>Three Pillars (DDIA):</strong> <em>Operability</em> (easy for ops to monitor, deploy, roll back), <em>Simplicity</em> (manage complexity via clean abstractions), <em>Evolvability</em> (easy to change features &amp; schemas safely).</li>
+      <li><strong>Key Enablers:</strong> Structured logging + correlation IDs + metrics/traces, CI/CD + automated tests, zero-downtime expand/contract DB migrations, clear module boundaries, ADRs, and API versioning.</li>
+      <li><strong>Warning Sign:</strong> When a 10-line feature requires editing 9 services and holding a 2-hour release war room, maintainability has collapsed.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Explain the three pillars of maintainability: <strong>operability</strong>, <strong>simplicity</strong>, and <strong>evolvability</strong>.</li>
+    <li>Design systems that engineers can diagnose in minutes using metrics, structured logs, and distributed traces.</li>
+    <li>Apply safe schema and API evolution techniques (expand/contract migrations, backward compatibility).</li>
+    <li>Spot accidental complexity early before it paralyzes product delivery.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Introduction: Building for the Next Five Years, Not Just Launch Day</h2>
+<div class="deep-dive-only">
+  <p>Shipping version 1.0 of a product takes months; living with it, adapting it to market shifts, patching vulnerabilities, and fixing 2:00 AM incidents lasts <em>years</em>. Industry experience consistently shows that ongoing maintenance consumes far more engineering time and budget than initial construction.</p>
+  <p><strong>Maintainability</strong> is how easily a team can understand, operate, debug, modify, and extend a system safely without introducing regressions or burning out engineers.</p>
+
+  <h2 id="beginner-explanation">Beginner Explanation</h2>
+  <p>Martin Kleppmann breaks maintainability into three plain-English questions:</p>
+  <ul>
+    <li><strong>Operability:</strong> "Can we tell when it's unhealthy, deploy safely at noon, and roll back in 60 seconds?"</li>
+    <li><strong>Simplicity:</strong> "Can a newly hired engineer trace a request without reading 14 tribal-knowledge Slack threads?"</li>
+    <li><strong>Evolvability:</strong> "Can we add a new payment method or rename a database column next quarter without taking the website offline?"</li>
+  </ul>
+  <p>Notice the subtle truth: a system that runs fast today yet requires heroic late-night patches for every minor text change is a failing architecture.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🍽️ Real-World Analogy — Commercial Kitchen Layout &amp; Labeling</div>
+    <p>Two restaurants might cook equally tasty food on opening night. Kitchen A hides unlabeled spice jars in random cabinets, runs plumbing behind concrete walls, and expects one veteran chef to remember every quirk. Kitchen B uses labeled stations, standardized prep lists, removable panels over pipes, grease-trap sensors, and clear shift handoff checklists. When business doubles or a chef takes vacation, Kitchen B keeps humming while Kitchen A descends into chaos.</p>
+  </div>
+</div>
+
+<h2 id="technical-explanation"><span class="level-tag level-2">Level 2 – Technical</span> Engineering Levers for Long-Term Maintainability</h2>
+<div class="deep-dive-only">
+  <p>Four concrete engineering practices turn maintainability from a vague wish into measurable reality:</p>
+  <ol>
+    <li><strong>Observability (The Three Signals):</strong> <em>Metrics</em> tell you <strong>what</strong> is broken (e.g., error rate jumped to 4%), <em>Logs</em> (structured JSON with <code>traceId</code>) tell you <strong>why</strong>, and <em>Distributed Traces</em> show <strong>where</strong> across hops time or failures occurred.</li>
+    <li><strong>Eliminating Accidental Complexity:</strong> Essential complexity comes from the real business domain (e.g., tax laws). Accidental complexity comes from self-inflicted choices (e.g., unnecessary microservices, brittle custom protocols). Hide accidental friction behind clean, well-tested abstractions.</li>
+    <li><strong>Zero-Downtime Expand/Contract Migrations:</strong> Never rename or drop a live DB column directly while old code pods still query it. Instead: <em>(1) Expand</em>—add the new nullable column; <em>(2) Dual-write &amp; backfill</em>; <em>(3) Switch reads</em> to the new column; <em>(4) Contract</em>—drop the old column in a later release.</li>
+    <li><strong>API Versioning &amp; Contract Safety:</strong> Add optional fields freely; never repurpose or remove existing fields without deprecation windows and versioning (<code>/v1</code> → <code>/v2</code>) plus consumer contract tests.</li>
+  </ol>
+
+  <h2 id="internal-working">Internal Working: Zero-Downtime Column Rename Step-by-Step</h2>
+  <p>Watch how rolling deployments remain 100% online across four tiny backward-compatible releases:</p>
+  <ol>
+    <li><strong>Release 1 (DB):</strong> Add <code>full_name</code> alongside legacy <code>name</code> (nullable). Old pods keep working untouched.</li>
+    <li><strong>Release 2 (App):</strong> Deploy code writing both <code>name</code> and <code>full_name</code>; run an idempotent batched backfill job for older rows.</li>
+    <li><strong>Release 3 (App):</strong> Switch reads to <code>full_name</code> and stop writing <code>name</code> once backfill hits 100% and parity checks pass.</li>
+    <li><strong>Release 4 (DB):</strong> Drop legacy <code>name</code> after confirming zero queries reference it. Any intermediate step rolls back safely!</li>
+  </ol>
+</div>
+
+<h2 id="architecture-diagram">Visual Pillar Map: The 3 Pillars of Maintainability</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 265" width="100%" role="img" aria-label="Diagram illustrating the three pillars of maintainability: Operability, Simplicity, and Evolvability, plus DORA outcome metrics" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <rect x="12" y="12" width="796" height="241" rx="14" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+        <text x="32" y="38" fill="var(--text-muted)" font-size="12" font-weight="600">THREE PILLARS OF MAINTAINABILITY (AND HOW TEAMS MEASURE THEM)</text>
+
+        <!-- Pillar 1 -->
+        <rect x="34" y="60" width="234" height="122" rx="10" fill="rgba(6,182,212,0.12)" stroke="var(--accent-cyan)" stroke-width="1.7"/>
+        <text x="151" y="86" text-anchor="middle" fill="var(--accent-cyan)" font-size="13" font-weight="700">1. Operability</text>
+        <text x="50" y="110" fill="var(--text-primary)" font-size="11.5">• Metrics, Logs &amp; Traces</text>
+        <text x="50" y="129" fill="var(--text-primary)" font-size="11.5">• Clear Runbooks &amp; Alerts</text>
+        <text x="50" y="148" fill="var(--text-primary)" font-size="11.5">• Automated CI/CD &amp; Rollback</text>
+        <text x="50" y="167" fill="var(--text-primary)" font-size="11.5">• Predictable Safe Defaults</text>
+
+        <!-- Pillar 2 -->
+        <rect x="293" y="60" width="234" height="122" rx="10" fill="rgba(16,185,129,0.12)" stroke="var(--accent-emerald)" stroke-width="1.7"/>
+        <text x="410" y="86" text-anchor="middle" fill="var(--accent-emerald)" font-size="13" font-weight="700">2. Simplicity</text>
+        <text x="309" y="110" fill="var(--text-primary)" font-size="11.5">• Cohesive Module Boundaries</text>
+        <text x="309" y="129" fill="var(--text-primary)" font-size="11.5">• Clean Abstractions (No Over-Kill)</text>
+        <text x="309" y="148" fill="var(--text-primary)" font-size="11.5">• Self-Documenting Contracts</text>
+        <text x="309" y="167" fill="var(--text-primary)" font-size="11.5">• Versioned ADRs ("Why")</text>
+
+        <!-- Pillar 3 -->
+        <rect x="552" y="60" width="234" height="122" rx="10" fill="rgba(168,85,247,0.12)" stroke="var(--accent-purple)" stroke-width="1.7"/>
+        <text x="669" y="86" text-anchor="middle" fill="var(--accent-purple)" font-size="13" font-weight="700">3. Evolvability</text>
+        <text x="568" y="110" fill="var(--text-primary)" font-size="11.5">• Expand/Contract DB Changes</text>
+        <text x="568" y="129" fill="var(--text-primary)" font-size="11.5">• Backward-Compatible APIs</text>
+        <text x="568" y="148" fill="var(--text-primary)" font-size="11.5">• Feature Flags &amp; Canaries</text>
+        <text x="568" y="167" fill="var(--text-primary)" font-size="11.5">• Fast Deterministic Tests</text>
+
+        <!-- Bottom bar: DORA metrics -->
+        <rect x="34" y="198" width="752" height="38" rx="8" fill="rgba(245,158,11,0.1)" stroke="var(--accent-amber)" stroke-width="1.4"/>
+        <text x="410" y="221" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="600">Measured Outcome (DORA): Deploy Frequency · Lead Time for Changes · Change Failure Rate · Mean Time to Restore (MTTR)</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="real-world-examples"><span class="level-tag level-3">Level 3 – Practical</span> Correlation IDs for Instant Incident Debugging in Spring Boot</h2>
+<div class="deep-dive-only">
+  <p>A tiny servlet filter that propagates <code>X-Request-Id</code> into SLF4J's <code>MDC</code> lets engineers trace one user's broken checkout across every log line in seconds—and cleans up afterward so pooled threads never leak stale IDs:</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java</span><span>CorrelationIdFilter.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>@Component
+public class CorrelationIdFilter extends OncePerRequestFilter {
+    private static final String HEADER = "X-Request-Id";
+    private static final String MDC_KEY = "requestId";
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res,
+                                    FilterChain chain) throws ServletException, IOException {
+        String requestId = Optional.ofNullable(req.getHeader(HEADER))
+                .filter(id -&gt; !id.isBlank())
+                .orElseGet(() -&gt; UUID.randomUUID().toString());
+        MDC.put(MDC_KEY, requestId);
+        res.setHeader(HEADER, requestId); // Echo back so clients &amp; support share one ID
+        try {
+            chain.doFilter(req, res);
+        } finally {
+            MDC.remove(MDC_KEY); // Critical: Tomcat reuses worker threads!
+        }
+    }
+}</code></pre>
+  </div>
+  <p>Echoing <code>X-Request-Id</code> on the response lets customer support paste a single token directly into Kibana or Grafana Loki instead of grepping timestamps blindly.</p>
+</div>
+
+<h2 id="trade-offs">Comparisons: Maintainable vs. Hard-to-Maintain Systems</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Signal</th>
+        <th>Low Maintainability</th>
+        <th>High Maintainability</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>DB Column Change</strong></td>
+        <td>Destructive ALTER during midnight downtime</td>
+        <td>Expand/contract rolling release with zero downtime</td>
+      </tr>
+      <tr>
+        <td><strong>Bug Diagnosis</strong></td>
+        <td>"Cannot reproduce; check random SSH logs"</td>
+        <td>Click <code>traceId</code> → inspect span latency &amp; structured logs</td>
+      </tr>
+      <tr>
+        <td><strong>Feature Delivery</strong></td>
+        <td>Coordinated 6-service lockstep deployment</td>
+        <td>Independent PR with feature flag &amp; canary rollout</td>
+      </tr>
+      <tr>
+        <td><strong>Onboarding</strong></td>
+        <td>Weeks memorizing hidden gotchas</td>
+        <td>1-line local setup, clean README, short ADRs</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Distributed monoliths:</strong> Splitting code into 20 microservices that share one database schema—giving you ALL the network overhead of microservices with NONE of the independent deployability!</li>
+    <li><strong>Over-DRYing unrelated domains:</strong> Forcing two distinct business concepts (e.g., Shipping Address and Billing Address) into one hyper-generic abstraction creates fragile coupling.</li>
+    <li><strong>Alert fatigue:</strong> Paging humans on non-actionable CPU blips teaches teams to ignore alerts right before a real outage hits. Page only on user-facing symptom SLO burns.</li>
+  </ul>
+</div>
+
+<h2 id="pros-cons">Strengths &amp; Costs of Prioritizing Maintainability</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Benefits</div>
+    <ul>
+      <li>Sustains fast, predictable feature velocity as codebase and team grow.</li>
+      <li>Slashes incident MTTR via clear telemetry and instant rollbacks.</li>
+      <li>Lowers long-term hiring ramp-up cost and engineer burnout.</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Trade-Offs</div>
+    <ul>
+      <li>CI/CD, structured logging, and expand/contract migrations add modest upfront effort.</li>
+      <li>Over-abstracting too early ("just in case" interfaces) hurts simplicity instead of helping it.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How do you rename or change a heavily used database column with zero downtime?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use the <strong>Expand/Contract pattern</strong> across four backward-compatible steps: (1) add the new nullable column, (2) update code to dual-write both columns and backfill historical rows in throttled batches, (3) verify parity and switch reads to the new column, then (4) stop writing and drop the old column in a later deploy. Never run a blocking destructive rename while old pods are live.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. What is a "distributed monolith" and why is it worse than a clean monolith?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>It's a fleet of separate microservices that are still tightly coupled at runtime or schema level—meaning changing one feature forces coordinated simultaneous releases across several services. It combines the <em>worst</em> of both worlds: lockstep deployment friction plus network latency, distributed debugging, and partial failure modes.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why should teams alert on SLO burn rates / user symptoms rather than raw CPU spikes?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>High CPU during a batch job that leaves user latency healthy shouldn't wake someone at 3:00 AM. Alerting on <em>symptoms</em> (error rate, P99 latency breach, queue lag exceeding SLO) ensures pages fire only when customers are genuinely hurt—while keeping CPU/disk dashboards handy for diagnosis and capacity planning.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. In the CorrelationIdFilter code, why is MDC.remove() inside a finally block mandatory?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Servlet containers like Tomcat reuse worker threads across requests. <code>MDC</code> uses a <code>ThreadLocal</code> map under the hood; forgetting <code>remove()</code> inside <code>finally</code> leaves the previous user's <code>requestId</code> attached when an exception occurs or a health probe skips setting a header, polluting unrelated logs.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="fundamentals-maintainability">
+  <script type="application/json">
+    {
+      "title": "Maintainability — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which trio makes up the classic maintainability pillars?",
+          "options": [
+            "Sharding, Compression, Replication",
+            "Operability, Simplicity, Evolvability",
+            "TCP, UDP, HTTP",
+            "CPU, RAM, Disk"
+          ],
+          "answer": 1,
+          "explanation": "Operability (easy to run & debug), Simplicity (low accidental complexity), and Evolvability (easy to change safely) define long-term maintainability."
+        },
+        {
+          "type": "True / False",
+          "question": "Renaming a live production PostgreSQL column directly in one migration while rolling out new app pods is safe for zero-downtime systems.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. During a rolling deploy, old pods still query the old column name and immediately throw SQL errors. Use the backward-compatible expand/contract pattern instead."
+        },
+        {
+          "type": "Scenario",
+          "question": "A company splits its app into 14 microservices, yet every feature still requires deploying 5 services together in strict sequence because they share the same SQL tables. What anti-pattern did they build?",
+          "options": ["Modular monolith", "Distributed monolith", "Event-driven CQRS", "Cell-based architecture"],
+          "answer": 1,
+          "explanation": "Services sharing schemas and lockstep releases lose independent deployability while gaining network failure modes—classic distributed monolith."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which observability setup best lets engineers diagnose why 2% of checkout requests suddenly take 4 seconds across 6 services?",
+          "options": [
+            "Only print System.out.println messages with no timestamps or IDs.",
+            "Export aggregated metrics + structured JSON logs + distributed tracing propagated via traceId/requestId.",
+            "Disable logging in production to save disk.",
+            "Page on-call engineers every time CPU exceeds 50%."
+          ],
+          "answer": 1,
+          "explanation": "Metrics detect the spike, distributed tracing pinpoints the exact slow service span, and structured logs with traceId expose the root error context."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Maintainability governs long-term speed and cost via <strong>operability</strong>, <strong>simplicity</strong>, and <strong>evolvability</strong>.</li>
+    <li>Invest early in observability (metrics, structured logs, traces), ADRs, backward-compatible API/schema changes, and symptom-based alerts.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Concepts:</strong> <a href="#/chapter/fundamentals/dev-vs-design">Dev vs System Design</a> · <a href="#/chapter/fundamentals/reliability">Reliability</a> · <a href="#/chapter/fundamentals/performance">Performance</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Move on to <a href="#/chapter/fundamentals/performance">Performance</a> to master holistic resource profiling, bottleneck analysis, and the difference between response speed and capacity.</p>

@@ -1,0 +1,303 @@
+<!-- Phase 5 Database Design: Query Optimization & Execution Engine -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#x26A1; Query Optimization — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>SQL Pipeline:</strong> Parse &rarr; Syntax/Semantic Validate &rarr; Rewrite &rarr; Cost-Based Optimize (stats &amp; histograms) &rarr; Plan Generation &rarr; Execute.</li>
+      <li><strong>3 Join Algorithms:</strong> <em>Nested-Loop</em> (small outer + indexed inner — OLTP king), <em>Hash Join</em> (equi-joins on unindexed/large sets — builds hash table in RAM), <em>Sort-Merge Join</em> (pre-sorted inputs or huge range joins).</li>
+      <li><strong>Pushdowns:</strong> <em>Predicate pushdown</em> filters rows as early as possible (before joins/shuffles); <em>Projection pushdown</em> reads only needed columns (avoid <code>SELECT *</code>).</li>
+      <li><strong>Prepared &amp; Parameterized Queries:</strong> Prevent SQL injection, reuse parsed/compiled plans, and keep literal values separated from SQL syntax.</li>
+      <li><strong>Top 5 Instant Rewrites:</strong> Avoid <code>SELECT *</code>, remove functions wrapping indexed columns (make predicates SARGable), eliminate leading wildcards (<code>LIKE '%foo'</code>), drop unnecessary joins, and replace deep <code>OFFSET</code> with <strong>Keyset (cursor) pagination</strong>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#x1F3AF; Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Trace every stage of the <strong>SQL query execution pipeline</strong> from raw string to returned rows.</li>
+    <li>Explain how a <strong>Cost-Based Optimizer (CBO)</strong> uses <strong>statistics and histograms</strong> to pick indexes and choose between <strong>Nested-Loop, Hash, and Sort-Merge joins</strong>.</li>
+    <li>Apply <strong>predicate pushdown, projection pushdown, prepared statements, and parameterized queries</strong> while eliminating the <strong>N+1 query problem</strong>.</li>
+    <li>Refactor slow production SQL using <strong>5 progressive query rewrites</strong> including <strong>OFFSET vs Keyset cursor pagination</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> SQL Is Declarative — The Engine Writes the Algorithm</h2>
+
+<p>Unlike Java or Go where you explicitly code loops and hash maps, SQL is <strong>declarative</strong>: you describe <em>what</em> result you want, and the database's <strong>query optimizer</strong> chooses <em>how</em> to fetch it. The exact same SQL query can execute in 0.2 ms or 40 seconds depending on the execution plan the optimizer generates — and whether your SQL allows it to use indexes.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#x1F9ED; Real-World Analogy — GPS Navigation &amp; Live Traffic</div>
+  <p>When you type a destination into Google Maps, you don't specify every turn. The GPS <em>parses</em> the address, checks <em>statistics</em> (live traffic histograms), compares candidate routes (highway vs side streets), and outputs the lowest-cost plan. If road statistics are stale — like outdated database table stats — the GPS cheerfully drives you straight into a traffic jam.</p>
+</div>
+
+<h2 id="query-pipeline"><span class="level-tag level-2">Level 2 – Technical</span> The 6-Stage SQL Execution Pipeline (Interactive)</h2>
+
+<div data-widget="anim-db-query-pipeline"></div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Stage</th>
+        <th>What the Database Does</th>
+        <th>Typical Error / Tuning Lever</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>1. Parse</strong></td>
+        <td>Lexes and parses raw SQL text into an Abstract Syntax Tree (AST).</td>
+        <td>Syntax error (missing comma, bad keyword).</td>
+      </tr>
+      <tr>
+        <td><strong>2. Syntax &amp; Semantic Validate</strong></td>
+        <td>Verifies tables, columns, aliases, data types, and user privileges exist against the data dictionary.</td>
+        <td><code>Unknown column</code>, permission denied.</td>
+      </tr>
+      <tr>
+        <td><strong>3. Rewrite</strong></td>
+        <td>Normalizes logic: flattens views/subqueries, simplifies constants (<code>1=1</code>), converts <code>WHERE</code> predicates into canonical forms.</td>
+        <td>Rewriting correlated subqueries to joins.</td>
+      </tr>
+      <tr>
+        <td><strong>4. Optimize (CBO)</strong></td>
+        <td>Enumerates candidate join orders, index paths, and join algorithms using table <strong>statistics &amp; histograms</strong> to minimize estimated I/O + CPU cost.</td>
+        <td>Fresh <code>ANALYZE TABLE</code>, better indexes, histograms.</td>
+      </tr>
+      <tr>
+        <td><strong>5. Plan Generation</strong></td>
+        <td>Compiles the winning logical plan into a physical tree of iterators (IndexSeek &rarr; Filter &rarr; HashJoin &rarr; Sort &rarr; Limit).</td>
+        <td>Inspect with <code>EXPLAIN</code> / <code>EXPLAIN FORMAT=TREE</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>6. Execute</strong></td>
+        <td>Drives the physical operators against the storage engine (InnoDB/Postgres buffer pool, disk I/O, temp sort buffers) and streams rows to client.</td>
+        <td>Measure actual latency with <code>EXPLAIN ANALYZE</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="cbo-stats">Cost-Based Optimizer (CBO), Statistics &amp; Histograms</h2>
+
+<p>Modern databases (MySQL 8+, PostgreSQL, Oracle, SQL Server) use a <strong>Cost-Based Optimizer (CBO)</strong>. Instead of following rigid hardcoded rules, the CBO estimates the <strong>cost</strong> (disk page reads + CPU row comparisons + memory/sort spill) of dozens of candidate plans and picks the cheapest one.</p>
+
+<ul>
+  <li><strong>Table &amp; Index Statistics:</strong> Row counts, average row size, pages on disk, and <em>cardinality</em> (distinct values per index prefix). Updated automatically via sampling or manually with <code>ANALYZE TABLE orders;</code>.</li>
+  <li><strong>Histograms (MySQL 8+ / PostgreSQL):</strong> When data is heavily <strong>skewed</strong> — e.g., 95% of orders have <code>status = 'COMPLETED'</code> and 0.1% have <code>status = 'PENDING_REVIEW'</code> — simple averages assume uniform distribution and make terrible estimates. Creating a histogram (<code>ANALYZE TABLE orders UPDATE HISTOGRAM ON status WITH 64 BUCKETS;</code>) teaches the CBO the real skew so it uses a Full Table Scan for <code>COMPLETED</code> and an Index Seek for <code>PENDING_REVIEW</code>!</li>
+</ul>
+
+<h2 id="join-algorithms"><span class="level-tag level-3">Level 3 – Deep Dive</span> The 3 Physical Join Algorithms</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Algorithm</th>
+        <th>How It Works</th>
+        <th>Time Complexity</th>
+        <th>When the Optimizer Picks It</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Nested-Loop Join (NLJ)</strong></td>
+        <td>For each matching row in the outer (driving) table, probe the inner table (ideally via an index).</td>
+        <td><code>O(N &middot; log M)</code> indexed;<br/><code>O(N &middot; M)</code> unindexed.</td>
+        <td>Small outer result set + indexed inner FK (classic OLTP join).</td>
+      </tr>
+      <tr>
+        <td><strong>Hash Join</strong></td>
+        <td>Builds an in-memory hash table on the smaller input's join key, then streams the larger input and probes in <code>O(1)</code>.</td>
+        <td><code>O(N + M)</code> (if it fits in RAM).</td>
+        <td>Large equi-joins (<code>a.id = b.a_id</code>) with <em>no</em> usable index (MySQL 8.0.18+ / Postgres / analytics).</td>
+      </tr>
+      <tr>
+        <td><strong>Sort-Merge Join</strong></td>
+        <td>Sorts both inputs on the join key (or reads pre-sorted B+Tree order), then walks both streams with two pointers.</td>
+        <td><code>O(N log N + M log M)</code>;<br/><code>O(N + M)</code> if pre-sorted.</td>
+        <td>Both inputs are already sorted by index or too large to fit in hash join memory.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="pushdowns-security">Predicate/Projection Pushdown, Prepared Statements &amp; N+1</h2>
+
+<ul>
+  <li><strong>Predicate Pushdown:</strong> Applying <code>WHERE</code> filters as close to storage as possible — <em>before</em> joining, sorting, or transferring data over the network. Filtering 10M rows down to 500 before a join cuts work by 20,000&times;.</li>
+  <li><strong>Projection Pushdown:</strong> Reading and moving only the columns actually referenced by the query instead of fetching entire wide rows or <code>TEXT</code>/<code>BLOB</code> columns off disk.</li>
+  <li><strong>Prepared Statements &amp; Parameterized Queries:</strong> Send the SQL template (<code>SELECT id, name FROM users WHERE email = ?</code>) separately from user values. Benefits: (1) <strong>100% SQL-injection immunity</strong> because input is never parsed as SQL; (2) parses/validates the template once and reuses the cached statement handle for repeated hot-path queries.</li>
+  <li><strong>The N+1 Query Problem:</strong> Fetching 1 parent query of 50 orders (<code>1</code> query), then looping in application code to fetch each order's customer (<code>50</code> extra network round trips). Fix it with a single <code>JOIN</code>, batched <code>WHERE id IN (...)</code>, or ORM eager loading (<code>JOIN FETCH</code> / DataLoader batching).</li>
+</ul>
+
+<h2 id="progressive-rewrites"><span class="level-tag level-4">Level 4 – Production</span> 5 Progressive Query Rewrites (Before &rarr; After)</h2>
+
+<h3>Rewrite 1: Replace <code>SELECT *</code> With Explicit Columns</h3>
+<pre><code class="language-sql">-- BEFORE: Pulls huge JSON/TEXT columns off disk &amp; breaks covering indexes
+SELECT * FROM orders WHERE customer_id = 42019;
+
+-- AFTER: Enables covering index scan &amp; shrinks network payload
+SELECT order_id, status, total_cents FROM orders WHERE customer_id = 42019;</code></pre>
+
+<h3>Rewrite 2: Keep Indexed Columns Bare (Make Predicates SARGable)</h3>
+<pre><code class="language-sql">-- BEFORE: Wrapping created_at in YEAR() forces a Full Table Scan!
+SELECT order_id FROM orders WHERE YEAR(created_at) = 2026;
+
+-- AFTER: Range bounds allow an instant B+Tree Index Seek
+SELECT order_id FROM orders
+WHERE created_at &gt;= '2026-01-01 00:00:00'
+  AND created_at &lt;  '2027-01-01 00:00:00';</code></pre>
+
+<h3>Rewrite 3: Eliminate Leading Wildcards (<code>LIKE '%foo'</code>)</h3>
+<pre><code class="language-sql">-- BEFORE: Leading '%' prevents B+Tree prefix seek -> Full Table Scan
+SELECT id, title FROM articles WHERE title LIKE '%kubernetes%';
+
+-- AFTER A (prefix match if business allows):
+SELECT id, title FROM articles WHERE title LIKE 'kubernetes%';
+
+-- AFTER B (true substring/keyword search): Use FULLTEXT or Elasticsearch
+SELECT id, title FROM articles
+WHERE MATCH(title, body) AGAINST ('+kubernetes' IN BOOLEAN MODE);</code></pre>
+
+<h3>Rewrite 4: Drop Unnecessary Joins &amp; Use <code>EXISTS</code> Instead of Heavy Joins</h3>
+<pre><code class="language-sql">-- BEFORE: Joins orders just to check existence, forcing DISTINCT deduplication
+SELECT DISTINCT c.id, c.email
+FROM customers c
+JOIN orders o ON o.customer_id = c.id
+WHERE o.status = 'PAID';
+
+-- AFTER: Semi-join stops at the FIRST matching order per customer
+SELECT c.id, c.email
+FROM customers c
+WHERE EXISTS (
+    SELECT 1 FROM orders o
+    WHERE o.customer_id = c.id AND o.status = 'PAID'
+);</code></pre>
+
+<h3>Rewrite 5: Replace Deep <code>OFFSET</code> With Keyset (Cursor) Pagination</h3>
+<pre><code class="language-sql">-- BEFORE: At page 5,000, MySQL reads &amp; THROWS AWAY 100,000 rows -> O(offset + limit)
+SELECT id, created_at, title
+FROM feed_items
+ORDER BY created_at DESC, id DESC
+LIMIT 20 OFFSET 100000;
+
+-- AFTER: Keyset cursor jumps straight into the B+Tree -> constant O(limit) latency!
+SELECT id, created_at, title
+FROM feed_items
+WHERE (created_at, id) &lt; ('2026-05-10 14:22:09', 8841205)
+ORDER BY created_at DESC, id DESC
+LIMIT 20;</code></pre>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#x26A0;&#xFE0F; Keyset Pagination Tie-Breaker Rule</div>
+  <p>Always include a <strong>unique tie-breaker column</strong> (like <code>id</code>) in both the <code>ORDER BY</code> and cursor tuple <code>(created_at, id)</code>. If two rows share the exact same timestamp and you cursor only on <code>created_at</code>, pagination will silently skip or duplicate rows.</p>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does WHERE YEAR(created_at) = 2026 kill index usage even when created_at is indexed?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The B+Tree stores raw <code>created_at</code> timestamps, <em>not</em> the output of <code>YEAR(created_at)</code>. Wrapping an indexed column inside a function forces the engine to compute the function on every single row (non-SARGable predicate), triggering a Full Table Scan. Rewrite it as a range (<code>&gt;= '2026-01-01' AND &lt; '2027-01-01'</code>) or add a generated indexed column.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. When does the optimizer prefer a Hash Join over a Nested-Loop Join?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Nested-Loop Join</strong> wins when the outer table produces a small set of rows and the inner table has an index on the join key (typical OLTP lookup). <strong>Hash Join</strong> wins for <em>large equi-joins without an usable index</em> — instead of <code>O(N &middot; M)</code> repeated scans, it builds a hash table of the smaller table in memory once and probes it in <code>O(1)</code> per row from the larger table.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why does OFFSET 100000 LIMIT 20 get slower on every page, and how does Keyset pagination fix it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>OFFSET 100000</code> forces the database to locate, materialize, and <strong>discard 100,000 rows</strong> before returning rows 100,001–100,020. Work grows linearly with page depth. <strong>Keyset (cursor) pagination</strong> passes the last seen <code>(created_at, id)</code> directly into the <code>WHERE</code> clause so the B+Tree jumps immediately to row 100,001 and reads just 20 rows — constant <code>O(log N + limit)</code> latency at any depth.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How do histograms improve execution plans on skewed columns?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Without histograms, the optimizer assumes values are uniformly distributed (e.g., 5 distinct statuses &rArr; assumes each holds 20% of rows). If <code>'COMPLETED'</code> is actually 96% and <code>'FAILED'</code> is 0.2%, a histogram exposes that skew so the CBO correctly chooses an Index Seek for <code>'FAILED'</code> and a sequential scan for <code>'COMPLETED'</code>.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="db-query-optimization">
+  <script type="application/json">
+    {
+      "title": "Query Optimization Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which physical join algorithm is typically fastest for joining two large tables on an equality condition when neither join column is indexed?",
+          "options": [
+            "Unindexed Nested-Loop Join",
+            "Hash Join",
+            "Full Cartesian Cross Join",
+            "Recursive CTE Join"
+          ],
+          "answer": 1,
+          "explanation": "Hash Join builds an in-memory hash table on the smaller input and probes it in O(1) per row, running in O(N + M) instead of O(N * M)."
+        },
+        {
+          "type": "True / False",
+          "question": "Using parameterized queries (prepared statements) both prevents SQL injection and lets the database reuse statement handles without re-parsing SQL text.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Bound parameters are transmitted separately from SQL syntax, eliminating SQL injection risk and avoiding repeated parse/validate overhead."
+        },
+        {
+          "type": "Scenario",
+          "question": "An infinite-scroll API slows from 15 ms on page 1 to 2.8 seconds on page 2,000 while running ORDER BY created_at DESC LIMIT 20 OFFSET 40000. What is the cleanest fix?",
+          "options": [
+            "Replace SELECT columns with SELECT *.",
+            "Wrap created_at inside DATE(created_at).",
+            "Switch to Keyset (cursor) pagination filtering on (created_at, id) < (last_ts, last_id).",
+            "Remove the ORDER BY clause."
+          ],
+          "answer": 2,
+          "explanation": "Keyset pagination leverages the B+Tree index to jump directly to the next slice without scanning and discarding 40,000 prior rows."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your backend fetches 100 invoices in one query, then runs a loop executing SELECT * FROM customers WHERE id = ? 100 times. What is this anti-pattern and how do you fix it?",
+          "options": [
+            "Write amplification — add 10 more indexes.",
+            "N+1 query problem — replace with a single JOIN or batched WHERE id IN (...).",
+            "Phantom read — raise isolation level to SERIALIZABLE.",
+            "Fragmentation — run OPTIMIZE TABLE every minute."
+          ],
+          "answer": 1,
+          "explanation": "The N+1 problem wastes 100 extra network round trips. Batching with WHERE id IN (...) or eager-joining collapses 101 queries into 1 or 2."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>Know the pipeline:</strong> Parse &rarr; Validate &rarr; Rewrite &rarr; Cost-Based Optimize (stats + histograms) &rarr; Plan &rarr; Execute.</li>
+    <li><strong>Keep predicates SARGable:</strong> Avoid wrapping indexed columns in functions, avoid leading wildcards, and select only needed columns.</li>
+    <li><strong>Scale cleanly:</strong> Use Keyset cursor pagination, eliminate N+1 loops, and always parameterize queries.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/database-design/normalization">Normalization</a> · <a href="#/chapter/database-design/er-modeling">ER Modeling</a> · <a href="#/chapter/database-design/indexing-internals">Indexing Internals</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/storage-engine-innodb">Storage Engine: InnoDB Internals &rarr;</a></li>
+  </ul>
+</div>

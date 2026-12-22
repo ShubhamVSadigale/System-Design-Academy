@@ -1,0 +1,493 @@
+<!-- Phase 4 Creational Pattern 5: Prototype -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Prototype — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent:</strong> Create new objects by <strong>copying an existing prototype instance</strong> rather than rebuilding them from scratch via expensive constructors or DB/network calls.</li>
+      <li><strong>Shallow Copy vs Deep Copy:</strong> Shallow copies only primitive/reference fields (mutating a nested <code>List</code> leaks into the original!). Deep copies recursively clone mutable nested objects so clone &amp; original are fully independent.</li>
+      <li><strong>Why avoid Java's <code>Cloneable</code>?</strong> Marker interface with no <code>clone()</code> method, checked <code>CloneNotSupportedException</code>, bypasses constructors, breaks <code>final</code> field copying, and defaults to shallow copy.</li>
+      <li><strong>Preferred Java 17 Approach:</strong> <strong>Copy constructors</strong> (<code>new DocumentTemplate(other)</code>) or explicit <code>copy()</code> factory methods + a <strong>Prototype Registry</strong> (<code>Map&lt;String, Prototype&gt;</code>).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Distinguish <strong>shallow copy</strong> from <strong>deep copy</strong> and spot shared-mutable-state aliasing bugs immediately.</li>
+    <li>Explain why <code>Cloneable</code> is widely avoided in modern Java (Joshua Bloch, <em>Effective Java</em> Item 13).</li>
+    <li>Implement a clean <strong>Copy Constructor + Prototype Registry</strong> in Java 17.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Concept</span> 1. Introduction</h2>
+<p><strong>Prototype</strong> lets you spawn new pre-configured objects by <strong>cloning an existing template instance</strong>. Instead of repeating expensive initialization or wiring 20 default fields every time, you register a few prototype templates once and stamp out independent copies on demand.</p>
+
+<h2 id="analogy"><span class="level-tag level-1">Analogy</span> 2. Real-World Analogy</h2>
+<div class="callout callout-analogy">
+  <div class="callout-title">📄 Photocopier &amp; Contract Templates</div>
+  <p>A law firm doesn't draft a brand-new 15-page NDA from an empty Word document for every client. They keep a pre-approved master template, <strong>clone</strong> it, and fill in only the client name, effective date, and signature — keeping the master untouched.</p>
+</div>
+
+<h2 id="problem-statement">3. Problem Statement</h2>
+<p>Your reporting engine generates hundreds of PDF/Email report configs per minute. Each base config loads heavy defaults (layout tree, font map, standard legal footer, retry policy). Reconstructing that object graph from scratch — or accidentally mutating a shared nested <code>List&lt;Section&gt;</code> — causes both performance waste and cross-tenant data corruption.</p>
+
+<h2 id="before-applying">4. Before Applying (The Shallow-Copy Bug)</h2>
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>ShallowCopyBug.java (BROKEN!)</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>// super.clone() only copies the reference to the List!
+class BrokenReport implements Cloneable {
+    String title;
+    java.util.List&lt;String&gt; sections;
+
+    @Override public BrokenReport clone() throws CloneNotSupportedException {
+        return (BrokenReport) super.clone(); // SHALLOW COPY!
+    }
+}
+// Mutating clone.sections.add("Secret Q4 Data") ALSO mutates the master template!</code></pre>
+</div>
+
+<h2 id="understanding"><span class="level-tag level-2">Level 2 – Internals</span> 5. Shallow vs Deep Copy &amp; Why <code>Cloneable</code> Hurts</h2>
+<div class="card" style="padding:16px; overflow-x:auto; margin-bottom:16px;">
+  <svg viewBox="0 0 760 200" role="img" aria-label="Shallow Copy vs Deep Copy memory reference diagram" style="width:100%; height:auto; display:block; min-width:600px;">
+    <!-- Shallow side -->
+    <rect x="16" y="14" width="350" height="172" rx="10" fill="rgba(245,158,11,0.06)" stroke="rgba(245,158,11,0.4)" stroke-width="1.4"></rect>
+    <text x="191" y="38" text-anchor="middle" style="fill:#f59e0b; font-family:var(--font-sans); font-size:12px; font-weight:700;">SHALLOW COPY (Aliasing Bug)</text>
+    <rect x="34" y="56" width="120" height="44" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+    <text x="94" y="82" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-mono); font-size:10.5px;">original</text>
+    <rect x="34" y="118" width="120" height="44" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b"></rect>
+    <text x="94" y="144" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-mono); font-size:10.5px;">clone</text>
+    <rect x="210" y="86" width="138" height="48" rx="7" fill="rgba(245,158,11,0.16)" stroke="#f59e0b" stroke-width="1.5"></rect>
+    <text x="279" y="108" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-mono); font-size:10px;">SHARED List</text>
+    <text x="279" y="123" text-anchor="middle" style="fill:#f59e0b; font-family:var(--font-mono); font-size:9px;">[Header, Footer]</text>
+    <line x1="154" y1="78" x2="210" y2="104" stroke="#f59e0b" stroke-width="2"></line>
+    <line x1="154" y1="140" x2="210" y2="116" stroke="#f59e0b" stroke-width="2"></line>
+
+    <!-- Deep side -->
+    <rect x="394" y="14" width="350" height="172" rx="10" fill="rgba(16,185,129,0.06)" stroke="rgba(16,185,129,0.4)" stroke-width="1.4"></rect>
+    <text x="569" y="38" text-anchor="middle" style="fill:#10b981; font-family:var(--font-sans); font-size:12px; font-weight:700;">DEEP COPY (Safe Isolation)</text>
+    <rect x="412" y="56" width="120" height="44" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+    <text x="472" y="82" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-mono); font-size:10.5px;">original</text>
+    <rect x="412" y="118" width="120" height="44" rx="7" fill="var(--bg-surface-2)" stroke="#10b981"></rect>
+    <text x="472" y="144" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-mono); font-size:10.5px;">deepCopy</text>
+    <rect x="588" y="56" width="138" height="44" rx="7" fill="rgba(16,185,129,0.14)" stroke="#10b981"></rect>
+    <text x="657" y="82" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-mono); font-size:10px;">List #1 [Header]</text>
+    <rect x="588" y="118" width="138" height="44" rx="7" fill="rgba(16,185,129,0.14)" stroke="#10b981"></rect>
+    <text x="657" y="144" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-mono); font-size:10px;">List #2 [Header]</text>
+    <line x1="532" y1="78" x2="588" y2="78" stroke="#10b981" stroke-width="2"></line>
+    <line x1="532" y1="140" x2="588" y2="140" stroke="#10b981" stroke-width="2"></line>
+  </svg>
+</div>
+
+<p><strong>Why Java's <code>Cloneable</code> is discouraged:</strong></p>
+<ul>
+  <li>It is an empty marker interface — it doesn't even declare <code>clone()</code> (which lives as <code>protected</code> on <code>Object</code>).</li>
+  <li><code>Object.clone()</code> bypasses constructors, returns <code>Object</code> (ugly casts), and throws the checked <code>CloneNotSupportedException</code>.</li>
+  <li>It conflicts with <code>final</code> fields when you try to replace mutable references with deep copies inside <code>clone()</code>.</li>
+</ul>
+
+<h2 id="structure">6. Pattern Structure (Participants)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Participant</th>
+        <th>Role</th>
+        <th>In Our Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Prototype</strong></td>
+        <td>Declares a clean type-safe <code>copy()</code> method.</td>
+        <td><code>Prototype&lt;T&gt;</code></td>
+      </tr>
+      <tr>
+        <td><strong>ConcretePrototype</strong></td>
+        <td>Implements deep copy via copy constructor.</td>
+        <td><code>ReportTemplate</code>, <code>Section</code></td>
+      </tr>
+      <tr>
+        <td><strong>Prototype Registry</strong></td>
+        <td>Stores named master templates and returns fresh deep clones.</td>
+        <td><code>TemplateRegistry</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">7. Interactive UML Class Diagram</h2>
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Prototype Pattern — Deep-Copy Registry UML",
+      "classes": [
+        {
+          "id": "proto",
+          "name": "Prototype<T>",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": [
+            "+ copy(): T"
+          ],
+          "responsibility": "Type-safe cloning contract without Cloneable quirks."
+        },
+        {
+          "id": "registry",
+          "name": "TemplateRegistry",
+          "layer": "service",
+          "attributes": [
+            "- templates: Map<String, ReportTemplate>"
+          ],
+          "methods": [
+            "+ register(key: String, tpl: ReportTemplate): void",
+            "+ create(key: String): ReportTemplate"
+          ],
+          "responsibility": "Stores master prototypes and hands out fresh deep copies."
+        },
+        {
+          "id": "report",
+          "name": "ReportTemplate",
+          "layer": "entity",
+          "attributes": [
+            "- title: String",
+            "- sections: List<Section>",
+            "- metadata: Map<String, String>"
+          ],
+          "methods": [
+            "+ ReportTemplate(other: ReportTemplate)",
+            "+ copy(): ReportTemplate",
+            "+ addSection(s: Section): void"
+          ],
+          "responsibility": "Performs deep copy of sections and metadata."
+        },
+        {
+          "id": "section",
+          "name": "Section",
+          "layer": "entity",
+          "attributes": [
+            "- heading: String",
+            "- body: String"
+          ],
+          "methods": [
+            "+ Section(other: Section)",
+            "+ copy(): Section"
+          ],
+          "responsibility": "Mutable leaf object cloned individually during deep copy."
+        }
+      ],
+      "relations": [
+        { "from": "report", "to": "proto", "type": "implements" },
+        { "from": "section", "to": "proto", "type": "implements" },
+        { "from": "report", "to": "section", "type": "composition", "label": "owns", "mult": "1..*" },
+        { "from": "registry", "to": "report", "type": "aggregation", "label": "caches masters" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow"><span class="level-tag level-3">Level 3 – Execution Flow</span> 8. Step-by-Step Cloning Flow</h2>
+<ol>
+  <li>At startup, <code>TemplateRegistry</code> builds and registers expensive master templates (e.g., <code>"INVOICE"</code>, <code>"QUARTERLY"</code>).</li>
+  <li>A request calls <code>registry.create("INVOICE")</code>.</li>
+  <li>The registry looks up the master prototype and calls <code>master.copy()</code> — <strong>never</strong> returning the master reference itself!</li>
+  <li>The copy constructor copies every primitive/String field, allocates a brand-new <code>ArrayList</code>, and deep-copies each <code>Section</code> and <code>Map</code>.</li>
+  <li>The caller freely edits the cloned report without affecting the master or any other concurrent caller.</li>
+</ol>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Code</span> 9. Complete Java 17 Implementation</h2>
+<pre><code>com.academy.patterns.prototype
+├── Prototype.java
+├── Section.java
+├── ReportTemplate.java
+├── TemplateRegistry.java
+└── PrototypeDemo.java</code></pre>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>PrototypeDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>package com.academy.patterns.prototype;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+interface Prototype&lt;T&gt; {
+    T copy();
+}
+
+final class Section implements Prototype&lt;Section&gt; {
+    private String heading;
+    private String content;
+
+    Section(String heading, String content) {
+        this.heading = heading;
+        this.content = content;
+    }
+
+    // Copy constructor
+    Section(Section other) {
+        this.heading = other.heading;
+        this.content = other.content;
+    }
+
+    @Override public Section copy() { return new Section(this); }
+    void setContent(String content) { this.content = content; }
+    @Override public String toString() { return heading + ": " + content; }
+}
+
+final class ReportTemplate implements Prototype&lt;ReportTemplate&gt; {
+    private String title;
+    private final List&lt;Section&gt; sections;
+    private final Map&lt;String, String&gt; metadata;
+
+    ReportTemplate(String title, List&lt;Section&gt; sections, Map&lt;String, String&gt; metadata) {
+        this.title = title;
+        this.sections = new ArrayList&lt;&gt;(sections);
+        this.metadata = new HashMap&lt;&gt;(metadata);
+    }
+
+    // Deep-copy constructor: clones mutable nested List, each Section, and Map!
+    ReportTemplate(ReportTemplate other) {
+        this.title = other.title;
+        this.sections = new ArrayList&lt;&gt;(other.sections.size());
+        for (Section s : other.sections) {
+            this.sections.add(s.copy());
+        }
+        this.metadata = new HashMap&lt;&gt;(other.metadata);
+    }
+
+    @Override public ReportTemplate copy() { return new ReportTemplate(this); }
+    void setTitle(String title) { this.title = title; }
+    void addSection(Section s) { this.sections.add(s); }
+    List&lt;Section&gt; sections() { return sections; }
+    Map&lt;String, String&gt; metadata() { return metadata; }
+
+    @Override public String toString() {
+        return title + " | sections=" + sections + " | meta=" + metadata;
+    }
+}
+
+final class TemplateRegistry {
+    private final Map&lt;String, ReportTemplate&gt; registry = new HashMap&lt;&gt;();
+
+    void register(String key, ReportTemplate prototype) {
+        registry.put(key, prototype.copy()); // store isolated master copy
+    }
+
+    ReportTemplate create(String key) {
+        ReportTemplate proto = registry.get(key);
+        if (proto == null) {
+            throw new IllegalArgumentException("Unknown template: " + key);
+        }
+        return proto.copy(); // always return fresh deep copy
+    }
+}
+
+public class PrototypeDemo {
+    public static void main(String[] args) {
+        TemplateRegistry registry = new TemplateRegistry();
+        ReportTemplate master = new ReportTemplate(
+            "Base Invoice",
+            List.of(new Section("Header", "Acme Corp"), new Section("Footer", "Thank you")),
+            Map.of("currency", "USD", "version", "v1")
+        );
+        registry.register("INVOICE", master);
+
+        ReportTemplate clientA = registry.create("INVOICE");
+        clientA.setTitle("Invoice #101 - Client A");
+        clientA.sections().get(0).setContent("Acme Corp → Client A");
+        clientA.addSection(new Section("LineItem", "Cloud Plan $299"));
+
+        ReportTemplate clientB = registry.create("INVOICE");
+        clientB.setTitle("Invoice #102 - Client B");
+
+        System.out.println("Client A: " + clientA);
+        System.out.println("Client B: " + clientB);
+    }
+}</code></pre>
+</div>
+<p><strong>Expected output:</strong></p>
+<pre><code>Client A: Invoice #101 - Client A | sections=[Header: Acme Corp → Client A, Footer: Thank you, LineItem: Cloud Plan $299] | meta={currency=USD, version=v1}
+Client B: Invoice #102 - Client B | sections=[Header: Acme Corp, Footer: Thank you] | meta={currency=USD, version=v1}</code></pre>
+
+<h2 id="code-walkthrough">10. Code Walkthrough</h2>
+<ul>
+  <li><strong>Type-safe <code>Prototype&lt;T&gt;</code>:</strong> Returns <code>ReportTemplate</code> directly — zero casts and zero checked exceptions.</li>
+  <li><strong>Defensive registration:</strong> <code>registry.register()</code> stores <code>prototype.copy()</code> so mutating the caller's original <code>master</code> after registration cannot corrupt the registry.</li>
+  <li><strong>Zero aliasing:</strong> Mutating <code>clientA.sections().get(0)</code> leaves <code>clientB</code> completely untouched because each <code>Section</code> was deep-copied.</li>
+</ul>
+
+<h2 id="after-vs-before">11. After vs Before Comparison</h2>
+<div class="compare-grid">
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Before — Cloneable / Shallow Copy</div>
+    <ul>
+      <li>Shared mutable nested lists cause silent cross-object corruption.</li>
+      <li>Checked exceptions, casts, and broken constructor semantics.</li>
+    </ul>
+  </div>
+  <div class="compare-card good">
+    <div class="compare-label">✓ After — Copy Constructor + Registry</div>
+    <ul>
+      <li>Explicit, type-safe deep copying with zero checked exceptions.</li>
+      <li>Works cleanly with <code>final</code> fields and modern Java 17 idioms.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="solid">12. SOLID Principles</h2>
+<ul>
+  <li><strong>OCP:</strong> Register new template variants dynamically in <code>TemplateRegistry</code> without editing client creation logic.</li>
+  <li><strong>SRP:</strong> Cloning logic belongs inside the class that owns the fields (via its copy constructor), not scattered across callers.</li>
+</ul>
+
+<h2 id="real-world">13. Real-World Applications</h2>
+<ul>
+  <li><strong>Spring Framework:</strong> <code>@Scope("prototype")</code> creates a fresh bean instance on each injection/request (container-managed factory semantics rather than cloning state).</li>
+  <li><strong>Game Engines &amp; Graphics:</strong> Spawning thousands of enemies/particles from a configured base archetype without re-parsing assets.</li>
+  <li><strong>Document/Config Editors:</strong> Duplicating invoice/email/dashboard templates.</li>
+</ul>
+
+<h2 id="pros-cons">14. Advantages &amp; Disadvantages</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Advantages</div>
+    <ul>
+      <li>Avoids expensive re-initialization from scratch.</li>
+      <li>Reduces subclassing for pre-configured variants (use a Registry instead).</li>
+      <li>Copy constructors are simple, readable, and refactor-friendly.</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Disadvantages</div>
+    <ul>
+      <li>Deep copying deeply nested object graphs or circular references can be tricky.</li>
+      <li>Must remember to update copy constructors whenever new mutable fields are added.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">15. When to Use &amp; Avoid</h2>
+<ul>
+  <li><strong>Use when:</strong> Creating an object from scratch is expensive or involves many repeated default configurations that vary slightly per instance.</li>
+  <li><strong>Avoid when:</strong> Objects are cheap to construct directly, or objects are completely immutable and shareable (use Flyweight or plain <code>record</code> instances).</li>
+</ul>
+
+<h2 id="related-patterns">16. Related Patterns</h2>
+<p><strong>Prototype</strong> pairs well with <a href="#/chapter/design-patterns/builder">Builder</a> (clone a template, then tweak fields) and contrasts with <strong>Flyweight</strong> (Flyweight shares one immutable instance; Prototype creates independent writable copies).</p>
+
+<h2 id="common-mistakes">17. Common Mistakes</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Prototype Pitfalls</div>
+  <ul>
+    <li><strong>Shallow-copying mutable collections:</strong> Using <code>new ArrayList&lt;&gt;(other.sections)</code> copies the list container but <em>still shares</em> the mutable <code>Section</code> objects inside! Always copy each mutable element too.</li>
+    <li><strong>Using Java serialization for deep copy:</strong> Slow, fragile, and breaks on non-serializable fields — prefer explicit copy constructors.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> 18. Interview Questions &amp; Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. (Beginner) What is the difference between shallow copy and deep copy?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Shallow copy duplicates only top-level fields, leaving nested mutable objects shared by reference between original and clone. Deep copy recursively duplicates nested mutable objects so mutating the clone never affects the original.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. (Intermediate) Why do most Java architects recommend copy constructors over Cloneable?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>Cloneable</code> is a flawed marker interface that doesn't declare <code>clone()</code>, throws checked exceptions, bypasses constructors, returns <code>Object</code>, and clashes with <code>final</code> fields. Copy constructors are strongly typed, run normally, and work cleanly with <code>final</code> fields.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. (Advanced) How do you handle deep copy when an object graph contains circular references?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pass an <code>IdentityHashMap&lt;Object, Object&gt;</code> (visited map) through the recursive copy helper. Before cloning a node, check if it's already mapped; if so, return the existing clone to prevent infinite recursion (<code>StackOverflowError</code>) and preserve graph topology.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-prototype">
+  <script type="application/json">
+    {
+      "title": "Prototype Pattern — Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What bug happens when you copy a List<Section> using only new ArrayList<>(other.sections) where Section is mutable?",
+          "options": [
+            "The list becomes empty.",
+            "The two lists are separate, but they still point to the exact same mutable Section instances.",
+            "Java throws a CompileException.",
+            "All Strings are converted to null."
+          ],
+          "answer": 1,
+          "explanation": "That is a shallow copy of the elements: adding/removing list entries is isolated, but mutating an existing Section leaks into both templates."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which approach is generally preferred over implementing java.lang.Cloneable in modern Java?",
+          "options": [
+            "Public static global variables.",
+            "Type-safe copy constructors or explicit copy() methods.",
+            "Calling finalize().",
+            "Re-creating every object via reflection."
+          ],
+          "answer": 1,
+          "explanation": "Copy constructors avoid Cloneable's casts, checked exceptions, and final-field conflicts while staying explicit and testable."
+        },
+        {
+          "type": "True / False",
+          "question": "A Prototype Registry should return the stored master reference directly to save memory.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Returning the master lets callers mutate shared template state; always return master.copy()."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "You want to spawn 5,000 independent document instances initialized from 3 expensive master templates. Which pattern fits best?",
+          "options": [
+            "Singleton",
+            "Prototype with a Template Registry",
+            "Abstract Factory",
+            "Adapter"
+          ],
+          "answer": 1,
+          "explanation": "Registering the 3 masters once and deep-copying them on demand avoids repeating expensive setup while keeping every document independent."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">19. Practice Exercise</h2>
+<div class="card">
+  <p><strong>Task:</strong> Add a mutable <code>Address</code> object inside <code>ReportTemplate</code>, write a copy constructor for it, and prove in <code>main()</code> that mutating <code>clientA</code>'s address does <em>not</em> change <code>clientB</code>'s address or the registered prototype.</p>
+</div>
+
+<h2 id="summary">20. Key Takeaways &amp; Next Step</h2>
+<div class="card">
+  <ul>
+    <li><strong>Prototype</strong> creates new instances cheaply by cloning configured master templates.</li>
+    <li>Prefer <strong>deep-copy constructors + Registry</strong> over Java's flawed <code>Cloneable</code> interface.</li>
+    <li><strong>Next Module (Structural Patterns):</strong> <a href="#/chapter/design-patterns/adapter">Structural: Adapter →</a></li>
+  </ul>
+</div>

@@ -1,0 +1,288 @@
+<!-- Phase 6 HLD Chapter: Database Architecture in HLD -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Database Architecture in HLD — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Don't Start with a DB Brand — Start with Workload:</strong> Measure read:write ratio, consistency needs, query shapes, data size, and growth rate before picking SQL vs NoSQL.</li>
+      <li><strong>Scaling Ladder:</strong> Tune indexes/queries → Add Redis cache → Read replicas (read/write splitting) → Connection pooling (HikariCP + PgBouncer) → Vertical scale → Horizontal sharding.</li>
+      <li><strong>Replication Lag Trap:</strong> Async replicas lag milliseconds to seconds. Fix read-your-own-writes by routing post-write reads to the primary briefly.</li>
+      <li><strong>Sharding Essentials:</strong> Choose a high-cardinality shard key (e.g., <code>user_id</code>), use Consistent Hashing to avoid mass re-sharding, and watch out for cross-shard joins and hot shards.</li>
+      <li><strong>Failover &amp; Multi-Region:</strong> Automated primary promotion requires fencing/quorum to prevent split-brain; multi-region active-active introduces conflict resolution and cross-region RTT.</li>
+      <li><strong>4 Workload Blueprints:</strong> Read-Heavy (cache + replicas) · Write-Heavy (LSM/sharding/async ingestion) · Txn-Heavy (ACID SQL + strict locks/outbox) · Analytics-Heavy (OLAP columnar + CDC pipeline).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — How This Chapter Fits After Phase 5</div>
+  <p>In Phase 5 you studied database <em>internals</em> — <a href="#/chapter/database-design/indexing-internals">B+ Trees &amp; Indexing</a>, <a href="#/chapter/database-design/storage-engine-innodb">InnoDB Storage</a>, <a href="#/chapter/database-design/transactions-acid">ACID Transactions</a>, <a href="#/chapter/database-design/replication-ha">Replication Mechanics</a>, <a href="#/chapter/database-design/sharding-partitioning">Sharding</a>, and <a href="#/chapter/database-design/nosql-databases">NoSQL Engines</a>. Here we zoom out to <strong>High-Level Design</strong>: how to wire databases into a complete multi-service architecture.</p>
+  <ul>
+    <li>Apply a structured framework for <strong>SQL vs NoSQL and polyglot persistence</strong> selection.</li>
+    <li>Architect <strong>read/write splitting, connection pooling, replication lag handling, and failover</strong> without introducing hidden outages.</li>
+    <li>Design <strong>partitioning, sharding, consistent hashing, and multi-region</strong> database topologies.</li>
+    <li>Recognize the classic database bottlenecks and defend <strong>4 production blueprints</strong>: read-heavy, write-heavy, txn-heavy, and analytics-heavy.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-selection"><span class="level-tag level-1">Level 1 – Beginner</span> Database Selection &amp; SQL vs NoSQL in HLD</h2>
+
+<div class="deep-dive-only">
+  <p>In a system design interview, the worst mistake is shouting "Cassandra!" or "MongoDB!" in the first two minutes. Modern relational databases (PostgreSQL, MySQL) comfortably handle tens of terabytes and tens of thousands of queries per second when properly indexed and cached. <strong>Default to SQL</strong> until a specific access pattern, write throughput ceiling, or schema property demands a specialized engine.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Choosing Tools for a Workshop</div>
+    <p>A relational database is a Swiss Army knife with precision blades (ACID transactions, joins, ad-hoc queries). A NoSQL store is a specialized power tool (a nail gun for 500k writes/sec, or a laser level for graph traversals). You don't demolish a wall with a Swiss Army knife — and you don't assemble a wristwatch with a nail gun.</p>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Database Family</th>
+        <th>Strengths</th>
+        <th>Limitations</th>
+        <th>HLD Sweet Spot</th>
+        <th>Examples</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Relational (SQL)</strong></td>
+        <td>ACID transactions, rich joins, constraints, mature tooling</td>
+        <td>Horizontal write sharding is operationally hard</td>
+        <td>Orders, payments, ledgers, bookings, core SaaS metadata</td>
+        <td>PostgreSQL, MySQL</td>
+      </tr>
+      <tr>
+        <td><strong>Document (NoSQL)</strong></td>
+        <td>Flexible nested JSON schema, easy horizontal sharding</td>
+        <td>Limited cross-document joins &amp; multi-doc transaction cost</td>
+        <td>Product catalogs, CMS content, user settings, event payloads</td>
+        <td>MongoDB, Couchbase</td>
+      </tr>
+      <tr>
+        <td><strong>Key-Value</strong></td>
+        <td>Sub-millisecond lookups, simple scaling</td>
+        <td>No secondary/ad-hoc query flexibility</td>
+        <td>Caches, sessions, rate limits, feature flags</td>
+        <td>Redis, DynamoDB</td>
+      </tr>
+      <tr>
+        <td><strong>Wide-Column (LSM)</strong></td>
+        <td>Massive sequential write throughput, linear scale-out</td>
+        <td>Must design tables per query; tombstones hurt scans</td>
+        <td>Time-series, chat messages, IoT logs, audit trails</td>
+        <td>Cassandra, ScyllaDB</td>
+      </tr>
+      <tr>
+        <td><strong>Search / OLAP</strong></td>
+        <td>Full-text inverted index or columnar aggregations</td>
+        <td>Eventually consistent; poor for OLTP point updates</td>
+        <td>Product search, BI dashboards, log analytics</td>
+        <td>Elasticsearch, ClickHouse, BigQuery</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p style="font-size:0.9rem;">For engine-level deep dives, revisit <a href="#/chapter/database-design/nosql-databases">NoSQL: MongoDB, Redis, Cassandra &amp; Graph</a> and <a href="#/chapter/database-design/db-fundamentals">Database Fundamentals &amp; Keys</a>.</p>
+
+<h2 id="level-2-scaling"><span class="level-tag level-2">Level 2 – Technical</span> Replication, Read/Write Splitting &amp; Lag</h2>
+
+<div class="deep-dive-only">
+  <p>When a single primary database approaches CPU or IOPS limits on reads, the first architectural lever (alongside caching) is a <strong>Primary-Replica topology</strong> (covered mechanically in <a href="#/chapter/database-design/replication-ha">Replication &amp; High Availability</a>). All mutations go to the <strong>Primary</strong>; read-only queries fan out across multiple <strong>Read Replicas</strong> behind an internal read endpoint or DB proxy.</p>
+
+  <h3>Taming Replication Lag in Application Architecture</h3>
+  <p>Because most cloud replicas replicate <em>asynchronously</em> (to avoid killing primary write latency), replicas lag by milliseconds under normal load — and by seconds or minutes during bulk migrations or heavy write bursts. That creates the classic <strong>"I updated my profile, refreshed, and saw my old name!"</strong> bug.</p>
+
+  <div class="grid-2">
+    <div class="card">
+      <h4 style="margin-top:0;">Read-Your-Writes Routing</h4>
+      <p style="font-size:0.88rem;">After a user mutates a resource, set a short-lived cookie/Redis flag (e.g., 5 seconds) forcing that user's reads to hit the <strong>Primary</strong> until replicas catch up.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">Critical Reads on Primary</h4>
+      <p style="font-size:0.88rem;">Payments, inventory decrements, auth checks, and idempotency lookups <em>always</em> query the Primary. Only tolerate eventual consistency on feeds, dashboards, and search.</p>
+    </div>
+  </div>
+
+  <h3>Connection Pooling — The Silent Outage Saver</h3>
+  <p>Each active database connection allocates OS/memory resources (roughly 5–10 MB per backend process in PostgreSQL). If 100 Spring Boot pods each open a pool of 50 connections, you hit <strong>5,000 connections</strong> — thrashing context switches and exhausting RAM even at modest QPS.</p>
+  <ul>
+    <li><strong>App-Side Pool (HikariCP):</strong> Size small per pod (often <code>5–20</code>, bounded by CPU cores × 2 + spindle/I/O wait). See <a href="#/chapter/database-design/production-engineering">Production DB Engineering &amp; Spring Boot</a>.</li>
+    <li><strong>Proxy-Side Multiplexer (PgBouncer / ProxySQL / AWS RDS Proxy):</strong> Pools thousands of short-lived serverless/microservice connections down to a tiny, steady set of real DB connections using transaction-level pooling.</li>
+  </ul>
+</div>
+
+<h2 id="level-3-sharding"><span class="level-tag level-3">Level 3 – Deep Dive</span> Partitioning, Sharding, Consistent Hashing &amp; Failover</h2>
+
+<div class="deep-dive-only">
+  <p>Read replicas solve <em>read</em> scale, not <em>write</em> scale or total storage ceilings. Once write QPS or dataset size exceeds one primary node, you must split the data (mechanics detailed in <a href="#/chapter/database-design/sharding-partitioning">Partitioning &amp; Database Sharding</a>).</p>
+
+  <ul>
+    <li><strong>Partitioning (Same Server):</strong> Splits a huge table (e.g., <code>orders_2025_q1</code>, <code>orders_2025_q2</code>) inside one DB instance for faster pruning, vacuuming, and cold-data archival.</li>
+    <li><strong>Horizontal Sharding (Multiple Servers):</strong> Distributes rows across independent primary DB nodes (Shard 0..N), multiplying both write throughput and storage capacity.</li>
+    <li><strong>Consistent Hashing for Shard Placement:</strong> Instead of naive <code>hash(key) % N</code> (which reshuffles ~80–90% of data when adding a shard), place shards on a virtual hash ring with vNodes so adding capacity migrates only ~<code>1/N</code> of keys.</li>
+    <li><strong>Automated Failover &amp; Split-Brain Prevention:</strong> When a primary stops heartbeating, an orchestrator (Patroni/etcd, Orchestrator, AWS Multi-AZ) promotes a synchronous/most-up-to-date replica and fences the old primary (STONITH / epoch lease) so two nodes never accept conflicting writes simultaneously.</li>
+  </ul>
+
+  <h3>Multi-Region Database Topologies</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Topology</th>
+          <th>Write Path</th>
+          <th>Latency &amp; Consistency</th>
+          <th>Best For</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Single-Region Primary + Global Read Replicas</strong></td>
+          <td>All writes routed to 1 home region</td>
+          <td>Fast global reads, ~100–250 ms cross-region writes; simple conflict-free model</td>
+          <td>Global SaaS, content apps, most startups</td>
+        </tr>
+        <tr>
+          <td><strong>Geo-Sharded (Data Residency)</strong></td>
+          <td>EU users write to EU shard; US users write to US shard</td>
+          <td>Low latency &amp; GDPR compliance; cross-region queries are expensive</td>
+          <td>Regulated fintech, healthcare, social apps</td>
+        </tr>
+        <tr>
+          <td><strong>Active-Active Multi-Master</strong></td>
+          <td>Writes accepted in multiple regions</td>
+          <td>Fast local writes; hard conflict resolution (LWW, CRDTs) or slow Raft/Paxos quorum</td>
+          <td>Global shopping carts, distributed metadata (Spanner/CockroachDB)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout callout-warn">
+    <div class="callout-title">Common Database Bottlenecks in Production</div>
+    <ul>
+      <li><strong>Hot Shards / Celebrity Keys:</strong> Hashing by <code>celebrity_id</code> or <code>tenant_id</code> when one whale generates 40% of traffic pins a single shard at 100% CPU.</li>
+      <li><strong>Cross-Shard Joins &amp; Distributed Transactions:</strong> Queries spanning multiple shards turn one 5 ms join into N network hops and 2PC latency.</li>
+      <li><strong>Long-Running Transactions &amp; Lock Contention:</strong> Holding row locks while calling an external HTTP API drains the entire connection pool and cascades outages.</li>
+      <li><strong>Missing Composite Indexes &amp; Unbounded <code>OFFSET</code>:</strong> Deep pagination scans millions of rows; switch to cursor/keyset pagination (see <a href="#/chapter/database-design/query-optimization">Query Optimization</a>).</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="level-4-workloads"><span class="level-tag level-4">Level 4 – Blueprints</span> 4 Workload-Specific Database Architectures</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0;">1. Read-Heavy (100:1 Read:Write)</h4>
+    <p style="font-size:0.88rem;"><strong>Stack:</strong> CDN (static/public) → Redis cluster (hot keys, TTL jitter) → Primary SQL + N Read Replicas with read/write splitting &amp; cursor pagination.</p>
+    <p style="font-size:0.85rem; color:var(--text-muted);">Examples: Social feeds, product catalogs, news sites, URL shorteners.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">2. Write-Heavy (10k–1M+ Writes/s)</h4>
+    <p style="font-size:0.88rem;"><strong>Stack:</strong> API → Kafka buffer (smooth bursts) → Sharded LSM-tree store (Cassandra/ScyllaDB/ClickHouse) or batched DB writers with idempotent keys.</p>
+    <p style="font-size:0.85rem; color:var(--text-muted);">Examples: IoT telemetry, metrics ingestion, chat storage, clickstreams.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">3. Transaction-Heavy (Strict Correctness)</h4>
+    <p style="font-size:0.88rem;"><strong>Stack:</strong> Strongly consistent Primary SQL (PostgreSQL/MySQL), proper isolation (<a href="#/chapter/database-design/concurrency-isolation">Concurrency &amp; Isolation</a>), idempotency keys, optimistic/pessimistic locking, and Transactional Outbox for async events.</p>
+    <p style="font-size:0.85rem; color:var(--text-muted);">Examples: Banking ledgers, payments, ticket booking, inventory.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">4. Analytics-Heavy (OLAP)</h4>
+    <p style="font-size:0.88rem;"><strong>Stack:</strong> Never run heavy <code>GROUP BY</code> scans on your OLTP primary! Stream changes via CDC (Debezium → Kafka) into a columnar warehouse (ClickHouse, Snowflake, BigQuery) with pre-aggregated materialized views.</p>
+    <p style="font-size:0.85rem; color:var(--text-muted);">Examples: Executive BI, funnel attribution, anomaly detection, billing rollups.</p>
+  </div>
+</div>
+
+<h2 id="interview-qa">Interview Q&amp;A (Deep Scenarios)</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why not shard the database on Day 1 to be "future-proof"?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Sharding destroys simplicity: you lose effortless joins, foreign keys, single-node ACID transactions, and easy schema migrations. Exhaust cheaper levers first — query/index tuning, Redis caching, read replicas, connection pooling, and vertical scaling. Shard only when write QPS, lock contention, or storage truly outgrows a single primary.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you guarantee a user sees their own newly created post when reads go to lagging replicas?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use <strong>read-your-own-writes routing</strong>: immediately after a write, store a short-lived marker (e.g., 5s cookie or Redis key) or compare the replica's LSN/GTID position against the write's commit token. Route that user's reads to the primary until the replica catches up, while other users continue reading from replicas.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Your 80 Kubernetes pods each have HikariCP maximumPoolSize=30, and PostgreSQL slows to a crawl. Why?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>80 × 30 = <strong>2,400 concurrent backend connections</strong> on PostgreSQL, causing heavy OS context switching, memory exhaustion, and lock thrashing. Reduce per-pod HikariCP pools (e.g., 5–10) and place a transaction-mode multiplexer like <strong>PgBouncer</strong> or RDS Proxy in front to funnel thousands of app connections onto a small optimal pool of active DB backends.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How do you run a heavy monthly revenue report without slowing down live customer checkouts?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Separate <strong>OLTP from OLAP</strong>. Short-term, route reporting reads to a dedicated analytics replica. At scale, stream mutations via <strong>CDC (Debezium → Kafka)</strong> into a columnar analytical database (ClickHouse, BigQuery, Snowflake) so giant aggregations never contend for primary buffer pool pages, CPU, or disk IOPS.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-database-architecture-hld">
+  <script type="application/json">
+    {
+      "title": "Database Architecture in HLD Check",
+      "questions": [
+        {
+          "type": "Scenario",
+          "question": "A user edits their bio, reloads the page 200ms later, and sees the old bio. Writes go to primary; reads go to an async replica. What is the cleanest fix?",
+          "options": ["Switch the database to MongoDB", "Route that user's reads to primary for a few seconds post-write (read-your-writes)", "Increase Redis TTL to 24 hours", "Disable database indexes"],
+          "answer": 1,
+          "explanation": "Asynchronous read replicas lag slightly behind the primary. Read-your-writes routing temporarily sends the writer's reads to the primary (or waits for replica LSN catch-up) without punishing all other readers."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which architectural pattern best prevents analytical GROUP BY queries from starving live OLTP checkout traffic?",
+          "options": ["Add more HikariCP connections per pod", "CDC pipeline into a separate OLAP columnar store", "Use naive modulo sharding", "Disable ACID isolation"],
+          "answer": 1,
+          "explanation": "Streaming OLTP changes via CDC (e.g., Debezium + Kafka) into a columnar OLAP engine completely isolates heavy analytical scans from transactional workloads."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why does Consistent Hashing outperform naive hash(key) % N when adding a new database shard?",
+          "options": ["It eliminates all replication lag", "It remaps only roughly 1/N of keys instead of nearly all keys", "It removes the need for a shard key", "It turns async replication into synchronous"],
+          "answer": 1,
+          "explanation": "Changing N in modulo hashing invalidates almost every key's slot. Consistent Hashing with virtual nodes moves only ~1/N of data to the new shard."
+        },
+        {
+          "type": "True / False",
+          "question": "Every single microservice should run PgBouncer or HikariCP with maximumPoolSize=100 to maximize database throughput.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Oversized connection pools overwhelm the database with context switching and memory overhead. Keep pools small per pod and multiplex via PgBouncer/RDS Proxy when pod counts scale."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/hld/cdn-architecture" class="btn btn-outline">← Previous: Content Delivery Networks (CDN)</a>
+  <a href="#/chapter/hld/message-queues-event-driven" class="btn btn-primary">Next: Message Queues, Kafka &amp; RabbitMQ →</a>
+</div>

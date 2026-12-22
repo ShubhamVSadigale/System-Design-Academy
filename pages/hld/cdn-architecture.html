@@ -1,0 +1,295 @@
+<!-- Phase 6 HLD Core Chapter: CDN Architecture -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ CDN Architecture — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Job:</strong> Cache &amp; deliver content from geographically distributed <strong>PoPs (Points of Presence)</strong> closest to users — slashing RTT from ~150 ms to ~10–20 ms and offloading 85–99% of origin traffic.</li>
+      <li><strong>Hit vs Miss &amp; Origin Shield:</strong> <em>Hit</em> serves straight from Edge RAM/NVMe. <em>Miss</em> fetches from Regional Tier / Origin Shield → Origin, caches it, then serves user. Origin Shield collapses concurrent regional misses so origin doesn't melt!</li>
+      <li><strong>Push vs Pull CDN:</strong> <em>Pull</em> fetches lazily on first miss (CloudFront/Cloudflare default — best for high-churn web apps). <em>Push</em> pre-uploads assets proactively (best for large rare videos/software updates).</li>
+      <li><strong>Cache-Control Essentials:</strong> <code>public, max-age=31536000, immutable</code> for hashed JS/CSS (<code>app.a1b2c3.js</code>). <code>s-maxage</code> controls shared CDN TTL separately from browser <code>max-age</code>. <code>private, no-store</code> for sensitive user data!</li>
+      <li><strong>Invalidation:</strong> Prefer <strong>versioned filenames (content hashing)</strong> over manual purges. Use <code>Surrogate-Key</code> / cache tags for instant group invalidation.</li>
+      <li><strong>Dynamic Acceleration:</strong> Even uncacheable APIs win via edge TLS/HTTP/3 termination, persistent warm connections to origin, and optimal backbone routing.</li>
+      <li><strong>Security &amp; DDoS:</strong> Signed URLs/cookies for paid media, WAF, bot control, origin lock-down (only accept CDN IPs/mTLS), and Anycast volumetric DDoS absorption across hundreds of PoPs.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain all <strong>14 CDN architecture concepts</strong>: origin, edge servers, PoPs, tiered caches, hit/miss, origin fetch &amp; shield, <code>Cache-Control</code>, invalidation, static vs dynamic acceleration, DNS/Anycast, push vs pull, CDN security, and DDoS defense.</li>
+    <li>Configure proper HTTP caching headers in <strong>Spring Boot</strong> and generate <strong>Signed URLs</strong> for protected assets.</li>
+    <li>Prevent real outages: caching personalized responses across users, purge storms, origin bypass attacks, and cache-key explosion.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: INTERACTIVE CDN ROUTING ANIMATION WIDGET -->
+<!-- ====================================================================== -->
+<h2 id="cdn-routing-widget"><span class="level-tag level-1">Interactive Lab</span> Animated Global CDN Routing &amp; Origin Shield</h2>
+<p>Watch cache hits terminate at the nearest Edge PoP, cache misses escalate through a Regional Origin Shield, and invalidations keep global content fresh.</p>
+
+<div data-widget="anim-hld-cdn-routing"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: CORE CDN TOPOLOGY (SUBTOPICS 1–7) -->
+<!-- ====================================================================== -->
+<h2 id="cdn-topology"><span class="level-tag level-1">Level 1 – Foundations</span> Core CDN Building Blocks (Origin, Edge, PoPs &amp; Shield)</h2>
+
+<div class="deep-dive-only">
+  <div class="callout callout-analogy">
+    <div class="callout-title">☕ Real-World Analogy — Central Roastery vs Neighborhood Coffee Shops</div>
+    <p>Imagine one single coffee roastery in Seattle shipping every single iced latte directly to customers in London, Mumbai, and Tokyo. Even if they brew super fast, shipping takes forever and the roastery collapses. A <strong>CDN (Content Delivery Network)</strong> puts <strong>neighborhood coffee shops (PoPs / Edge Servers)</strong> in every major city. They keep the top drinks ready on the shelf (<strong>Cache Hit</strong>). When someone orders a rare roast not in stock (<strong>Cache Miss</strong>), the shop pulls it from a regional warehouse (<strong>Origin Shield</strong>) instead of everyone calling Seattle simultaneously.</p>
+  </div>
+
+  <ul>
+    <li><strong>1. What is a CDN &amp; Why It Exists:</strong> Speed of light through fiber is finite (~200,000 km/s). A Tokyo→US-East round trip physically cannot beat ~130 ms. Bringing content closer to users cuts latency, absorbs massive traffic bursts, and saves huge cloud origin egress bills.</li>
+    <li><strong>2. Origin Server:</strong> The authoritative source of truth — typically your S3/GCS bucket (for static media) or your ALB / API Gateway / Spring Boot cluster (for dynamic HTML/JSON).</li>
+    <li><strong>3. Edge Servers:</strong> High-speed reverse-proxy caching machines running on NVMe SSDs + large RAM pools that store hot objects and terminate TLS/HTTP/3.</li>
+    <li><strong>4. Points of Presence (PoPs):</strong> Physical data center locations distributed across hundreds of cities worldwide, each housing racks of edge servers peering directly with local ISPs.</li>
+    <li><strong>5. Regional Edge Caches (Tiered Caching):</strong> Mid-tier larger caches sitting between hundreds of tiny local PoPs and the single Origin. Raises global cache hit ratio dramatically for long-tail content.</li>
+    <li><strong>6. Cache Hit vs Cache Miss:</strong> A <strong>Hit</strong> (<code>X-Cache: HIT</code>) returns immediately from the PoP in ~5–20 ms. A <strong>Miss</strong> (<code>X-Cache: MISS</code>) triggers an <strong>Origin Fetch</strong>, stores the object respecting TTL headers, and serves the client.</li>
+    <li><strong>7. Origin Fetch &amp; Origin Shield:</strong> <strong>Origin Shield</strong> (plus request coalescing / collapsed forwarding) ensures that if 10,000 users miss on the same video chunk at the exact same millisecond, <em>only 1 request</em> goes to the origin while the other 9,999 wait and share the freshly fetched response!</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: HEADERS, INVALIDATION, PUSH/PULL & DYNAMIC (SUBTOPICS 8–12) -->
+<!-- ====================================================================== -->
+<h2 id="caching-mechanics"><span class="level-tag level-2">Level 2 – Technical</span> Cache-Control, Invalidation, Push vs Pull &amp; Dynamic Acceleration</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Directive / Concept</th>
+        <th>Meaning &amp; Behavior</th>
+        <th>When to Use</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>public, max-age=31536000, immutable</code></td>
+        <td>Browser and CDN may cache for 1 year and skip revalidation even on reload.</td>
+        <td>Content-hashed static bundles (<code>main.8f4a21.js</code>), immutable images/media.</td>
+      </tr>
+      <tr>
+        <td><code>s-maxage=300, max-age=60</code></td>
+        <td>Shared CDN caches for 5 min; user browsers cache for 1 min.</td>
+        <td>Public catalog APIs or homepages needing quick user refresh with low origin load.</td>
+      </tr>
+      <tr>
+        <td><code>stale-while-revalidate=60</code></td>
+        <td>Serve slightly expired copy instantaneously while refreshing in the background.</td>
+        <td>Eliminates cold-cache tail latency spikes on popular public feeds.</td>
+      </tr>
+      <tr>
+        <td><code>private, no-store</code></td>
+        <td><strong>Never</strong> store at shared CDN PoP (or on disk anywhere).</td>
+        <td>Bank balances, <code>/me</code> profiles, auth tokens, checkout receipts.</td>
+      </tr>
+      <tr>
+        <td><code>ETag</code> / <code>Last-Modified</code></td>
+        <td>Conditional validation: returns tiny <code>304 Not Modified</code> (0-byte body) if unchanged.</td>
+        <td>Medium-churn JSON or documents where bandwidth matters more than 1 RTT.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>9. Cache Invalidation Strategies</h3>
+  <ol>
+    <li><strong>Content Hashing / Versioned URLs (Gold Standard):</strong> Deploy <code>logo.v2.png</code> or <code>bundle.91e4f.js</code> instead of overwriting <code>bundle.js</code>. Zero stale cache, zero purge latency, infinite TTL!</li>
+    <li><strong>TTL Expiration:</strong> Automatic expiry via <code>max-age</code> / <code>s-maxage</code>. Simplest for feeds/prices where 30–300 s staleness is fine.</li>
+    <li><strong>Active Purge / Invalidation API:</strong> Explicitly evict a URL or prefix across all PoPs (takes seconds; avoid purging <code>/*</code> globally during peak traffic!).</li>
+    <li><strong>Surrogate-Key / Cache Tags:</strong> Tag every product page response with <code>Surrogate-Key: sku-42 category-shoes</code> so one API call purges all related pages atomically.</li>
+  </ol>
+
+  <h3>10. Static vs Dynamic Content Acceleration</h3>
+  <ul>
+    <li><strong>Static Content:</strong> JS/CSS bundles, images, fonts, HLS/DASH video chunks, PDFs. Served directly from Edge RAM/NVMe (95–99% offload).</li>
+    <li><strong>Dynamic Content Acceleration:</strong> Even uncacheable <code>POST /checkout</code> or personalized JSON calls become 30–50% faster through a CDN thanks to: (1) local TLS 1.3 / HTTP/3 (QUIC) handshake at the edge (1 RTT saved over huge distances), (2) <em>persistent warm TCP connections</em> from PoP to Origin, (3) TCP window tuning &amp; smart private backbone routing around congested public internet hops.</li>
+  </ul>
+
+  <h3>11. DNS Interaction (CNAME, GeoDNS &amp; Anycast BGP)</h3>
+  <p>How does a user in Berlin reach the Berlin PoP instead of the Dallas PoP?</p>
+  <ul>
+    <li><strong>CNAME Mapping:</strong> You point <code>cdn.shop.com</code> via DNS <code>CNAME</code> to your CDN provider (e.g., <code>d123.cloudfront.net</code>), delegating IP selection to the CDN.</li>
+    <li><strong>GeoDNS:</strong> CDN's authoritative DNS inspects the client's resolver location and returns the IP of the nearest healthy PoP.</li>
+    <li><strong>Anycast BGP (Cloudflare/Fastly standard):</strong> Hundreds of PoPs worldwide announce the <em>exact same IP address</em> over BGP. Internet routers automatically forward packets to the topologically closest healthy PoP — instant automatic failover if one PoP drops off the map!</li>
+  </ul>
+
+  <h3>12. Pull CDN vs Push CDN</h3>
+  <div class="grid-2">
+    <div class="card">
+      <h4 style="margin-top:0;">Pull CDN (Lazy Load — Most Common)</h4>
+      <p style="font-size:0.86rem;">Edge fetches from origin on the first cache miss, then caches per TTL. Zero upload orchestration, minimal wasted storage; tiny latency penalty on the very first miss. Best for high-traffic web apps &amp; APIs.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">Push CDN (Proactive Upload)</h4>
+      <p style="font-size:0.86rem;">You upload assets straight to CDN storage on publish. Zero cold-start miss latency; higher storage cost and you manage deletes/sync manually. Best for large rare video releases, game patches, or OS installers.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: SECURITY, DDOS PROTECTION & CODE (SUBTOPICS 13–14) -->
+<!-- ====================================================================== -->
+<h2 id="security-ddos"><span class="level-tag level-3">Level 3 – Security &amp; Production</span> CDN Security, DDoS Protection &amp; Spring Boot Code</h2>
+
+<div class="deep-dive-only">
+  <h3>13. CDN Security Layers</h3>
+  <ul>
+    <li><strong>Edge TLS 1.3 &amp; HSTS:</strong> Automatic certificate rotation and strong ciphers right at the PoP.</li>
+    <li><strong>Signed URLs / Signed Cookies:</strong> Serve paid courses or private videos straight from edge cache while verifying an HMAC signature + expiry timestamp at the PoP (zero origin hit!).</li>
+    <li><strong>Origin Lock-Down:</strong> Firewall your origin server so it <em>only</em> accepts traffic from CDN IP ranges or presents a shared mTLS/secret header — attackers cannot bypass the CDN/WAF by hitting your raw origin IP directly.</li>
+    <li><strong>WAF &amp; Hotlink Protection:</strong> Block SQLi/XSS signatures and reject cross-domain <code>Referer</code> scraping of your expensive images/videos.</li>
+  </ul>
+
+  <h3>14. DDoS Protection at the Edge</h3>
+  <ul>
+    <li><strong>Volumetric (L3/L4) Absorption:</strong> A 500 Gbps attack easily crushes a single AWS region, but spreads thinly across 300 Anycast PoPs with tens of Tbps of aggregate capacity.</li>
+    <li><strong>SYN Flood / Protocol Mitigation:</strong> Edge drops malformed UDP/ICMP amplification and spoofed half-open TCP handshakes before they consume origin sockets.</li>
+    <li><strong>L7 Application Flood Defense:</strong> Per-IP / per-ASN rate limiting, JavaScript/bot challenges, and behavioral scoring stop abusive crawlers from triggering expensive DB queries.</li>
+  </ul>
+
+  <h3>Java / Spring Boot: Proper Cache-Control Headers</h3>
+  <pre><code class="language-java">@RestController
+@RequestMapping("/api/v1")
+public class ContentController {
+
+    // Public catalog response: browser 60s, shared CDN 5m, stale-while-revalidate 60s
+    @GetMapping("/catalog/{category}")
+    public ResponseEntity&lt;CatalogDto&gt; getCatalog(@PathVariable String category) {
+        CatalogDto dto = catalogService.load(category);
+        return ResponseEntity.ok()
+            .cacheControl(CacheControl.maxAge(Duration.ofSeconds(60))
+                .sMaxAge(Duration.ofSeconds(300))
+                .cachePublic()
+                .staleWhileRevalidate(Duration.ofSeconds(60)))
+            .eTag(dto.versionHash())
+            .header("Surrogate-Key", "catalog category-" + category)
+            .body(dto);
+    }
+
+    // Personalized private endpoint: MUST NEVER be cached by shared CDN!
+    @GetMapping("/me/profile")
+    public ResponseEntity&lt;UserProfileDto&gt; getProfile(Principal principal) {
+        return ResponseEntity.ok()
+            .cacheControl(CacheControl.noStore().cachePrivate())
+            .body(userService.getProfile(principal.getName()));
+    }
+}</code></pre>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Catastrophic Bug — Caching Personalized Responses at the CDN</div>
+  <p>If an endpoint returns user-specific data (account balance, email, shipping address) with <code>Cache-Control: public, max-age=300</code> and ignores the <code>Authorization</code>/<code>Cookie</code> header in the cache key, <strong>User B will literally see User A's private profile from the CDN!</strong> Always return <code>private, no-store</code> on authenticated endpoints.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: INTERVIEW Q&A ACCORDION -->
+<!-- ====================================================================== -->
+<h2 id="interview-qa">Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is versioned asset naming (app.9f3a1c.js) strictly better than calling the CDN Purge API on every deploy?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Manual purges are eventually consistent across global PoPs, cost money at high volume, and create brief thundering-herd origin fetches right after deploy. With <strong>content-hashed filenames</strong>, old and new versions coexist harmlessly with <code>max-age=31536000, immutable</code> — zero purge delay, atomic rollbacks, and maximum cache hit ratio.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does an Origin Shield protect your origin during a viral product launch?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Without an Origin Shield, 200 global PoPs each experiencing a cache miss on a new video segment simultaneously send 200 duplicate fetches to your origin (multiply by thousands of concurrent misses = origin meltdown). Placing a single regional <strong>Origin Shield</strong> with request coalescing collapses those 200 misses into <strong>1 upstream origin fetch</strong>.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Can a CDN speed up uncacheable POST API calls like checkout?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Yes!</strong> Through <em>dynamic content acceleration</em>: the user completes TCP/TLS 1.3 or HTTP/3 (QUIC) handshakes locally with the nearest PoP (tiny RTT), and the CDN forwards the payload over already-open, tuned persistent connections on its private backbone to your origin — typically trimming 30–50% of tail latency on distant users.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: KNOWLEDGE CHECK QUIZ (4 QUESTIONS) -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-cdn-architecture">
+  <script type="application/json">
+    {
+      "title": "CDN Architecture Mastery Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which HTTP Cache-Control header is BEST for a content-hashed frontend bundle like app.8f2a9c.js?",
+          "options": [
+            "private, no-store",
+            "public, max-age=31536000, immutable",
+            "no-cache, max-age=0",
+            "public, s-maxage=5"
+          ],
+          "answer": 1,
+          "explanation": "Because the filename changes whenever file contents change, browsers and CDNs can safely cache it for 1 full year without ever revalidating."
+        },
+        {
+          "type": "Scenario",
+          "question": "You want to serve paid HD video lectures via a CDN edge cache without letting unauthorized users share direct download links. Which approach is best?",
+          "options": [
+            "Disable the CDN completely and stream from PostgreSQL.",
+            "Use CDN Signed URLs or Signed Cookies verified at the Edge PoP with a short expiration.",
+            "Hide the URL inside a client-side JavaScript comment.",
+            "Use HTTP basic auth stored in a global public header."
+          ],
+          "answer": 1,
+          "explanation": "Signed URLs/Cookies let the edge verify cryptographic access permissions locally in microseconds while preserving 99% cache offload and zero origin hits."
+        },
+        {
+          "type": "True / False",
+          "question": "An Origin Shield is primarily used to prevent multiple regional CDN PoPs from hitting your origin simultaneously on cache misses.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Combined with request coalescing, an Origin Shield acts as a regional consolidation layer so only one fetch hits the origin per missing object."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which CDN mechanism lets 300 global PoPs advertise the exact same IP address so BGP routers automatically send users to the closest healthy PoP?",
+          "options": ["Round-robin DNS only", "Anycast BGP", "Forward proxying", "Long polling"],
+          "answer": 1,
+          "explanation": "Anycast BGP announces one shared IP from hundreds of edge locations simultaneously, providing automatic shortest-path routing, instant failover, and massive volumetric DDoS absorption."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 7: SUMMARY & NAVIGATION -->
+<!-- ====================================================================== -->
+<h2 id="summary">Key Takeaways &amp; Next Chapter</h2>
+<div class="card">
+  <ul>
+    <li><strong>CDNs defeat physics:</strong> Edge PoPs + Tiered Caching + Origin Shield deliver single-digit/low-double-digit ms responses while slashing origin load and egress cost.</li>
+    <li><strong>Master your headers:</strong> <code>immutable</code> for versioned static assets, <code>s-maxage</code> + <code>stale-while-revalidate</code> for public APIs, and <code>private, no-store</code> for sensitive user data.</li>
+    <li><strong>Lock down the origin &amp; absorb attacks at the edge</strong> with Signed URLs, WAF, origin IP allowlisting, and Anycast BGP DDoS mitigation.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/hld/proxy-api-gateway-edge">Proxy, API Gateway &amp; Edge</a> · <a href="#/chapter/hld/load-balancing">Load Balancing</a> · <a href="#/chapter/hld/caching-architecture">Caching Architecture</a></li>
+    <li><strong>Next Lesson →</strong> Continue to <a href="#/chapter/hld/database-architecture-hld">Database Architecture for HLD (SQL, NoSQL, Replication &amp; Sharding)</a>.</li>
+  </ul>
+</div>

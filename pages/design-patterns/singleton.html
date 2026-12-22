@@ -1,0 +1,509 @@
+<!-- Phase 4 Creational Pattern 1: Singleton -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Singleton — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent:</strong> Ensure a class has <strong>only one instance</strong> and provide a global access point to it.</li>
+      <li><strong>5 Java Variants:</strong> Eager (class-load safe), Naive Lazy (<em>broken</em> in multithreading), <code>synchronized</code> method (slow lock every call), <strong>Double-Checked Locking (DCL) with <code>volatile</code></strong>, <strong>Bill Pugh static holder</strong>, and <strong><code>enum</code> Singleton</strong> (Joshua Bloch's gold standard).</li>
+      <li><strong>Why <code>volatile</code> is mandatory in DCL:</strong> Prevents instruction reordering so another thread never observes a <em>partially constructed</em> object reference.</li>
+      <li><strong>Defenses:</strong> Private constructor + guard against reflection; <code>readResolve()</code> against deserialization; <code>clone()</code> throws <code>CloneNotSupportedException</code> — <code>enum</code> solves all three automatically.</li>
+      <li><strong>Modern Reality:</strong> Hand-rolled Singletons hurt unit testing (hidden global state). In Spring Boot, prefer regular classes injected as <strong>container-managed singleton beans</strong> (one per <code>ApplicationContext</code>).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Implement all major Singleton variants in Java 17 and explain exact thread-safety guarantees (especially <code>volatile</code> in DCL).</li>
+    <li>Defend a Singleton against reflection, serialization, and cloning attacks — or eliminate all three using an <code>enum</code>.</li>
+    <li>Articulate the testing and global-state drawbacks of GoF Singletons versus Spring's DI singleton scope.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Concept</span> 1. Introduction</h2>
+<p><strong>Singleton</strong> is the simplest — and most misused — creational pattern in the Gang of Four catalog. It guarantees that a class has <strong>at most one instance</strong> inside a JVM classloader and exposes a single global entry point (<code>getInstance()</code>) to reach it.</p>
+
+<h2 id="analogy"><span class="level-tag level-1">Analogy</span> 2. Real-World Analogy</h2>
+<div class="callout callout-analogy">
+  <div class="callout-title">🏛️ The Country's Central Bank Governor (or JVM Runtime)</div>
+  <p>A nation cannot have three conflicting Central Bank Governors independently printing currency at the same time. Every ministry routes monetary policy requests through <strong>one</strong> official office. Even if a new governor is appointed lazily on day one of a term, only one office exists and holds the authoritative ledger.</p>
+</div>
+
+<h2 id="problem-statement">3. Problem Statement</h2>
+<p>Your backend service loads a feature-flag configuration snapshot or manages a shared in-memory sequence counter. If every controller calls <code>new AppConfig()</code>, you repeatedly parse expensive files, waste memory, and risk divergent state across threads. You need a single shared instance that is safe under concurrent access.</p>
+
+<h2 id="before-applying">4. Before Applying (Naive Code &amp; Why It Breaks)</h2>
+<p>A naive lazy Singleton without synchronization passes single-threaded tests — and quietly breaks in production when two threads enter <code>if (instance == null)</code> simultaneously:</p>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>NaiveLazySingleton.java (BROKEN!)</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>public final class NaiveLazySingleton {
+    private static NaiveLazySingleton instance;
+
+    private NaiveLazySingleton() {}
+
+    public static NaiveLazySingleton getInstance() {
+        if (instance == null) {                // Thread-A and Thread-B both see null!
+            instance = new NaiveLazySingleton(); // Two separate instances created!
+        }
+        return instance;
+    }
+}</code></pre>
+</div>
+
+<h2 id="understanding"><span class="level-tag level-2">Level 2 – Internals</span> 5. Understanding the Pattern (All Java 17 Variants)</h2>
+<p>Singleton balances <strong>lazy initialization</strong>, <strong>thread safety</strong>, <strong>low lock overhead</strong>, and <strong>attack resistance</strong>:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Variant</th>
+        <th>Lazy?</th>
+        <th>Thread-Safe?</th>
+        <th>Performance</th>
+        <th>Reflection / Serial Safe?</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Eager static field</strong></td>
+        <td>No</td>
+        <td>Yes (class init)</td>
+        <td>Zero lock</td>
+        <td>Needs defenses</td>
+      </tr>
+      <tr>
+        <td><strong>Naive Lazy</strong></td>
+        <td>Yes</td>
+        <td><strong>No (race!)</strong></td>
+        <td>Fast (broken)</td>
+        <td>No</td>
+      </tr>
+      <tr>
+        <td><strong><code>synchronized</code> method</strong></td>
+        <td>Yes</td>
+        <td>Yes</td>
+        <td>Slow (locks every read)</td>
+        <td>Needs defenses</td>
+      </tr>
+      <tr>
+        <td><strong>Double-Checked Locking (<code>volatile</code>)</strong></td>
+        <td>Yes</td>
+        <td>Yes</td>
+        <td>Fast (locks once)</td>
+        <td>Needs defenses</td>
+      </tr>
+      <tr>
+        <td><strong>Bill Pugh Static Holder</strong></td>
+        <td>Yes</td>
+        <td>Yes (JLS §12.4)</td>
+        <td>Zero lock</td>
+        <td>Needs defenses</td>
+      </tr>
+      <tr>
+        <td><strong><code>enum</code> Singleton</strong></td>
+        <td>On first enum access</td>
+        <td>Yes (JVM guarantee)</td>
+        <td>Zero lock</td>
+        <td><strong>Yes (built-in!)</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="structure">6. Pattern Structure (Participants)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Participant</th>
+        <th>Role</th>
+        <th>Java Element</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Singleton</strong></td>
+        <td>Holds the single static reference, hides constructors, exposes global accessor.</td>
+        <td><code>AppConfigRegistry</code> / <code>enum AppConfig</code></td>
+      </tr>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td>Retrieves the shared instance through the public static accessor or enum constant.</td>
+        <td><code>OrderController</code>, <code>Demo</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">7. Interactive UML Class Diagram</h2>
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Singleton Pattern — Double-Checked Locking UML",
+      "classes": [
+        {
+          "id": "singleton",
+          "name": "AppConfigRegistry",
+          "stereotype": "final class",
+          "layer": "service",
+          "attributes": [
+            "- volatile instance: AppConfigRegistry",
+            "- settings: Map<String, String>"
+          ],
+          "methods": [
+            "- AppConfigRegistry()",
+            "+ getInstance(): AppConfigRegistry",
+            "+ get(key: String): String",
+            "# readResolve(): Object"
+          ],
+          "responsibility": "Guarantees a single thread-safe instance and exposes read-only configuration.",
+          "notes": "Private constructor prevents external instantiation; volatile stops instruction reordering in DCL."
+        },
+        {
+          "id": "enum_singleton",
+          "name": "EnumConfigSingleton",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": [
+            "+ INSTANCE"
+          ],
+          "methods": [
+            "+ get(key: String): String"
+          ],
+          "responsibility": "Preferred JVM-enforced singleton immune to reflection and serialization attacks."
+        },
+        {
+          "id": "client",
+          "name": "OrderService",
+          "layer": "entity",
+          "attributes": [],
+          "methods": [
+            "+ placeOrder(): void"
+          ],
+          "responsibility": "Calls AppConfigRegistry.getInstance() — tightly coupled unless injected via constructor."
+        }
+      ],
+      "relations": [
+        { "from": "singleton", "to": "singleton", "type": "association", "label": "holds single", "mult": "1" },
+        { "from": "client", "to": "singleton", "type": "dependency", "label": "calls getInstance()" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow"><span class="level-tag level-3">Level 3 – Execution Flow</span> 8. Step-by-Step Thread Race &amp; Animation</h2>
+<p>Step through how <strong>Double-Checked Locking (DCL)</strong> handles two concurrent threads without acquiring a monitor lock on every subsequent read:</p>
+<ol>
+  <li><strong>First Check (No Lock):</strong> Thread-A and Thread-B both read <code>volatile instance</code>. It is <code>null</code>, so both proceed to the <code>synchronized</code> block.</li>
+  <li><strong>Monitor Acquisition:</strong> Only Thread-A acquires <code>AppConfigRegistry.class</code> lock. Thread-B waits outside.</li>
+  <li><strong>Second Check + Safe Construct:</strong> Thread-A re-checks <code>instance == null</code>, constructs the object fully, and publishes the reference via a <code>volatile</code> write (happens-before edge).</li>
+  <li><strong>Thread-B Enters:</strong> Thread-B acquires the lock, runs the <em>second</em> check, sees a non-null, fully initialized reference, and returns it immediately.</li>
+  <li><strong>Steady State:</strong> All future callers pass the first check with zero synchronization overhead.</li>
+</ol>
+
+<div data-widget="anim-dp-singleton"></div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Code</span> 9. Complete Java 17 Implementation</h2>
+<pre><code>com.academy.patterns.singleton
+├── EagerSingleton.java
+├── DclConfigRegistry.java   // Double-checked locking + reflection &amp; serialization guards
+├── HolderSingleton.java     // Bill Pugh static inner holder
+├── EnumConfig.java          // Recommended enum singleton
+└── SingletonDemo.java</code></pre>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>DclConfigRegistry.java &amp; Variants</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>package com.academy.patterns.singleton;
+
+import java.io.Serial;
+import java.io.Serializable;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+// 1. Eager (simple, thread-safe via JVM class initialization)
+final class EagerSingleton {
+    private static final EagerSingleton INSTANCE = new EagerSingleton();
+    private EagerSingleton() {}
+    public static EagerSingleton getInstance() { return INSTANCE; }
+}
+
+// 2. Double-Checked Locking with volatile + reflection/serialization/clone defenses
+final class DclConfigRegistry implements Serializable {
+    @Serial private static final long serialVersionUID = 1L;
+    private static volatile DclConfigRegistry instance;
+    private final Map&lt;String, String&gt; settings;
+
+    private DclConfigRegistry() {
+        // Reflection defense
+        if (instance != null) {
+            throw new IllegalStateException("Singleton already initialized!");
+        }
+        this.settings = Map.of("region", "ap-south-1", "timeoutMs", "1500");
+    }
+
+    public static DclConfigRegistry getInstance() {
+        DclConfigRegistry local = instance; // single volatile read
+        if (local == null) {
+            synchronized (DclConfigRegistry.class) {
+                local = instance;
+                if (local == null) {
+                    local = new DclConfigRegistry();
+                    instance = local;
+                }
+            }
+        }
+        return local;
+    }
+
+    public String get(String key) {
+        return settings.getOrDefault(key, "");
+    }
+
+    // Serialization defense: return the existing instance instead of a newly read copy
+    @Serial
+    protected Object readResolve() {
+        return getInstance();
+    }
+
+    @Override
+    protected Object clone() throws CloneNotSupportedException {
+        throw new CloneNotSupportedException("Cloning Singleton is forbidden");
+    }
+}
+
+// 3. Bill Pugh Static Holder (lazy, zero-lock, JLS thread-safety guarantee)
+final class HolderSingleton {
+    private HolderSingleton() {}
+    private static final class Holder {
+        private static final HolderSingleton INSTANCE = new HolderSingleton();
+    }
+    public static HolderSingleton getInstance() { return Holder.INSTANCE; }
+}
+
+// 4. Enum Singleton (Effective Java gold standard: reflection &amp; serialization safe)
+enum EnumConfig {
+    INSTANCE;
+    private final Map&lt;String, String&gt; settings = Map.of("env", "prod");
+    public String get(String key) { return settings.getOrDefault(key, ""); }
+}
+
+public class SingletonDemo {
+    public static void main(String[] args) throws InterruptedException {
+        int threads = 6;
+        CountDownLatch ready = new CountDownLatch(threads);
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        int[] hashes = new int[threads];
+
+        for (int i = 0; i &lt; threads; i++) {
+            final int idx = i;
+            pool.submit(() -&gt; {
+                hashes[idx] = System.identityHashCode(DclConfigRegistry.getInstance());
+                ready.countDown();
+            });
+        }
+        ready.await();
+        pool.shutdown();
+
+        System.out.println("DCL same hash? " + (hashes[0] == hashes[threads - 1]));
+        System.out.println("Region       : " + DclConfigRegistry.getInstance().get("region"));
+        System.out.println("Enum env     : " + EnumConfig.INSTANCE.get("env"));
+    }
+}</code></pre>
+</div>
+<p><strong>Expected output:</strong></p>
+<pre><code>DCL same hash? true
+Region       : ap-south-1
+Enum env     : prod</code></pre>
+
+<h2 id="code-walkthrough">10. Code Walkthrough</h2>
+<ul>
+  <li><strong>Local variable optimization (<code>DclConfigRegistry local = instance</code>):</strong> Reads the <code>volatile</code> field only once on the hot path instead of twice, slightly reducing memory-barrier overhead.</li>
+  <li><strong>Why <code>volatile</code> matters:</strong> <code>new DclConfigRegistry()</code> compiles to (1) allocate memory, (2) run constructor, (3) assign reference. Without <code>volatile</code>, the JVM/CPU may reorder steps 2 and 3 — letting Thread-B receive a non-null, half-constructed object.</li>
+  <li><strong>Why <code>enum</code> beats manual defenses:</strong> The JVM forbids reflective instantiation of enums and preserves singleton identity during deserialization out of the box.</li>
+</ul>
+
+<h2 id="after-vs-before">11. After vs Before Comparison (GoF Singleton vs Spring DI Singleton)</h2>
+<div class="compare-grid">
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Hand-Rolled Static Singleton</div>
+    <ul>
+      <li>Callers hard-code <code>DclConfigRegistry.getInstance()</code>.</li>
+      <li>Hidden global dependency — painful to mock in unit tests.</li>
+      <li>One per <strong>classloader</strong> (not per container/tenant).</li>
+      <li>Hard to reset mutable state between tests.</li>
+    </ul>
+  </div>
+  <div class="compare-card good">
+    <div class="compare-label">✓ Spring DI Singleton Scope (Preferred)</div>
+    <ul>
+      <li>Plain class receives dependencies via constructor injection.</li>
+      <li>Trivial to pass mocks/fakes in JUnit without static hacks.</li>
+      <li>One instance per <strong><code>ApplicationContext</code></strong>.</li>
+      <li>Enforces lifecycle hooks (<code>@PostConstruct</code> / clean shutdown).</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="solid">12. SOLID Principles Analysis</h2>
+<ul>
+  <li><strong>SRP (Often Violated):</strong> A GoF Singleton wears two hats — managing its own lifecycle <em>and</em> performing business logic.</li>
+  <li><strong>DIP (Often Violated):</strong> Calling <code>MySingleton.getInstance()</code> directly binds high-level code to a concrete class instead of an interface.</li>
+  <li><strong>Fix:</strong> Keep the class normal, extract an interface if needed, and let Spring (or your composition root) enforce single-instance scope.</li>
+</ul>
+
+<h2 id="real-world">13. Real-World Applications</h2>
+<ul>
+  <li><strong>Java JDK:</strong> <code>java.lang.Runtime.getRuntime()</code>, <code>java.awt.Desktop.getDesktop()</code>.</li>
+  <li><strong>Spring Framework:</strong> Default bean scope is <code>singleton</code> (container-scoped — <em>not</em> the GoF static pattern!).</li>
+  <li><strong>Logging Facades:</strong> Logger factories manage shared logger contexts per name/classloader.</li>
+</ul>
+
+<h2 id="pros-cons">14. Advantages &amp; Disadvantages</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Advantages</div>
+    <ul>
+      <li>Guarantees controlled single-instance access to shared resources.</li>
+      <li>Supports lazy initialization (DCL / Static Holder).</li>
+      <li>Avoids repeated expensive initialization (config, metadata caches).</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Disadvantages</div>
+    <ul>
+      <li>Introduces global state — hides dependencies and risks flaky tests.</li>
+      <li>Mutable singletons become thread-safety and bottleneck hotspots.</li>
+      <li>Easily broken in distributed systems (1 instance per JVM, <em>not</em> per cluster!).</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">15. When to Use &amp; When to Avoid</h2>
+<ul>
+  <li><strong>Use when:</strong> Building a lightweight framework/library without a DI container, or representing a truly unique immutable resource (JVM runtime, stateless enum constant).</li>
+  <li><strong>Avoid when:</strong> You already use Spring/Guice/Dagger (let DI manage the lifecycle), when the object holds mutable per-request data, or when you assume "Singleton" means unique across multiple microservices pods (for that, use Redis/DB locks).</li>
+</ul>
+
+<h2 id="related-patterns">16. Related Patterns</h2>
+<p><a href="#/chapter/design-patterns/abstract-factory">Abstract Factory</a> and Facade are frequently implemented as singletons inside DI containers. <a href="#/chapter/design-patterns/factory-method">Factory Method</a> can encapsulate instance creation without locking callers to a global static method.</p>
+
+<h2 id="common-mistakes">17. Common Mistakes</h2>
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Top Singleton Bugs in Production &amp; Interviews</div>
+  <ul>
+    <li><strong>Forgetting <code>volatile</code> in DCL:</strong> Looks thread-safe in code review but suffers subtle reordering bugs under high contention.</li>
+    <li><strong>Confusing JVM Singleton with Cluster Singleton:</strong> Deploying 10 pods of a Spring Boot app creates 10 separate Singleton instances — never rely on in-memory Singletons for distributed locks or global sequence numbers.</li>
+    <li><strong>Reflection loophole:</strong> Calling <code>constructor.setAccessible(true)</code> bypasses <code>private</code> unless guarded or implemented as an <code>enum</code>.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> 18. Interview Questions &amp; Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. (Beginner) Why isn't making getInstance() fully synchronized the best approach?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Synchronization is only needed on the <em>first</em> creation. Making the entire method <code>synchronized</code> forces every subsequent caller to acquire and release a monitor lock forever, hurting throughput under contention. DCL, Static Holder, or <code>enum</code> avoid locking on the steady-state read path.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. (Intermediate) What exact bug occurs in Double-Checked Locking if you remove volatile?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Instruction reordering can write the reference to <code>instance</code> <em>before</em> the constructor finishes setting fields. Another thread hitting the outer <code>if (instance == null)</code> check sees a non-null reference and immediately reads uninitialized or default field values.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. (Advanced) How is Spring's singleton bean scope different from the GoF Singleton pattern?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>GoF Singleton guarantees one instance per <strong>classloader</strong> using a private constructor and static field, creating global coupling. Spring's singleton scope guarantees one instance per <strong><code>ApplicationContext</code></strong> while keeping the class constructor normal and injectable — so you can instantiate multiple copies in tests or separate contexts effortlessly.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-singleton">
+  <script type="application/json">
+    {
+      "title": "Singleton Pattern — Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why is the volatile keyword required in Java Double-Checked Locking?",
+          "options": [
+            "It stores the instance on disk instead of the heap.",
+            "It prevents instruction reordering so threads never see a partially constructed object.",
+            "It makes the class immune to Java reflection.",
+            "It automatically converts the class into a Spring bean."
+          ],
+          "answer": 1,
+          "explanation": "volatile establishes a happens-before memory barrier that prevents publishing the object reference before construction completes."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which Singleton implementation in Java provides built-in protection against both reflection and serialization attacks?",
+          "options": [
+            "Naive lazy Singleton",
+            "Eager static final field",
+            "Single-element enum Singleton",
+            "Public constructor with synchronized block"
+          ],
+          "answer": 2,
+          "explanation": "The JVM enforces single-instance semantics for enum constants, blocking reflective instantiation and preserving identity across deserialization."
+        },
+        {
+          "type": "True / False",
+          "question": "A GoF Singleton in a Spring Boot microservice guarantees only one instance exists across all 8 Kubernetes pods.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Each JVM pod has its own heap and classloader, so 8 pods create 8 separate Singleton instances."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "In a Spring Boot application, how should you share a stateless PaymentValidator across multiple services?",
+          "options": [
+            "Give it a private constructor and call PaymentValidator.getInstance() everywhere.",
+            "Register it as a default singleton-scoped Spring @Component and inject it via constructors.",
+            "Store it in a public static HashMap inside Main.java.",
+            "Mark every method synchronized and create a new instance per request."
+          ],
+          "answer": 1,
+          "explanation": "Container-managed singleton beans give single-instance reuse without hidden global state, keeping unit tests clean and injectable."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">19. Practice Exercise</h2>
+<div class="card">
+  <p><strong>Task:</strong> Refactor a global static <code>MetricsRegistry.getInstance()</code> into two versions: (1) a thread-safe <code>enum</code> Singleton for a standalone CLI tool, and (2) an injectable Spring-friendly interface + implementation (<code>MetricsRecorder</code>) so a JUnit test can pass a fake in-memory recorder without touching global state.</p>
+</div>
+
+<h2 id="summary">20. Key Takeaways &amp; Next Step</h2>
+<div class="card">
+  <ul>
+    <li>Use <strong><code>enum</code></strong> (or Bill Pugh Static Holder) for standalone Java Singletons — avoid naive lazy and un-volatile DCL.</li>
+    <li>In Spring Boot, prefer <strong>DI singleton scope</strong> over hand-rolled static <code>getInstance()</code>.</li>
+    <li>Never confuse a JVM-level Singleton with distributed uniqueness across pods.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/factory-method">Creational: Factory Method →</a></li>
+  </ul>
+</div>

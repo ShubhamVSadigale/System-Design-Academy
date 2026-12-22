@@ -1,0 +1,364 @@
+<!-- Phase 5 Batch 1, Chapter 3: SQL JOINs & Subqueries -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; SQL JOINs &amp; Subqueries — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core JOINs:</strong> <code>INNER JOIN</code> (matches only), <code>LEFT JOIN</code> (all left + matching right or NULL), <code>RIGHT JOIN</code> (all right + matching left or NULL), <code>CROSS JOIN</code> (Cartesian product <code>M×N</code>), <code>SELF JOIN</code> (table joined to itself, e.g. employee → manager).</li>
+      <li><strong>FULL OUTER JOIN in MySQL:</strong> MySQL does <em>not</em> have native <code>FULL OUTER JOIN</code> syntax. Emulate it with <code>LEFT JOIN ... UNION SELECT ... RIGHT JOIN ...</code> (using <code>UNION</code> to deduplicate overlap).</li>
+      <li><strong>Anti-Join Pattern:</strong> Find "never ordered" rows with <code>LEFT JOIN orders o ON ... WHERE o.order_id IS NULL</code> or <code>WHERE NOT EXISTS (...)</code>.</li>
+      <li><strong>LEFT JOIN Trap:</strong> Putting a filter on the <em>right</em> table inside <code>WHERE</code> (e.g., <code>WHERE o.status = 'PAID'</code>) turns your <code>LEFT JOIN</code> into an <code>INNER JOIN</code>! Move right-table filters into the <code>ON</code> clause.</li>
+      <li><strong>Subquery Types:</strong> <em>Scalar</em> (1 row, 1 col), <em>Multi-row</em> (used with <code>IN</code>/<code>ANY</code>/<code>ALL</code>), <em>Correlated</em> (references outer row, conceptually runs per row).</li>
+      <li><strong>EXISTS vs IN:</strong> <code>EXISTS</code> checks boolean presence, short-circuits on the first match, and handles <code>NULL</code> safely. Prefer <code>NOT EXISTS</code> over <code>NOT IN</code> whenever the subquery might yield <code>NULL</code>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Visualize and implement all <strong>8 SQL JOIN patterns</strong>: <code>INNER</code>, <code>LEFT</code>, <code>RIGHT</code>, <code>CROSS</code>, <code>SELF</code>, <code>FULL OUTER</code> (MySQL <code>UNION</code> emulation), multi-table joins, and composite join conditions.</li>
+    <li>Avoid the classic <code>LEFT JOIN</code> + <code>WHERE</code> filtering bug and unintentional Cartesian explosions.</li>
+    <li>Write <strong>scalar, multi-row, correlated, and nested subqueries</strong> confidently in <code>SELECT</code>, <code>FROM</code>, and <code>WHERE</code>.</li>
+    <li>Decide when to use <strong><code>EXISTS</code> vs <code>IN</code></strong> and <strong>Subquery vs <code>JOIN</code></strong> for clarity and query planner efficiency.</li>
+  </ul>
+</div>
+
+<h2 id="join-visualizer"><span class="level-tag level-1">Level 1 – Beginner</span> Interactive SQL JOIN Visualizer</h2>
+
+<p>Because normalized schemas split entities across tables (<code>customers</code>, <code>orders</code>, <code>order_items</code>, <code>products</code>), <strong>JOINs</strong> stitch related rows back together horizontally at query time. Explore how each join type keeps or drops unmatched rows below:</p>
+
+<div data-widget="db-join-viz"></div>
+
+<h2 id="sample-dataset">Running Sample Tables (Used Throughout This Chapter)</h2>
+
+<div class="grid-2">
+  <div class="table-wrap">
+    <table class="data-table">
+      <caption><strong>customers</strong></caption>
+      <thead><tr><th>customer_id</th><th>full_name</th></tr></thead>
+      <tbody>
+        <tr><td>1</td><td>Alice</td></tr>
+        <tr><td>2</td><td>Bob</td></tr>
+        <tr><td>3</td><td>Carol</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <caption><strong>orders</strong></caption>
+      <thead><tr><th>order_id</th><th>customer_id</th><th>total_amount</th></tr></thead>
+      <tbody>
+        <tr><td>101</td><td>1</td><td>120.00</td></tr>
+        <tr><td>102</td><td>1</td><td>80.00</td></tr>
+        <tr><td>103</td><td>2</td><td>250.00</td></tr>
+        <tr><td>104</td><td>99</td><td>40.00</td></tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+<p style="font-size:0.88rem; color:var(--text-muted);">Note: <strong>Carol (3)</strong> has no orders yet, and orphan order <strong>104</strong> references a deleted/guest <code>customer_id = 99</code> (assuming FK is temporarily absent for illustrating <code>RIGHT</code> and <code>FULL OUTER</code> joins).</p>
+
+<h2 id="all-8-joins"><span class="level-tag level-2">Level 2 – Technical</span> All 8 SQL JOIN Types with Outputs</h2>
+
+<h3>1. INNER JOIN (Matching Rows Only)</h3>
+<p>Returns only rows that have a match in <em>both</em> tables. Carol (no orders) and order 104 (no customer) are excluded.</p>
+<pre><code class="language-sql">SELECT c.customer_id, c.full_name, o.order_id, o.total_amount
+FROM customers c
+INNER JOIN orders o ON c.customer_id = o.customer_id;</code></pre>
+<p><strong>Output:</strong> <code>(1, Alice, 101, 120.00)</code>, <code>(1, Alice, 102, 80.00)</code>, <code>(2, Bob, 103, 250.00)</code>.</p>
+
+<h3>2. LEFT JOIN / LEFT OUTER JOIN (All Left Rows)</h3>
+<p>Keeps <em>every</em> row from the left table (<code>customers</code>). Unmatched rows get <code>NULL</code> for all right-table columns.</p>
+<pre><code class="language-sql">SELECT c.customer_id, c.full_name, o.order_id, o.total_amount
+FROM customers c
+LEFT JOIN orders o ON c.customer_id = o.customer_id;</code></pre>
+<p><strong>Output:</strong> Alice (101), Alice (102), Bob (103), <code>(3, Carol, NULL, NULL)</code>.</p>
+
+<h3>3. RIGHT JOIN / RIGHT OUTER JOIN (All Right Rows)</h3>
+<p>Mirror image of <code>LEFT JOIN</code>: keeps <em>every</em> row from the right table (<code>orders</code>). Unmatched orders receive <code>NULL</code> for customer columns.</p>
+<pre><code class="language-sql">SELECT c.customer_id, c.full_name, o.order_id, o.total_amount
+FROM customers c
+RIGHT JOIN orders o ON c.customer_id = o.customer_id;</code></pre>
+<p><strong>Output:</strong> Alice (101), Alice (102), Bob (103), <code>(NULL, NULL, 104, 40.00)</code>. <em>Tip:</em> In practice, most teams rewrite <code>RIGHT JOIN</code> as <code>LEFT JOIN</code> by swapping table order for readability.</p>
+
+<h3>4. FULL OUTER JOIN (MySQL UNION Equivalent)</h3>
+<p>Returns every row from <em>both</em> tables, filling unmatched sides with <code>NULL</code>. <strong>MySQL 8+ does not support <code>FULL OUTER JOIN</code> natively</strong>, so you emulate it by combining <code>LEFT JOIN</code> and <code>RIGHT JOIN</code> with <code>UNION</code> (which deduplicates matching rows automatically):</p>
+<pre><code class="language-sql">-- MySQL 8+ FULL OUTER JOIN equivalent
+SELECT c.customer_id, c.full_name, o.order_id, o.total_amount
+FROM customers c
+LEFT JOIN orders o ON c.customer_id = o.customer_id
+
+UNION
+
+SELECT c.customer_id, c.full_name, o.order_id, o.total_amount
+FROM customers c
+RIGHT JOIN orders o ON c.customer_id = o.customer_id;</code></pre>
+<p><strong>Output:</strong> Alice (101), Alice (102), Bob (103), <code>(3, Carol, NULL, NULL)</code>, and <code>(NULL, NULL, 104, 40.00)</code>.</p>
+
+<h3>5. CROSS JOIN (Cartesian Product)</h3>
+<p>Pairs every row of table A with every row of table B (<code>M &times; N</code> rows). Useful for generating calendars, size/color SKU matrices, or test fixtures — dangerous if triggered accidentally by a missing <code>ON</code> clause!</p>
+<pre><code class="language-sql">-- Generate every size x color product variant (e.g., 3 sizes x 4 colors = 12 SKUs)
+SELECT s.size_code, cl.color_name
+FROM sizes s
+CROSS JOIN colors cl;</code></pre>
+
+<h3>6. SELF JOIN (Table Joined to Itself)</h3>
+<p>Uses two distinct table aliases on the same table to compare rows within that table or walk hierarchies (e.g., employee → manager, category → parent category, or finding customers in the same country).</p>
+<pre><code class="language-sql">-- List every employee alongside their manager's name
+SELECT
+    e.emp_id,
+    e.emp_name   AS employee,
+    m.emp_name   AS manager
+FROM employees e
+LEFT JOIN employees m ON e.manager_id = m.emp_id;</code></pre>
+
+<h3>7. Multi-Table JOIN (3+ Tables)</h3>
+<p>Chain joins sequentially to assemble a complete order receipt across four normalized tables:</p>
+<pre><code class="language-sql">SELECT
+    o.order_id,
+    c.full_name,
+    p.name            AS product_name,
+    oi.quantity,
+    oi.price_at_purchase,
+    (oi.quantity * oi.price_at_purchase) AS line_total
+FROM orders o
+INNER JOIN customers   c  ON o.customer_id = c.customer_id
+INNER JOIN order_items oi ON o.order_id    = oi.order_id
+INNER JOIN products    p  ON oi.product_id = p.product_id
+WHERE o.status = 'PAID'
+ORDER BY o.order_id, p.name;</code></pre>
+
+<h3>8. Composite Join Conditions (Multiple Columns in ON)</h3>
+<p>When tables link via a composite key or require multi-condition matching (e.g., regional tax rate matching both country <em>and</em> effective date), join on every key column to avoid row multiplication:</p>
+<pre><code class="language-sql">SELECT i.order_id, i.product_id, i.quantity, t.tax_rate
+FROM order_items i
+INNER JOIN regional_prices rp
+    ON rp.product_id = i.product_id
+   AND rp.region     = 'US-WEST'
+INNER JOIN tax_rates t
+    ON t.country = 'US'
+   AND t.state   = rp.state;</code></pre>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#9888;&#65039; The Classic <code>LEFT JOIN</code> + <code>WHERE</code> Trap</div>
+  <p>Compare these two queries — they return <strong>different results</strong>:</p>
+  <pre><code class="language-sql">-- WRONG: WHERE discards Carol because NULL = 'PAID' is UNKNOWN (silently becomes INNER JOIN!)
+SELECT c.full_name, o.order_id
+FROM customers c
+LEFT JOIN orders o ON c.customer_id = o.customer_id
+WHERE o.status = 'PAID';
+
+-- RIGHT: Filter the right table inside ON so Carol is preserved with NULL order_id
+SELECT c.full_name, o.order_id
+FROM customers c
+LEFT JOIN orders o
+  ON c.customer_id = o.customer_id
+ AND o.status = 'PAID';</code></pre>
+</div>
+
+<h2 id="subqueries"><span class="level-tag level-3">Level 3 – Deep Dive</span> Subqueries: Scalar, Multi-Row, Correlated &amp; Nested</h2>
+
+<p>A <strong>subquery</strong> (inner query) is a <code>SELECT</code> embedded inside another SQL statement. Classify them by what they return and whether they reference the outer query:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Subquery Type</th>
+        <th>Shape Returned</th>
+        <th>Depends on Outer Row?</th>
+        <th>Typical Usage</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Scalar Subquery</strong></td>
+        <td>Exactly 1 row × 1 column</td>
+        <td>No (runs once)</td>
+        <td><code>WHERE unit_price &gt; (SELECT AVG(unit_price) FROM products)</code></td>
+      </tr>
+      <tr>
+        <td><strong>Multi-Row Subquery</strong></td>
+        <td>Multiple rows × 1 column</td>
+        <td>No (runs once)</td>
+        <td><code>WHERE customer_id IN (SELECT customer_id FROM orders)</code></td>
+      </tr>
+      <tr>
+        <td><strong>Correlated Subquery</strong></td>
+        <td>0, 1, or many rows</td>
+        <td><strong>Yes</strong> (references outer alias)</td>
+        <td>Compare each product to its <em>own category's</em> average price</td>
+      </tr>
+      <tr>
+        <td><strong>Nested / Derived Table</strong></td>
+        <td>Full virtual table (rows × cols)</td>
+        <td>Usually no</td>
+        <td>Subquery inside <code>FROM (...) AS t</code> for two-stage aggregation</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre><code class="language-sql">-- 1. Scalar Subquery: products priced above the global average
+SELECT name, unit_price
+FROM products
+WHERE unit_price &gt; (SELECT AVG(unit_price) FROM products);
+
+-- 2. Multi-Row Subquery: customers who bought Electronics
+SELECT full_name, email
+FROM customers
+WHERE customer_id IN (
+    SELECT DISTINCT o.customer_id
+    FROM orders o
+    JOIN order_items oi ON oi.order_id = o.order_id
+    JOIN products p     ON p.product_id = oi.product_id
+    WHERE p.category = 'Electronics'
+);
+
+-- 3. Correlated Subquery: products priced above their OWN category's average
+SELECT p.category, p.name, p.unit_price
+FROM products p
+WHERE p.unit_price &gt; (
+    SELECT AVG(p2.unit_price)
+    FROM products p2
+    WHERE p2.category = p.category
+);
+
+-- 4. Nested Derived Table: average spend across top-level customer totals
+SELECT ROUND(AVG(t.customer_total), 2) AS avg_customer_ltv
+FROM (
+    SELECT customer_id, SUM(total_amount) AS customer_total
+    FROM orders
+    WHERE status = 'PAID'
+    GROUP BY customer_id
+) AS t;</code></pre>
+
+<h2 id="exists-vs-in"><span class="level-tag level-4">Level 4 – Production</span> EXISTS vs IN &amp; Subquery vs JOIN</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th><code>EXISTS</code> / <code>NOT EXISTS</code></th>
+        <th><code>IN</code> / <code>NOT IN</code></th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Evaluation</strong></td>
+        <td>Tests whether at least 1 matching row exists; <strong>short-circuits immediately</strong> on first hit.</td>
+        <td>Builds/scans a list of values returned by the subquery (or literal list).</td>
+      </tr>
+      <tr>
+        <td><strong><code>NULL</code> Safety</strong></td>
+        <td><strong>Completely safe</strong> even when inner column has <code>NULL</code>s.</td>
+        <td><code>NOT IN</code> returns <strong>0 rows</strong> if the subquery yields even a single <code>NULL</code>!</td>
+      </tr>
+      <tr>
+        <td><strong>Best Used When</strong></td>
+        <td>Outer table is small or inner table is large and indexed on the join key (semi-join / anti-join).</td>
+        <td>Small literal lists (<code>IN ('US','CA')</code>) or tiny uncorrelated inner result sets.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Subquery vs JOIN — How to Choose</h3>
+<ul>
+  <li><strong>Use a <code>JOIN</code></strong> when you need columns from <em>both</em> tables in your final <code>SELECT</code> output (e.g., customer name + order total).</li>
+  <li><strong>Use <code>EXISTS</code> (or <code>IN</code>)</strong> when you only want to <em>filter</em> rows in the outer table based on whether a match exists in another table — it avoids accidentally multiplying outer rows (e.g., a customer with 5 orders won't appear 5 times).</li>
+  <li><strong>Modern Optimizers:</strong> MySQL 8+ often rewrites uncorrelated <code>IN</code> and <code>EXISTS</code> subqueries into fast internal <em>semi-joins</em> automatically, so inspect <code>EXPLAIN</code> plans rather than guessing!</li>
+</ul>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How do you emulate FULL OUTER JOIN in MySQL 8+?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Combine a <code>LEFT JOIN</code> and a <code>RIGHT JOIN</code> using <code>UNION</code> (not <code>UNION ALL</code>, which would duplicate matched rows). For even better performance on large tables, use <code>LEFT JOIN ... UNION ALL SELECT ... RIGHT JOIN ... WHERE left_table.pk IS NULL</code> to skip deduplicating the entire set.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why can a naive INNER JOIN inflate SUM() or COUNT() metrics?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Joining a 1:N relationship (e.g., <code>orders</code> joined to <code>order_items</code>) repeats each order's header columns (like <code>orders.total_amount</code>) once per line item. Calling <code>SUM(orders.total_amount)</code> after that join double- or triple-counts revenue! Aggregate at the child grain first or use a subquery/CTE.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When should you prefer EXISTS over IN in production SQL?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Prefer <code>EXISTS</code> / <code>NOT EXISTS</code> whenever you are checking row existence against a large indexed table, and <em>always</em> prefer <code>NOT EXISTS</code> over <code>NOT IN</code> when the subquery column could contain <code>NULL</code> (since <code>NOT IN</code> fails silently on nulls).</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="db-joins-subqueries">
+  <script type="application/json">
+    {
+      "title": "SQL JOINs & Subqueries Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Table A has 5 rows and Table B has 4 rows. How many rows does 'SELECT * FROM A CROSS JOIN B' return?",
+          "options": ["4", "5", "9", "20"],
+          "answer": 3,
+          "explanation": "A CROSS JOIN produces the Cartesian product: 5 × 4 = 20 rows."
+        },
+        {
+          "type": "True / False",
+          "question": "In a LEFT JOIN between customers and orders, adding 'WHERE orders.status = \"PAID\"' preserves customers who have never placed an order.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Unmatched rows have NULL for orders.status, and NULL = 'PAID' is UNKNOWN, so WHERE filters them out — turning it into an INNER JOIN."
+        },
+        {
+          "type": "Scenario",
+          "question": "You want a list of every customer who has NEVER placed an order. Which query is both accurate and NULL-safe?",
+          "options": [
+            "SELECT * FROM customers WHERE customer_id NOT IN (SELECT customer_id FROM orders)",
+            "SELECT c.* FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.customer_id)",
+            "SELECT c.* FROM customers c INNER JOIN orders o ON c.customer_id = o.customer_id",
+            "SELECT c.* FROM customers c CROSS JOIN orders o"
+          ],
+          "answer": 1,
+          "explanation": "NOT EXISTS performs a safe anti-join that works reliably even if orders.customer_id contains NULL values."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which subquery type references a column from the outer query and conceptually re-evaluates per outer row?",
+          "options": [
+            "Scalar uncorrelated subquery",
+            "Correlated subquery",
+            "Derived table in FROM",
+            "CROSS JOIN subquery"
+          ],
+          "answer": 1,
+          "explanation": "A correlated subquery depends on a column from the outer query (e.g., comparing each product against its own category's average)."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li>Master the 8 join patterns — especially <code>LEFT JOIN</code> filtering in <code>ON</code> vs <code>WHERE</code>, <code>SELF JOIN</code>, and MySQL's <code>UNION</code> emulation of <code>FULL OUTER JOIN</code>.</li>
+    <li>Use <code>NOT EXISTS</code> (or <code>LEFT JOIN ... WHERE right.id IS NULL</code>) for rock-solid, NULL-safe anti-joins.</li>
+    <li>Choose <code>JOIN</code> when you need columns from both tables, and <code>EXISTS</code>/subqueries when you only need existence filtering without row multiplication.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/sql-advanced">Advanced SQL: CTEs, Window Functions, Set Ops &amp; Programmability →</a></li>
+  </ul>
+</div>

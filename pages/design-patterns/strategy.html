@@ -1,0 +1,513 @@
+<!-- Phase 4 Design Patterns: Strategy -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Strategy — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Define a family of algorithms, encapsulate each one, and make them interchangeable. Strategy lets the algorithm vary independently from clients that use it.</li>
+      <li><strong>3 Roles:</strong> <strong>Strategy</strong> (interface / <code>@FunctionalInterface</code>), <strong>ConcreteStrategy</strong> (specific algorithm), and <strong>Context</strong> (holds a Strategy reference and delegates execution).</li>
+      <li><strong>Runtime Swap:</strong> Unlike subclass inheritance (locked at compile time), composition lets you inject or swap strategies dynamically at runtime—great for A/B tests, feature flags, and user-chosen payment methods.</li>
+      <li><strong>Java 17 Idiom:</strong> Replace boilerplate single-method strategy classes with lambdas or a <code>Map&lt;PaymentType, PaymentStrategy&gt;</code> dispatch registry—zero <code>if/else</code> chains!</li>
+      <li><strong>Strategy vs. State:</strong> <em>Strategy</em> swaps independent algorithms chosen by the caller. <em>State</em> models lifecycle phases that transition automatically into one another.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Encapsulate interchangeable algorithms (payments, pricing discounts, sorting, routing) behind a clean <strong>Strategy</strong> interface.</li>
+    <li>Swap behaviors safely at runtime using composition instead of brittle subclass inheritance.</li>
+    <li>Combine Strategy with Java 17 <strong>lambdas</strong> and <strong>registry maps</strong> to eliminate giant <code>if/else</code> pricing or checkout chains.</li>
+    <li>Explain when to pick <strong>Strategy</strong> over <strong>Template Method</strong>, <strong>State</strong>, or a simple enum.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Swap Algorithms Like Plug-In Cartridges</h2>
+
+<div class="deep-dive-only">
+  <p>Whenever software needs multiple ways to accomplish the same goal—charging a customer via credit card, UPI, or PayPal; computing dynamic pricing discounts (seasonal, VIP, loyalty); compressing files via ZIP, GZIP, or Zstd; or sorting a list—the naive instinct is either a giant <code>if/else</code> block inside the service or a deep subclass hierarchy (<code>CreditCardCheckout</code>, <code>UpiCheckout</code>, <code>PayPalCheckout</code>).</p>
+
+  <p>Both approaches break down quickly. The <strong>Strategy Pattern</strong> extracts each algorithm into its own small, focused class (or lambda) implementing a shared interface. The owning <strong>Context</strong> (like <code>CheckoutService</code>) accepts a strategy via constructor or method injection and simply delegates the work. Adding a new payment method means writing one new class—zero edits to checkout logic.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🗺️ Real-World Analogy — Google Maps Route Modes</div>
+    <p>When navigating from home to the airport, your destination never changes—only the <strong>routing algorithm</strong> does. With one tap you switch between <em>Fastest Drive</em>, <em>Public Transit</em>, <em>Walking</em>, or <em>Cycling</em>. The navigation app doesn't rewrite itself; it simply swaps the route-calculation strategy at runtime.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You are building an e-commerce <code>CheckoutService</code> that computes final prices and collects payments. Initially, it supports only Credit Cards. Next quarter, Business adds UPI, PayPal, and Wallet payments—plus VIP and Promo pricing rules. If every payment provider and discount formula lives inside <code>CheckoutService</code>, the class becomes fragile, impossible to test in isolation, and constantly locked in merge conflicts.</p>
+</div>
+
+<h2 id="before-naive">3. Before — Growing <code>if/else</code> &amp; Rigid Inheritance</h2>
+
+<div class="deep-dive-only">
+  <p>A procedural checkout mixes orchestration with provider-specific payment details:</p>
+  <pre><code class="language-java">public class NaiveCheckoutService {
+    public void processPayment(String method, double amount) {
+        if ("CARD".equals(method)) {
+            System.out.println("Validating CVV, charging card: " + amount);
+            // 40 lines of Stripe/card logic...
+        } else if ("UPI".equals(method)) {
+            System.out.println("Sending UPI collect request: " + amount);
+            // 35 lines of UPI polling logic...
+        } else if ("PAYPAL".equals(method)) {
+            System.out.println("Redirecting to PayPal OAuth: " + amount);
+            // 50 lines of PayPal SDK logic...
+        } else {
+            throw new IllegalArgumentException("Unsupported method: " + method);
+        }
+    }
+}</code></pre>
+  <p>Subclassing isn't much better: if you have 4 payment methods × 3 pricing tiers, inheritance explodes into <strong>12 subclasses</strong> (<code>VipUpiCheckout</code>, <code>SeasonalCardCheckout</code>, …) because you cannot mix and match behaviors independently at runtime.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern — Composition Over Inheritance</h2>
+
+<div class="deep-dive-only">
+  <p>Strategy applies the single most valuable rule in object-oriented design: <strong>favor composition over inheritance</strong>.</p>
+  <ul>
+    <li><strong>Independent axes of change:</strong> <code>CheckoutService</code> holds a <code>PaymentStrategy</code> <em>and</em> a <code>PricingStrategy</code> independently. With 4 payment methods and 3 pricing tiers, you write just <strong>4 + 3 = 7 tiny classes</strong> instead of 4 × 3 = 12 subclasses!</li>
+    <li><strong>Runtime swapping:</strong> A user can start checkout with a Card, switch to UPI after a decline, and apply a promo code—all on the same <code>CheckoutService</code> call without reconstructing the object graph.</li>
+    <li><strong>Functional Java 17 upgrade:</strong> When a strategy has a single abstract method (like <code>double apply(double basePrice)</code>), mark it <code>@FunctionalInterface</code> so simple strategies can be passed directly as lambdas (<code>price -&gt; price * 0.85</code>).</li>
+  </ul>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Context</strong></td>
+        <td><code>CheckoutService</code></td>
+        <td>Orchestrates checkout and delegates payment execution to the chosen <code>PaymentStrategy</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Strategy</strong></td>
+        <td><code>PaymentStrategy</code> (<code>@FunctionalInterface</code>)</td>
+        <td>Common contract declaring <code>pay(BigDecimal amount)</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Concrete Strategies</strong></td>
+        <td><code>CardPayment</code>, <code>UpiPayment</code>, <code>PayPalPayment</code></td>
+        <td>Encapsulate provider-specific validation, SDK calls, and confirmation messages.</td>
+      </tr>
+      <tr>
+        <td><strong>Secondary Strategy</strong></td>
+        <td><code>PricingStrategy</code> (lambda-friendly)</td>
+        <td>Demonstrates combining interchangeable pricing rules with payment methods independently.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Strategy Pattern — Plug-In Checkout Payments",
+      "subtitle": "Click any class to inspect how algorithms stay interchangeable",
+      "classes": [
+        {
+          "id": "context",
+          "name": "CheckoutService",
+          "layer": "service",
+          "attributes": ["-paymentStrategy: PaymentStrategy", "-pricingStrategy: PricingStrategy"],
+          "methods": ["+setPaymentStrategy(s: PaymentStrategy): void", "+setPricingStrategy(s: PricingStrategy): void", "+checkout(subtotal: BigDecimal): PaymentReceipt"],
+          "responsibility": "Context delegating pricing and payment execution without knowing concrete implementations."
+        },
+        {
+          "id": "strategy",
+          "name": "PaymentStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+pay(amount: BigDecimal): String"],
+          "responsibility": "Uniform contract for all interchangeable payment algorithms."
+        },
+        {
+          "id": "card",
+          "name": "CardPayment",
+          "layer": "component",
+          "attributes": ["-maskedCard: String"],
+          "methods": ["+pay(amount: BigDecimal): String"],
+          "responsibility": "Concrete strategy validating and charging credit/debit cards."
+        },
+        {
+          "id": "upi",
+          "name": "UpiPayment",
+          "layer": "component",
+          "attributes": ["-vpa: String"],
+          "methods": ["+pay(amount: BigDecimal): String"],
+          "responsibility": "Concrete strategy initiating instant UPI collect payments."
+        },
+        {
+          "id": "paypal",
+          "name": "PayPalPayment",
+          "layer": "component",
+          "attributes": ["-accountEmail: String"],
+          "methods": ["+pay(amount: BigDecimal): String"],
+          "responsibility": "Concrete strategy authorizing PayPal wallet charges."
+        }
+      ],
+      "relations": [
+        { "from": "context", "to": "strategy", "type": "aggregation", "label": "delegates to" },
+        { "from": "card", "to": "strategy", "type": "implements" },
+        { "from": "upi", "to": "strategy", "type": "implements" },
+        { "from": "paypal", "to": "strategy", "type": "implements" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Swapping Algorithms at Runtime</h2>
+
+<p>Step through the interactive animation below to watch <code>CheckoutService</code> switch dynamically from <code>CardPayment</code> to <code>UpiPayment</code> and <code>PayPalPayment</code> without modifying a single line of checkout code.</p>
+
+<div data-widget="anim-dp-strategy"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Objects;
+
+public class StrategyDemo {
+
+    // Strategy 1: Payment execution
+    @FunctionalInterface
+    interface PaymentStrategy {
+        String pay(BigDecimal amount);
+    }
+
+    // Strategy 2: Pricing calculation (ideal for lambdas!)
+    @FunctionalInterface
+    interface PricingStrategy {
+        BigDecimal apply(BigDecimal subtotal);
+    }
+
+    // Concrete Payment Strategies
+    static class CardPayment implements PaymentStrategy {
+        private final String lastFourDigits;
+
+        CardPayment(String lastFourDigits) {
+            this.lastFourDigits = lastFourDigits;
+        }
+
+        @Override
+        public String pay(BigDecimal amount) {
+            return "Charged " + amount + " to Card ****-" + lastFourDigits;
+        }
+    }
+
+    static class UpiPayment implements PaymentStrategy {
+        private final String upiId;
+
+        UpiPayment(String upiId) {
+            this.upiId = upiId;
+        }
+
+        @Override
+        public String pay(BigDecimal amount) {
+            return "Collected " + amount + " via UPI (" + upiId + ")";
+        }
+    }
+
+    static class PayPalPayment implements PaymentStrategy {
+        private final String email;
+
+        PayPalPayment(String email) {
+            this.email = email;
+        }
+
+        @Override
+        public String pay(BigDecimal amount) {
+            return "Paid " + amount + " via PayPal (" + email + ")";
+        }
+    }
+
+    // Immutable result record
+    record PaymentReceipt(BigDecimal subtotal, BigDecimal finalAmount, String confirmation) {}
+
+    // Context: composes two independent strategies cleanly
+    static class CheckoutService {
+        private PaymentStrategy paymentStrategy;
+        private PricingStrategy pricingStrategy;
+
+        CheckoutService(PaymentStrategy paymentStrategy, PricingStrategy pricingStrategy) {
+            this.paymentStrategy = Objects.requireNonNull(paymentStrategy);
+            this.pricingStrategy = Objects.requireNonNull(pricingStrategy);
+        }
+
+        public void setPaymentStrategy(PaymentStrategy paymentStrategy) {
+            this.paymentStrategy = Objects.requireNonNull(paymentStrategy);
+        }
+
+        public void setPricingStrategy(PricingStrategy pricingStrategy) {
+            this.pricingStrategy = Objects.requireNonNull(pricingStrategy);
+        }
+
+        public PaymentReceipt checkout(BigDecimal subtotal) {
+            BigDecimal finalAmount = pricingStrategy.apply(subtotal)
+                    .setScale(2, RoundingMode.HALF_UP);
+            String confirmation = paymentStrategy.pay(finalAmount);
+            return new PaymentReceipt(subtotal, finalAmount, confirmation);
+        }
+    }
+
+    public static void main(String[] args) {
+        PricingStrategy regular = price -&gt; price;
+        PricingStrategy vipDiscount = price -&gt; price.multiply(new BigDecimal("0.85"));
+
+        BigDecimal cartTotal = new BigDecimal("200.00");
+
+        // Initial runtime configuration
+        CheckoutService checkout = new CheckoutService(new CardPayment("4242"), regular);
+        System.out.println("Order 1: " + checkout.checkout(cartTotal).confirmation());
+
+        // Swap BOTH strategies dynamically at runtime!
+        checkout.setPricingStrategy(vipDiscount);
+        checkout.setPaymentStrategy(new UpiPayment("alex@okaxis"));
+        System.out.println("Order 2: " + checkout.checkout(cartTotal).confirmation());
+
+        // Swap again to PayPal with a flat promo coupon lambda
+        checkout.setPricingStrategy(price -&gt; price.subtract(new BigDecimal("25.00")).max(BigDecimal.ZERO));
+        checkout.setPaymentStrategy(new PayPalPayment("alex@example.com"));
+        System.out.println("Order 3: " + checkout.checkout(cartTotal).confirmation());
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">Order 1: Charged 200.00 to Card ****-4242
+Order 2: Collected 170.00 via UPI (alex@okaxis)
+Order 3: Paid 175.00 via PayPal (alex@example.com)</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>BigDecimal for money:</strong> Never use <code>double</code> or <code>float</code> in payment or pricing strategies—rounding drift causes financial discrepancies.</li>
+    <li><strong>Combinatorial freedom:</strong> Passing <code>PaymentStrategy</code> and <code>PricingStrategy</code> independently avoids the classic subclass explosion.</li>
+    <li><strong>Thread safety note:</strong> If <code>CheckoutService</code> is a singleton Spring bean serving concurrent requests, pass strategies as <strong>method parameters</strong> (<code>checkout(subtotal, payment, pricing)</code>) instead of mutating fields with setters!</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (if/else or Inheritance)</th>
+        <th>After (Strategy Pattern)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Adding a payment method</strong></td>
+        <td>Edit <code>CheckoutService</code> conditionals</td>
+        <td>Create 1 new <code>PaymentStrategy</code> class</td>
+      </tr>
+      <tr>
+        <td><strong>Combining pricing × payments</strong></td>
+        <td>M × N subclasses</td>
+        <td>M + N independent strategies</td>
+      </tr>
+      <tr>
+        <td><strong>Unit testing</strong></td>
+        <td>Must test whole checkout branching matrix</td>
+        <td>Test each strategy in 5 lines of code</td>
+      </tr>
+      <tr>
+        <td><strong>Runtime switching</strong></td>
+        <td>Impossible with inheritance</td>
+        <td>Swap via injection or method parameter</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Open/Closed (OCP):</strong> New algorithms plug into <code>CheckoutService</code> without touching a line of its code.</li>
+  <li><strong>Dependency Inversion (DIP):</strong> High-level checkout orchestration depends on abstractions (<code>PaymentStrategy</code>), never concrete payment SDKs.</li>
+  <li><strong>Single Responsibility (SRP):</strong> Each strategy class encapsulates one algorithm and changes for only one reason.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Java Collections API:</strong> <code>List.sort(Comparator&lt;T&gt;)</code> and <code>Arrays.sort()</code> — <code>Comparator</code> is literally the textbook Strategy pattern!</li>
+  <li><strong>Compression &amp; Serialization:</strong> Swapping GZIP, Brotli, or Zstd encoders, or Jackson/Protobuf serializers.</li>
+  <li><strong>Spring Security:</strong> <code>AuthenticationProvider</code> and <code>PasswordEncoder</code> (BCrypt, Argon2, SCrypt).</li>
+  <li><strong>Rate Limiting &amp; Load Balancing:</strong> Token bucket vs. sliding window; round-robin vs. least-connections vs. consistent hashing.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Replaces fragile conditional chains with crisp, testable units.</li>
+      <li>Mixes and matches multiple behavioral axes cleanly at runtime.</li>
+      <li>Seamless with Java 8+ lambdas and Spring constructor injection (<code>Map&lt;String, PaymentStrategy&gt;</code>).</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li>Callers must know which strategy to select (often solved with a <a href="#/chapter/design-patterns/factory-method">Factory</a>).</li>
+      <li>Overkill if you only have 2 trivial variations that rarely change.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Strategy when:</strong> you have multiple interchangeable variants of an algorithm, want to eliminate long <code>if/else</code> blocks, or need to swap behavior at runtime (feature flags, tenant rules, user selection).</li>
+  <li><strong>Avoid Strategy when:</strong> the algorithm steps never change and only a couple of constants differ — pass a configuration parameter instead.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/template-method">Template Method</a>: Locks the algorithm skeleton in a superclass and varies individual steps via inheritance; Strategy swaps the <em>entire</em> algorithm via composition.</li>
+  <li><a href="#/chapter/design-patterns/state">State</a>: Shares the same UML diagram, but focuses on automatic lifecycle transitions rather than client-chosen algorithms.</li>
+  <li><a href="#/chapter/design-patterns/factory-method">Factory Method</a>: Often used alongside Strategy to pick the right strategy bean from a config key or enum without leaking creation logic into callers.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Mutable setter fields on singleton beans:</strong> Calling <code>checkoutService.setPaymentStrategy(upi)</code> on a shared Spring singleton creates a nasty race condition where User A's order gets charged to User B's UPI ID! Pass the strategy per method call instead.</li>
+    <li><strong>Over-engineering trivial one-liners:</strong> Creating 3 separate files for <code>a + b</code> vs <code>a - b</code> adds ceremony without value—just pass a Java lambda.</li>
+    <li><strong>Moving the <code>if/else</code> to the caller:</strong> Don't scatter strategy selection everywhere; centralize it in a single registry <code>Map</code> or factory.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How do you eliminate the if/else that chooses which Strategy to use in Spring Boot?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Inject <code>List&lt;PaymentStrategy&gt;</code> (where each strategy exposes a <code>PaymentType type()</code> method) and build an immutable <code>Map&lt;PaymentType, PaymentStrategy&gt;</code> once at startup (or let Spring inject <code>Map&lt;String, PaymentStrategy&gt;</code> directly). Looking up the strategy becomes an O(1) map lookup with zero conditionals.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Strategy vs. Template Method — which should you prefer in modern Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Prefer <strong>Strategy</strong> (composition) by default because it is easier to unit-test, allows runtime swapping, avoids deep inheritance hierarchies, and pairs naturally with Java lambdas and dependency injection. Reach for <strong>Template Method</strong> when you strictly must enforce an immutable multi-step execution order across closely related subclasses.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is calling setStrategy() on a shared singleton service dangerous?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because concurrent HTTP requests share the same singleton instance. Thread A can call <code>setStrategy(card)</code>, get preempted while Thread B calls <code>setStrategy(upi)</code>, and then Thread A accidentally executes Thread B's strategy. In multi-threaded services, pass strategies as method parameters instead of storing them as mutable fields.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-strategy">
+  <script type="application/json">
+    {
+      "title": "Strategy Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which standard Java API is the classic textbook example of the Strategy pattern?",
+          "options": [
+            "StringBuilder.append()",
+            "List.sort(Comparator&lt;T&gt;)",
+            "Runtime.getRuntime()",
+            "Object.clone()"
+          ],
+          "answer": 1,
+          "explanation": "Comparator encapsulates an interchangeable sorting algorithm passed directly to List.sort()."
+        },
+        {
+          "type": "True / False",
+          "question": "Annotating a single-method Strategy interface with @FunctionalInterface allows callers to pass Java lambdas as concrete strategies.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! PricingStrategy in our example accepts lambdas like price -&gt; price.multiply(...) with zero boilerplate classes."
+        },
+        {
+          "type": "Scenario",
+          "question": "You have 4 payment methods and 3 independent discount rules. How many classes do you need using Strategy composition vs. subclass inheritance?",
+          "options": [
+            "12 classes vs. 7 classes",
+            "7 strategies (4 + 3) vs. 12 subclasses (4 × 3)",
+            "4 classes vs. 4 classes",
+            "1 class vs. 16 classes"
+          ],
+          "answer": 1,
+          "explanation": "Composition combines independent axes additively (M + N) instead of multiplicatively (M × N)."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "In a multi-threaded Spring singleton service, how should you pass a per-request PaymentStrategy?",
+          "options": [
+            "Call setPaymentStrategy() before each checkout.",
+            "Pass it as a method parameter to checkout(amount, strategy) to stay thread-safe.",
+            "Store it in a static field.",
+            "Synchronize the entire JVM."
+          ],
+          "answer": 1,
+          "explanation": "Passing the strategy as a method parameter eliminates mutable shared state and race conditions."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Build a thread-safe <strong>Strategy Registry</strong> for <code>CheckoutService</code>:</p>
+  <ol>
+    <li>Create an enum <code>PaymentType { CARD, UPI, PAYPAL }</code> and add <code>PaymentType type()</code> or wrap strategies in a <code>Map&lt;PaymentType, PaymentStrategy&gt;</code>.</li>
+    <li>Refactor <code>checkout(BigDecimal subtotal, PaymentType type, PricingStrategy pricing)</code> so it takes strategies as parameters with zero mutable fields on <code>CheckoutService</code>.</li>
+    <li>Add a 4th strategy <code>WalletPayment</code> without modifying a single line inside <code>CheckoutService.checkout()</code>.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Strategy</strong> encapsulates interchangeable algorithms behind a common interface so they vary independently from clients.</li>
+    <li>Prefer composition (M + N strategies) over inheritance (M × N subclasses), and use Java 17 <code>@FunctionalInterface</code> lambdas for concise rules.</li>
+    <li>Keep singleton services stateless by passing per-request strategies as method arguments.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/template-method">Template Method</a> · <a href="#/chapter/design-patterns/state">State</a> · <a href="#/chapter/design-patterns/factory-method">Factory Method</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/template-method">Behavioral: Template Method →</a></li>
+  </ul>
+</div>

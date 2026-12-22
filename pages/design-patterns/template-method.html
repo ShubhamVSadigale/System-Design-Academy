@@ -1,0 +1,501 @@
+<!-- Phase 4 Design Patterns: Template Method -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Template Method — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Define the skeleton of an algorithm in an operation, deferring some steps to subclasses. Template Method lets subclasses redefine certain steps without changing the algorithm's structure.</li>
+      <li><strong>Locked Skeleton:</strong> Mark the template method <code>final</code> in the abstract base class so subclasses cannot reorder or skip mandatory steps (like validation, resource cleanup, or auditing).</li>
+      <li><strong>3 Step Types:</strong> <strong>Concrete steps</strong> (shared, often <code>final</code>), <strong>Abstract steps</strong> (mandatory overrides), and <strong>Hook methods</strong> (optional empty/default overrides like <code>shouldAudit()</code>).</li>
+      <li><strong>Hollywood Principle:</strong> <em>"Don't call us, we'll call you."</em> The parent framework drives execution and calls down into subclass overrides at exact extension points.</li>
+      <li><strong>Template Method vs. Strategy:</strong> <em>Template Method</em> uses <strong>inheritance</strong> to customize specific steps inside a fixed skeleton. <em>Strategy</em> uses <strong>composition</strong> to swap the entire algorithm at runtime.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Lock down an invariant multi-step pipeline with a <code>final</code> template method while leaving targeted steps customizable.</li>
+    <li>Use <strong>abstract methods</strong> for required steps and <strong>hook methods</strong> for optional extension points cleanly.</li>
+    <li>Avoid duplicated boilerplate across sibling workflows (e.g., CSV, JSON, and XML data parsers).</li>
+    <li>Choose accurately between <strong>Template Method</strong> (inheritance) and <strong>Strategy</strong> (composition).</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Lock the Workflow, Customize the Steps</h2>
+
+<div class="deep-dive-only">
+  <p>Imagine three data-import jobs: <code>CsvDataPipeline</code>, <code>JsonDataPipeline</code>, and <code>XmlDataPipeline</code>. All three must execute the exact same sequence: <strong>open source → read raw bytes → parse records → validate → optionally audit → save → close resource</strong>. The only differences are <em>how</em> each format parses its records and whether a job enables optional auditing.</p>
+
+  <p>If each pipeline implements the entire workflow independently, developers inevitably copy-paste the orchestration loop—and sooner or later someone forgets to validate records or close the input stream in a <code>finally</code> block. The <strong>Template Method Pattern</strong> lifts the invariant skeleton into a single <code>final</code> method on an abstract base class. Subclasses only override the specific steps that vary—the pipeline order itself stays unbreakable.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🏗️ Real-World Analogy — Prefab House Blueprint</div>
+    <p>Every house built by a developer follows the same mandatory sequence: <strong>pour foundation → erect frame → wire utilities → pass inspection → install finishes</strong>. Individual buyers can customize the interior finishes (tile vs. hardwood, paint colors) and optionally add a smart-home hook—but nobody gets to skip the foundation or paint the walls before the frame is built.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>You maintain multiple ETL/export pipelines (CSV and JSON, with Parquet coming next quarter). Every pipeline must guarantee: (1) records are read, (2) parsed, (3) validated before saving, (4) audited when enabled, and (5) resources are always released—even on failure. Copy-pasting this skeleton causes drift, duplicated bug fixes, and missed security/validation steps.</p>
+</div>
+
+<h2 id="before-naive">3. Before — Copy-Pasted Orchestration Pipelines</h2>
+
+<div class="deep-dive-only">
+  <p>Without Template Method, every format duplicates the entire workflow:</p>
+  <pre><code class="language-java">class NaiveCsvImporter {
+    void run(String raw) {
+        System.out.println("Opening stream...");
+        String[] rows = raw.split("\\n");     // Format-specific
+        if (rows.length == 0) throw new IllegalStateException("Empty!");
+        System.out.println("Saving " + rows.length + " rows...");
+        System.out.println("Closing stream...");
+    }
+}
+
+class NaiveJsonImporter {
+    void run(String raw) {
+        System.out.println("Opening stream...");
+        // Developer forgot to validate empty input here!
+        System.out.println("Parsing JSON objects...");
+        System.out.println("Saving records...");
+        // Developer also forgot to close stream on exception!
+    }
+}</code></pre>
+  <p>Whenever Compliance adds a new mandatory step (like PII masking or audit logging), you must hunt down and patch every importer class individually.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern — Skeleton, Steps &amp; Hooks</h2>
+
+<div class="deep-dive-only">
+  <p>A well-designed Template Method base class separates three distinct method kinds:</p>
+  <ul>
+    <li><strong>The Template Method (<code>public final</code>):</strong> Defines the exact sequence of steps inside a <code>try/finally</code> safety net. Marking it <code>final</code> prevents subclasses from breaking the invariant order.</li>
+    <li><strong>Abstract primitive operations (<code>protected abstract</code>):</strong> Steps every subclass <em>must</em> supply (e.g., <code>parse(String raw)</code>).</li>
+    <li><strong>Hook methods (<code>protected</code> with sensible default):</strong> Optional extension points subclasses <em>may</em> override to tweak behavior without duplicating the pipeline (e.g., <code>shouldAudit()</code> returning <code>true</code>, or <code>onAfterSave(List&lt;String&gt;)</code> with an empty body).</li>
+  </ul>
+  <p>This embodies the <strong>Hollywood Principle</strong>: <em>"Don't call us, we'll call you."</em> High-level orchestration stays in the base class and invokes subclass methods only at designated slots.</p>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>AbstractClass</strong></td>
+        <td><code>DataImporter</code></td>
+        <td>Declares the <code>final importData()</code> template method, shared concrete steps, abstract steps, and hooks.</td>
+      </tr>
+      <tr>
+        <td><strong>ConcreteClass A</strong></td>
+        <td><code>CsvImporter</code></td>
+        <td>Implements CSV-specific parsing and uses the default audit hook.</td>
+      </tr>
+      <tr>
+        <td><strong>ConcreteClass B</strong></td>
+        <td><code>JsonImporter</code></td>
+        <td>Implements JSON-specific parsing and overrides the <code>shouldAudit()</code> hook to disable auditing.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Template Method Pattern — Locked Import Pipeline",
+      "subtitle": "Click any class to inspect fixed steps vs. customizable hooks",
+      "classes": [
+        {
+          "id": "base",
+          "name": "DataImporter",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+importData(raw: String): void «final»", "#parse(raw: String): List&lt;String&gt; «abstract»", "#validate(records: List&lt;String&gt;): void", "#shouldAudit(): boolean «hook»", "#save(records: List&lt;String&gt;): void", "#audit(count: int): void"],
+          "responsibility": "Owns the unbreakable algorithm skeleton and invokes subclass steps in exact order."
+        },
+        {
+          "id": "csv",
+          "name": "CsvImporter",
+          "layer": "component",
+          "attributes": [],
+          "methods": ["#parse(raw: String): List&lt;String&gt;"],
+          "responsibility": "Splits CSV rows; inherits default validation, auditing, saving, and cleanup."
+        },
+        {
+          "id": "json",
+          "name": "JsonImporter",
+          "layer": "component",
+          "attributes": [],
+          "methods": ["#parse(raw: String): List&lt;String&gt;", "#shouldAudit(): boolean", "#onComplete(count: int): void"],
+          "responsibility": "Extracts JSON entries and customizes optional hook methods."
+        }
+      ],
+      "relations": [
+        { "from": "csv", "to": "base", "type": "extends" },
+        { "from": "json", "to": "base", "type": "extends" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Locked Skeleton + Subclass Hooks</h2>
+
+<p>Step through the interactive animation below to watch <code>DataImporter.importData()</code> drive the exact same sequence across both <code>CsvImporter</code> and <code>JsonImporter</code>, calling into each subclass only at its customizable slots.</p>
+
+<div data-widget="anim-dp-template-method"></div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.Arrays;
+import java.util.List;
+
+public class TemplateMethodDemo {
+
+    // Abstract base class locking the invariant workflow skeleton
+    abstract static class DataImporter {
+
+        // Template Method: marked 'final' so subclasses cannot alter the order!
+        public final void importData(String rawPayload) {
+            System.out.println("=== Starting " + formatName() + " import ===");
+            openResource();
+            try {
+                List&lt;String&gt; records = parse(rawPayload); // Mandatory subclass step
+                validate(records);                         // Shared invariant step
+                save(records);                             // Shared persistence step
+
+                if (shouldAudit()) {                       // Optional hook decision
+                    audit(records.size());
+                }
+                onComplete(records.size());                // Optional post-hook
+            } finally {
+                closeResource();                           // Always executes!
+            }
+        }
+
+        // Mandatory abstract steps
+        protected abstract String formatName();
+        protected abstract List&lt;String&gt; parse(String rawPayload);
+
+        // Shared concrete steps (marked final to guard invariants)
+        private void openResource() {
+            System.out.println("  [1] Open input stream");
+        }
+
+        private void validate(List&lt;String&gt; records) {
+            if (records.isEmpty()) {
+                throw new IllegalArgumentException("Payload contained zero records");
+            }
+            System.out.println("  [2] Validated " + records.size() + " record(s)");
+        }
+
+        private void save(List&lt;String&gt; records) {
+            System.out.println("  [3] Saved records: " + records);
+        }
+
+        private void audit(int count) {
+            System.out.println("  [4] Audit log recorded (" + count + " records)");
+        }
+
+        private void closeResource() {
+            System.out.println("  [5] Closed input stream safely");
+        }
+
+        // Optional hooks with sensible defaults
+        protected boolean shouldAudit() {
+            return true;
+        }
+
+        protected void onComplete(int count) {
+            // Default no-op hook
+        }
+    }
+
+    static class CsvImporter extends DataImporter {
+        @Override
+        protected String formatName() {
+            return "CSV";
+        }
+
+        @Override
+        protected List&lt;String&gt; parse(String rawPayload) {
+            return Arrays.stream(rawPayload.split("\\R"))
+                    .map(String::trim)
+                    .filter(line -&gt; !line.isEmpty())
+                    .toList();
+        }
+    }
+
+    static class JsonImporter extends DataImporter {
+        @Override
+        protected String formatName() {
+            return "JSON";
+        }
+
+        @Override
+        protected List&lt;String&gt; parse(String rawPayload) {
+            String stripped = rawPayload.replace("[", "").replace("]", "").replace("\"", "");
+            return Arrays.stream(stripped.split(","))
+                    .map(String::trim)
+                    .filter(item -&gt; !item.isEmpty())
+                    .toList();
+        }
+
+        // Hook override: opt out of verbose auditing for high-volume JSON feeds
+        @Override
+        protected boolean shouldAudit() {
+            return false;
+        }
+
+        @Override
+        protected void onComplete(int count) {
+            System.out.println("  [Hook] Triggered downstream webhook for " + count + " JSON items");
+        }
+    }
+
+    public static void main(String[] args) {
+        DataImporter csv = new CsvImporter();
+        csv.importData("alice,admin\nbob,viewer\n");
+
+        System.out.println();
+
+        DataImporter json = new JsonImporter();
+        json.importData("[\"order-1\", \"order-2\", \"order-3\"]");
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">=== Starting CSV import ===
+  [1] Open input stream
+  [2] Validated 2 record(s)
+  [3] Saved records: [alice,admin, bob,viewer]
+  [4] Audit log recorded (2 records)
+  [5] Closed input stream safely
+
+=== Starting JSON import ===
+  [1] Open input stream
+  [2] Validated 3 record(s)
+  [3] Saved records: [order-1, order-2, order-3]
+  [Hook] Triggered downstream webhook for 3 JSON items
+  [5] Closed input stream safely</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong><code>final</code> guards the contract:</strong> Making <code>importData()</code> <code>final</code> guarantees no subclass can skip <code>validate()</code> or bypass the <code>try/finally</code> cleanup.</li>
+    <li><strong>Hooks keep subclasses clean:</strong> <code>CsvImporter</code> didn't have to write empty stubs for <code>shouldAudit()</code> or <code>onComplete()</code>—it automatically inherits sensible defaults, while <code>JsonImporter</code> opts in selectively.</li>
+    <li><strong>Single place to evolve:</strong> Adding metrics or retry wrapping around <code>save()</code> happens once in <code>DataImporter</code> and protects every importer instantly.</li>
+  </ul>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Duplicated Importers)</th>
+        <th>After (Template Method)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Workflow consistency</strong></td>
+        <td>Drifts whenever a subclass forgets a step</td>
+        <td>Guaranteed by <code>final importData()</code></td>
+      </tr>
+      <tr>
+        <td><strong>Code duplication</strong></td>
+        <td>High — stream/validate/close repeated everywhere</td>
+        <td>Zero — shared steps live once in base class</td>
+      </tr>
+      <tr>
+        <td><strong>Adding a new format</strong></td>
+        <td>Copy-paste 50+ lines of boilerplate</td>
+        <td>Override <code>formatName()</code> and <code>parse()</code> only</td>
+      </tr>
+      <tr>
+        <td><strong>Optional behavior</strong></td>
+        <td>Boolean flags and nested conditionals</td>
+        <td>Clean hook overrides with defaults</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Open/Closed (OCP):</strong> New importers extend <code>DataImporter</code> without editing the invariant skeleton.</li>
+  <li><strong>Don't Repeat Yourself (DRY):</strong> Common lifecycle logic is centralized once rather than scattered across subclasses.</li>
+  <li><strong>Liskov Substitution (LSP):</strong> Watch closely here — subclasses must honor the base contract of overridden steps and never throw unexpected exceptions for valid hooks.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Java Servlet API:</strong> <code>HttpServlet.service()</code> routes requests to customizable <code>doGet()</code>, <code>doPost()</code>, and <code>doDelete()</code> hooks.</li>
+  <li><strong>Spring Framework Templates:</strong> <code>AbstractApplicationContext.refresh()</code> orchestrates bean startup with hooks like <code>postProcessBeanFactory()</code>; <code>JdbcTemplate</code> manages connection/statement/cleanup around your query logic.</li>
+  <li><strong>JUnit Lifecycle:</strong> <code>@BeforeEach</code>, test method, and <code>@AfterEach</code> guarantee deterministic setup and teardown around every test.</li>
+  <li><strong>Java <code>AbstractList</code> / <code>AbstractMap</code>:</strong> Implement <code>get()</code> and <code>size()</code>, and inherit dozens of working collection algorithms automatically.</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Enforces a rock-solid, unbreakable execution order.</li>
+      <li>Eliminates duplicated boilerplate across sibling classes.</li>
+      <li>Hooks provide clean, optional extension points.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li>Relies on <strong>inheritance</strong> — subclasses are locked to their parent at compile time.</li>
+      <li>Deep hierarchies become hard to trace ("yo-yo problem").</li>
+      <li>In Java, single inheritance prevents a subclass from extending another base class.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Template Method when:</strong> multiple classes share the exact same invariant algorithm skeleton and only differ in a few discrete steps.</li>
+  <li><strong>Avoid Template Method when:</strong> you need to swap behavior dynamically at runtime or avoid consuming your single Java superclass slot — use <a href="#/chapter/design-patterns/strategy">Strategy</a> (passing step lambdas into a concrete pipeline class) instead!</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/strategy">Strategy</a>: Template Method varies <em>parts</em> of an algorithm via inheritance; Strategy replaces the <em>whole</em> algorithm via composition.</li>
+  <li><a href="#/chapter/design-patterns/factory-method">Factory Method</a>: Often serves as a specialized step inside a Template Method where subclasses decide which object to instantiate.</li>
+</ul>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Forgetting <code>final</code> on the template method:</strong> A well-meaning subclass overrides <code>importData()</code> and accidentally drops validation or resource cleanup.</li>
+    <li><strong>Too many abstract steps:</strong> If a base class forces subclasses to implement 12 abstract methods, the abstraction is too granular—split it or switch to Strategy composition.</li>
+    <li><strong>Fragile base class:</strong> Modifying a hook's calling order in a base class can silently break dozens of distant subclasses.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why should the template method itself be declared <code>final</code> in Java?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Marking the template method <code>final</code> prevents subclasses from overriding and rearranging the algorithm skeleton, ensuring mandatory steps like input validation, transaction boundaries, and <code>finally</code> cleanup always execute in the intended order.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. What is a hook method in Template Method, and how does it differ from an abstract step?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>An <strong>abstract step</strong> is mandatory—every subclass must implement it to compile (e.g., <code>parse()</code>). A <strong>hook method</strong> already provides a default (often empty or returning <code>true</code>/<code>false</code>) in the base class so subclasses can <em>optionally</em> override it only when they need custom behavior (e.g., <code>shouldAudit()</code>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How can you achieve Template Method's benefit in Java 17 without inheritance?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pass functional interfaces (lambdas) into a concrete method — for example, <code>executePipeline(raw, parserFunction, shouldAudit)</code>. That is literally how Spring's <code>JdbcTemplate.query(sql, rowMapper)</code> combines a locked template skeleton with Strategy callbacks!</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-template-method">
+  <script type="application/json">
+    {
+      "title": "Template Method Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which keyword protects the template method's execution order from being altered by subclasses in Java?",
+          "options": ["static", "volatile", "final", "synchronized"],
+          "answer": 2,
+          "explanation": "Declaring the template method final prevents subclasses from overriding and bypassing mandatory steps."
+        },
+        {
+          "type": "True / False",
+          "question": "A hook method must be declared abstract so every subclass is forced to override it.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Hook methods supply a default (or empty) implementation so overriding them is completely optional."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your team needs to swap between two pricing algorithms dynamically at runtime on the same request. Which pattern fits better than Template Method?",
+          "options": ["Strategy", "Singleton", "Bridge", "Prototype"],
+          "answer": 0,
+          "explanation": "Strategy uses composition and lets you swap algorithms dynamically at runtime, whereas Template Method fixes the algorithm via inheritance."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "What does the 'Hollywood Principle' mean in the context of Template Method?",
+          "options": [
+            "Every class must have at least one static helper.",
+            "The parent class owns control flow and calls down into subclass overrides when needed ('Don't call us, we'll call you').",
+            "Subclasses always call super.main() first.",
+            "Avoid using abstract classes."
+          ],
+          "answer": 1,
+          "explanation": "Inversion of control keeps orchestration in the abstract base class and triggers subclass hooks at exact extension points."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Extend <code>DataImporter</code> with a third format and a functional alternative:</p>
+  <ol>
+    <li>Add <code>XmlImporter</code> extending <code>DataImporter</code> that parses simple <code>&lt;item&gt;...&lt;/item&gt;</code> tags and overrides <code>onComplete()</code>.</li>
+    <li>Then rewrite <code>DataImporter</code> as a concrete <code>FunctionalPipeline</code> class accepting a <code>Function&lt;String, List&lt;String&gt;&gt;</code> parser lambda—compare readability and testability!</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Template Method</strong> locks an invariant algorithm skeleton (<code>final</code>) in a base class and lets subclasses customize discrete steps and optional hooks.</li>
+    <li>It enforces the <strong>Hollywood Principle</strong> and eliminates copy-pasted lifecycle boilerplate across sibling pipelines.</li>
+    <li>Prefer <strong>Strategy</strong> (or lambda callbacks) whenever you need runtime swapping or want to avoid inheritance coupling.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/strategy">Strategy</a> · <a href="#/chapter/design-patterns/factory-method">Factory Method</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/visitor">Behavioral: Visitor →</a></li>
+  </ul>
+</div>

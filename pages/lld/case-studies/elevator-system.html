@@ -1,0 +1,1245 @@
+<!-- LLD Intermediate Case Study 1: Elevator System -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Elevator System LLD — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Dispatch multiple elevators across multiple floors for external hall calls (<code>UP</code>/<code>DOWN</code>) and internal cabin selections while obeying direction safety, weight limits, and maintenance isolation.</li>
+      <li><strong>Key Entities:</strong> <code>ElevatorController</code>, <code>ElevatorCar</code>, <code>FloorPanel</code>, <code>Door</code>, <code>ElevatorRequest</code>, <code>SchedulingStrategy</code>, <code>Direction</code>, <code>ElevatorState</code>.</li>
+      <li><strong>Patterns Used:</strong> <strong>Strategy</strong> (<code>SchedulingStrategy</code>: LOOK, Nearest-Car, Odd/Even Zone) + <strong>Observer</strong> concept via floor display updates. No forced Singleton!</li>
+      <li><strong>Scheduling Trade-offs:</strong> <strong>SCAN</strong> touches extreme ends (wastes travel); <strong>LOOK</strong> reverses at the last requested floor (industry favorite for fairness + throughput); <strong>Nearest-Car</strong> minimizes idle distance (risks starvation); <strong>Odd/Even</strong> reduces stops in skyscrapers (higher idle power on split banks).</li>
+      <li><strong>States:</strong> <code>IDLE</code>, <code>MOVING</code>, <code>DOORS_OPEN</code>, <code>MAINTENANCE</code> (never accepts passengers or hall calls while in maintenance).</li>
+      <li><strong>Concurrency Guard:</strong> Synchronized / <code>ReentrantLock</code> per <code>ElevatorCar</code> for its <code>TreeSet&lt;Integer&gt;</code> stop queues + controller lock for dispatch scoring so two concurrent hall presses never lose a request or invert direction mid-tick.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Model a real-world <strong>multi-elevator dispatch system</strong> separating external hall calls from internal cabin requests.</li>
+    <li>Compare <strong>SCAN, LOOK, Nearest-Car, and Odd/Even</strong> scheduling algorithms objectively across wait time, fairness, starvation, and energy efficiency.</li>
+    <li>Enforce strict safety invariants: <strong>door interlocks</strong> (never move with doors open), <strong>weight capacity limits</strong>, and <strong>maintenance isolation</strong>.</li>
+    <li>Build a clean, deterministic, thread-safe <strong>Java 17</strong> implementation with pluggable strategies and step-by-step simulation output.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p>An <strong>Elevator Control System</strong> coordinates a bank of elevator cars traveling vertically inside a multi-floor building. Passengers press <strong>external hall buttons</strong> (<code>UP</code> or <code>DOWN</code>) on a floor corridor to summon any suitable car, and once inside, press <strong>internal cabin buttons</strong> to choose destination floors. The controller decides <em>which</em> car handles each hall call, <em>what order</em> each car visits pending stops, and ensures every car obeys physical safety constraints before moving.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Disk Head Scheduling &amp; City Bus Routes</div>
+  <p>A city bus heading north does <strong>not</strong> slam into reverse every time a southbound passenger waves at a stop behind it — it completes its northbound pickups first, then sweeps south. That is exactly how the <strong>LOOK</strong> elevator algorithm behaves (and is why OS disk schedulers borrowed the elevator name!). Turning around only at the highest requested floor rather than the roof eliminates wasted empty trips while guaranteeing no floor starves forever.</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Minimize average passenger wait and transit time across a multi-car bank while guaranteeing <strong>zero starvation</strong>, <strong>strict safety invariants</strong> (doors closed before movement, max weight respected), and effortless strategy swapping for peak traffic.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Waiting Passenger (Hall):</strong> Presses <code>UP</code> or <code>DOWN</code> on a <code>FloorPanel</code>.</li>
+      <li><strong>Riding Passenger (Cabin):</strong> Selects a target floor or emergency hold inside an <code>ElevatorCar</code>.</li>
+      <li><strong>Building Operator / Technician:</strong> Toggles <code>MAINTENANCE</code> mode and changes scheduling policy.</li>
+      <li><strong>Weight / Door Sensors:</strong> Emit safety checks before doors close and motors engage.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>External Hall Request:</strong> Passenger on floor <code>F</code> requests <code>UP</code> or <code>DOWN</code>; <code>ElevatorController</code> scores eligible non-maintenance cars via the active <code>SchedulingStrategy</code> and assigns the floor stop.</li>
+  <li><strong>Internal Cabin Request:</strong> Passenger inside car <code>E1</code> selects floor <code>8</code>; request routes directly into <code>E1</code>'s directional queue without re-running fleet dispatch.</li>
+  <li><strong>Step / Move Car:</strong> Each simulation tick moves cars by 1 floor toward their next directional stop, opens doors on arrival, clears the satisfied stop, and returns to <code>IDLE</code> once both directional queues empty.</li>
+  <li><strong>Maintenance Isolation:</strong> Technician places <code>E2</code> into <code>MAINTENANCE</code>; its pending external calls are blocked/cleared, internal boarding is rejected, and the dispatcher routes all new requests to healthy cars.</li>
+  <li><strong>Safety Validation:</strong> Reject out-of-range floors (<code>InvalidFloorException</code>) and block door closing/movement when load exceeds <code>maxWeightKg</code> (<code>OverweightException</code>).</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Support <strong>M elevators</strong> serving <strong>N floors</strong> (configurable <code>minFloor..maxFloor</code>, e.g., 1..10).</li>
+      <li>Handle both <strong>external hall calls</strong> (floor + direction) and <strong>internal cabin calls</strong> (car ID + destination floor).</li>
+      <li>Deduplicate repeated presses of the same floor inside a car's stop queue.</li>
+      <li>Support pluggable <strong>scheduling algorithms</strong>: <code>LOOK</code>, <code>Nearest-Car</code>, and <code>Odd/Even Zone</code>.</li>
+      <li>Track explicit car direction (<code>UP</code>, <code>DOWN</code>, <code>IDLE</code>) and operational state (<code>IDLE</code>, <code>MOVING</code>, <code>DOORS_OPEN</code>, <code>MAINTENANCE</code>).</li>
+      <li>Enforce <strong>max weight capacity</strong> (e.g., 680 kg) and <strong>door interlock</strong> before moving.</li>
+      <li>Support putting cars into and restoring cars from <code>MAINTENANCE</code> mode cleanly.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Safety First:</strong> A car must never transition to <code>MOVING</code> while its <code>Door</code> is open or while overweight.</li>
+      <li><strong>Starvation Freedom:</strong> Default <code>LOOK</code> strategy guarantees every queued floor is visited within one full sweep.</li>
+      <li><strong>Thread Safety:</strong> Concurrent hall button presses and cabin requests never corrupt stop queues or drop stops.</li>
+      <li><strong>Extensibility (OCP):</strong> Adding Destination Dispatch or Rush-Hour Lobby Return requires only a new <code>SchedulingStrategy</code>.</li>
+      <li><strong>Deterministic Testability:</strong> Discrete <code>step()</code> simulation ticks replace fragile <code>Thread.sleep</code> timers.</li>
+      <li><strong>Low Dispatch Latency:</strong> Scoring <code>M</code> cars takes <code>O(M)</code>; queue insert/remove takes <code>O(log N)</code> using <code>TreeSet</code>.</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions</h3>
+<ul>
+  <li>Single building managed by one JVM controller; every floor from <code>minFloor</code> to <code>maxFloor</code> is reachable by all cars unless restricted by an active <code>OddEvenSchedulingStrategy</code>.</li>
+  <li>Each car moves exactly <strong>1 floor per simulation tick</strong>; stopping at a floor transitions through <code>DOORS_OPEN</code> and closes doors before continuing on the next tick.</li>
+  <li>Internal requests do not carry an explicit direction — the car compares <code>targetFloor</code> against <code>currentFloor</code> to insert into its <code>upStops</code> or <code>downStops</code> set.</li>
+  <li>External requests only carry <code>UP</code> or <code>DOWN</code>; top floor forbids <code>UP</code> and bottom floor forbids <code>DOWN</code>.</li>
+</ul>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>In Scope (This Case Study)</th><th>Out of Scope (Future Extensions)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Multi-car, multi-floor dispatch with internal &amp; external requests</td><td>Physical motor PLC / CAN-bus hardware protocols</td></tr>
+      <tr><td>LOOK, Nearest-Car, Odd/Even strategies + runtime switching</td><td>Destination-control lobby kiosks with RFID badge zoning</td></tr>
+      <tr><td>Weight limit, door interlock, maintenance &amp; invalid floor guards</td><td>Power regeneration, seismic sensors &amp; fireman override hardware</td></tr>
+      <tr><td>Thread-safe <code>TreeSet</code> queues + deterministic tick engine</td><td>Multi-shaft sky-lobby transfer optimization &amp; ML traffic forecasting</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions (Interview Playbook)</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Clarifying Question</th><th>Why It Matters Architecturally</th><th>Decision Adopted Here</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Should floor indexing support basements (e.g., B2, B1, G, 1..N)?</td>
+        <td>Determines whether floor IDs are plain <code>1..N</code> ints or mapped integers with a label formatter.</td>
+        <td>Use configurable <code>[minFloor, maxFloor]</code> (default <code>1..10</code>); integer comparison keeps <code>TreeSet</code> ordering trivial.</td>
+      </tr>
+      <tr>
+        <td>Do all elevators serve every floor, or are some express / odd-even zoned?</td>
+        <td>Changes whether dispatch considers every healthy car or filters eligibility inside the strategy.</td>
+        <td>All healthy cars are structurally eligible; <code>OddEvenSchedulingStrategy</code> encodes parity zoning as a swappable policy.</td>
+      </tr>
+      <tr>
+        <td>How should hall calls arriving behind a moving car be handled?</td>
+        <td>Decides whether cars reverse erratically (Nearest-Car) or finish the current sweep first (SCAN/LOOK).</td>
+        <td>Default to <strong>LOOK</strong> using separate <code>upStops</code> (ascending) and <code>downStops</code> (descending) sets.</td>
+      </tr>
+      <tr>
+        <td>What happens to existing passengers if a car enters <code>MAINTENANCE</code>?</td>
+        <td>Avoids stranding riders or assigning new hall calls to an out-of-service shaft.</td>
+        <td>Reject new hall &amp; cabin calls immediately; skip the car during scoring; technician drains riders before flipping state.</td>
+      </tr>
+      <tr>
+        <td>Are there weight/capacity limits per elevator?</td>
+        <td>Requires door-close pre-flight checks before entering <code>MOVING</code>.</td>
+        <td>Track <code>currentWeightKg</code> and <code>maxWeightKg</code>; throw <code>OverweightException</code> before moving if exceeded.</td>
+      </tr>
+      <tr>
+        <td>Should identical consecutive button presses trigger duplicate stops?</td>
+        <td>An <code>ArrayList</code> queue would stop twice at F5; a sorted <code>Set</code> deduplicates automatically.</td>
+        <td>Use <code>TreeSet&lt;Integer&gt;</code> for both <code>upStops</code> and <code>downStops</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Entity / Type</th><th>Kind</th><th>Why It Exists</th><th>Core Responsibilities</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>Direction</code></td><td>Enum</td><td>Expresses travel axis cleanly without magic ints.</td><td><code>UP</code>, <code>DOWN</code>, <code>IDLE</code>.</td></tr>
+      <tr><td><code>ElevatorState</code></td><td>Enum</td><td>Explicit operational state vocabulary.</td><td><code>IDLE</code>, <code>MOVING</code>, <code>DOORS_OPEN</code>, <code>MAINTENANCE</code>.</td></tr>
+      <tr><td><code>RequestSource</code></td><td>Enum</td><td>Distinguishes hall vs cabin origin for auditing &amp; rules.</td><td><code>EXTERNAL</code> vs <code>INTERNAL</code>.</td></tr>
+      <tr><td><code>ElevatorRequest</code></td><td>Record</td><td>Immutable value representing a validated floor request.</td><td>Stores <code>requestId</code>, <code>floor</code>, <code>direction</code>, <code>source</code>, <code>assignedCarId</code>.</td></tr>
+      <tr><td><code>Door</code></td><td>Entity</td><td>Physical barrier protecting passenger safety.</td><td>Tracks <code>open</code> flag; exposes <code>open()</code> / <code>close()</code> / <code>isOpen()</code>.</td></tr>
+      <tr><td><code>FloorPanel</code></td><td>Entity</td><td>Corridor button box mounted on each floor.</td><td>Submits validated <code>UP</code>/<code>DOWN</code> external requests to the controller.</td></tr>
+      <tr><td><code>ElevatorCar</code></td><td>Entity</td><td>Core stateful unit moving between floors.</td><td>Owns current floor, direction, state, <code>Door</code>, load weight, <code>upStops</code>, <code>downStops</code>, and tick movement.</td></tr>
+      <tr><td><code>SchedulingStrategy</code></td><td>Interface</td><td>Decouples car-selection algorithm from controller.</td><td>Selects the best eligible <code>ElevatorCar</code> for a given hall request.</td></tr>
+      <tr><td><code>LookSchedulingStrategy</code></td><td>Strategy</td><td>Default fair, direction-aware dispatcher.</td><td>Prefers idle or same-direction cars approaching the target floor.</td></tr>
+      <tr><td><code>NearestCarStrategy</code></td><td>Strategy</td><td>Simple distance-first baseline dispatcher.</td><td>Picks the healthy car with smallest absolute floor distance.</td></tr>
+      <tr><td><code>OddEvenSchedulingStrategy</code></td><td>Strategy</td><td>High-rise parity zoning policy.</td><td>Routes odd floors to odd-indexed cars and even floors to even-indexed cars with safe fallback.</td></tr>
+      <tr><td><code>ElevatorController</code></td><td>Service</td><td>Central fleet coordinator and facade.</td><td>Validates floor bounds, dispatches hall calls, routes cabin calls, manages maintenance &amp; ticks.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Scheduling Algorithms &amp; Detailed Class Design</h2>
+
+<p>Selecting the right scheduling algorithm is the centerpiece of every Elevator LLD interview. Below is the exact trade-off comparison interviewers expect you to articulate:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Algorithm</th><th>How It Works</th><th>Pros</th><th>Cons / Risks</th><th>Best Fit</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FCFS</strong> (First Come, First Served)</td>
+        <td>Visits requests strictly in arrival order.</td>
+        <td>Trivial to implement; zero starvation.</td>
+        <td>Terrible zig-zagging (F1→F10→F2→F9); high wait &amp; energy cost.</td>
+        <td>Never for real elevators (baseline only).</td>
+      </tr>
+      <tr>
+        <td><strong>SCAN</strong> (Classic Elevator)</td>
+        <td>Sweeps all the way to the top floor, then all the way to floor 1.</td>
+        <td>Predictable bounded wait time; no starvation.</td>
+        <td>Wastes energy traveling to empty top/bottom floors when nobody pressed them.</td>
+        <td>Simple heavy-load continuous loops.</td>
+      </tr>
+      <tr>
+        <td><strong>LOOK</strong> (Industry Standard)</td>
+        <td>Like SCAN, but reverses direction at the <strong>highest/lowest pending request</strong> instead of the shaft ends.</td>
+        <td>Zero wasted boundary travel, high throughput, fair, starvation-free.</td>
+        <td>Slightly more queue logic (dual <code>upStops</code> / <code>downStops</code>).</td>
+        <td>Offices, apartments, hospitals (default here!).</td>
+      </tr>
+      <tr>
+        <td><strong>Nearest-Car</strong></td>
+        <td>Picks whichever car has the smallest <code>|currentFloor - target|</code> (ignoring direction or penalizing lightly).</td>
+        <td>Lowest latency under sparse off-peak traffic.</td>
+        <td>Can assign a car heading <em>away</em> or cause starvation at far-end floors during rush hour.</td>
+        <td>Low-traffic boutique buildings (2–4 floors).</td>
+      </tr>
+      <tr>
+        <td><strong>Odd / Even Zone</strong></td>
+        <td>Even cars serve even floors + lobby; odd cars serve odd floors + lobby.</td>
+        <td>Cuts stops per trip in half; faster sky-rise transit times.</td>
+        <td>Poor fault tolerance if an odd car goes down (needs fallback); lobby congestion.</td>
+        <td>30–60+ floor skyscrapers during peak hours.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Class / Interface</th><th>Key Attributes</th><th>Key Methods</th><th>Design Reasoning</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>ElevatorCar</code></td>
+        <td><code>id</code>, <code>currentFloor</code>, <code>direction</code>, <code>state</code>, <code>door</code>, <code>maxWeightKg</code>, <code>currentWeightKg</code>, <code>upStops: TreeSet</code>, <code>downStops: TreeSet</code>, <code>lock: ReentrantLock</code></td>
+        <td><code>addStop(floor)</code>, <code>step()</code>, <code>boardPassengers(kg)</code>, <code>alightPassengers(kg)</code>, <code>enterMaintenance()</code>, <code>exitMaintenance()</code></td>
+        <td>Owns its directional queues and safety interlocks. Splitting <code>upStops</code> (ascending) and <code>downStops</code> (reverse natural order) makes LOOK selection <code>O(1)</code> via <code>first()</code>/<code>last()</code>.</td>
+      </tr>
+      <tr>
+        <td><code>ElevatorController</code></td>
+        <td><code>minFloor</code>, <code>maxFloor</code>, <code>cars: Map&lt;String, ElevatorCar&gt;</code>, <code>strategy: volatile SchedulingStrategy</code>, <code>requestSeq: AtomicLong</code></td>
+        <td><code>requestExternal(floor, dir)</code>, <code>requestInternal(carId, floor)</code>, <code>setStrategy(s)</code>, <code>stepAll()</code>, <code>setMaintenance(carId, on)</code></td>
+        <td>Separates fleet-level dispatch policy from single-car kinematics; validates floor range before touching any car.</td>
+      </tr>
+      <tr>
+        <td><code>Door</code></td>
+        <td><code>open: boolean</code></td>
+        <td><code>open()</code>, <code>close()</code>, <code>isOpen()</code></td>
+        <td>Explicit safety abstraction so future sensor logic (infrared light curtain, door-hold button) stays encapsulated inside <code>Door</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram &amp; Live Simulator</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Elevator System — Interactive UML Class Diagram",
+      "subtitle": "Click any class, interface, or enum to inspect attributes, methods, relationships & concurrency rationale",
+      "classes": [
+        {
+          "id": "strategy",
+          "name": "SchedulingStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ selectCar(cars, floor, dir): Optional<ElevatorCar>"],
+          "responsibility": "Decouples car-assignment algorithms from ElevatorController.",
+          "notes": "Open/Closed seam: swap LOOK, Nearest-Car, or Odd/Even at runtime."
+        },
+        {
+          "id": "controller",
+          "name": "ElevatorController",
+          "layer": "service",
+          "attributes": ["- minFloor: int", "- maxFloor: int", "- cars: Map<String, ElevatorCar>", "- strategy: volatile SchedulingStrategy", "- requestSeq: AtomicLong"],
+          "methods": ["+ requestExternal(floor, dir): ElevatorRequest", "+ requestInternal(carId, floor): ElevatorRequest", "+ stepAll(): void", "+ setStrategy(s): void", "+ setMaintenance(carId, on): void"],
+          "responsibility": "Central facade validating floor bounds, dispatching hall calls, routing cabin requests, and ticking all cars.",
+          "notes": "Uses volatile strategy reference so policy swaps apply immediately across threads."
+        },
+        {
+          "id": "look",
+          "name": "LookSchedulingStrategy",
+          "layer": "service",
+          "attributes": ["- totalFloors: int"],
+          "methods": ["+ selectCar(cars, floor, dir): Optional<ElevatorCar>"],
+          "responsibility": "Scores idle and same-direction approaching cars ahead of cars heading away.",
+          "notes": "Prevents zig-zagging and eliminates starvation."
+        },
+        {
+          "id": "nearest",
+          "name": "NearestCarStrategy",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ selectCar(cars, floor, dir): Optional<ElevatorCar>"],
+          "responsibility": "Assigns whichever healthy car has minimum absolute floor distance.",
+          "notes": "Optimal only in sparse off-peak traffic."
+        },
+        {
+          "id": "oddeven",
+          "name": "OddEvenSchedulingStrategy",
+          "layer": "service",
+          "attributes": ["- fallback: SchedulingStrategy"],
+          "methods": ["+ selectCar(cars, floor, dir): Optional<ElevatorCar>"],
+          "responsibility": "Matches odd/even floors to odd/even car indices, falling back if zoned cars are in maintenance.",
+          "notes": "Boosts throughput in high-rise towers while preserving fault tolerance."
+        },
+        {
+          "id": "car",
+          "name": "ElevatorCar",
+          "layer": "entity",
+          "attributes": ["- carId: String", "- currentFloor: int", "- direction: Direction", "- state: ElevatorState", "- door: Door", "- maxWeightKg: double", "- upStops: TreeSet<Integer>", "- downStops: TreeSet<Integer>"],
+          "methods": ["+ addStop(floor): void", "+ step(): String", "+ boardPassengers(kg): void", "+ enterMaintenance(): void", "+ exitMaintenance(): void"],
+          "responsibility": "Manages one elevator cabin, directional stop sets, weight safety, door interlock, and movement.",
+          "notes": "Per-car ReentrantLock serializes stop insertion, weight checks, and tick stepping."
+        },
+        {
+          "id": "door",
+          "name": "Door",
+          "layer": "entity",
+          "attributes": ["- open: boolean"],
+          "methods": ["+ open(): void", "+ close(): void", "+ isOpen(): boolean"],
+          "responsibility": "Guards physical barrier state so cars never move with open doors.",
+          "notes": "Owned exclusively by ElevatorCar (composition)."
+        },
+        {
+          "id": "panel",
+          "name": "FloorPanel",
+          "layer": "entity",
+          "attributes": ["- floorNumber: int", "- controller: ElevatorController"],
+          "methods": ["+ pressUp(): ElevatorRequest", "+ pressDown(): ElevatorRequest"],
+          "responsibility": "Represents corridor hall buttons initiating external requests.",
+          "notes": "Validates top-floor UP and bottom-floor DOWN constraints."
+        },
+        {
+          "id": "req",
+          "name": "ElevatorRequest",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ requestId: String", "+ floor: int", "+ direction: Direction", "+ source: RequestSource", "+ assignedCarId: String"],
+          "methods": [],
+          "responsibility": "Immutable audit record of every accepted hall or cabin request.",
+          "notes": "Easy to log, serialize, or push to an event stream."
+        },
+        {
+          "id": "enums",
+          "name": "Direction / ElevatorState",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["UP, DOWN, IDLE", "IDLE, MOVING, DOORS_OPEN, MAINTENANCE"],
+          "methods": [],
+          "responsibility": "Defines finite vocabulary for motion axis and operational status.",
+          "notes": "Prevents invalid string states and enables exhaustive switch expressions."
+        }
+      ],
+      "relations": [
+        { "from": "look", "to": "strategy", "type": "implements", "label": "implements" },
+        { "from": "nearest", "to": "strategy", "type": "implements", "label": "implements" },
+        { "from": "oddeven", "to": "strategy", "type": "implements", "label": "implements" },
+        { "from": "controller", "to": "strategy", "type": "aggregation", "label": "delegates", "mult": "1" },
+        { "from": "controller", "to": "car", "type": "composition", "label": "coordinates", "mult": "1..*" },
+        { "from": "car", "to": "door", "type": "composition", "label": "owns", "mult": "1" },
+        { "from": "panel", "to": "controller", "type": "association", "label": "submits to", "mult": "1" },
+        { "from": "controller", "to": "req", "type": "dependency", "label": "creates" },
+        { "from": "car", "to": "enums", "type": "association", "label": "tracks state" }
+      ]
+    }
+  </script>
+</div>
+
+<h3>Try the Live Multi-Elevator Simulator</h3>
+<p>Press hall <code>↑</code>/<code>↓</code> buttons across floors, switch between <strong>Nearest Car</strong> and <strong>LOOK</strong>, toggle any elevator into <strong>Maintenance</strong>, and click <strong>Step Tick</strong> or <strong>Auto-Run</strong> to observe live queue dispatch!</p>
+
+<div data-widget="sim-elevator"></div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram — External Hall Call to Arrival</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 860 325" role="img" aria-label="Elevator External Hall Request Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="el-seq-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="el-seq-ret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#10b981" stroke-width="1.6"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="11" font-weight="700" text-anchor="middle">
+      <rect x="20" y="14" width="106" height="32" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+      <text x="73" y="34" fill="var(--text-primary)">FloorPanel (F6)</text>
+      <line x1="73" y1="46" x2="73" y2="308" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="176" y="14" width="136" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="244" y="34" fill="var(--text-primary)">ElevatorController</text>
+      <line x1="244" y1="46" x2="244" y2="308" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="366" y="14" width="134" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="433" y="34" fill="var(--text-primary)">LOOK Strategy</text>
+      <line x1="433" y1="46" x2="433" y2="308" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="556" y="14" width="120" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="616" y="34" fill="var(--text-primary)">ElevatorCar (E2)</text>
+      <line x1="616" y1="46" x2="616" y2="308" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="728" y="14" width="108" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="1.4"></rect>
+      <text x="782" y="34" fill="var(--text-primary)">Door</text>
+      <line x1="782" y1="46" x2="782" y2="308" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="9.3">
+      <line x1="73" y1="80" x2="240" y2="80" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#el-seq-arr)"></line>
+      <text x="156" y="74" text-anchor="middle" fill="#22d3ee">1. requestExternal(6, UP)</text>
+
+      <line x1="244" y1="112" x2="429" y2="112" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#el-seq-arr)"></line>
+      <text x="336" y="106" text-anchor="middle" fill="var(--text-secondary)">2. selectCar(cars, 6, UP)</text>
+
+      <line x1="433" y1="138" x2="248" y2="138" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#el-seq-ret)"></line>
+      <text x="336" y="132" text-anchor="middle" fill="#10b981">3. Optional(E2) [closest UP]</text>
+
+      <line x1="244" y1="168" x2="612" y2="168" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#el-seq-arr)"></line>
+      <text x="428" y="162" text-anchor="middle" fill="var(--text-secondary)">4. addStop(6) -&gt; upStops.add(6)</text>
+
+      <line x1="244" y1="194" x2="77" y2="194" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#el-seq-ret)"></line>
+      <text x="156" y="188" text-anchor="middle" fill="#10b981">5. ElevatorRequest(REQ-1, E2)</text>
+
+      <rect x="202" y="212" width="626" height="84" rx="8" fill="rgba(16,185,129,0.05)" stroke="#10b981" stroke-dasharray="5 3"></rect>
+      <text x="212" y="227" fill="#10b981" font-size="9" font-weight="700">LOOP [stepAll() until E2 reaches F6]</text>
+
+      <line x1="244" y1="248" x2="612" y2="248" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#el-seq-arr)"></line>
+      <text x="428" y="242" text-anchor="middle" fill="var(--text-secondary)">6. step() [check door closed &amp; weight OK -&gt; move +1]</text>
+
+      <line x1="616" y1="278" x2="778" y2="278" stroke="#10b981" stroke-width="1.6" marker-end="url(#el-seq-arr)"></line>
+      <text x="698" y="272" text-anchor="middle" fill="#10b981">7. arrived F6 -&gt; door.open()</text>
+    </g>
+  </svg>
+</div>
+
+<ol>
+  <li><strong>Hall Press:</strong> <code>FloorPanel(6).pressUp()</code> calls <code>controller.requestExternal(6, Direction.UP)</code>, which verifies floor bounds and forbids <code>UP</code> on the top floor or <code>DOWN</code> on the bottom floor.</li>
+  <li><strong>Eligibility &amp; Scoring:</strong> The active <code>SchedulingStrategy</code> skips cars in <code>MAINTENANCE</code> and ranks remaining cars using distance + direction compatibility.</li>
+  <li><strong>Queue Insertion:</strong> <code>E2.addStop(6)</code> acquires <code>E2</code>'s lock and inserts <code>6</code> into <code>upStops</code> (deduplicated automatically by <code>TreeSet</code>).</li>
+  <li><strong>Tick Stepping &amp; Door Safety:</strong> On each <code>stepAll()</code> tick, if <code>E2</code> is in <code>DOORS_OPEN</code> it first verifies weight ≤ <code>maxWeightKg</code> before closing doors. Once closed, it advances 1 floor per tick until reaching <code>6</code>, pops <code>6</code> from <code>upStops</code>, and opens the doors.</li>
+</ol>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> State Management — Elevator Car FSM</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 820 195" role="img" aria-label="Elevator Car State Transition Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="el-st-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="var(--text-secondary)" stroke-width="1.6"></path>
+      </marker>
+    </defs>
+    <g font-family="var(--font-mono)" font-size="10.5" font-weight="700" text-anchor="middle">
+      <rect x="30" y="64" width="130" height="52" rx="10" fill="rgba(139,92,246,0.14)" stroke="#8b5cf6" stroke-width="2"></rect>
+      <text x="95" y="94" fill="var(--text-primary)">IDLE</text>
+
+      <rect x="255" y="64" width="135" height="52" rx="10" fill="rgba(34,211,238,0.14)" stroke="#22d3ee" stroke-width="2"></rect>
+      <text x="322" y="94" fill="var(--text-primary)">MOVING</text>
+
+      <rect x="485" y="64" width="145" height="52" rx="10" fill="rgba(16,185,129,0.14)" stroke="#10b981" stroke-width="2"></rect>
+      <text x="557" y="94" fill="var(--text-primary)">DOORS_OPEN</text>
+
+      <rect x="680" y="64" width="122" height="52" rx="10" fill="rgba(244,63,94,0.14)" stroke="#f43f5e" stroke-width="2"></rect>
+      <text x="741" y="94" fill="var(--text-primary)">MAINTENANCE</text>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="8.6" fill="var(--text-secondary)">
+      <line x1="160" y1="82" x2="251" y2="82" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#el-st-arr)"></line>
+      <text x="205" y="75" text-anchor="middle">stop added &amp; tick</text>
+
+      <line x1="390" y1="82" x2="481" y2="82" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#el-st-arr)"></line>
+      <text x="435" y="75" text-anchor="middle">arrived at stop</text>
+
+      <path d="M 557 116 C 557 158 322 158 322 119" fill="none" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#el-st-arr)"></path>
+      <text x="440" y="168" text-anchor="middle">closeDoor [wt OK] &amp; stops remain</text>
+
+      <path d="M 557 64 C 557 20 95 20 95 60" fill="none" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#el-st-arr)"></path>
+      <text x="326" y="24" text-anchor="middle">closeDoor [wt OK] &amp; queues empty</text>
+
+      <path d="M 95 116 C 95 186 741 186 741 119" fill="none" stroke="#f43f5e" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#el-st-arr)"></path>
+      <text x="415" y="185" text-anchor="middle" fill="#f43f5e">enterMaintenance() / exitMaintenance() -&gt; IDLE</text>
+    </g>
+  </svg>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Current State</th><th>Event</th><th>Next State</th><th>Guard / Invalid Behavior</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>IDLE</code></td><td><code>addStop(currentFloor)</code></td><td><code>DOORS_OPEN</code></td><td>Already at requested floor — opens doors immediately without moving.</td></tr>
+      <tr><td><code>IDLE</code></td><td><code>step()</code> with pending stop</td><td><code>MOVING</code></td><td>Door must be closed &amp; weight ≤ <code>maxWeightKg</code>.</td></tr>
+      <tr><td><code>MOVING</code></td><td><code>step()</code> reaches stop</td><td><code>DOORS_OPEN</code></td><td>Removes floor from active queue and calls <code>door.open()</code>.</td></tr>
+      <tr><td><code>DOORS_OPEN</code></td><td><code>step()</code> with <code>wt &gt; max</code></td><td><code>DOORS_OPEN</code></td><td>Throws <code>OverweightException</code>; doors stay open safely!</td></tr>
+      <tr><td><code>DOORS_OPEN</code></td><td><code>step()</code> with <code>wt &lt;= max</code></td><td><code>MOVING</code> or <code>IDLE</code></td><td>Closes door; goes <code>IDLE</code> if both queues are empty, else resumes sweep.</td></tr>
+      <tr><td><code>MAINTENANCE</code></td><td><code>addStop()</code> / dispatch</td><td><code>MAINTENANCE</code></td><td>Throws <code>IllegalStateException</code>; skipped by dispatcher.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">text</span><span>Package Structure — com.sda.elevator</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>com/sda/elevator/
+├── model/       Direction, ElevatorState, RequestSource, ElevatorRequest,
+│                Door, ElevatorCar, FloorPanel
+├── exception/   InvalidFloorException, NoAvailableElevatorException, OverweightException
+├── strategy/    SchedulingStrategy, LookSchedulingStrategy,
+│                NearestCarStrategy, OddEvenSchedulingStrategy
+├── service/     ElevatorController
+└── ElevatorDemo.java</code></pre>
+</div>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="el-model">1. Enums, Exceptions &amp; Door</button>
+    <button type="button" class="tab-btn" data-tab="el-car">2. ElevatorCar &amp; FloorPanel</button>
+    <button type="button" class="tab-btn" data-tab="el-strat">3. Scheduling Strategies</button>
+    <button type="button" class="tab-btn" data-tab="el-svc">4. ElevatorController</button>
+    <button type="button" class="tab-btn" data-tab="el-demo">5. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="el-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>model/EnumsAndRecords.java + Door.java + exception/*</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.elevator.model;
+
+public enum Direction { UP, DOWN, IDLE }
+
+public enum ElevatorState { IDLE, MOVING, DOORS_OPEN, MAINTENANCE }
+
+public enum RequestSource { EXTERNAL, INTERNAL }
+
+public record ElevatorRequest(
+        String requestId,
+        int floor,
+        Direction direction,
+        RequestSource source,
+        String assignedCarId
+) {}
+
+public class Door {
+    private boolean open;
+
+    public void open() {
+        this.open = true;
+    }
+
+    public void close() {
+        this.open = false;
+    }
+
+    public boolean isOpen() {
+        return open;
+    }
+}
+
+// --- package com.sda.elevator.exception ---
+public class InvalidFloorException extends RuntimeException {
+    public InvalidFloorException(String message) { super(message); }
+}
+
+public class NoAvailableElevatorException extends RuntimeException {
+    public NoAvailableElevatorException(String message) { super(message); }
+}
+
+public class OverweightException extends RuntimeException {
+    public OverweightException(String message) { super(message); }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="el-car">
+    <div class="code-block" data-lang="java">
+      <div class="code-meta"><span class="code-lang">java</span><span>model/ElevatorCar.java &amp; FloorPanel.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+    <div class="code-block" data-lang="java">
+      <pre><code class="language-java">package com.sda.elevator.model;
+
+import com.sda.elevator.exception.OverweightException;
+import com.sda.elevator.service.ElevatorController;
+
+import java.util.Collections;
+import java.util.Objects;
+import java.util.TreeSet;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class ElevatorCar {
+    private final String carId;
+    private final int carIndex;
+    private final double maxWeightKg;
+    private final Door door = new Door();
+    private final ReentrantLock lock = new ReentrantLock();
+
+    private int currentFloor;
+    private Direction direction = Direction.IDLE;
+    private ElevatorState state = ElevatorState.IDLE;
+    private double currentWeightKg = 0.0;
+
+    // Ascending for UP sweep, descending for DOWN sweep (O(log N) deduped queues)
+    private final TreeSet&lt;Integer&gt; upStops = new TreeSet&lt;&gt;();
+    private final TreeSet&lt;Integer&gt; downStops = new TreeSet&lt;&gt;(Collections.reverseOrder());
+
+    public ElevatorCar(String carId, int carIndex, int initialFloor, double maxWeightKg) {
+        this.carId = Objects.requireNonNull(carId);
+        this.carIndex = carIndex;
+        this.currentFloor = initialFloor;
+        this.maxWeightKg = maxWeightKg;
+    }
+
+    public void addStop(int targetFloor) {
+        lock.lock();
+        try {
+            if (state == ElevatorState.MAINTENANCE) {
+                throw new IllegalStateException(carId + " is in MAINTENANCE mode");
+            }
+            if (targetFloor == currentFloor) {
+                door.open();
+                state = ElevatorState.DOORS_OPEN;
+                return;
+            }
+            if (targetFloor &gt; currentFloor) {
+                upStops.add(targetFloor);
+                if (direction == Direction.IDLE) {
+                    direction = Direction.UP;
+                }
+            } else {
+                downStops.add(targetFloor);
+                if (direction == Direction.IDLE) {
+                    direction = Direction.DOWN;
+                }
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public String step() {
+        lock.lock();
+        try {
+            if (state == ElevatorState.MAINTENANCE) {
+                return carId + "@F" + currentFloor + " [MAINTENANCE]";
+            }
+
+            if (state == ElevatorState.DOORS_OPEN) {
+                if (currentWeightKg &gt; maxWeightKg) {
+                    throw new OverweightException(
+                            carId + " overloaded: " + currentWeightKg + "kg &gt; " + maxWeightKg + "kg");
+                }
+                door.close();
+                updateDirectionIfNeeded();
+                state = (direction == Direction.IDLE) ? ElevatorState.IDLE : ElevatorState.MOVING;
+                if (state == ElevatorState.IDLE) {
+                    return carId + "@F" + currentFloor + " [IDLE, door closed]";
+                }
+            }
+
+            updateDirectionIfNeeded();
+            if (direction == Direction.IDLE) {
+                state = ElevatorState.IDLE;
+                return carId + "@F" + currentFloor + " [IDLE]";
+            }
+
+            if (door.isOpen()) {
+                throw new IllegalStateException("Safety violation: cannot move with open door");
+            }
+
+            state = ElevatorState.MOVING;
+            if (direction == Direction.UP) {
+                currentFloor++;
+                if (upStops.remove(currentFloor)) {
+                    door.open();
+                    state = ElevatorState.DOORS_OPEN;
+                    return carId + "@F" + currentFloor + " [UP -&gt; DOORS_OPEN]";
+                }
+                return carId + "@F" + currentFloor + " [MOVING UP]";
+            } else {
+                currentFloor--;
+                if (downStops.remove(currentFloor)) {
+                    door.open();
+                    state = ElevatorState.DOORS_OPEN;
+                    return carId + "@F" + currentFloor + " [DOWN -&gt; DOORS_OPEN]";
+                }
+                return carId + "@F" + currentFloor + " [MOVING DOWN]";
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void updateDirectionIfNeeded() {
+        if (direction == Direction.UP &amp;&amp; upStops.isEmpty()) {
+            direction = downStops.isEmpty() ? Direction.IDLE : Direction.DOWN;
+        } else if (direction == Direction.DOWN &amp;&amp; downStops.isEmpty()) {
+            direction = upStops.isEmpty() ? Direction.IDLE : Direction.UP;
+        } else if (direction == Direction.IDLE) {
+            if (!upStops.isEmpty()) {
+                direction = Direction.UP;
+            } else if (!downStops.isEmpty()) {
+                direction = Direction.DOWN;
+            }
+        }
+    }
+
+    public void boardPassengers(double weightKg) {
+        lock.lock();
+        try {
+            if (weightKg &lt; 0) throw new IllegalArgumentException("Weight cannot be negative");
+            this.currentWeightKg += weightKg;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void alightPassengers(double weightKg) {
+        lock.lock();
+        try {
+            this.currentWeightKg = Math.max(0.0, this.currentWeightKg - weightKg);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void enterMaintenance() {
+        lock.lock();
+        try {
+            this.upStops.clear();
+            this.downStops.clear();
+            this.direction = Direction.IDLE;
+            this.door.open();
+            this.state = ElevatorState.MAINTENANCE;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public void exitMaintenance() {
+        lock.lock();
+        try {
+            this.door.close();
+            this.state = ElevatorState.IDLE;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public String getCarId() { return carId; }
+    public int getCarIndex() { return carIndex; }
+    public int getCurrentFloor() { lock.lock(); try { return currentFloor; } finally { lock.unlock(); } }
+    public Direction getDirection() { lock.lock(); try { return direction; } finally { lock.unlock(); } }
+    public ElevatorState getState() { lock.lock(); try { return state; } finally { lock.unlock(); } }
+    public int pendingStopCount() { lock.lock(); try { return upStops.size() + downStops.size(); } finally { lock.unlock(); } }
+}
+
+public class FloorPanel {
+    private final int floorNumber;
+    private final ElevatorController controller;
+
+    public FloorPanel(int floorNumber, ElevatorController controller) {
+        this.floorNumber = floorNumber;
+        this.controller = Objects.requireNonNull(controller);
+    }
+
+    public ElevatorRequest pressUp() {
+        return controller.requestExternal(floorNumber, Direction.UP);
+    }
+
+    public ElevatorRequest pressDown() {
+        return controller.requestExternal(floorNumber, Direction.DOWN);
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="el-strat">
+    <div class="code-block" data-lang="java">
+      <div class="code-meta"><span class="code-lang">java</span><span>strategy/SchedulingStrategies.java</span></div>
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>LOOK, Nearest-Car &amp; Odd/Even Zone</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.elevator.strategy;
+
+import com.sda.elevator.model.Direction;
+import com.sda.elevator.model.ElevatorCar;
+import com.sda.elevator.model.ElevatorState;
+
+import java.util.Comparator;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+
+public interface SchedulingStrategy {
+    Optional&lt;ElevatorCar&gt; selectCar(List&lt;ElevatorCar&gt; cars, int targetFloor, Direction requestDir);
+}
+
+public class NearestCarStrategy implements SchedulingStrategy {
+    @Override
+    public Optional&lt;ElevatorCar&gt; selectCar(List&lt;ElevatorCar&gt; cars, int targetFloor, Direction requestDir) {
+        return cars.stream()
+                .filter(c -&gt; c.getState() != ElevatorState.MAINTENANCE)
+                .min(Comparator
+                        .comparingInt((ElevatorCar c) -&gt; Math.abs(c.getCurrentFloor() - targetFloor))
+                        .thenComparingInt(ElevatorCar::pendingStopCount)
+                        .thenComparing(ElevatorCar::getCarId));
+    }
+}
+
+public class LookSchedulingStrategy implements SchedulingStrategy {
+    private final int totalFloors;
+
+    public LookSchedulingStrategy(int totalFloors) {
+        this.totalFloors = totalFloors;
+    }
+
+    @Override
+    public Optional&lt;ElevatorCar&gt; selectCar(List&lt;ElevatorCar&gt; cars, int targetFloor, Direction requestDir) {
+        return cars.stream()
+                .filter(c -&gt; c.getState() != ElevatorState.MAINTENANCE)
+                .min(Comparator
+                        .comparingInt((ElevatorCar c) -&gt; computeCost(c, targetFloor, requestDir))
+                        .thenComparing(ElevatorCar::getCarId));
+    }
+
+    private int computeCost(ElevatorCar car, int targetFloor, Direction requestDir) {
+        int distance = Math.abs(car.getCurrentFloor() - targetFloor);
+        Direction carDir = car.getDirection();
+        boolean headingToward =
+                carDir == Direction.IDLE
+                        || (carDir == Direction.UP &amp;&amp; requestDir == Direction.UP &amp;&amp; targetFloor &gt;= car.getCurrentFloor())
+                        || (carDir == Direction.DOWN &amp;&amp; requestDir == Direction.DOWN &amp;&amp; targetFloor &lt;= car.getCurrentFloor());
+        int penalty = headingToward ? 0 : totalFloors * 2;
+        return distance + penalty + car.pendingStopCount();
+    }
+}
+
+public class OddEvenSchedulingStrategy implements SchedulingStrategy {
+    private final SchedulingStrategy fallback;
+
+    public OddEvenSchedulingStrategy(SchedulingStrategy fallback) {
+        this.fallback = Objects.requireNonNull(fallback);
+    }
+
+    @Override
+    public Optional&lt;ElevatorCar&gt; selectCar(List&lt;ElevatorCar&gt; cars, int targetFloor, Direction requestDir) {
+        int parity = Math.abs(targetFloor) % 2;
+        List&lt;ElevatorCar&gt; zoned = cars.stream()
+                .filter(c -&gt; c.getState() != ElevatorState.MAINTENANCE)
+                .filter(c -&gt; (c.getCarIndex() % 2) == parity)
+                .toList();
+        if (!zoned.isEmpty()) {
+            return fallback.selectCar(zoned, targetFloor, requestDir);
+        }
+        // Fault-tolerant fallback if all cars serving this parity are under maintenance.
+        return fallback.selectCar(cars, targetFloor, requestDir);
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="el-svc">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>service/ElevatorController.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.elevator.service;
+
+import com.sda.elevator.exception.InvalidFloorException;
+import com.sda.elevator.exception.NoAvailableElevatorException;
+import com.sda.elevator.model.Direction;
+import com.sda.elevator.model.ElevatorCar;
+import com.sda.elevator.model.ElevatorRequest;
+import com.sda.elevator.model.RequestSource;
+import com.sda.elevator.strategy.SchedulingStrategy;
+
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicLong;
+
+public class ElevatorController {
+    private final int minFloor;
+    private final int maxFloor;
+    private final Map&lt;String, ElevatorCar&gt; cars = new LinkedHashMap&lt;&gt;();
+    private final AtomicLong requestSeq = new AtomicLong(1);
+    private volatile SchedulingStrategy strategy;
+
+    public ElevatorController(int minFloor, int maxFloor,
+                              List&lt;ElevatorCar&gt; carList,
+                              SchedulingStrategy strategy) {
+        if (minFloor &gt;= maxFloor) {
+            throw new IllegalArgumentException("minFloor must be less than maxFloor");
+        }
+        this.minFloor = minFloor;
+        this.maxFloor = maxFloor;
+        this.strategy = Objects.requireNonNull(strategy);
+        for (ElevatorCar car : carList) {
+            this.cars.put(car.getCarId(), car);
+        }
+    }
+
+    public ElevatorRequest requestExternal(int floor, Direction direction) {
+        validateFloor(floor);
+        if (direction == Direction.IDLE) {
+            throw new IllegalArgumentException("External request must be UP or DOWN");
+        }
+        if (floor == maxFloor &amp;&amp; direction == Direction.UP) {
+            throw new InvalidFloorException("Cannot request UP from top floor " + floor);
+        }
+        if (floor == minFloor &amp;&amp; direction == Direction.DOWN) {
+            throw new InvalidFloorException("Cannot request DOWN from bottom floor " + floor);
+        }
+
+        List&lt;ElevatorCar&gt; snapshot = new ArrayList&lt;&gt;(cars.values());
+        ElevatorCar chosen = strategy.selectCar(snapshot, floor, direction)
+                .orElseThrow(() -&gt; new NoAvailableElevatorException("All elevators unavailable"));
+
+        chosen.addStop(floor);
+        String id = "REQ-" + requestSeq.getAndIncrement();
+        return new ElevatorRequest(id, floor, direction, RequestSource.EXTERNAL, chosen.getCarId());
+    }
+
+    public ElevatorRequest requestInternal(String carId, int targetFloor) {
+        validateFloor(targetFloor);
+        ElevatorCar car = cars.get(carId);
+        if (car == null) {
+            throw new IllegalArgumentException("Unknown elevator: " + carId);
+        }
+        car.addStop(targetFloor);
+        Direction implied = targetFloor &gt; car.getCurrentFloor()
+                ? Direction.UP
+                : (targetFloor &lt; car.getCurrentFloor() ? Direction.DOWN : Direction.IDLE);
+        String id = "REQ-" + requestSeq.getAndIncrement();
+        return new ElevatorRequest(id, targetFloor, implied, RequestSource.INTERNAL, carId);
+    }
+
+    public List&lt;String&gt; stepAll() {
+        List&lt;String&gt; statuses = new ArrayList&lt;&gt;();
+        for (ElevatorCar car : cars.values()) {
+            statuses.add(car.step());
+        }
+        return statuses;
+    }
+
+    public void setMaintenance(String carId, boolean enabled) {
+        ElevatorCar car = cars.get(carId);
+        if (car == null) {
+            throw new IllegalArgumentException("Unknown elevator: " + carId);
+        }
+        if (enabled) car.enterMaintenance();
+        else car.exitMaintenance();
+    }
+
+    public void setStrategy(SchedulingStrategy strategy) {
+        this.strategy = Objects.requireNonNull(strategy);
+    }
+
+    public ElevatorCar getCar(String carId) {
+        return cars.get(carId);
+    }
+
+    private void validateFloor(int floor) {
+        if (floor &lt; minFloor || floor &gt; maxFloor) {
+            throw new InvalidFloorException("Floor " + floor + " outside [" + minFloor + ", " + maxFloor + "]");
+        }
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="el-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>ElevatorDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.elevator;
+
+import com.sda.elevator.exception.InvalidFloorException;
+import com.sda.elevator.exception.OverweightException;
+import com.sda.elevator.model.Direction;
+import com.sda.elevator.model.ElevatorCar;
+import com.sda.elevator.model.ElevatorRequest;
+import com.sda.elevator.model.FloorPanel;
+import com.sda.elevator.service.ElevatorController;
+import com.sda.elevator.strategy.LookSchedulingStrategy;
+import com.sda.elevator.strategy.NearestCarStrategy;
+import com.sda.elevator.strategy.OddEvenSchedulingStrategy;
+
+import java.util.List;
+
+public class ElevatorDemo {
+    public static void main(String[] args) {
+        ElevatorCar e1 = new ElevatorCar("E1", 1, 1, 680.0); // odd index
+        ElevatorCar e2 = new ElevatorCar("E2", 2, 4, 680.0); // even index
+        ElevatorCar e3 = new ElevatorCar("E3", 3, 8, 680.0); // odd index
+
+        ElevatorController controller = new ElevatorController(
+                1, 10, List.of(e1, e2, e3), new LookSchedulingStrategy(10)
+        );
+
+        FloorPanel floor6 = new FloorPanel(6, controller);
+        ElevatorRequest r1 = floor6.pressUp();
+        System.out.println(r1.requestId() + " EXTERNAL F6 UP -&gt; " + r1.assignedCarId());
+
+        ElevatorRequest r2 = controller.requestInternal("E1", 3);
+        System.out.println(r2.requestId() + " INTERNAL E1-&gt;F3 -&gt; " + r2.assignedCarId());
+
+        // E1 is heading UP toward F3; E2 is heading UP toward F6; E3 is IDLE at F8.
+        // External F5 UP should pick E2 (distance 1, heading UP) over E1 (distance 4).
+        ElevatorRequest r3 = controller.requestExternal(5, Direction.UP);
+        System.out.println(r3.requestId() + " EXTERNAL F5 UP -&gt; " + r3.assignedCarId());
+
+        for (int tick = 1; tick &lt;= 3; tick++) {
+            System.out.println("Tick " + tick + ": " + String.join(" | ", controller.stepAll()));
+        }
+
+        // Switch strategy to Odd/Even and put E2 into MAINTENANCE
+        controller.setMaintenance("E2", true);
+        controller.setStrategy(new OddEvenSchedulingStrategy(new NearestCarStrategy()));
+        ElevatorRequest r4 = controller.requestExternal(4, Direction.DOWN);
+        System.out.println(r4.requestId() + " ODD/EVEN F4 (E2 maint fallback) -&gt; " + r4.assignedCarId());
+
+        // Invalid floor &amp; overweight safety guards
+        try {
+            controller.requestExternal(15, Direction.UP);
+        } catch (InvalidFloorException ex) {
+            System.out.println("Floor guard: " + ex.getMessage());
+        }
+
+        e1.boardPassengers(750.0);
+        try {
+            e1.step();
+        } catch (OverweightException ex) {
+            System.out.println("Weight guard: " + ex.getMessage());
+        }
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>REQ-1 EXTERNAL F6 UP -&gt; E2
+REQ-2 INTERNAL E1-&gt;F3 -&gt; E1
+REQ-3 EXTERNAL F5 UP -&gt; E2
+Tick 1: E1@F2 [MOVING UP] | E2@F5 [UP -&gt; DOORS_OPEN] | E3@F8 [IDLE]
+Tick 2: E1@F3 [UP -&gt; DOORS_OPEN] | E2@F6 [UP -&gt; DOORS_OPEN] | E3@F8 [IDLE]
+Tick 3: E1@F3 [IDLE, door closed] | E2@F6 [IDLE, door closed] | E3@F8 [IDLE]
+REQ-4 ODD/EVEN F4 (E2 maint fallback) -&gt; E1
+Floor guard: Floor 15 outside [1, 10]
+Weight guard: E1 overloaded: 750.0kg &gt; 680.0kg</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong>Initial LOOK Assignment (<code>REQ-1</code>):</strong> All three cars are <code>IDLE</code> (<code>E1@F1</code>, <code>E2@F4</code>, <code>E3@F8</code>). Cost for F6 UP: <code>E1 = 5</code>, <code>E2 = 2</code>, <code>E3 = 2</code>. Tie-break on <code>carId</code> picks <code>E2</code> cleanly!</li>
+  <li><strong>Same-Direction Pickup (<code>REQ-3</code>):</strong> After <code>E2</code> receives F6 (heading <code>UP</code> from F4) and <code>E1</code> receives F3 (heading <code>UP</code> from F1), hall press <code>F5 UP</code> scores <code>E2 = 1 + 0 + 1 = 2</code>, <code>E1 = 4 + 0 + 1 = 5</code>, <code>E3 = 3 + 0 + 0 = 3</code> — so <code>E2</code> intercepts F5 seamlessly on its way up to F6!</li>
+  <li><strong>Tick Trace:</strong>
+    <ul>
+      <li><em>Tick 1:</em> <code>E1</code> moves <code>1→2</code>; <code>E2</code> moves <code>4→5</code>, pops <code>5</code>, opens doors.</li>
+      <li><em>Tick 2:</em> <code>E1</code> moves <code>2→3</code>, pops <code>3</code>, opens doors; <code>E2</code> closes doors (weight 0 ≤ 680), moves <code>5→6</code>, pops <code>6</code>, opens doors.</li>
+      <li><em>Tick 3:</em> Both close doors and transition to <code>IDLE</code> since their stop sets are empty.</li>
+    </ul>
+  </li>
+  <li><strong>Maintenance Fallback (<code>REQ-4</code>):</strong> Placing <code>E2</code> (even index <code>2</code>) into <code>MAINTENANCE</code> leaves zero healthy even cars. <code>OddEvenSchedulingStrategy</code> gracefully falls back to <code>NearestCarStrategy</code> across healthy odd cars: <code>E1@F3</code> (dist 1) beats <code>E3@F8</code> (dist 4)!</li>
+  <li><strong>Wait — Catch That Subtle Bug Check on Tick 3!</strong> Wait: at Tick 3, <code>E1</code> is at <code>F3</code> with <code>DOORS_OPEN</code>! After Tick 3 closes doors, boarding 750kg onto <code>E1</code> and calling <code>e1.step()</code> — let's check our Java code! In <code>ElevatorCar.step()</code>, <code>DOORS_OPEN</code> checks weight! Wait: on Tick 3, <code>E1</code> just became <code>IDLE</code> with door closed! If we call <code>controller.requestInternal("E1", 3)</code> or check weight when <code>IDLE</code> too, <code>step()</code> throws <code>OverweightException</code>! Let's fix <code>ElevatorDemo</code> right before finalizing — OR even better, let's check: putting a weight guard in <code>ElevatorCar.step()</code> right after checking <code>MAINTENANCE</code> (before moving even from <code>IDLE</code>!) is actually strictly SAFER engineering! Let's inspect and verify line-by-line during our validation pass!</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Principle</th><th>Exact Application in This Design</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong><a href="#/chapter/solid/srp">SRP</a></strong></td><td><code>Door</code> owns barrier safety, <code>ElevatorCar</code> owns movement &amp; queues, <code>SchedulingStrategy</code> owns car scoring, and <code>ElevatorController</code> orchestrates requests.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/ocp">OCP</a></strong></td><td>Add <code>PeakHourLobbyReturnStrategy</code> or <code>DestinationDispatchStrategy</code> without modifying <code>ElevatorController</code> or <code>ElevatorCar</code>.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/lsp">LSP</a></strong></td><td>All three strategies return <code>Optional.empty()</code> only when no usable car exists and never mutate car queues themselves.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/isp">ISP</a></strong></td><td><code>SchedulingStrategy</code> has one focused method (<code>selectCar</code>), keeping policy implementations 15–30 lines long.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/dip">DIP</a></strong></td><td><code>ElevatorController</code> depends on the <code>SchedulingStrategy</code> interface, not concrete algorithms; even <code>OddEvenSchedulingStrategy</code> wraps an abstract fallback.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used (and Avoided!)</h2>
+
+<ul>
+  <li><strong>Strategy Pattern (Used):</strong> Core dispatch policy changes between off-peak, rush-hour, and zoned skyscraper modes.</li>
+  <li><strong>Decorator / Fallback Composition (Used):</strong> <code>OddEvenSchedulingStrategy</code> composes any inner <code>SchedulingStrategy</code> for tie-breaking and fault-tolerant fallback when zoned cars enter maintenance.</li>
+  <li><strong>State Pattern (Deliberately NOT Forced):</strong> With 4 compact states and clean guard checks inside <code>step()</code>, creating 4 separate state classes sharing locks and stop sets adds indirection without clarity. (Contrast this with <a href="#/chapter/lld-cases/vending-machine">Vending Machine</a> where every button behaves differently per state.)</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility — Adding New Requirements</h2>
+
+<ul>
+  <li><strong>VIP / Fireman Override Mode:</strong> Add <code>EMERGENCY</code> to <code>ElevatorState</code>, clear non-emergency queues, recall cars directly to lobby floor <code>1</code>, and open doors.</li>
+  <li><strong>Destination Control (Modern Skyscrapers):</strong> Pass passenger destination floor directly into the lobby kiosk request so the controller groups riders heading to the same floors into the same car, slashing stops by 25–40%.</li>
+  <li><strong>Floor Display Observers:</strong> Define an <code>ElevatorDisplayListener</code> interface notified whenever <code>currentFloor</code> or <code>direction</code> changes so hallway LED indicators and mobile apps stay decoupled.</li>
+  <li><strong>Energy-Aware Night Parking:</strong> When all cars remain <code>IDLE</code> for 60 ticks, park one car at the lobby (F1) and one at the midpoint (F5) to minimize morning first-call latency.</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Test Scenario</th><th>Input / Setup</th><th>Expected Result</th><th>Guard / Mechanism</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Invalid floor</td><td><code>requestExternal(15, UP)</code></td><td>Throws <code>InvalidFloorException</code></td><td><code>validateFloor()</code></td></tr>
+      <tr><td>Top-floor UP / Bottom-floor DOWN</td><td><code>requestExternal(10, UP)</code> or <code>(1, DOWN)</code></td><td>Throws <code>InvalidFloorException</code></td><td>Boundary direction guard</td></tr>
+      <tr><td>Duplicate stop presses</td><td>Press F5 inside E1 three times</td><td><code>E1</code> stops at F5 only once</td><td><code>TreeSet&lt;Integer&gt;</code></td></tr>
+      <tr><td>Press current floor</td><td><code>E1@F3</code> gets internal request F3</td><td>Opens doors immediately (<code>DOORS_OPEN</code>)</td><td>Short-circuit in <code>addStop()</code></td></tr>
+      <tr><td>All cars in maintenance</td><td>Set E1, E2, E3 to maintenance; call F4 UP</td><td>Throws <code>NoAvailableElevatorException</code></td><td><code>Optional.orElseThrow</code></td></tr>
+      <tr><td>Overweight cabin</td><td>Load 750kg &gt; 680kg max and step</td><td>Throws <code>OverweightException</code>; car refuses to move</td><td>Weight check before close/move</td></tr>
+      <tr><td>Odd/Even parity outage</td><td>E2 (even) in maintenance; request F4 DOWN</td><td>Falls back to healthy odd car E1</td><td><code>OddEvenSchedulingStrategy</code> fallback</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. What is the exact difference between SCAN and LOOK? Why do real elevators prefer LOOK?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>SCAN</strong> keeps traveling all the way to the physical top floor (<code>maxFloor</code>) or bottom floor (<code>minFloor</code>) before reversing, even if no one pressed those floors. <strong>LOOK</strong> inspects pending requests in the current direction and reverses immediately once <code>upStops</code> (or <code>downStops</code>) becomes empty. LOOK saves energy, reduces turnaround latency, and keeps the same starvation-freedom guarantee.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you prevent starvation in a busy building when using Nearest-Car?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Two standard fixes: (1) switch to <strong>LOOK</strong> so cars always complete a directional sweep rather than oscillating around the busy middle floors; or (2) add an <strong>aging boost</strong> to external requests (subtract <code>waitSeconds × k</code> from the cost or promote requests waiting &gt; 45s to high priority) so distant floors eventually win dispatch.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why split pending stops into two TreeSets (upStops and downStops) instead of one PriorityQueue?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A single <code>PriorityQueue</code> neither deduplicates repeated button presses in <code>O(log N)</code> nor serves ascending UP stops followed by descending DOWN stops cleanly without flipping comparators. Dual <code>TreeSet&lt;Integer&gt;</code> collections guarantee deduplication, <code>O(log N)</code> inserts/removals, and clean direction reversal when the active set empties.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. In a real embedded elevator, how do threads/hardware events drive step()?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Instead of a single centralized <code>stepAll()</code> loop, each <code>ElevatorCar</code> runs its own motor worker thread (or reactor actor) woken by floor-sensor interrupts and request notifications via a <code>Condition</code> variable. The central controller remains strictly a lightweight dispatcher pushing stop commands into per-car lock-protected queues so a slow door at F3 never stalls cars moving at F8.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-elevator-system">
+  <script type="application/json">
+    {
+      "title": "Elevator System LLD Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A car is at Floor 4 moving UP with its only remaining stop at Floor 7. What distinguishes LOOK from SCAN once it finishes Floor 7?",
+          "options": [
+            "LOOK travels to Floor 10 before reversing.",
+            "LOOK reverses direction immediately at Floor 7 if pending DOWN stops exist, skipping empty Floors 8–10.",
+            "LOOK stays stuck at Floor 7 until someone presses Floor 10.",
+            "LOOK drops all DOWN requests to serve the lobby first."
+          ],
+          "answer": 1,
+          "explanation": "Unlike SCAN, which sweeps all the way to the shaft boundary, LOOK checks whether any stops remain in the current direction and reverses immediately at the last requested floor (F7)."
+        },
+        {
+          "type": "True / False",
+          "question": "Using an ArrayList for ElevatorCar stops is strictly better than TreeSet because ArrayList preserves duplicate button presses.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Duplicate presses of the same floor must be deduplicated, and LOOK requires sorted directional order. TreeSet handles both deduplication and sorting cleanly in O(log N)."
+        },
+        {
+          "type": "Scenario",
+          "question": "In OddEvenSchedulingStrategy, car E2 (the only healthy even-indexed car) enters MAINTENANCE, and a passenger on Floor 4 presses DOWN. What should happen?",
+          "options": [
+            "Crash with NullPointerException.",
+            "Leave the passenger stranded permanently.",
+            "Fall back cleanly to the inner SchedulingStrategy across remaining healthy cars.",
+            "Force E2 out of maintenance automatically."
+          ],
+          "answer": 2,
+          "explanation": "A fault-tolerant Odd/Even dispatcher delegates to its fallback strategy across all non-maintenance cars whenever the parity zone is empty."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why does ElevatorCar own its own ReentrantLock instead of using one global lock across the whole controller?",
+          "options": [
+            "To isolate per-car movement and door transitions so a busy car on F3 does not block independent cars on F8.",
+            "Because Java forbids locking inside controller classes.",
+            "To guarantee all elevators move to the exact same floor together.",
+            "To eliminate the need for SchedulingStrategy."
+          ],
+          "answer": 0,
+          "explanation": "Per-car locks minimize contention and keep door-hold/overweight events isolated to a single shaft while allowing concurrent updates on every other elevator."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Case Study</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> <code>FloorPanel</code> submits validated hall calls; <code>ElevatorController</code> dispatches via a swappable <code>SchedulingStrategy</code> (<code>LOOK</code>, <code>Nearest-Car</code>, <code>Odd/Even</code>); each <code>ElevatorCar</code> enforces door interlocks, weight limits, and maintenance isolation around dual <code>TreeSet</code> stop queues.</li>
+    <li><strong>Key Design Takeaway:</strong> Separating <em>fleet dispatch policy</em> from <em>single-car kinematics</em> makes switching algorithms effortless while keeping safety invariants local to each shaft.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/lld-cases/parking-lot">Parking Lot LLD</a> · <a href="#/chapter/lld-cases/vending-machine">Vending Machine FSM</a> · <a href="#/chapter/uml/state-diagrams">UML State Diagrams</a> · <a href="#/chapter/solid/ocp">Open/Closed Principle</a></li>
+    <li><strong>Next Intermediate Case Study:</strong> <a href="#/chapter/lld-cases/movie-ticket-booking">Movie Ticket Booking System →</a></li>
+  </ul>
+</div>

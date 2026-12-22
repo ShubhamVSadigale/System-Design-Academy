@@ -1,0 +1,383 @@
+<!-- Phase 3 LLD Fundamentals Chapter 19: Designing Extensible Systems -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Designing Extensible Systems — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>The Last-10-Minutes Interview Twist:</strong> <em>"Awesome — now add WhatsApp notifications / EV charging / sliding-window limiting without breaking existing code!"</em></li>
+      <li><strong>Change-Axis Analysis:</strong> Before coding, name the <strong>2–3 things most likely to change</strong> (channels, pricing, eviction, matching) and isolate <em>only those</em> behind clean seams.</li>
+      <li><strong>4 Core Extension Seams:</strong> (1) <strong>Strategy + Registry Map</strong> (new provider = 1 class); (2) <strong>Chain / Filter Pipeline</strong> (new rule = 1 node); (3) <strong>Observer / Domain Events</strong> (new side effect = 1 listener); (4) <strong>Parameter Object (<code>record</code>)</strong> (add optional fields without shattering call sites).</li>
+      <li><strong>Rule of Two (Guard Against YAGNI):</strong> Don't build a dynamic plugin classloader for a single fixed feature. Real extensibility keeps simple code simple and closes only <em>observed</em> axes (<a href="#/chapter/solid/ocp">OCP</a>).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Perform <strong>Change-Axis Analysis</strong> during requirements gathering to predict realistic extensions without over-engineering.</li>
+    <li>Build a fail-fast Java 17 <strong><code>EnumMap</code> Strategy Registry + Filter Chain + Event Hook</strong> core that accepts new channels with <strong>0 edits</strong> to the dispatcher.</li>
+    <li>Evolve method signatures and contracts safely using parameter <code>record</code>s, default methods, and feature-flag wrappers.</li>
+    <li>Balance <strong>extensibility vs YAGNI</strong> so machine-coding rounds stay lean and easy to read.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Designing for Tomorrow's Ticket Without Guessing Everything</h2>
+
+<div class="deep-dive-only">
+  <p>Every strong backend engineer has felt the sting of a brittle design: a product manager asks for <em>"just one more notification channel — WhatsApp"</em> and suddenly three sprints vanish refactoring switch statements, breaking mocks, and regression-testing Email and SMS. Yet the opposite extreme is just as painful: spending two weeks building a reflection-driven plugin framework for requirements nobody ever asks for.</p>
+
+  <p><strong>Extensibility</strong> means making <strong>likely changes cheap and isolated</strong> — ideally adding one new class and registering it — while keeping the rest of the codebase boring, readable, and closed against accidental regressions (<a href="#/chapter/solid/ocp">OCP</a>).</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🧱 Real-World Analogy — Standard Electrical Conduit vs Wet Concrete</div>
+    <p>Smart builders don't install appliances in every possible room before selling a house (<em>over-engineering</em>). Instead, they lay accessible conduit boxes (<strong>extension seams</strong>) behind kitchen and living-room walls where future owners are <em>likely</em> to add lights, chargers, or solar inverters — without jackhammering concrete later.</p>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Seam Placement, API Evolution &amp; YAGNI Guardrails</h2>
+
+<div class="deep-dive-only">
+  <h3>1. The 3-Step Extensibility Method in LLD Interviews</h3>
+  <ol>
+    <li><strong>Identify Volatile Axes (Max 2–3):</strong> Ask the interviewer, <em>"Which dimensions are most likely to expand — notification channels, pricing rules, eviction policies, or matching algorithms?"</em></li>
+    <li><strong>Freeze the Core Behind Clean Seams:</strong> Express each volatile axis as a tiny interface (<code>NotificationSender</code>, <code>DeliveryGuard</code>, <code>DeliveryListener</code>). The central orchestrator depends exclusively on those seams — never concrete vendors.</li>
+    <li><strong>Wire at the Composition Root (Fail-Fast):</strong> Validate duplicate registrations and missing handlers <em>at startup</em> (building an unmodifiable <code>EnumMap</code>), never silently at 2 AM in production!</li>
+  </ol>
+
+  <h3>2. Safe API Evolution Without Breaking Callers</h3>
+  <ul>
+    <li><strong>Parameter Objects (Java 17 <code>record</code>s):</strong> <code>send(NotificationRequest req)</code> lets you add <code>locale</code> or <code>priority</code> cleanly (with backward-compatible overloaded factory/constructor) instead of rewriting every caller of a 7-argument method.</li>
+    <li><strong>Feature Flags at the Seam:</strong> Wrapping a new provider behind a toggle/router strategy lets you canary-test 5% of traffic on WhatsApp V2 and roll back instantly without redeploying!</li>
+    <li><strong>Avoid Speculative Generalization:</strong> Remember the Rule of Two — introduce an abstraction when a second real variant exists or the interviewer explicitly hints at extensibility.</li>
+  </ul>
+</div>
+
+<h2 id="diagram-extensible">Extension Seam Architecture (Zero-Diff Core)</h2>
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 780 250" role="img" aria-label="Extension Seam diagram showing closed NotificationCore connected via three seams: DeliveryGuard chain, EnumMap Channel Registry, and DeliveryListener event hooks where WhatsApp plugs in without editing core">
+    <defs>
+      <marker id="ext-lld-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="ext-lld-new" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)"/>
+      </marker>
+    </defs>
+
+    <!-- Closed Core -->
+    <rect x="22" y="64" width="214" height="122" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2.2"/>
+    <text x="129" y="92" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.5" font-weight="700">CLOSED CORE (0 EDITS)</text>
+    <text x="129" y="114" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="13" font-weight="700">NotificationDispatcher</text>
+    <text x="129" y="138" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">1. Run guards</text>
+    <text x="129" y="153" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">2. Lookup sender in EnumMap</text>
+    <text x="129" y="168" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">3. Emit DeliveryEvent</text>
+
+    <!-- Seam 1: Guards -->
+    <g transform="translate(292,20)">
+      <rect width="204" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.8"/>
+      <text x="102" y="21" text-anchor="middle" fill="var(--accent-purple)" font-family="var(--font-mono)" font-size="9">Seam 1 · Filter Pipeline</text>
+      <text x="102" y="40" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">List&lt;DeliveryGuard&gt;</text>
+    </g>
+    <rect x="546" y="24" width="212" height="50" rx="7" fill="var(--bg-canvas)" stroke="var(--accent-purple)"/>
+    <text x="652" y="46" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.5">OptOut · RateLimit · QuietHours</text>
+    <text x="652" y="61" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.4">add new rule = 1 class</text>
+
+    <!-- Seam 2: Channel Registry -->
+    <g transform="translate(292,96)">
+      <rect width="204" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+      <text x="102" y="21" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">Seam 2 · Strategy Registry</text>
+      <text x="102" y="40" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">EnumMap&lt;Channel, Sender&gt;</text>
+    </g>
+    <rect x="546" y="96" width="102" height="58" rx="7" fill="var(--bg-canvas)" stroke="var(--border-strong)"/>
+    <text x="597" y="122" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.2">Email / SMS</text>
+    <text x="597" y="138" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.2">existing</text>
+    <rect x="656" y="96" width="102" height="58" rx="7" fill="rgba(16,185,129,0.1)" stroke="var(--accent-emerald)" stroke-width="1.8" stroke-dasharray="4 3"/>
+    <text x="707" y="122" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9.2" font-weight="700">+ WhatsApp</text>
+    <text x="707" y="138" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="8.2">NEW plug-in</text>
+
+    <!-- Seam 3: Event Hooks -->
+    <g transform="translate(292,172)">
+      <rect width="204" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.8"/>
+      <text x="102" y="21" text-anchor="middle" fill="var(--accent-amber)" font-family="var(--font-mono)" font-size="9">Seam 3 · Observer Hooks</text>
+      <text x="102" y="40" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">List&lt;DeliveryListener&gt;</text>
+    </g>
+    <rect x="546" y="176" width="212" height="50" rx="7" fill="var(--bg-canvas)" stroke="var(--accent-amber)"/>
+    <text x="652" y="198" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="9.5">Metrics · AuditLog · RetryDLQ</text>
+    <text x="652" y="213" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.4">decoupled side effects</text>
+
+    <!-- Connectors -->
+    <line x1="236" y1="98" x2="290" y2="50" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#ext-lld-arrow)"/>
+    <line x1="236" y1="125" x2="290" y2="125" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#ext-lld-arrow)"/>
+    <line x1="236" y1="152" x2="290" y2="200" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#ext-lld-arrow)"/>
+
+    <line x1="496" y1="49" x2="544" y2="49" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#ext-lld-arrow)"/>
+    <line x1="496" y1="125" x2="544" y2="125" stroke="var(--accent-emerald)" stroke-width="1.6" marker-end="url(#ext-lld-new)"/>
+    <line x1="496" y1="201" x2="544" y2="201" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#ext-lld-arrow)"/>
+  </svg>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Extensible Java 17 Notification Dispatcher</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>ExtensibleDispatcherDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.util.*;
+
+enum Channel { EMAIL, SMS, WHATSAPP }
+
+record NotificationRequest(String userId, Channel channel, String body) {
+    NotificationRequest {
+        Objects.requireNonNull(userId);
+        Objects.requireNonNull(channel);
+        Objects.requireNonNull(body);
+    }
+}
+
+record DeliveryResult(Channel channel, boolean delivered, String detail) {}
+
+interface NotificationSender {
+    Channel channel();
+    DeliveryResult send(NotificationRequest request);
+}
+
+@FunctionalInterface
+interface DeliveryGuard {
+    // Returns empty if allowed, or rejection reason if blocked
+    Optional&lt;String&gt; rejectReason(NotificationRequest request);
+}
+
+@FunctionalInterface
+interface DeliveryListener {
+    void onCompleted(NotificationRequest request, DeliveryResult result);
+}
+
+final class NotificationDispatcher {
+    private final Map&lt;Channel, NotificationSender&gt; senders;
+    private final List&lt;DeliveryGuard&gt; guards;
+    private final List&lt;DeliveryListener&gt; listeners;
+
+    NotificationDispatcher(List&lt;NotificationSender&gt; senderList,
+                           List&lt;DeliveryGuard&gt; guards,
+                           List&lt;DeliveryListener&gt; listeners) {
+        Map&lt;Channel, NotificationSender&gt; map = new EnumMap&lt;&gt;(Channel.class);
+        for (NotificationSender sender : senderList) {
+            if (map.put(sender.channel(), sender) != null) {
+                throw new IllegalStateException("Duplicate sender for " + sender.channel());
+            }
+        }
+        this.senders = Collections.unmodifiableMap(map);
+        this.guards = List.copyOf(guards);
+        this.listeners = List.copyOf(listeners);
+    }
+
+    public DeliveryResult dispatch(NotificationRequest req) {
+        for (DeliveryGuard guard : guards) {
+            Optional&lt;String&gt; reason = guard.rejectReason(req);
+            if (reason.isPresent()) {
+                DeliveryResult blocked = new DeliveryResult(req.channel(), false, reason.get());
+                listeners.forEach(l -&gt; l.onCompleted(req, blocked));
+                return blocked;
+            }
+        }
+        NotificationSender sender = senders.get(req.channel());
+        if (sender == null) {
+            throw new IllegalArgumentException("No sender registered for " + req.channel());
+        }
+        DeliveryResult result = sender.send(req);
+        listeners.forEach(l -&gt; l.onCompleted(req, result));
+        return result;
+    }
+}
+
+// Adding WHATSAPP touches 0 lines inside NotificationDispatcher!
+final class WhatsAppSender implements NotificationSender {
+    @Override public Channel channel() { return Channel.WHATSAPP; }
+    @Override public DeliveryResult send(NotificationRequest req) {
+        return new DeliveryResult(Channel.WHATSAPP, true, "wa-msg-sent:" + req.userId());
+    }
+}
+
+public class ExtensibleDispatcherDemo {
+    public static void main(String[] args) {
+        NotificationSender email = new NotificationSender() {
+            public Channel channel() { return Channel.EMAIL; }
+            public DeliveryResult send(NotificationRequest req) {
+                return new DeliveryResult(Channel.EMAIL, true, "email-sent:" + req.userId());
+            }
+        };
+        DeliveryGuard optOutGuard = req -&gt;
+            "u-muted".equals(req.userId()) ? Optional.of("USER_OPTED_OUT") : Optional.empty();
+        DeliveryListener audit = (req, res) -&gt;
+            System.out.println("[AUDIT] user=" + req.userId() + " " + res);
+
+        var dispatcher = new NotificationDispatcher(
+            List.of(email, new WhatsAppSender()),
+            List.of(optOutGuard),
+            List.of(audit)
+        );
+        dispatcher.dispatch(new NotificationRequest("u-1", Channel.WHATSAPP, "Order shipped!"));
+        dispatcher.dispatch(new NotificationRequest("u-muted", Channel.EMAIL, "Promo"));
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>[AUDIT] user=u-1 DeliveryResult[channel=WHATSAPP, delivered=true, detail=wa-msg-sent:u-1]
+[AUDIT] user=u-muted DeliveryResult[channel=EMAIL, delivered=false, detail=USER_OPTED_OUT]</code></pre>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Common Follow-Up Twists &amp; Best Extension Seam</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Interview Follow-Up Twist</th>
+        <th>Extension Seam</th>
+        <th>Core Edits Needed</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><em>"Add WhatsApp / Slack / Push channel"</em></td>
+        <td>Strategy + Fail-Fast Registry Map</td>
+        <td><strong>0</strong> (add 1 <code>NotificationSender</code>)</td>
+      </tr>
+      <tr>
+        <td><em>"Block users during quiet hours or opted-out"</em></td>
+        <td>Filter / Guard Pipeline (Chain)</td>
+        <td><strong>0</strong> (register 1 <code>DeliveryGuard</code>)</td>
+      </tr>
+      <tr>
+        <td><em>"Add metrics, audit trail, or dead-letter queue"</em></td>
+        <td>Observer / Domain Event Listener</td>
+        <td><strong>0</strong> (attach 1 <code>DeliveryListener</code>)</td>
+      </tr>
+      <tr>
+        <td><em>"Add new optional metadata (templateId, locale)"</em></td>
+        <td>Parameter <code>record</code> + overload</td>
+        <td>Minimal (existing callers compile)</td>
+      </tr>
+      <tr>
+        <td><em>"Roll out Provider V2 to 10% of traffic"</em></td>
+        <td>Routing Strategy / Feature Flag wrapper</td>
+        <td><strong>0</strong> inside core dispatcher</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes Designing Extensible Systems</div>
+  <ul>
+    <li><strong>Silent overwrites in registries:</strong> Calling <code>map.put(k, v)</code> without checking for an existing key masks accidental duplicate registrations in Spring Boot or factories — fail fast at startup!</li>
+    <li><strong>Swallowing listener exceptions or blocking hot paths:</strong> Synchronous listeners (like slow analytics HTTP calls) can stall checkout unless wrapped or dispatched asynchronously.</li>
+    <li><strong>Over-engineering hypothetical axes:</strong> Adding plugin registries for a single requirement that never varies wastes precious interview time — explicitly explain <em>why</em> you left simple parts concrete (YAGNI).</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Answers</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How do you explain "extensibility without over-engineering" in an LLD interview?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>State aloud the 2–3 concrete axes expected to change based on the requirements (e.g., channels, eviction policies, pricing). Put clean interface seams <strong>only</strong> on those axes, and keep everything else concrete plain Java until a second real requirement appears.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why pass List&lt;NotificationSender&gt; into the constructor and build an EnumMap instead of looking up a static global map?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Constructor injection makes dependencies explicit, prevents cross-test state pollution, integrates seamlessly with Spring Boot auto-discovery (<code>List&lt;NotificationSender&gt;</code>), and lets the constructor reject duplicate channel keys immediately at startup.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Does adding a new enum constant (Channel.WHATSAPP) break OCP?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Strictly speaking, editing an enum touches one file — and if you need true zero-diff plugins compiled in external JARs, use a typed value-object key like <code>record ChannelId(String name)</code> instead of a closed <code>enum</code>! For single-repo Java backends, <code>enum + EnumMap</code> is usually the pragmatic sweet spot for typo safety and fast lookups.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="lld-extensible-systems">
+  <script type="application/json">
+    {
+      "title": "Designing Extensible Systems Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why should NotificationDispatcher check for duplicate keys when building its EnumMap<Channel, NotificationSender>?",
+          "options": [
+            "EnumMap throws OutOfMemoryError on duplicate keys",
+            "To fail fast at startup if two beans accidentally claim the same Channel instead of silently overwriting one",
+            "Because Java enums cannot be keys in a Map",
+            "To allow dispatching both senders simultaneously"
+          ],
+          "answer": 1,
+          "explanation": "Silent overwriting causes baffling production bugs where the wrong provider handles traffic; startup validation catches wiring mistakes immediately."
+        },
+        {
+          "type": "True / False",
+          "question": "Every single class in a 45-minute LLD interview should have an interface, factory, and plugin registry to prove extensibility.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Speculative abstraction wastes time and harms clarity. Place seams only along realistic, stated variation axes."
+        },
+        {
+          "type": "Scenario",
+          "question": "Product asks to add quiet-hours blocking, spam-rate checking, and user opt-out checks before sending any notification — without bloating NotificationDispatcher.dispatch(). Which seam fits best?",
+          "options": [
+            "A giant if/else ladder inside dispatch()",
+            "A List<DeliveryGuard> filter pipeline executed before invoking the sender",
+            "Creating 8 subclasses of NotificationDispatcher",
+            "Putting the checks inside WhatsAppSender only"
+          ],
+          "answer": 1,
+          "explanation": "A composable guard pipeline lets you add, remove, or reorder cross-cutting delivery rules independently without modifying core dispatch logic."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "If external teams compile third-party channel plugins in separate JARs and you want zero edits to the core enum file, how should you key the registry?",
+          "options": [
+            "Use an int magic code like 1, 2, 3",
+            "Replace the closed Channel enum with an immutable value-object key like record ChannelId(String code)",
+            "Hardcode class names inside a switch statement",
+            "Store senders in an unsorted Object[] array"
+          ],
+          "answer": 1,
+          "explanation": "A typed String-backed key (ChannelId) removes the closed enum edit, allowing genuinely open plugin registration across external modules."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li>Start every design with <strong>Change-Axis Analysis</strong>: put extension seams (Registry, Guard Pipeline, Observer Hooks) strictly where variation is real.</li>
+    <li>Build fail-fast, unmodifiable <code>EnumMap</code> registries via constructor injection so missing or duplicate plugins fail at boot.</li>
+    <li>Use immutable parameter <code>record</code>s and feature-flag routing wrappers for safe, backward-compatible evolution.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/solid/ocp">Open/Closed Principle (OCP)</a> · <a href="#/chapter/lld/composition-vs-inheritance-lld">Composition vs Inheritance in LLD</a> · <a href="#/chapter/lld-cases/notification-service">Notification Service</a> · <a href="#/chapter/lld-cases/rate-limiter">Rate Limiter</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/lld/uml-importance">UML Diagrams &amp; Their Importance</a></li>
+  </ul>
+</div>

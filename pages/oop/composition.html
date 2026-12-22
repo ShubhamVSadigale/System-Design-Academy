@@ -1,0 +1,391 @@
+<!-- OOP Chapter: Composition -->
+
+<!-- Quick Revision Summary (shown prominently in Revision Mode) -->
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Composition — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Definition:</strong> Composition is a <strong>strong HAS-A (part-of)</strong> relationship where the whole <em>exclusively owns</em> its parts and controls their entire lifecycle—parts cannot meaningfully exist without the owner.</li>
+      <li><strong>UML Notation:</strong> Solid line with a <strong>filled diamond (◆)</strong> attached to the <em>whole</em> (owner) side—e.g., <code>Order ◆── OrderLine</code>.</li>
+      <li><strong>Key Invariant:</strong> At most <strong>one owner</strong> at a time; parts are instantiated inside the owner (or defensively copied on entry) and never leaked as mutable references.</li>
+      <li><strong>Defensive Copying Rule:</strong> Returning raw <code>this.lines</code> or storing a caller's mutable <code>ArrayList</code> silently breaks composition! Use <code>List.copyOf(...)</code>, copy constructors, or Java <code>record</code> value objects.</li>
+      <li><strong>JPA Mapping:</strong> <code>@OneToMany(mappedBy = "order", cascade = CascadeType.ALL, orphanRemoval = true)</code> mirrors strict lifecycle ownership in Spring Boot.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- Learning Objectives -->
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Explain <strong>exclusive lifecycle ownership</strong> and recognize when a design requires Composition (◆) rather than Aggregation (◇).</li>
+    <li>Visualize how independent composable parts replace giant subclass trees via the interactive LEGO-block animation.</li>
+    <li>Protect composition invariants in Java using <strong>defensive copies</strong>, unmodifiable views, and immutable <code>record</code> parts.</li>
+    <li>Map Composition accurately to UML filled-diamond diagrams and <strong>Spring Data JPA</strong> cascade/orphan-removal rules.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: LEVEL 1 — BEGINNER -->
+<!-- ====================================================================== -->
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Strong Ownership &amp; Building with Blocks</h2>
+
+<div class="deep-dive-only">
+  <p>In <a href="#/chapter/oop/aggregation">Aggregation</a>, a playlist borrows songs that exist independently. <strong>Composition</strong> tightens that bond all the way: the part is <em>born inside</em> the whole, belongs strictly to that single whole, and <em>dies with</em> the whole. Nobody shares a single <code>OrderLine</code> between two different customer orders, and an <code>OrderLine</code> has no meaningful identity after its parent <code>Order</code> is deleted.</p>
+
+  <p>Beyond domain ownership, Composition is also Java's most powerful code-reuse tool: assembling focused, replaceable collaborator objects inside a coordinator class instead of building brittle inheritance hierarchies. Explore the interactive animation below to see how composing capabilities works like snapping together LEGO blocks.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🏠 Real-World Analogy — A House and Its Rooms</div>
+    <p>Consider a house containing a Kitchen, Bedroom, and Living Room. Each room is physically part of <em>exactly one</em> house—your neighbor cannot simultaneously share your kitchen inside their house. When the house is demolished, the rooms cease to exist right along with it.</p>
+    <p>Contrast that with furniture (Aggregation): if the house is demolished, the sofa and dining table can easily be moved to a new apartment intact. Rooms are <strong>Composition (◆)</strong>; furniture is <strong>Aggregation (◇)</strong>.</p>
+  </div>
+</div>
+
+<!-- MANDATORY Interactive Widget -->
+<div data-widget="anim-composition"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: LEVEL 2 — TECHNICAL -->
+<!-- ====================================================================== -->
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Lifecycle Ownership, Defensive Copies &amp; JVM Memory</h2>
+
+<div class="deep-dive-only">
+  <h3>How Composition Works in the JVM Heap</h3>
+  <p>In the JVM, true Composition guarantees that the <strong>ownership graph forms a tree</strong> rooted at the parent object:</p>
+  <ol>
+    <li><strong>Private Construction / Defensive Transfer:</strong> When <code>Order order = new Order(id, items)</code> runs, <code>Order</code> either constructs each <code>OrderLine</code> itself inside its own factory method (<code>addLine(...)</code>) or stores an immutable copy via <code>List.copyOf(...)</code>. No external variable retains a handle to the internal list!</li>
+    <li><strong>Invariant Enforcement:</strong> Because only <code>Order</code> can add, edit, or remove <code>OrderLine</code>s, <code>Order</code> can reliably uphold aggregate invariants (e.g., <em>"every confirmed order has at least 1 item and total matches line sum"</em>).</li>
+    <li><strong>Coordinated Garbage Collection:</strong> Once <code>order</code> loses its last external reference, every privately owned <code>OrderLine</code> becomes unreachable simultaneously—GC reclaims the entire cluster together without leaving stray zombie objects.</li>
+  </ol>
+
+  <h3>Preventing Leaked Mutable References</h3>
+  <p>Many Java developers draw a filled diamond on a whiteboard and then accidentally break Composition in two lines of code:</p>
+  <ul>
+    <li><strong>Input leak:</strong> <code>this.lines = incomingList;</code> — caller still holds <code>incomingList</code> and can execute <code>incomingList.clear()</code> later, destroying your order's state behind its back! Fix with <code>new ArrayList&lt;&gt;(incomingList)</code> or <code>List.copyOf(incomingList)</code>.</li>
+    <li><strong>Output leak:</strong> <code>public List&lt;OrderLine&gt; getLines() { return this.lines; }</code> — caller can run <code>order.getLines().add(freeItem)</code> and bypass price validation! Fix by returning <code>Collections.unmodifiableList(lines)</code> or <code>List.copyOf(lines)</code>—and making elements immutable (e.g., Java <code>record</code>s) so callers cannot mutate element internals either!</li>
+  </ul>
+</div>
+
+<!-- Inline SVG UML Class Diagram -->
+<div class="card" style="margin:20px 0;">
+  <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px; flex-wrap:wrap; gap:8px;">
+    <strong style="font-size:0.92rem;">UML Class Diagram — Composition (Filled Diamond on the Owner Side)</strong>
+    <span class="pill pill-purple">Offline Inline SVG</span>
+  </div>
+  <svg viewBox="0 0 760 225" style="width:100%; height:auto; display:block;" role="img" aria-label="UML Composition diagram showing Invoice with filled diamond owning LineItem and BillingAddress">
+    <!-- Whole: Invoice -->
+    <g transform="translate(24, 52)">
+      <rect width="225" height="122" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.8"/>
+      <line x1="0" y1="30" x2="225" y2="30" stroke="var(--border-strong)" stroke-width="1"/>
+      <line x1="0" y1="74" x2="225" y2="74" stroke="var(--border-strong)" stroke-width="1"/>
+      <text x="112.5" y="20" text-anchor="middle" fill="var(--text-primary)" font-size="13.5" font-weight="700" font-family="var(--font-sans)">Invoice</text>
+      <text x="12" y="47" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">- invoiceId : String</text>
+      <text x="12" y="63" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">- lines : List&lt;LineItem&gt;</text>
+      <text x="12" y="92" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">+ addLine(sku, qty, price)</text>
+      <text x="12" y="109" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">+ totalAmount() : Money</text>
+    </g>
+
+    <!-- Filled Diamond 1: Invoice ◆── LineItem -->
+    <polygon points="249,88 265,78 281,88 265,98" fill="var(--accent-purple)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <line x1="281" y1="88" x2="462" y2="62" stroke="var(--accent-purple)" stroke-width="1.8"/>
+    <text x="372" y="64" text-anchor="middle" fill="var(--accent-purple)" font-size="10" font-family="var(--font-mono)">owns lifecycle</text>
+    <text x="285" y="103" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">1</text>
+    <text x="434" y="55" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">1..*</text>
+
+    <!-- Part 1: LineItem -->
+    <g transform="translate(462, 18)">
+      <rect width="265" height="82" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.6"/>
+      <line x1="0" y1="30" x2="265" y2="30" stroke="var(--border-strong)" stroke-width="1"/>
+      <text x="132.5" y="20" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700" font-family="var(--font-sans)">LineItem &laquo;record&raquo;</text>
+      <text x="12" y="48" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">sku : String, qty : int</text>
+      <text x="12" y="65" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">unitPriceCents : long</text>
+    </g>
+
+    <!-- Filled Diamond 2: Invoice ◆── Address -->
+    <polygon points="249,140 265,130 281,140 265,150" fill="var(--accent-cyan)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <line x1="281" y1="140" x2="462" y2="164" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="372" y="170" text-anchor="middle" fill="var(--accent-cyan)" font-size="10" font-family="var(--font-mono)">embedded snapshot</text>
+    <text x="287" y="132" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">1</text>
+    <text x="444" y="156" fill="var(--text-primary)" font-size="10.5" font-family="var(--font-mono)">1</text>
+
+    <!-- Part 2: BillingAddress -->
+    <g transform="translate(462, 126)">
+      <rect width="265" height="76" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.6"/>
+      <line x1="0" y1="30" x2="265" y2="30" stroke="var(--border-strong)" stroke-width="1"/>
+      <text x="132.5" y="20" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700" font-family="var(--font-sans)">BillingAddress &laquo;record&raquo;</text>
+      <text x="12" y="48" fill="var(--text-muted)" font-size="10.5" font-family="var(--font-mono)">street, city, postalCode : String</text>
+      <text x="12" y="64" fill="var(--accent-emerald)" font-size="10" font-family="var(--font-mono)">Immutable copy inside Invoice</text>
+    </g>
+
+    <text x="24" y="216" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">Filled diamond (◆) = Exclusive single owner · Delete Invoice =&gt; LineItems &amp; BillingAddress snapshot vanish together</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: LEVEL 3 — COMPLETE JAVA CODE & DEFENSIVE COPY PROOF -->
+<!-- ====================================================================== -->
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Defensive Composition in Java 17/21</h2>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>CompositionDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.util.ArrayList;
+import java.util.List;
+import java.util.Objects;
+
+// Immutable value records make composed parts safe from external mutation
+record BillingAddress(String street, String city, String postalCode) {
+    BillingAddress {
+        Objects.requireNonNull(street, "street required");
+        Objects.requireNonNull(city, "city required");
+        Objects.requireNonNull(postalCode, "postalCode required");
+    }
+}
+
+record LineItem(String sku, int quantity, long unitPriceCents) {
+    LineItem {
+        if (quantity &lt;= 0 || unitPriceCents &lt; 0) {
+            throw new IllegalArgumentException("Invalid line item");
+        }
+    }
+    long subtotalCents() { return quantity * unitPriceCents; }
+}
+
+final class Invoice {
+    private final String invoiceId;
+    private final BillingAddress billingAddress;
+    private final List&lt;LineItem&gt; lines = new ArrayList&lt;&gt;();
+    private boolean finalized = false;
+
+    // Copies incoming list defensively so caller cannot mutate Invoice internals later
+    Invoice(String invoiceId, BillingAddress addressSnapshot, List&lt;LineItem&gt; initialLines) {
+        this.invoiceId = Objects.requireNonNull(invoiceId);
+        this.billingAddress = Objects.requireNonNull(addressSnapshot);
+        Objects.requireNonNull(initialLines).forEach(l -&gt; lines.add(Objects.requireNonNull(l)));
+    }
+
+    // Factory-style helper creates the owned LineItem inside the Invoice boundary
+    public void addLine(String sku, int qty, long unitPriceCents) {
+        if (finalized) {
+            throw new IllegalStateException("Cannot modify finalized invoice " + invoiceId);
+        }
+        lines.add(new LineItem(sku, qty, unitPriceCents));
+    }
+
+    public void finalizeInvoice() {
+        if (lines.isEmpty()) {
+            throw new IllegalStateException("Invoice requires at least one line item");
+        }
+        this.finalized = true;
+    }
+
+    // Returns an immutable snapshot — caller CANNOT do invoice.getLines().clear()
+    public List&lt;LineItem&gt; getLines() {
+        return List.copyOf(lines);
+    }
+
+    public BillingAddress getBillingAddress() { return billingAddress; }
+
+    public long totalCents() {
+        return lines.stream().mapToLong(LineItem::subtotalCents).sum();
+    }
+}
+
+public class CompositionDemo {
+    public static void main(String[] args) {
+        List&lt;LineItem&gt; externalDraft = new ArrayList&lt;&gt;();
+        externalDraft.add(new LineItem("BOOK-LLD", 1, 2500));
+
+        Invoice inv = new Invoice(
+            "INV-9001",
+            new BillingAddress("42 MG Road", "Bengaluru", "560001"),
+            externalDraft
+        );
+        inv.addLine("PEN-01", 2, 150);
+
+        // Mutate caller's original list — Invoice stays 100% protected!
+        externalDraft.clear();
+        System.out.println("Caller draft size: " + externalDraft.size());
+        System.out.println("Invoice lines intact: " + inv.getLines().size());
+        System.out.println("Invoice total (cents): " + inv.totalCents());
+
+        try {
+            inv.getLines().add(new LineItem("HACK", 1, 0));
+        } catch (UnsupportedOperationException ex) {
+            System.out.println("Blocked external mutation on getLines()!");
+        }
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>Caller draft size: 0
+Invoice lines intact: 2
+Invoice total (cents): 2800
+Blocked external mutation on getLines()!</code></pre>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Spring Boot / Domain-Driven Design Connection</h3>
+  <p>In Domain-Driven Design (DDD), an <strong>Aggregate Root</strong> like <code>Invoice</code> or <code>Order</code> uses Composition to protect a strict transactional boundary. In Spring Data JPA, <code>@Embedded</code> maps immutable value objects like <code>BillingAddress</code> into the same database table (snapshot safe even if the customer later moves!), while <code>@OneToMany(mappedBy = "invoice", cascade = CascadeType.ALL, orphanRemoval = true)</code> instructs Hibernate to insert, update, and delete <code>LineItem</code> rows solely through the parent <code>Invoice</code>.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: COMMON MISTAKES & TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Common Mistakes, Pros &amp; Cons</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Composition Pitfalls</div>
+  <ul>
+    <li><strong>Shallow copies of mutable parts:</strong> <code>List.copyOf(dates)</code> protects the <em>list structure</em>, not mutable <code>java.util.Date</code> elements inside it! Always store immutable types (<code>LocalDate</code>, <code>Instant</code>, Java <code>record</code>s) or deep-copy mutable elements.</li>
+    <li><strong>Exposing mutable child setters:</strong> Even if <code>LineItem</code> is only reachable via <code>Invoice.getLines()</code>, calling <code>item.setPrice(0)</code> breaks <code>Invoice</code>'s finalized invariant.</li>
+    <li><strong>Referencing a live mutable Customer address on an Invoice:</strong> That models Aggregation, not Composition—when a customer updates their address next year, old tax invoices silently rewrite history! Snapshot an immutable <code>BillingAddress</code> instead.</li>
+  </ul>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Advantages</h4>
+    <ul style="font-size:0.88rem; margin-bottom:0;">
+      <li>Rock-solid invariant protection and zero hidden aliasing bugs.</li>
+      <li>Clean ownership boundary—one root coordinates validation and persistence.</li>
+      <li>Simplifies reasoning about memory reclamation and concurrency.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-rose);">✗ Disadvantages</h4>
+    <ul style="font-size:0.88rem; margin-bottom:0;">
+      <li>No sharing—duplicating snapshots uses slightly more memory/storage.</li>
+      <li>Defensive copying large collections on every getter call has O(N) CPU cost (mitigate with immutable <code>Collections.unmodifiableList</code> when backing elements are immutable and controlled).</li>
+      <li>Requires small forwarding/delegation methods on the owning class.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: INTERVIEW Q&A -->
+<!-- ====================================================================== -->
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is an Invoice's BillingAddress Composition while its reference to ProductCatalogItem is Aggregation?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>An invoice must freeze the exact billing address billed on that date—deleting the invoice removes that snapshot, and updating the customer's profile must never alter past invoices (strong exclusive ownership = <strong>Composition</strong>). Conversely, deleting an invoice must never delete the product from the store catalog (independent lifecycle = <strong>Aggregation</strong>).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Is Collections.unmodifiableList(lines) alone enough for a true defensive copy?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Not always! It returns a <em>read-only view</em> backed by the live list: callers cannot call <code>add()</code>, but if the owner later modifies <code>this.lines</code>, the caller's previously returned view changes right under them (even throwing <code>ConcurrentModificationException</code> during iteration). <code>List.copyOf(lines)</code> creates a detached immutable snapshot—and pairing it with immutable <code>record</code> elements eliminates both mutation paths.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does Composition map to Hibernate / Spring Data JPA?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>For single value objects stored inline in the parent table, use <code>@Embedded</code>/<code>@Embeddable</code>. For owned child entities stored in a separate table (like <code>LineItem</code>), use <code>@OneToMany(mappedBy = "invoice", cascade = CascadeType.ALL, orphanRemoval = true)</code> so removing a child from the parent collection or deleting the parent deletes the orphan row automatically.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the difference between Composition (lifecycle ownership) and Composition over Inheritance?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In strict UML, Composition specifically means <em>strong exclusive lifecycle ownership (◆)</em>. In everyday software engineering ("Favor composition over inheritance"), engineers use "composition" more broadly to mean <em>object delegation / HAS-A assembly</em> (whether injected via DI as Aggregation or owned internally as Composition) instead of extending concrete base classes.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="oop-composition">
+  <script type="application/json">
+    {
+      "title": "Composition & Lifecycle Ownership Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which code pattern silently BREAKS composition ownership in a Java Invoice class?",
+          "options": [
+            "Creating LineItem instances via private/factory methods inside Invoice",
+            "Returning List.copyOf(lines) from getLines()",
+            "Assigning this.lines = callerList directly without copying and returning this.lines directly",
+            "Declaring LineItem as an immutable Java record"
+          ],
+          "answer": 2,
+          "explanation": "Storing or returning a mutable backing collection directly leaks internal state—external callers can mutate lines behind Invoice's back and violate its invariants."
+        },
+        {
+          "type": "True / False",
+          "question": "In a UML diagram showing Invoice ◆── LineItem, the filled diamond means LineItem can safely be shared across multiple Invoices simultaneously.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! A filled diamond denotes strong exclusive Composition: each LineItem belongs to exactly one Invoice and dies with it."
+        },
+        {
+          "type": "Scenario",
+          "question": "You are modeling a JPA Order entity that owns OrderLine rows. Removing an OrderLine from order.getLines() should delete its database row automatically. Which JPA settings express this?",
+          "options": [
+            "@ManyToMany with no cascade",
+            "@OneToMany(mappedBy = \"order\", cascade = CascadeType.ALL, orphanRemoval = true)",
+            "@OneToOne(fetch = FetchType.EAGER)",
+            "@Transient"
+          ],
+          "answer": 1,
+          "explanation": "CascadeType.ALL propagates persist/remove from parent to child, and orphanRemoval = true deletes any child removed from the parent's collection—matching strict Composition."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why should Invoice store a copied BillingAddress record instead of referencing the mutable Customer.primaryAddress object directly?",
+          "options": [
+            "Records compile faster than classes",
+            "If the customer moves next year, historical invoices must preserve the original snapshot address instead of mutating silently",
+            "Java forbids referencing another object from Invoice",
+            "It avoids creating any constructors"
+          ],
+          "answer": 1,
+          "explanation": "Historical legal documents require point-in-time value snapshots owned by the Invoice, preventing silent mutation when customer profile data changes."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 7: SUMMARY & NEXT LESSON -->
+<!-- ====================================================================== -->
+<h2 id="summary">Summary &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Composition (◆)</strong> expresses strong, exclusive <em>part-of</em> ownership where parts live and die inside one owner.</li>
+    <li>Enforce ownership in Java with <strong>defensive copies</strong> (<code>List.copyOf</code>), immutable <code>record</code> elements, and no leaked mutable references.</li>
+    <li>In Spring Boot / JPA, mirror Composition using <code>@Embedded</code> snapshots and <code>cascade = ALL, orphanRemoval = true</code>.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/aggregation">Aggregation</a> · <a href="#/chapter/oop/encapsulation">Encapsulation</a> · <a href="#/chapter/oop/composition-vs-inheritance">Composition vs Inheritance</a> · <a href="#/chapter/oop/dependency">Dependency</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/oop/dependency">Dependency (Temporary USES-A &amp; Complete 4-Way UML Table)</a></li>
+  </ul>
+</div>

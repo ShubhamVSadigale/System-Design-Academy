@@ -1,0 +1,322 @@
+<!-- Fundamentals Chapter 8: Availability -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Availability — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>Formula:</strong> <code>Availability = MTBF / (MTBF + MTTR)</code> — uptime fraction over a period. High availability comes from BOTH fewer failures (MTBF) and faster recovery (MTTR).</li>
+      <li><strong>The Nines (per year):</strong> 99% (3.65 days) · 99.9% (8.76 hrs) · 99.95% (4.38 hrs) · 99.99% (52.6 min) · 99.999% (5.26 min).</li>
+      <li><strong>Series vs. Parallel Math:</strong> Components in <em>series</em> multiply (<code>0.99 × 0.99 = 0.9801</code> — worse!). Redundant nodes in <em>parallel</em> compute <code>1 − (1 − A)ⁿ</code> (<code>1 − 0.01² = 0.9999</code> — better!).</li>
+      <li><strong>Core Patterns:</strong> Eliminate SPOFs, multi-AZ active-active/active-passive failover, health-checked load balancing, graceful degradation, and fast automated rollback.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Calculate availability from MTBF/MTTR and memorize the real downtime budgets behind 99.9% to 99.999%.</li>
+    <li>Compute composite availability for components arranged in <strong>series</strong> versus <strong>parallel redundancy</strong>.</li>
+    <li>Explain the difference between High Availability (HA) and Fault Tolerance, plus Active-Passive vs. Active-Active failover.</li>
+    <li>Design systems that degrade gracefully instead of collapsing completely during partial dependency outages.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Introduction: "Is the System Answering Right Now?"</h2>
+<div class="deep-dive-only">
+  <p>A fast, feature-rich app earns zero revenue when it returns <code>503 Service Unavailable</code>. Users expect banking apps, food ordering platforms, and messaging tools to respond whether it is 2:00 PM on Tuesday or 3:00 AM during a cloud hardware reboot.</p>
+  <p><strong>Availability</strong> measures the proportion of time (or fraction of requests) a system is operational and able to serve valid responses when users call it.</p>
+
+  <h2 id="beginner-explanation">Beginner Explanation</h2>
+  <p>You can improve availability in two distinct ways: (1) prevent failures so crashes happen rarely (<em>longer Mean Time Between Failures, MTBF</em>), and (2) recover so quickly when something breaks that users barely notice (<em>shorter Mean Time To Repair, MTTR</em>). In modern cloud systems, hardware fails constantly—so slashing <strong>MTTR</strong> from 40 minutes of manual SSH debugging to 5 seconds of automated failover delivers massive uptime gains.</p>
+  <p>Equally important is <strong>availability vs. correctness</strong>: a node can answer HTTP <code>200 OK</code> 100% of the time with stale or corrupted data—high availability, terrible reliability! We'll sharpen that distinction next chapter.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🚦 Real-World Analogy — Single Bridge vs. Twin Bridges Across a River</div>
+    <p>A town connected by <strong>one bridge</strong> drops to 0% connectivity whenever a truck stalls or crews repave a lane (a single point of failure). Adding a <strong>second parallel bridge</strong> turns a stalled truck from a town-wide shutdown into slightly slower traffic across the open lane. Even if each bridge individually is open 99% of the time, the chance <em>both</em> are closed simultaneously is <code>0.01 × 0.01 = 0.0001</code>—giving the town <strong>99.99%</strong> crossing availability!</p>
+  </div>
+</div>
+
+<h2 id="technical-explanation"><span class="level-tag level-2">Level 2 – Technical</span> Series vs. Parallel Math &amp; Failover Modes</h2>
+<div class="deep-dive-only">
+  <p>Two simple probability laws explain why adding microservices recklessly can <em>hurt</em> uptime:</p>
+  <ul>
+    <li><strong>Serial Dependencies (AND chain):</strong> If handling checkout synchronously requires Auth Service (99.9%) → Order Service (99.9%) → Inventory (99.9%) → Payment (99.9%) → Email (99.9%), total availability multiplies: <code>0.999⁵ ≈ 99.5%</code>—multiplying your annual downtime budget from 8.76 hours to <strong>43.8 hours</strong>!</li>
+    <li><strong>Parallel Redundancy (OR failover):</strong> If 3 independent app nodes across 3 Availability Zones each offer 99% availability and any 1 can serve requests, combined availability is <code>1 − (1 − 0.99)³ = 99.9999%</code> (assuming the load balancer and shared DB are also redundant!).</li>
+  </ul>
+  <p><strong>Key caveat:</strong> Parallel math assumes failures are <em>independent</em>. A bad schema migration, expired TLS certificate, or buggy code push hits all 3 AZs simultaneously (a <em>correlated failure</em>)—which is why canary deployments and staged rollouts matter as much as multi-AZ servers.</p>
+
+  <h2 id="internal-working">Internal Working: Active-Passive vs. Active-Active Failover</h2>
+  <ol>
+    <li><strong>Active-Passive (Warm/Hot Standby):</strong> Primary serves 100% of traffic while Standby replicates state continuously. Health checks detect primary loss → promote Standby &amp; update VIP/DNS (typical failover: 1–60 s). Simple for databases, though Standby wastes idle capacity.</li>
+    <li><strong>Active-Active:</strong> All replicas in multiple AZs or regions actively handle traffic simultaneously. If one zone dies, surviving zones absorb the extra load automatically (requires pre-provisioned <strong>N+1 headroom</strong>—never run at 90% CPU in normal times!).</li>
+    <li><strong>Graceful Degradation &amp; Fallbacks:</strong> When a non-critical dependency (recommendations, review stars) fails, return cached defaults or hide that widget so core checkout stays available instead of failing the entire page.</li>
+  </ol>
+</div>
+
+<h2 id="architecture-diagram">Visual Math: Series Chain Fragility vs. Parallel Redundancy</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 265" width="100%" role="img" aria-label="Availability diagram contrasting serial microservice chain (99.5% combined) against parallel multi-AZ redundancy (99.99% combined)" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <defs>
+          <marker id="avl-arr-r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-rose)"/>
+          </marker>
+          <marker id="avl-arr-e" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)"/>
+          </marker>
+        </defs>
+        <rect x="12" y="12" width="796" height="241" rx="14" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+
+        <!-- Top: Series -->
+        <text x="34" y="40" fill="var(--accent-rose)" font-size="12" font-weight="700">SERIES (SYNCHRONOUS CHAIN) — AVAILABILITY MULTIPLIES DOWNWARD: 0.999³ = 99.7% (26.3 HRS/YR DOWN)</text>
+        <rect x="52" y="58" width="146" height="44" rx="8" fill="rgba(244,63,94,0.12)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+        <text x="125" y="79" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Auth Service</text>
+        <text x="125" y="94" text-anchor="middle" fill="var(--text-muted)" font-size="10">99.9%</text>
+
+        <rect x="242" y="58" width="146" height="44" rx="8" fill="rgba(244,63,94,0.12)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+        <text x="315" y="79" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Order Service</text>
+        <text x="315" y="94" text-anchor="middle" fill="var(--text-muted)" font-size="10">99.9%</text>
+
+        <rect x="432" y="58" width="146" height="44" rx="8" fill="rgba(244,63,94,0.12)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+        <text x="505" y="79" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Email (Sync!)</text>
+        <text x="505" y="94" text-anchor="middle" fill="var(--text-muted)" font-size="10">99.9%</text>
+
+        <rect x="622" y="58" width="152" height="44" rx="8" fill="rgba(244,63,94,0.22)" stroke="var(--accent-rose)" stroke-width="1.8"/>
+        <text x="698" y="84" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Total: 99.7%</text>
+
+        <line x1="198" y1="80" x2="238" y2="80" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#avl-arr-r)"/>
+        <line x1="388" y1="80" x2="428" y2="80" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#avl-arr-r)"/>
+        <line x1="578" y1="80" x2="618" y2="80" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#avl-arr-r)"/>
+
+        <line x1="32" y1="124" x2="788" y2="124" stroke="var(--border-strong)" stroke-dasharray="5 4"/>
+
+        <!-- Bottom: Parallel -->
+        <text x="34" y="148" fill="var(--accent-emerald)" font-size="12" font-weight="700">PARALLEL (MULTI-AZ REDUNDANCY) — 1 − (1 − 0.99)² = 99.99% (52.6 MIN/YR DOWN)</text>
+        <rect x="52" y="176" width="110" height="48" rx="8" fill="rgba(168,85,247,0.14)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+        <text x="107" y="204" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">Multi-AZ LB</text>
+
+        <rect x="236" y="158" width="184" height="36" rx="8" fill="rgba(16,185,129,0.14)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+        <text x="328" y="180" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="600">App Pool — AZ-1 (99.0%)</text>
+
+        <rect x="236" y="204" width="184" height="36" rx="8" fill="rgba(16,185,129,0.14)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+        <text x="328" y="226" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="600">App Pool — AZ-2 (99.0%)</text>
+
+        <rect x="502" y="176" width="272" height="48" rx="8" fill="rgba(16,185,129,0.22)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+        <text x="638" y="198" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Combined: 99.99% (if independent!)</text>
+        <text x="638" y="214" text-anchor="middle" fill="var(--text-muted)" font-size="10">Beware shared DBs &amp; bad deploys</text>
+
+        <line x1="162" y1="194" x2="232" y2="176" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#avl-arr-e)"/>
+        <line x1="162" y1="206" x2="232" y2="222" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#avl-arr-e)"/>
+        <line x1="420" y1="176" x2="498" y2="194" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#avl-arr-e)"/>
+        <line x1="420" y1="222" x2="498" y2="206" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#avl-arr-e)"/>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="real-world-examples"><span class="level-tag level-3">Level 3 – Practical</span> Protecting Core Availability with Graceful Fallbacks in Java</h2>
+<div class="deep-dive-only">
+  <p>Never let a slow recommendation engine take down the product detail page. Time-bound non-critical calls and fall back cleanly to cached or empty data:</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java</span><span>ProductPageService.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>@Service
+public class ProductPageService {
+    private final ProductRepository productRepo;
+    private final RecommendationClient recsClient; // Configured with 300 ms timeout
+
+    public ProductPageService(ProductRepository productRepo, RecommendationClient recsClient) {
+        this.productRepo = productRepo;
+        this.recsClient = recsClient;
+    }
+
+    public ProductPageView loadPage(String sku) {
+        Product product = productRepo.findBySku(sku).orElseThrow();
+        // Graceful degradation: core product stays 100% available even if recs crash!
+        List&lt;ProductSummary&gt; recs = fetchRecommendationsSafely(sku);
+        return new ProductPageView(product, recs);
+    }
+
+    private List&lt;ProductSummary&gt; fetchRecommendationsSafely(String sku) {
+        try {
+            return recsClient.topRelated(sku);
+        } catch (RuntimeException ex) {
+            return List.of(); // Emit metric/alert here; never break primary UX
+        }
+    }
+}</code></pre>
+  </div>
+  <p>Decoupling recommendations from the hard dependency chain turns a serial availability liability into an optional enhancement.</p>
+</div>
+
+<h2 id="trade-offs">Reference Table: "The Nines" Downtime Budgets</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Availability</th>
+        <th>Downtime / Year</th>
+        <th>Downtime / Month (30d)</th>
+        <th>Typical Architecture Tier</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>99% ("Two Nines")</strong></td>
+        <td>3.65 days</td>
+        <td>7.2 hours</td>
+        <td>Single instance + automated backups</td>
+      </tr>
+      <tr>
+        <td><strong>99.9% ("Three Nines")</strong></td>
+        <td>8.76 hours</td>
+        <td>43.8 minutes</td>
+        <td>Multi-AZ app pool + managed primary/standby DB</td>
+      </tr>
+      <tr>
+        <td><strong>99.95%</strong></td>
+        <td>4.38 hours</td>
+        <td>21.9 minutes</td>
+        <td>Multi-AZ active-active, automated canary rollbacks</td>
+      </tr>
+      <tr>
+        <td><strong>99.99% ("Four Nines")</strong></td>
+        <td>52.6 minutes</td>
+        <td>4.38 minutes</td>
+        <td>Strict N+1 headroom, chaos drills, fast auto-failover</td>
+      </tr>
+      <tr>
+        <td><strong>99.999% ("Five Nines")</strong></td>
+        <td>5.26 minutes</td>
+        <td>26.3 seconds</td>
+        <td>Active-active multi-region, cell isolation, zero human MTTR</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Hidden shared SPOFs:</strong> Running 10 app pods in 3 AZs while leaving DNS, TLS cert renewal, Redis, or a NAT gateway as a single unmonitored box.</li>
+    <li><strong>Promising higher uptime than your dependencies:</strong> You cannot reliably offer 99.99% if checkout synchronously depends on a third-party gateway whose SLA is 99.5%.</li>
+    <li><strong>Never testing failover:</strong> Passive standbys frequently drift in schema, firewall rules, or capacity—turning failover day into a second outage.</li>
+  </ul>
+</div>
+
+<h2 id="pros-cons">Trade-Offs: Active-Passive vs. Active-Active</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Active-Active Benefits</div>
+    <ul>
+      <li>Near-zero failover time and full utilization of standby hardware.</li>
+      <li>Continuous live proof that secondary zones actually work.</li>
+      <li>Lower latency via regional proximity routing.</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Active-Active Costs</div>
+    <ul>
+      <li>Complex multi-leader write conflicts and replication lag edge cases.</li>
+      <li>Must keep 30–50% spare headroom across zones so surviving nodes don't tip over during failover.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Four synchronous microservices each claim 99.9% uptime. What is the maximum combined availability?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Assuming independent failures, multiply them: <code>0.999⁴ ≈ 0.9960</code>, or <strong>99.6%</strong> (~35 hours of downtime per year instead of 8.76 hours). That is why minimizing synchronous fan-out, caching responses, and moving non-critical side effects to async queues directly boosts availability.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How can a system have 99.99% uptime on ping checks yet still fail real customers constantly?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because "uptime" measured via shallow <code>/ping</code> endpoints misses partial ("gray") failures—such as checkout returning 500s while homepage returns 200, or expired credentials failing one shard. Measure <strong>request-based availability SLIs</strong> per critical user journey (checkout, login, search), not just whether the TCP port answers.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is the single biggest cause of 99.99% outages NOT hardware failure?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Bad deployments and config changes</strong> cause correlated failures across every AZ simultaneously—defeating hardware redundancy. Mitigate with staged canary rollouts (1% → 10% → 100%), automated metric-gated rollback, feature flags, and backward-compatible expand/contract database migrations.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the difference between High Availability (HA) and Fault Tolerance (FT)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>HA</strong> minimizes downtime via fast failover—there may still be a brief blip (seconds) or a few dropped in-flight calls while traffic shifts to standby. <strong>Fault Tolerance</strong> aims for <em>zero</em> interruption (e.g., lock-step redundant hardware or active quorum replication masking a node loss seamlessly), at dramatically higher cost.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="fundamentals-availability">
+  <script type="application/json">
+    {
+      "title": "Availability — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Approximately how much total downtime per YEAR does 99.99% ('four nines') availability allow?",
+          "options": ["8.76 hours", "52.6 minutes", "5.26 minutes", "3.65 days"],
+          "answer": 1,
+          "explanation": "0.01% of 365 days (525,600 minutes) = 52.56 minutes per year (about 4.38 minutes per month)."
+        },
+        {
+          "type": "True / False",
+          "question": "If two redundant Availability Zones each run at 90% CPU normally, losing one AZ will be absorbed cleanly without outage.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Losing one AZ pushes 180% equivalent demand onto the remaining AZ, causing immediate saturation and cascading outage. Active-active multi-AZ needs spare headroom (e.g. ≤45% normal CPU across 2 AZs, ≤65% across 3 AZs)."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your checkout handler synchronously calls a 99.5%-available fraud API and a 99.9%-available payment API. Ignoring retries/fallbacks, what is the ceiling availability for checkout?",
+          "options": ["99.95%", "99.9%", "99.4% (0.995 × 0.999)", "100%"],
+          "answer": 2,
+          "explanation": "Serial dependencies multiply downward: 0.995 × 0.999 ≈ 0.9940, strictly worse than the weakest link."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "How should a product page call an optional 'Customers Also Bought' recommendation service so checkout availability stays protected?",
+          "options": [
+            "Wait indefinitely with no timeout until recommendations return.",
+            "Fail the entire product page with HTTP 500 if recommendations return an error.",
+            "Apply a tight timeout (e.g., 250 ms) with a circuit breaker and degrade gracefully to cached/empty recommendations.",
+            "Run recommendations inside the database commit transaction."
+          ],
+          "answer": 2,
+          "explanation": "Removing optional features from the hard failure path via timeouts, circuit breakers, and fallbacks preserves core revenue availability."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Availability = <code>MTBF / (MTBF + MTTR)</code>; automate recovery and failover to keep MTTR tiny.</li>
+    <li>Series chains multiply downtime risk; parallel independent redundancy slashes it—watch out for correlated bad deployments and shared DB SPOFs.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Concepts:</strong> <a href="#/chapter/fundamentals/reliability">Reliability</a> · <a href="#/chapter/fundamentals/scalability">Scalability</a> · <a href="#/chapter/fundamentals/non-functional-requirements">Non-Functional Requirements</a> · <a href="#/chapter/hld/load-balancing">Load Balancing</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/fundamentals/reliability">Reliability</a> to understand why "staying up" is never enough without correctness, fault tolerance, and zero data loss.</p>

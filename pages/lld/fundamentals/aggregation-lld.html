@@ -1,0 +1,410 @@
+<!-- Phase 3 LLD Fundamentals Chapter 11: Aggregation in LLD -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Aggregation in LLD — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Rule:</strong> Weak <strong>HAS-A</strong> whole-part relationship where parts have an <strong>independent lifecycle</strong> and can be shared across multiple containers.</li>
+      <li><strong>UML Notation:</strong> Hollow diamond (<code>◇──</code>) touching the <strong>whole</strong> (container), pointing to the <strong>part</strong>. Multiplicity matters (e.g., <code>0..*</code> to <code>0..*</code>).</li>
+      <li><strong>Interview Litmus Test:</strong> <em>"If I delete the container today, does this part still make sense in the database and domain?"</em> Yes → <strong>Aggregation</strong> (e.g., deleting a <code>Playlist</code> keeps every <code>Song</code>; deleting a <code>Department</code> keeps every <code>Instructor</code>).</li>
+      <li><strong>Java &amp; JPA Implication:</strong> Accept parts via constructor/methods (never <code>new</code> exclusive owned parts inside the whole), store references safely, and <strong>never</strong> enable <code>CascadeType.REMOVE</code> or <code>ON DELETE CASCADE</code> on the part table.</li>
+      <li><strong>Key Trap:</strong> Returning internal mutable <code>List&lt;Part&gt;</code> lets callers silently corrupt invariants (duplicates, nulls, bypassing audit hooks). Expose <code>List.copyOf(...)</code> or <code>Collections.unmodifiableList(...)</code>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Apply the <strong>deletion &amp; sharing litmus test</strong> to distinguish Aggregation from Composition and plain Association during LLD interviews.</li>
+    <li>Translate hollow-diamond UML aggregation cleanly into <strong>Java 17 collections</strong>, unmodifiable views, and safe persistence boundaries.</li>
+    <li>Prevent common modeling bugs: accidental cascade deletes, duplicated reference lists, and leaked mutable collections.</li>
+    <li>Spot shared-part aggregation naturally across domains like Spotify playlists, Ride Booking fleets, Library catalogs, and University scheduling.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why Aggregation Matters in System Modeling</h2>
+
+<div class="deep-dive-only">
+  <p>In the <a href="#/chapter/oop/aggregation">OOP Aggregation chapter</a>, you learned the basic definition of a hollow-diamond <em>HAS-A</em> link. In a Low-Level Design (LLD) interview, however, interviewers rarely ask you to recite a textbook definition. Instead, they watch what happens when you draw arrows on the whiteboard and ask: <em>"Wait — if a user deletes this playlist, do all those songs vanish for everyone else?"</em> or <em>"Can one doctor belong to two hospital departments?"</em></p>
+
+  <p><strong>Aggregation</strong> captures <strong>curated grouping without exclusive ownership</strong>. The container (whole) organizes existing domain entities (parts) to deliver a feature, yet those entities are created elsewhere, referenced elsewhere, and continue existing long after the container is garbage-collected or soft-deleted. Getting this right prevents catastrophic data-loss bugs when your class diagram turns into database foreign keys and Spring Data JPA annotations.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🎧 Real-World Analogy — Spotify Playlists vs Vinyl Track Grooves</div>
+    <p>A <strong>Playlist</strong> is a curated list pointing at catalog tracks. You can add the same hit song to your <em>Workout</em> playlist and your <em>Road Trip</em> playlist simultaneously. Deleting <em>Workout</em> wipes the playlist folder and its membership links — <strong>never</strong> the song itself from Spotify's catalog or from <em>Road Trip</em>.</p>
+    <p>By contrast, an album's physical audio mastering stems tied strictly to a single unpublished draft belong to that draft alone — that is <a href="#/chapter/lld/composition-lld">Composition</a>. Aggregation is always about <em>shared curation</em>.</p>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Lifecycle Boundaries, Multiplicity &amp; Persistence</h2>
+
+<div class="deep-dive-only">
+  <h3>1. The Two-Question Interview Litmus Test</h3>
+  <p>Whenever you hesitate between Association, Aggregation, and Composition on a whiteboard, walk through these two questions in order:</p>
+  <ol>
+    <li><strong>Is there a meaningful whole-part concept?</strong> Does one entity group, organize, or contain a collection of another? If two peers merely know about each other (<code>Driver</code> and <code>Trip</code>, <code>Doctor</code> and <code>Appointment</code>), stick with plain <a href="#/chapter/lld/association-lld">Association</a>.</li>
+    <li><strong>Does deleting the whole destroy the part (and can two wholes share the same part)?</strong> If parts <em>cannot</em> exist alone and belong to exactly one whole, pick <a href="#/chapter/lld/composition-lld">Composition</a>. If parts <em>survive deletion</em> or can appear in multiple wholes, pick <strong>Aggregation</strong>.</li>
+  </ol>
+
+  <h3>2. How Aggregation Maps to DDD &amp; Relational Schemas</h3>
+  <p>In Domain-Driven Design (DDD), recognizing aggregation saves you from creating bloated Aggregate Roots. Imagine modeling a <code>Department</code> in a university or hospital system:</p>
+  <ul>
+    <li><strong>Separate Aggregate Roots:</strong> <code>Playlist</code> and <code>Song</code> live in independent lifecycles. Often, a production system stores only <strong><code>SongId</code> value objects</strong> (or lightweight references) inside <code>Playlist</code> so loading one playlist does not lock or eagerly load 5,000 full <code>Song</code> rows.</li>
+    <li><strong>Join Table, Not Owned Foreign Key:</strong> In SQL, M:N aggregation (playlists ↔ songs, teams ↔ engineers) uses a dedicated join table (<code>playlist_songs(playlist_id, song_id, position)</code>). Deleting a playlist cascades <strong>only to the join-table rows</strong>, never to the <code>songs</code> table.</li>
+    <li><strong>1:N Aggregation (Nullable or Detached FK):</strong> If a <code>Fleet</code> aggregates <code>Vehicle</code> objects, deleting a regional fleet either unassigns <code>fleet_id = NULL</code> or reassigns vehicles to another fleet — never cascading a delete of physical trucks!</li>
+  </ul>
+
+  <h3>3. When &amp; Why Aggregation Is Used in LLD Interviews</h3>
+  <p>Reach for aggregation deliberately when modeling:</p>
+  <ul>
+    <li><strong>Collections &amp; Catalogs:</strong> <code>Playlist</code> aggregating <code>Song</code>, <code>Wishlist</code> aggregating <code>Product</code>, <code>LibraryBranch</code> aggregating catalog <code>Book</code> titles (while physically damaged copies may be tracked individually — see <a href="#/chapter/lld-cases/library-management">Library Management System</a>).</li>
+    <li><strong>Organizational Rosters:</strong> <code>Department</code> aggregating <code>Doctor</code>/<code>Instructor</code>; <code>ParkingZone</code> or <code>DispatchPool</code> referencing available <code>Driver</code> instances.</li>
+    <li><strong>UI / Routing Groups:</strong> <code>RouteGroup</code> aggregating <code>Stop</code> coordinates shared across dozens of city bus lines.</li>
+  </ul>
+</div>
+
+<h2 id="diagram-aggregation">UML &amp; Heap Lifecycle Diagram</h2>
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 780 260" role="img" aria-label="Aggregation UML class diagram showing Playlist and Department aggregating shared Song entities with hollow diamonds and independent lifecycle survival">
+    <defs>
+      <marker id="aggr-lld-hollow" viewBox="0 0 18 12" refX="1" refY="6" markerWidth="14" markerHeight="10" orient="auto">
+        <path d="M 1 6 L 9 1 L 17 6 L 9 11 z" fill="var(--bg-canvas)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+      </marker>
+      <marker id="aggr-lld-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)"/>
+      </marker>
+    </defs>
+
+    <!-- Header labels -->
+    <text x="24" y="24" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">WHOLE (CURATOR / CONTAINER)</text>
+    <text x="412" y="24" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">PART (INDEPENDENT LIFECYCLE)</text>
+
+    <!-- Playlist A (Deleted) -->
+    <g transform="translate(24,42)">
+      <rect width="225" height="84" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.8" stroke-dasharray="5 4"/>
+      <line x1="0" y1="28" x2="225" y2="28" stroke="var(--border-default)"/>
+      <text x="112" y="19" text-anchor="middle" fill="var(--accent-rose)" font-family="var(--font-sans)" font-size="12" font-weight="700">Playlist: "Workout" (Deleted)</text>
+      <text x="12" y="49" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">- id: PlaylistId</text>
+      <text x="12" y="67" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">- songs: LinkedHashSet&lt;Song&gt;</text>
+    </g>
+
+    <!-- Playlist B (Active) -->
+    <g transform="translate(24,148)">
+      <rect width="225" height="84" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+      <line x1="0" y1="28" x2="225" y2="28" stroke="var(--border-default)"/>
+      <text x="112" y="19" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">Playlist: "Road Trip" (Active)</text>
+      <text x="12" y="49" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">- id: PlaylistId</text>
+      <text x="12" y="67" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.5">+ addSong(song: Song): boolean</text>
+    </g>
+
+    <!-- Song (Shared, Alive) -->
+    <g transform="translate(410,60)">
+      <rect width="210" height="96" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2"/>
+      <line x1="0" y1="32" x2="210" y2="32" stroke="var(--border-default)"/>
+      <text x="105" y="14" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">«entity / immutable»</text>
+      <text x="105" y="26" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12.5" font-weight="700">Song (Survives!)</text>
+      <text x="12" y="52" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">+ id: SongId</text>
+      <text x="12" y="68" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">+ title: String</text>
+      <text x="12" y="84" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">+ durationSeconds: int</text>
+    </g>
+
+    <!-- Catalog -->
+    <g transform="translate(410,178)">
+      <rect width="210" height="54" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+      <text x="105" y="22" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">SongCatalog (Repository)</text>
+      <text x="105" y="40" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">Canonical owner of Song rows</text>
+    </g>
+
+    <!-- Hollow-diamond aggregation edges -->
+    <line x1="249" y1="84" x2="408" y2="96" stroke="var(--accent-cyan)" stroke-width="1.7" stroke-dasharray="4 3" marker-start="url(#aggr-lld-hollow)"/>
+    <text x="328" y="80" text-anchor="middle" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9">link dropped only</text>
+    <text x="266" y="76" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">0..*</text>
+    <text x="394" y="89" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">0..*</text>
+
+    <line x1="249" y1="190" x2="408" y2="122" stroke="var(--accent-cyan)" stroke-width="1.8" marker-start="url(#aggr-lld-hollow)"/>
+    <text x="330" y="168" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9">shared reference</text>
+    <text x="266" y="182" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">0..*</text>
+    <text x="394" y="138" text-anchor="end" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">0..*</text>
+
+    <!-- Catalog pointer -->
+    <line x1="515" y1="178" x2="515" y2="158" stroke="var(--accent-emerald)" stroke-width="1.5" marker-end="url(#aggr-lld-arrow)"/>
+
+    <!-- Callout note box -->
+    <g transform="translate(642,60)">
+      <rect width="124" height="172" rx="8" fill="var(--bg-canvas)" stroke="var(--border-strong)" stroke-width="1.2"/>
+      <text x="62" y="24" text-anchor="middle" fill="var(--accent-amber)" font-family="var(--font-mono)" font-size="9.5" font-weight="700">SQL MAPPING</text>
+      <text x="62" y="48" text-anchor="middle" fill="var(--text-secondary)" font-family="var(--font-mono)" font-size="9">playlists</text>
+      <text x="62" y="64" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">(id, title)</text>
+      <line x1="14" y1="78" x2="110" y2="78" stroke="var(--border-default)"/>
+      <text x="62" y="96" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9">playlist_songs</text>
+      <text x="62" y="112" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">FK playlist_id</text>
+      <text x="62" y="125" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">FK song_id</text>
+      <line x1="14" y1="138" x2="110" y2="138" stroke="var(--border-default)"/>
+      <text x="62" y="156" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">NO cascade delete</text>
+    </g>
+  </svg>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Clean Java 17 Implementation (Shared Lifecycle)</h2>
+
+<div class="deep-dive-only">
+  <p>Notice three production habits in the Java 17 example below: (1) <code>Song</code> is an immutable <code>record</code> owned by the catalog, never constructed exclusively inside <code>Playlist</code>; (2) <code>LinkedHashSet</code> preserves insertion order while preventing accidental duplicates; and (3) <code>songs()</code> returns <code>List.copyOf(...)</code> so external callers cannot mutate the playlist behind its back.</p>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>PlaylistAggregationDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.util.*;
+
+record Song(String id, String title, int durationSeconds) {
+    Song {
+        Objects.requireNonNull(id, "song id required");
+        Objects.requireNonNull(title, "title required");
+        if (durationSeconds &lt;= 0) {
+            throw new IllegalArgumentException("Duration must be positive");
+        }
+    }
+}
+
+final class Playlist {
+    private final String id;
+    private final String name;
+    private final Set&lt;Song&gt; tracks = new LinkedHashSet&lt;&gt;();
+
+    Playlist(String id, String name, Collection&lt;Song&gt; initialTracks) {
+        this.id = Objects.requireNonNull(id);
+        this.name = Objects.requireNonNull(name);
+        Objects.requireNonNull(initialTracks).forEach(this::addTrack);
+    }
+
+    // Aggregates an ALREADY EXISTING Song — Playlist never creates or owns it.
+    public boolean addTrack(Song song) {
+        return tracks.add(Objects.requireNonNull(song, "song cannot be null"));
+    }
+
+    public boolean removeTrack(Song song) {
+        return tracks.remove(song);
+    }
+
+    // Defensive immutable snapshot prevents external callers from clearing tracks.
+    public List&lt;Song&gt; tracks() {
+        return List.copyOf(tracks);
+    }
+
+    public int totalDurationSeconds() {
+        return tracks.stream().mapToInt(Song::durationSeconds).sum();
+    }
+
+    // Clearing membership links NEVER destroys Song instances elsewhere.
+    public void deletePlaylist() {
+        tracks.clear();
+    }
+
+    public String name() { return name; }
+    public String id() { return id; }
+}
+
+public class PlaylistAggregationDemo {
+    public static void main(String[] args) {
+        SongCatalog catalog = new SongCatalog();
+        Song s1 = catalog.register("S-1", "Midnight City", 243);
+        Song s2 = catalog.register("S-2", "Starlight", 240);
+
+        Playlist workout = new Playlist("P-1", "Workout", List.of(s1, s2));
+        Playlist roadTrip = new Playlist("P-2", "Road Trip", List.of(s1));
+
+        workout.deletePlaylist();
+
+        System.out.println("Workout size after delete: " + workout.tracks().size());
+        System.out.println("Road Trip still has s1:    " + roadTrip.tracks().contains(s1));
+        System.out.println("Catalog still has s1, s2:  " + catalog.count());
+    }
+}
+
+final class SongCatalog {
+    private final Map&lt;String, Song&gt; store = new LinkedHashMap&lt;&gt;();
+
+    Song register(String id, String title, int seconds) {
+        Song song = new Song(id, title, seconds);
+        store.put(id, song);
+        return song;
+    }
+
+    int count() { return store.size(); }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>Workout size after delete: 0
+Road Trip still has s1:    true
+Catalog still has s1, s2:  2</code></pre>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Relationship Comparison Table</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Association</th>
+        <th>Aggregation (This Chapter)</th>
+        <th>Composition</th>
+        <th>Dependency</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Semantic Meaning</strong></td>
+        <td>Peer <em>knows / collaborates with</em></td>
+        <td>Weak <strong>HAS-A</strong> (curated group)</td>
+        <td>Strong <strong>OWNS-A</strong> (exclusive part)</td>
+        <td>Temporary <em>USES-A</em></td>
+      </tr>
+      <tr>
+        <td><strong>UML Arrow</strong></td>
+        <td>Solid line (<code>──</code> / <code>──&gt;</code>)</td>
+        <td>Hollow diamond on whole (<code>◇──</code>)</td>
+        <td>Filled diamond on whole (<code>◆──</code>)</td>
+        <td>Dashed arrow (<code>- - &gt;</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>Part Survival on Whole Delete</strong></td>
+        <td>Yes — completely independent</td>
+        <td><strong>Yes</strong> — survives &amp; may be shared</td>
+        <td>No — destroyed with whole</td>
+        <td>N/A (transient scope)</td>
+      </tr>
+      <tr>
+        <td><strong>SQL / JPA Hint</strong></td>
+        <td>FK reference, no cascade</td>
+        <td>Join table or nullable FK, <strong>no</strong> <code>REMOVE</code> cascade</td>
+        <td><code>NOT NULL</code> FK + <code>ON DELETE CASCADE</code></td>
+        <td>No table column needed</td>
+      </tr>
+      <tr>
+        <td><strong>Classic LLD Pair</strong></td>
+        <td><code>Passenger</code> ↔ <code>Ride</code></td>
+        <td><code>Playlist</code> ◇── <code>Song</code></td>
+        <td><code>Order</code> ◆── <code>OrderLineItem</code></td>
+        <td><code>FeeCalc</code> - - &gt; <code>Clock</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes in LLD Interviews</div>
+  <ul>
+    <li><strong>Drawing Aggregation for everything with a <code>List&lt;T&gt;</code>:</strong> An <code>Order</code> holding <code>List&lt;OrderLineItem&gt;</code> is <em>not</em> aggregation — deleting the order destroys its line items, so that is <strong>Composition</strong>.</li>
+    <li><strong>Confusing JPA <code>CascadeType.ALL</code> with Aggregation:</strong> Slapping <code>CascadeType.ALL</code> on a <code>Playlist.songs</code> mapping silently deletes shared songs when one user deletes a playlist!</li>
+    <li><strong>Mixing object references across DDD aggregates:</strong> In large microservice/modular-monolith designs, consider storing <code>List&lt;SongId&gt;</code> instead of full <code>Song</code> graphs so one aggregate stays small and serializable.</li>
+    <li><strong>Storing duplicate or mutable references:</strong> Always choose the right collection (<code>LinkedHashSet</code> vs <code>List</code> if duplicates like repeat tracks are allowed) and explain that choice aloud to the interviewer!</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Answers</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. In a Movie Ticket Booking or Library LLD, where do you use Aggregation instead of Composition?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In a <a href="#/chapter/lld-cases/library-management">Library Management System</a>, a <code>ReadingList</code> or <code>Shelf</code> aggregates <code>BookCopy</code> objects — retiring a shelf or deleting a user's list moves or keeps the books alive. Similarly, a <code>TheatreChain</code> aggregates <code>Movie</code> titles played across hundreds of screens; ending a cinema lease never deletes the <code>Movie</code> from the catalog.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you explain the difference between Aggregation and Association when senior engineers say "UML diamonds are optional"?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Martin Fowler famously notes that hollow-diamond aggregation adds little over a plain association unless you explicitly use it to spark a <strong>lifecycle and cascade-delete conversation</strong>. In interviews, draw the hollow diamond briefly and state the business invariant out loud: <em>"A Playlist aggregates Songs — deleting a playlist removes join rows, never Songs."</em> That signals database and DDD maturity immediately.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When should a Playlist hold List&lt;SongId&gt; instead of Set&lt;Song&gt;?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When scaling across modules or databases! Holding full <code>Song</code> entities creates huge object graphs, stale cached copies, and accidental lazy-loading traps (N+1 queries). Holding typed IDs (<code>record SongId(String value) {}</code>) keeps the <code>Playlist</code> aggregate crisp, enforces clean repository lookups, and maps effortlessly to microservices later.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="lld-aggregation-lld">
+  <script type="application/json">
+    {
+      "title": "Aggregation in LLD Mastery Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which UML notation accurately models a Playlist aggregating zero or more reusable Song entities?",
+          "options": [
+            "Filled diamond on Song pointing to Playlist",
+            "Hollow diamond on Playlist connected to Song with 0..* multiplicity",
+            "Dashed open arrow from Playlist to Song",
+            "Hollow triangle inheritance arrow from Playlist to Song"
+          ],
+          "answer": 1,
+          "explanation": "Aggregation places a hollow diamond on the whole (Playlist) side to denote weak ownership where parts (Song) survive container deletion."
+        },
+        {
+          "type": "True / False",
+          "question": "In Spring Data JPA, CascadeType.ALL is the safest default for an aggregation relationship like Playlist to Song.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! CascadeType.ALL includes REMOVE, which would mistakenly attempt to delete shared Song records whenever a single Playlist is deleted."
+        },
+        {
+          "type": "Scenario",
+          "question": "You are modeling a Parking Lot system. A DisplayBoard subscribes to a ParkingFloor's available spots, and a FleetContract groups 200 corporate Vehicles. If the FleetContract expires and is deleted, the vehicles must stay in the registry. What relationship is FleetContract to Vehicle?",
+          "options": [
+            "Strong Composition",
+            "Inheritance (Vehicle extends FleetContract)",
+            "Aggregation (weak HAS-A with independent lifecycle)",
+            "Method-level Dependency"
+          ],
+          "answer": 2,
+          "explanation": "Vehicles survive the expiration/deletion of the FleetContract and may later join another contract, which is classic Aggregation."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why should Playlist.tracks() return List.copyOf(tracks) instead of the internal LinkedHashSet reference?",
+          "options": [
+            "List.copyOf automatically sorts songs alphabetically",
+            "It prevents callers from mutating internal collection state and bypassing playlist invariants or audit hooks",
+            "Java 17 prohibits returning Set from public methods",
+            "LinkedHashSet cannot be iterated in a for-each loop"
+          ],
+          "answer": 1,
+          "explanation": "Returning an immutable defensive copy protects encapsulation so external code cannot silently clear, duplicate, or insert nulls into the playlist."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li>Use <strong>Aggregation (◇──)</strong> when a container groups parts that are created outside it, may be shared, and <strong>must survive container deletion</strong>.</li>
+    <li>Translate aggregation into join tables or nullable foreign keys without <code>REMOVE</code> cascades — or hold typed IDs (<code>SongId</code>) to keep DDD aggregates lean.</li>
+    <li>Protect internal collections with defensive immutable snapshots (<code>List.copyOf(...)</code>).</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/aggregation">OOP Aggregation</a> · <a href="#/chapter/lld/association-lld">Association in LLD</a> · <a href="#/chapter/lld/class-relationships">Class Relationships Overview</a> · <a href="#/chapter/uml/class-diagrams">UML Class Diagrams</a> · <a href="#/chapter/lld-cases/library-management">Library Management Case Study</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/lld/composition-lld">Composition in LLD</a></li>
+  </ul>
+</div>

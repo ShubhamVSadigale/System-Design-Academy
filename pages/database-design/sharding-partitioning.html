@@ -1,0 +1,283 @@
+<!-- Chapter: Table Partitioning & Database Sharding -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Partitioning &amp; Sharding — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Golden Distinction:</strong> <strong>Table Partitioning</strong> splits a huge table into smaller chunks <em>inside ONE database server</em> (simplifies pruning &amp; archiving). <strong>Database Sharding</strong> splits data <em>across MULTIPLE independent database servers</em> (scales writes &amp; storage horizontally beyond one machine's ceiling!).</li>
+      <li><strong>Partitioning Types:</strong> <strong>Horizontal</strong> (split rows), <strong>Vertical</strong> (split wide/rarely-read columns like BLOBs into another table). Horizontal strategies: <strong>Range</strong> (dates/IDs), <strong>List</strong> (region/country), <strong>Hash</strong> (even modulo spread).</li>
+      <li><strong>Shard Key Rules:</strong> Pick a key with <strong>high cardinality</strong>, <strong>even write distribution</strong>, and <strong>query alignment</strong> (e.g. <code>tenant_id</code> in B2B SaaS, <code>user_id</code> in consumer apps) to keep 95%+ of queries single-shard!</li>
+      <li><strong>Hotspots (Hot Shards):</strong> Caused by monotonic keys (<code>created_at</code>) or celebrity keys (<code>@taylor_swift</code>). Fix with <strong>salting</strong> (append random suffix) or isolated dedicated shards for whale tenants.</li>
+      <li><strong>Cross-Shard Pain:</strong> Scatter-gather joins/aggregations are slow; cross-shard ACID transactions require costly <strong>2PC / Saga</strong>! Avoid them via colocation &amp; denormalized read views.</li>
+      <li><strong>Rebalancing &amp; Consistent Hashing:</strong> Naive <code>hash(key) % N</code> remaps nearly 100% of rows when adding a node! <strong>Consistent Hashing</strong> with <strong>virtual nodes</strong> moves only ~<code>1/N</code> of keys during shard expansion or zero-downtime migration.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Clearly separate <strong>table partitioning</strong> (single DB instance) from <strong>database sharding</strong> (multi-server horizontal scaling).</li>
+    <li>Choose between <strong>Horizontal vs Vertical</strong> splitting and <strong>Range, List, and Hash</strong> partitioning strategies.</li>
+    <li>Select a strong <strong>shard key</strong>, mitigate <strong>hotspots</strong>, and handle cross-shard queries and distributed transactions safely.</li>
+    <li>Explain how <strong>consistent hashing + virtual nodes</strong> and <strong>dual-write/CDC migration</strong> enable smooth zero-downtime shard rebalancing.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Partitioning vs Sharding — Stop Mixing Them Up!</h2>
+
+<div class="deep-dive-only">
+  <p>Even experienced engineers casually swap the words "partitioning" and "sharding" — and in interviews, precision matters! Both techniques break one giant dataset into smaller, faster pieces, but they operate at completely different boundaries:</p>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Dimension</th>
+          <th>Table Partitioning (Single DB)</th>
+          <th>Database Sharding (Multi-DB Cluster)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Where data lives</strong></td>
+          <td>Multiple internal segments inside <strong>ONE database server</strong></td>
+          <td>Independent databases across <strong>MULTIPLE separate servers</strong></td>
+        </tr>
+        <tr>
+          <td><strong>Primary Goal</strong></td>
+          <td>Partition pruning, faster index maintenance, instant <code>DROP PARTITION</code> archiving</td>
+          <td>Break single-node <strong>write QPS, CPU, RAM &amp; disk ceilings</strong></td>
+        </tr>
+        <tr>
+          <td><strong>App Complexity</strong></td>
+          <td>Transparent — SQL app queries one logical table normally</td>
+          <td>High — needs shard router, shard key, cross-shard join/txn handling</td>
+        </tr>
+        <tr>
+          <td><strong>Cross-piece ACID txns</strong></td>
+          <td>Native &amp; free (same engine!)</td>
+          <td>Hard &amp; slow (requires 2PC, Saga, or Vitess/CockroachDB coordinator)</td>
+        </tr>
+        <tr>
+          <td><strong>When to reach for it</strong></td>
+          <td>100M–1B+ rows with time-series cleanup or hot working set</td>
+          <td>Primary writer saturated even after vertical scaling + indexing + replicas!</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🗄️ Real-World Analogy — Drawer Dividers vs Multiple Filing Cabinets</div>
+    <p><strong>Table Partitioning</strong> is putting cardboard dividers (Jan, Feb, Mar…) inside <em>one giant filing cabinet</em> — finding March receipts is way faster, yet only one clerk can pull drawers comfortably at a time. <strong>Database Sharding</strong> is buying <em>ten separate filing cabinets in ten offices</em> (Cabinets A–J) so ten clerks handle ten times the write throughput simultaneously!</p>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Horizontal vs Vertical Splitting &amp; Partition Strategies</h2>
+
+<div class="deep-dive-only">
+  <p>Before splitting across servers, understand the two axes of slicing a table:</p>
+  <ul>
+    <li><strong>Horizontal Splitting (by Rows):</strong> Keep the exact same columns, distribute rows across partitions/shards (e.g. Users 1–1M on Shard 1, 1M–2M on Shard 2). The universal pattern for scaling massive row counts.</li>
+    <li><strong>Vertical Splitting (by Columns):</strong> Move rarely read, heavy columns (e.g. <code>bio_html</code>, <code>avatar_blob</code>, <code>audit_json</code>) out of a hot table into a separate <code>user_profiles_ext</code> table. Your core <code>users</code> rows shrink from 4 KB to 120 bytes — fitting 30× more rows inside every 16 KB Buffer Pool page!</li>
+  </ul>
+
+  <p><strong>3 Core Horizontal Partitioning / Sharding Strategies:</strong></p>
+  <ul>
+    <li><strong>Range Partitioning:</strong> Split by continuous ranges (e.g. <code>created_at</code> monthly: <code>p_2026_01</code>, <code>p_2026_02</code>, or <code>user_id</code> 1M–2M).
+      <em>Pros:</em> Range scans and archiving old months (<code>DROP TABLE</code> / <code>DROP PARTITION</code>) are instant!
+      <em>Cons:</em> Severe <strong>write hotspot</strong> — 100% of today's inserts hammer the newest partition/shard!</li>
+    <li><strong>List Partitioning:</strong> Map explicit discrete values (e.g. <code>region IN ('IN', 'SG')</code> → Asia shard; <code>'DE', 'FR'</code> → EU shard).
+      <em>Pros:</em> Ideal for <strong>data residency (GDPR)</strong> and geographic latency!
+      <em>Cons:</em> Skewed region sizes create uneven shards.</li>
+    <li><strong>Hash Partitioning:</strong> Apply <code>hash(shard_key) % N</code> to scatter rows uniformly across shards.
+      <em>Pros:</em> Near-perfect even write/storage distribution, eliminating monotonic hot spots!
+      <em>Cons:</em> Range scans must scatter-gather across <em>all</em> shards, and naive <code>% N</code> makes adding a new shard painful (see Consistent Hashing below).</li>
+  </ul>
+</div>
+
+<div class="code-block" data-lang="sql">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">SQL</span><span>MySQL 8+ — Range Table Partitioning &amp; Instant Pruning Check</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>-- Partition a 500M-row events table by month inside ONE MySQL instance
+CREATE TABLE events (
+  event_id    BIGINT NOT NULL,
+  tenant_id   BIGINT NOT NULL,
+  payload     JSON,
+  created_at  DATE NOT NULL,
+  -- Note: MySQL requires every PK / UNIQUE key to include the partition column!
+  PRIMARY KEY (event_id, created_at)
+) ENGINE=InnoDB
+PARTITION BY RANGE (YEAR(created_at) * 100 + MONTH(created_at)) (
+  PARTITION p202601 VALUES LESS THAN (202602),
+  PARTITION p202602 VALUES LESS THAN (202603),
+  PARTITION p202603 VALUES LESS THAN (202604),
+  PARTITION pmax    VALUES LESS THAN MAXVALUE
+);
+
+-- Verify Partition Pruning: scans ONLY p202602, skipping all other partitions!
+EXPLAIN SELECT COUNT(*) FROM events
+ WHERE created_at BETWEEN '2026-02-01' AND '2026-02-28';
+
+-- Archive January data in milliseconds instead of a slow 50M-row DELETE!
+ALTER TABLE events DROP PARTITION p202601;</code></pre>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Choosing the Right Shard Key, Hotspots &amp; Cross-Shard Queries</h2>
+
+<div class="deep-dive-only">
+  <p>Your <strong>shard key</strong> is the single most irreversible decision in a sharded database. Choose it wisely using three golden criteria:</p>
+  <ol>
+    <li><strong>High Cardinality:</strong> Thousands or millions of distinct values (never shard on <code>is_active</code> or <code>country_code</code> with 2 dominant values!).</li>
+    <li><strong>Even Write Distribution:</strong> Avoid monotonic timestamps or skew-prone columns that overload one shard.</li>
+    <li><strong>Query Alignment (Locality):</strong> Pick the column present in 90%+ of your hot <code>WHERE</code> clauses and <code>JOIN</code>s — e.g. <code>tenant_id</code> in B2B SaaS (Slack, Shopify) or <code>user_id</code> in social apps — so related rows (orders + order_items + invoices) <strong>colocate</strong> on the same shard!</li>
+  </ol>
+
+  <p><strong>Mitigating Hotspots ("The Celebrity Problem"):</strong> Suppose you shard Instagram posts by <code>author_id</code>. Everything is balanced — until a superstar with 300M followers posts and melts Shard 7! Proven fixes:</p>
+  <ul>
+    <li><strong>Key Salting (Composite Shard Key):</strong> Append a random suffix <code>0..9</code> (e.g. <code>author_id#3</code>) for hot keys to spread writes across 10 shards (reads fan out across 10 slots and merge).</li>
+    <li><strong>Dedicated Whale Shards:</strong> Place massive enterprise tenants (or celebrities) onto dedicated high-spec shards tracked in a dynamic routing lookup directory.</li>
+  </ul>
+
+  <p><strong>Cross-Shard Queries &amp; Transactions:</strong></p>
+  <ul>
+    <li><strong>Cross-Shard Joins / Aggregations:</strong> Running <code>ORDER BY created_at DESC LIMIT 20</code> across 16 shards triggers a <strong>scatter-gather</strong> query: fetch top 20 from each shard (320 rows), merge-sort in the proxy/app layer, return top 20. Deep pagination (<code>OFFSET 50000</code>) explodes across shards — use <strong>cursor/keyset pagination</strong>!</li>
+    <li><strong>Cross-Shard Transactions:</strong> Moving money from Alice (Shard 2) to Bob (Shard 9) cannot use a single InnoDB transaction. You must either use <strong>Two-Phase Commit (2PC)</strong> (slow, blocking on coordinator crash), adopt the asynchronous <strong>Saga Pattern</strong> (compensating transactions + outbox), or rely on distributed SQL engines (<strong>CockroachDB, TiDB, Spanner, Vitess</strong>).</li>
+  </ul>
+</div>
+
+<h2 id="level-3-sim"><span class="level-tag level-3">Level 3 – Interactive Lab</span> Explore Sharding, Consistent Hashing &amp; Hotspots</h2>
+
+<p>Experiment below with shard key routing, consistent hashing rings, and adding new shards to watch how few keys actually move when you use virtual nodes!</p>
+
+<div data-widget="db-shard-sim"></div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Rebalancing, Consistent Hashing &amp; Zero-Downtime Shard Migration</h2>
+
+<div class="deep-dive-only">
+  <p><strong>The Naive Modulo Trap:</strong> With <code>hash(key) % 4</code>, adding a 5th shard changes the formula to <code>% 5</code> — suddenly <strong>~80% of all keys</strong> map to a different server! Moving 80% of a 20 TB cluster over the network is catastrophic.</p>
+
+  <p><strong>Consistent Hashing + Virtual Nodes:</strong> Arrange both shards and hashed keys on a logical <code>0 .. 2³²-1</code> hash ring. Each key routes clockwise to the first shard it encounters. When you add Shard 5, only <strong>~<code>1/N</code> (20%)</strong> of keys migrate from the neighbor clockwise — 80% stay untouched! Adding <strong>virtual nodes</strong> (e.g. 150 tokens per physical shard) prevents lopsided key distribution and lets bigger machines carry proportionally more tokens.</p>
+
+  <p><strong>Zero-Downtime Shard Migration (The 4-Step Playbook):</strong> How do companies like Shopify, Uber, and Stripe split a live hot shard with <em>zero downtime</em>?</p>
+  <ol>
+    <li><strong>Dual-Write (Dark Write):</strong> Provision the new target shard; app/proxy writes every new mutation to <em>both</em> old and new shards (reads still hit old).</li>
+    <li><strong>Background Backfill (CDC / Binlog Stream):</strong> Copy historical rows into the new shard in throttled batches and replay concurrent changes via CDC (Debezium / Vitess VReplication) until lag ≈ 0.</li>
+    <li><strong>Verify Checksums:</strong> Run continuous shadow reads &amp; row checksum comparisons between old and new shards until mismatch rate = 0.000%.</li>
+    <li><strong>Atomic Cutover &amp; Cleanup:</strong> Flip the shard routing table to read/write exclusively from the new shard (keep old shard read-only for quick rollback), then drop orphaned rows later!</li>
+  </ol>
+
+  <div class="callout callout-warn">
+    <div class="callout-title">⚠️ Don't Shard Too Early!</div>
+    <p>Sharding multiplies operational complexity by 10× (cross-shard bugs, broken foreign keys, global ID generation needing <strong>Snowflake IDs / UUIDv7</strong>, harder backups). Always climb the scaling ladder first: <strong>(1) Optimize queries &amp; indexes → (2) Redis caching → (3) Vertical scale-up (128 vCPU / NVMe) → (4) Read replicas → (5) Single-DB partitioning → (6) Shard only when writes or disk truly outgrow one machine!</strong></p>
+  </div>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Explain the exact difference between Table Partitioning and Database Sharding.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Table Partitioning</strong> divides a large table into smaller internal segments <em>inside one database instance</em> — mainly for query pruning, smaller B+Trees, and fast archival (<code>DROP PARTITION</code>), while keeping native single-node ACID transactions. <strong>Database Sharding</strong> distributes rows horizontally across <em>multiple independent database servers</em> to scale write throughput, CPU, RAM, and storage past any single server's physical ceiling — at the cost of distributed routing and harder cross-shard queries/transactions.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why does Consistent Hashing beat <code>hash(key) % N</code> when adding a new shard?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>With naive modulo hashing (<code>% N</code>), changing <code>N</code> from 4 to 5 remaps roughly <strong>80% of all keys</strong> across the cluster, triggering a massive migration storm. Consistent hashing places keys and nodes on a circular hash ring so adding a 5th node moves only <strong>~<code>1/N</code> (20%)</strong> of keys from adjacent clockwise ranges. Using <strong>virtual nodes</strong> smooths out skew across uneven hardware.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How would you shard a multi-tenant B2B SaaS app (like Slack or Shopify) — and handle one giant enterprise customer?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Shard by <strong><code>tenant_id</code></strong> (organization/workspace ID) and colocate all tenant tables (users, channels, messages, orders) on the same shard — eliminating cross-shard joins and preserving local ACID transactions! For a giant "whale" enterprise tenant causing a hotspot, maintain a dynamic lookup directory that isolates that tenant onto its own <strong>dedicated shard</strong> (or splits its sub-resources by composite key like <code>tenant_id + channel_id</code>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why do AUTO_INCREMENT primary keys break in a sharded database, and what replaces them?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Independent shards both generate <code>id = 1, 2, 3...</code>, colliding immediately when merging or rebalancing! Replace local auto-increment with globally unique, preferably <strong>time-ordered</strong> IDs so InnoDB clustered B+Tree leaf pages don't fragment: <strong>Twitter Snowflake IDs</strong> (64-bit: timestamp + worker/shard ID + sequence) or <strong>UUIDv7</strong>.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="db-sharding-partitioning">
+  <script type="application/json">
+    {
+      "title": "Table Partitioning & Database Sharding Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which statement accurately distinguishes Table Partitioning from Database Sharding?",
+          "options": [
+            "Partitioning requires NoSQL; sharding only works on MySQL",
+            "Partitioning splits tables inside ONE DB instance; sharding distributes data across MULTIPLE independent DB servers",
+            "Sharding eliminates the need for indexes completely",
+            "They are two identical names for Redis caching"
+          ],
+          "answer": 1,
+          "explanation": "Partitioning stays on one machine (pruning, fast archiving, native ACID). Sharding crosses machine boundaries to scale write QPS and storage horizontally."
+        },
+        {
+          "type": "MCQ",
+          "question": "You add a 5th database shard to a 4-shard cluster. Roughly what fraction of keys must relocate under Consistent Hashing vs naive hash(key) % N?",
+          "options": [
+            "~20% with Consistent Hashing vs ~80% with modulo hashing",
+            "~80% with Consistent Hashing vs ~20% with modulo hashing",
+            "100% with both methods",
+            "0% with both methods"
+          ],
+          "answer": 0,
+          "explanation": "Consistent hashing relocates only ~1/N (~20%) of keys from the neighboring ring arc, whereas changing % 4 to % 5 reshuffles nearly the entire dataset."
+        },
+        {
+          "type": "True / False",
+          "question": "Sharding strictly by created_at timestamp gives perfectly balanced write throughput across all shards for a live OLTP app.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Monotonic timestamps send 100% of current writes straight to the single newest shard, creating a severe write hotspot."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "A B2B SaaS platform runs 99% of queries scoped to a single company's data. What is the strongest shard key to avoid cross-shard joins?",
+          "options": [
+            "is_verified boolean flag",
+            "tenant_id (company ID) colocating all related tables on the same shard",
+            "created_at date",
+            "user_first_name"
+          ],
+          "answer": 1,
+          "explanation": "Sharding and colocating by tenant_id keeps nearly every query and transaction strictly single-shard while offering high cardinality."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li>Always distinguish <strong>single-DB Table Partitioning</strong> from <strong>multi-server Database Sharding</strong> — and exhaust indexes, caching, vertical scale, and replicas <em>before</em> sharding!</li>
+    <li>Pick a <strong>high-cardinality, query-aligned shard key</strong> (e.g. <code>tenant_id</code>), use <strong>consistent hashing + virtual nodes</strong> for rebalancing, and rely on <strong>dual-write + CDC backfill</strong> for zero-downtime migrations.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/nosql-databases">NoSQL Databases &amp; Polyglot Persistence →</a></li>
+  </ul>
+</div>

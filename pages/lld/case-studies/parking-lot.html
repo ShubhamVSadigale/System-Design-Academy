@@ -1,0 +1,1339 @@
+<!-- LLD Beginner Case Study 1: Parking Lot System -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Parking Lot LLD — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Manage multi-floor vehicle entry/exit across typed spots (<code>MOTO ⊆ CAR ⊆ TRUCK</code>), ticket issuance, fee calculation, payments, availability boards, and concurrent gates.</li>
+      <li><strong>Key Entities:</strong> <code>ParkingLotService</code>, <code>ParkingFloor</code>, <code>ParkingSpot</code>, <code>Vehicle</code>, <code>ParkingTicket</code>, <code>EntryGate</code>, <code>ExitGate</code>, <code>AvailabilityBoard</code>, <code>PaymentReceipt</code>.</li>
+      <li><strong>Patterns Used:</strong> <strong>Strategy</strong> (<code>SpotAllocationStrategy</code>, <code>PricingStrategy</code>), <strong>Dependency Injection</strong> (<code>PaymentProcessor</code>). No forced Singleton or God manager!</li>
+      <li><strong>Concurrency Guard:</strong> <code>ReentrantLock</code> serializes compound allocation + <code>AtomicBoolean</code> CAS on each <code>ParkingSpot</code> defends invariants + <code>ConcurrentHashMap</code> backs active tickets &amp; duplicate-plate checks. Payment I/O executes <em>outside</em> locks.</li>
+      <li><strong>Time Complexity:</strong> Allocation <code>O(F × S)</code> with linear scan (upgradable to <code>PriorityQueue</code> per spot type for <code>O(log N)</code>); Exit lookup &amp; board read <code>O(1)</code>.</li>
+      <li><strong>Common Trap:</strong> Holding a global lock during payment gateway calls or mutating <code>availableCounts</code> before <code>tryOccupy()</code> succeeds.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Structure a classic beginner-to-interview <strong>Parking Lot</strong> system cleanly across all 16 LLD steps without over-engineering.</li>
+    <li>Model <strong>spot-vehicle compatibility</strong> (<code>MOTO ⊆ CAR ⊆ TRUCK</code>) cleanly using enums and Strategy policies instead of brittle subclass hierarchies.</li>
+    <li>Prevent <strong>double-parking and double-exit race conditions</strong> across concurrent entry/exit gates using <code>ReentrantLock</code>, <code>AtomicBoolean</code>, and <code>ConcurrentHashMap</code>.</li>
+    <li>Trace a complete, deterministic <strong>Java 17</strong> implementation with exact fee rounding, strategy swapping, and unit-test edge cases.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p>A <strong>Parking Lot Management System</strong> automates the end-to-end lifecycle of vehicles entering, occupying, paying for, and exiting a multi-floor parking facility. In plain terms: when a driver arrives at an entry barrier, the system finds an open compatible spot, reserves it so no other car gets sent there, prints a timestamped ticket, and raises the boom barrier. When the driver leaves at an exit gate, the system calculates the fee from elapsed duration and vehicle type, processes payment, releases the spot, and updates floor availability displays immediately.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Airport Check-In &amp; Seat Assignment</div>
+  <p>Think of an entry gate like an airport check-in counter: a passenger doesn't walk into the plane hoping for an empty seat — the system <strong>atomically assigns and locks</strong> one compatible seat (Economy, Business, or Exit Row) and prints a boarding pass (<code>ParkingTicket</code>). Two counters serving two travelers at the exact same millisecond must never hand out Seat <code>12A</code> twice. And when switching from "Window First" to "Front Row First," the airline swaps a seating policy without rebuilding the aircraft.</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Maximize safe spot utilization across multiple floors while guaranteeing <strong>zero double-assignments</strong>, accurate billing, real-time availability visibility, and effortless extensibility for new pricing or allocation rules.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Driver / Customer:</strong> Enters with a vehicle, receives a ticket, pays, and exits.</li>
+      <li><strong>Entry / Exit Gate Terminals:</strong> Hardware kiosks invoking park/exit workflows.</li>
+      <li><strong>Parking Operator / Admin:</strong> Configures floors, rates, and allocation strategies.</li>
+      <li><strong>Payment Gateway:</strong> External system charging Card, UPI, or Cash kiosks.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>Park Vehicle (Entry):</strong> Validate vehicle isn't already parked, pick a compatible free spot using the configured strategy, mark occupied atomically, decrement floor count, and issue a <code>ParkingTicket</code>.</li>
+  <li><strong>Query Spot Availability:</strong> Display live free spot counts per floor and per <code>SpotType</code> for overhead LED boards.</li>
+  <li><strong>Exit &amp; Pay (Exit):</strong> Validate active ticket, compute fee based on elapsed duration and pricing strategy, process payment outside locks, release spot, increment availability, and mark ticket paid.</li>
+  <li><strong>Change Allocation or Pricing Policy:</strong> Swap from Best-Fit Nearest Floor to First-Available, or from Hourly to Flat Daily pricing, without restarting or modifying core orchestration.</li>
+  <li><strong>Handle Concurrent Gate Arrivals:</strong> Process simultaneous arrivals from Gate EN-1 and Gate EN-2 with guaranteed unique spot assignments.</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Support <strong>multiple floors</strong>, each containing typed parking spots (<code>MOTO</code>, <code>CAR</code>, <code>TRUCK</code>).</li>
+      <li>Support <strong>multiple vehicle types</strong> (<code>MOTORCYCLE</code>, <code>CAR</code>, <code>TRUCK</code>) with upward compatibility (<code>MOTO ⊆ CAR ⊆ TRUCK</code>).</li>
+      <li>Support <strong>multiple entry and exit gates</strong> issuing uniquely numbered tickets.</li>
+      <li>Support pluggable <strong>spot allocation strategies</strong> (e.g., Best-Fit Nearest Floor, First Available).</li>
+      <li>Support pluggable <strong>pricing strategies</strong> (e.g., Hourly rounded up, Flat Daily) using exact <code>BigDecimal</code> math.</li>
+      <li>Process payments via <code>CASH</code>, <code>CARD</code>, or <code>UPI</code> and return immutable <code>PaymentReceipt</code> records.</li>
+      <li>Maintain a live <strong>availability board</strong> reporting free counts by floor and spot type.</li>
+      <li>Prevent duplicate active entry of the same license plate and duplicate settlement of the same ticket.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Thread Safety:</strong> Zero double-booking under concurrent multi-gate entry and exit calls.</li>
+      <li><strong>Low Lock Contention:</strong> Never hold allocation locks during external payment processing.</li>
+      <li><strong>Extensibility (OCP):</strong> Adding a new pricing model or allocation policy requires zero edits to <code>ParkingLotService</code>.</li>
+      <li><strong>Monetary Precision:</strong> All currency math uses <code>BigDecimal</code> with scale 2 (<code>HALF_UP</code>) — never <code>double</code>.</li>
+      <li><strong>Deterministic Testability:</strong> Inject <code>Instant</code> timestamps (or <code>Clock</code>) so duration billing tests never depend on <code>Thread.sleep</code>.</li>
+      <li><strong>Clear Failure Semantics:</strong> Throw explicit domain exceptions (<code>ParkingLotFullException</code>, <code>InvalidTicketException</code>, <code>PaymentFailedException</code>).</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions</h3>
+<ul>
+  <li>Single parking complex managed within one JVM process (distributed multi-building coordination is an HLD concern discussed in Section O).</li>
+  <li>Each vehicle occupies exactly <strong>one</strong> compatible parking spot; motorcycles prefer <code>MOTO</code> spots first but may spill over into <code>CAR</code> or <code>TRUCK</code> spots when <code>MOTO</code> spots are full.</li>
+  <li>Partial hours round <strong>up</strong> to the next whole hour with a 1-hour minimum charge (e.g., 2h 20m bills as 3 hours).</li>
+  <li>Payment is collected at the <strong>exit gate</strong> before releasing the barrier (ticket lost / pay-on-foot kiosks are out-of-scope extensions).</li>
+</ul>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>In Scope (This Case Study)</th><th>Out of Scope (Future Enhancements)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Multi-floor typed spot model &amp; upward compatibility</td><td>Physical boom-barrier IoT protocols &amp; ANPR camera OCR</td></tr>
+      <tr><td>Allocation &amp; pricing Strategy interfaces + runtime swap</td><td>Monthly passes, valet staffing &amp; dynamic surge ML pricing</td></tr>
+      <tr><td>Concurrent gate entry/exit safety in Java 17</td><td>Multi-node SQL persistence, sharding &amp; Kafka analytics</td></tr>
+      <tr><td>Payment abstraction, receipt generation &amp; duplicate guards</td><td>EV kWh metering &amp; advance mobile pre-booking holds</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions (Interview Playbook)</h2>
+
+<p>Spend the first 3–5 minutes of an LLD interview asking targeted questions that directly shape your classes and invariants. See also the <a href="#/chapter/lld/15-step-lld-process">15-Step LLD Process</a>.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Clarifying Question</th><th>Why It Matters Architecturally</th><th>Decision Adopted Here</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Can a smaller vehicle park in a larger spot (e.g., car in truck spot)?</td>
+        <td>Determines whether lookup is exact-keyed or uses ordered compatibility rules + Best-Fit scoring.</td>
+        <td>Yes — upward compatibility (<code>MOTO ⊆ CAR ⊆ TRUCK</code>); Best-Fit prefers exact type first to avoid wasting large spots.</td>
+      </tr>
+      <tr>
+        <td>Are there multiple entry and exit gates operating concurrently?</td>
+        <td>Forces thread-safe spot claiming, atomic counters, and duplicate-plate guards instead of naive <code>HashMap</code> code.</td>
+        <td>Yes — <code>ReentrantLock</code> + <code>AtomicBoolean</code> CAS + <code>ConcurrentHashMap</code>.</td>
+      </tr>
+      <tr>
+        <td>How is parking fee calculated — hourly, minute-wise, flat, or vehicle-dependent?</td>
+        <td>Decides whether to embed fixed arithmetic in <code>ExitGate</code> or extract a <code>PricingStrategy</code> interface.</td>
+        <td>Extract <code>PricingStrategy</code>; default to hourly ceiling per vehicle type (₹20 / ₹40 / ₹80).</td>
+      </tr>
+      <tr>
+        <td>Should a vehicle pay at the exit gate, on entry, or via automated floor kiosks?</td>
+        <td>Determines ticket state transitions (<code>ACTIVE → PAID</code> vs pre-paid <code>ACTIVE → GRACE_EXIT → EXITED</code>).</td>
+        <td>Pay at exit gate; payment failure leaves ticket <code>ACTIVE</code> and spot occupied.</td>
+      </tr>
+      <tr>
+        <td>Can spot allocation depend on which gate the vehicle enters (nearest spot)?</td>
+        <td>If yes, <code>SpotAllocationStrategy.findSpot()</code> should accept <code>EntryGate</code> / distance metrics.</td>
+        <td>Keep strategy signature extensible; implement Best-Fit Lowest Floor &amp; First-Available.</td>
+      </tr>
+      <tr>
+        <td>Should the same license plate be blocked from holding two active tickets?</td>
+        <td>Prevents phantom double-entry bugs when barrier sensors misfire.</td>
+        <td>Yes — maintain a <code>plateToTicketId</code> index rejecting duplicate active plates.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<p>Applying noun/verb extraction from <a href="#/chapter/lld/entities-responsibilities">Entities &amp; Responsibilities</a> keeps our object model cohesive — every class exists for a clear domain reason with zero anemic clutter.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Entity / Type</th><th>Kind</th><th>Why It Exists</th><th>Core Responsibilities</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>VehicleType</code></td><td>Enum</td><td>Fixed set of vehicle classes entering the lot.</td><td>Represents <code>MOTORCYCLE</code>, <code>CAR</code>, <code>TRUCK</code> safely without magic strings.</td></tr>
+      <tr><td><code>SpotType</code></td><td>Enum</td><td>Fixed spot sizes with compatibility rules.</td><td>Encapsulates <code>canFit(VehicleType)</code> compatibility &amp; fit preference rank.</td></tr>
+      <tr><td><code>TicketStatus</code></td><td>Enum</td><td>Explicit ticket lifecycle vocabulary.</td><td>Tracks <code>ACTIVE</code> vs <code>PAID</code> transitions cleanly.</td></tr>
+      <tr><td><code>PaymentMethod</code> / <code>PaymentStatus</code></td><td>Enums</td><td>Supported rails and outcome codes.</td><td>Type-safe payment request &amp; receipt status representation.</td></tr>
+      <tr><td><code>Vehicle</code></td><td>Record</td><td>Immutable identity of an entering vehicle.</td><td>Validates non-blank normalized license plate &amp; non-null <code>VehicleType</code>.</td></tr>
+      <tr><td><code>ParkingSpot</code></td><td>Entity</td><td>Physical bay that holds at most one vehicle.</td><td>Owns ID, floor, <code>SpotType</code>, atomic occupancy flag (<code>tryOccupy</code>/<code>release</code>).</td></tr>
+      <tr><td><code>ParkingFloor</code></td><td>Entity</td><td>Logical level grouping spots &amp; free counts.</td><td>Maintains spots on one floor and O(1) per-type <code>AtomicInteger</code> counters.</td></tr>
+      <tr><td><code>ParkingTicket</code></td><td>Entity</td><td>Contract issued at entry and settled at exit.</td><td>Records ticket ID, vehicle, spot, entry time, exit time, paid fee &amp; status.</td></tr>
+      <tr><td><code>EntryGate</code> / <code>ExitGate</code></td><td>Records</td><td>Physical entry/exit points for audit &amp; routing.</td><td>Identifies which gate issued or settled each ticket.</td></tr>
+      <tr><td><code>PaymentReceipt</code></td><td>Record</td><td>Immutable proof of settled parking charge.</td><td>Carries receipt ID, ticket ID, amount, payment method, status &amp; timestamp.</td></tr>
+      <tr><td><code>SpotAllocationStrategy</code></td><td>Interface</td><td>Decouples spot selection policy from orchestration.</td><td>Selects an eligible vacant <code>ParkingSpot</code> across floors.</td></tr>
+      <tr><td><code>PricingStrategy</code></td><td>Interface</td><td>Decouples billing math from exit gate flow.</td><td>Computes exact <code>BigDecimal</code> fee from vehicle type and duration.</td></tr>
+      <tr><td><code>PaymentProcessor</code></td><td>Interface</td><td>Abstracts external Cash/Card/UPI billing.</td><td>Charges calculated fee and returns <code>PaymentReceipt</code>.</td></tr>
+      <tr><td><code>AvailabilityBoard</code></td><td>Service/View</td><td>Formats live floor-level free spot counts.</td><td>Reads O(1) floor counters for driver signage displays.</td></tr>
+      <tr><td><code>ParkingLotService</code></td><td>Service</td><td>Core domain facade orchestrating entry &amp; exit.</td><td>Coordinates locking, dedup, ticket lifecycle, billing &amp; spot release.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Detailed Class Design &amp; Relationships</h2>
+
+<p>Notice the deliberate use of <strong>composition over inheritance</strong> (<a href="#/chapter/lld/composition-vs-inheritance-lld">why this matters</a>): we do <em>not</em> create <code>CarSpot extends ParkingSpot</code> or <code>HourlyParkingLot extends ParkingLot</code>. Instead, <code>ParkingSpot</code> composes a <code>SpotType</code> enum carrying compatibility logic, and <code>ParkingLotService</code> composes interchangeable <code>SpotAllocationStrategy</code>, <code>PricingStrategy</code>, and <code>PaymentProcessor</code> contracts.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Class / Interface</th><th>Key Attributes</th><th>Key Methods</th><th>Design Reasoning</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>ParkingSpot</code></td>
+        <td><code>spotId</code>, <code>floorNumber</code>, <code>type</code>, <code>occupied: AtomicBoolean</code>, <code>parkedVehicle: volatile Vehicle</code></td>
+        <td><code>canFit(VehicleType)</code>, <code>tryOccupy(Vehicle)</code>, <code>release()</code>, <code>isOccupied()</code></td>
+        <td>Defends its own invariant: a spot can never accept a second vehicle or an incompatible type, even if called directly in unit tests.</td>
+      </tr>
+      <tr>
+        <td><code>ParkingFloor</code></td>
+        <td><code>floorNumber</code>, <code>spots: List&lt;ParkingSpot&gt;</code>, <code>availableCounts: EnumMap&lt;SpotType, AtomicInteger&gt;</code></td>
+        <td><code>getSpots()</code>, <code>getAvailableCount(SpotType)</code>, <code>decrementAvailable(SpotType)</code>, <code>incrementAvailable(SpotType)</code></td>
+        <td>Exposes unmodifiable spot list so callers can't corrupt floor layout; keeps display reads <code>O(1)</code>.</td>
+      </tr>
+      <tr>
+        <td><code>ParkingTicket</code></td>
+        <td><code>ticketId</code>, <code>licensePlate</code>, <code>vehicleType</code>, <code>spotId</code>, <code>floorNumber</code>, <code>entryGateId</code>, <code>entryTime</code>, <code>exitTime</code>, <code>amountPaid</code>, <code>status</code></td>
+        <td><code>markPaid(Instant, BigDecimal)</code> + immutable getters</td>
+        <td>Entry facts are <code>final</code>; only settlement fields mutate once through <code>markPaid()</code> enforcing <code>ACTIVE → PAID</code>.</td>
+      </tr>
+      <tr>
+        <td><code>ParkingLotService</code></td>
+        <td><code>floors</code>, <code>spotsById</code>, <code>floorsByNumber</code>, <code>activeTickets</code>, <code>plateToTicketId</code>, <code>entryLock</code>, <code>allocationStrategy</code> (volatile), <code>pricingStrategy</code> (volatile), <code>paymentProcessor</code></td>
+        <td><code>parkVehicle(...)</code>, <code>exitVehicle(...)</code>, <code>setAllocationStrategy(...)</code>, <code>setPricingStrategy(...)</code>, <code>getAvailabilityBoard()</code></td>
+        <td>Volatile strategy refs allow safe runtime swapping; <code>entryLock</code> serializes check-and-assign while payment executes lock-free.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Relationship Summary</h3>
+<ul>
+  <li><strong>Composition (◆):</strong> <code>ParkingLotService</code> owns <code>ParkingFloor</code> lifecycle? Actually floors are passed in and structured as a whole-part hierarchy: <code>ParkingFloor ◆── ParkingSpot</code> (spots cannot meaningfully float outside their floor).</li>
+  <li><strong>Aggregation / Injection (◇):</strong> <code>ParkingLotService</code> holds <code>SpotAllocationStrategy</code>, <code>PricingStrategy</code>, and <code>PaymentProcessor</code> supplied externally — swapping one never destroys the lot.</li>
+  <li><strong>Association:</strong> <code>ParkingTicket</code> references a <code>Vehicle</code>'s plate/type, a <code>ParkingSpot</code> ID, and gate IDs by value for clean auditability and serialization.</li>
+  <li><strong>Dependency:</strong> <code>AvailabilityBoard</code> temporarily reads <code>ParkingFloor</code> snapshots without owning them.</li>
+</ul>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram &amp; Live Simulator</h2>
+
+<p>Explore every class, field, method, and UML arrow below — click any box to inspect its exact responsibilities and design notes.</p>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Parking Lot System — Interactive UML Class Diagram",
+      "subtitle": "Click any class, interface, or enum to inspect fields, methods, relationships & concurrency notes",
+      "classes": [
+        {
+          "id": "alloc",
+          "name": "SpotAllocationStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ findSpot(floors, vehicleType): Optional<ParkingSpot>"],
+          "responsibility": "Encapsulates pluggable spot-selection algorithms across multiple floors.",
+          "notes": "Implemented by BestFitNearestFloorStrategy and FirstAvailableStrategy (OCP)."
+        },
+        {
+          "id": "pricing",
+          "name": "PricingStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ calculateFee(type, entry, exit): BigDecimal"],
+          "responsibility": "Computes exact parking fee from vehicle type and elapsed timestamps.",
+          "notes": "Returns BigDecimal scale 2 to avoid IEEE-754 floating-point drift."
+        },
+        {
+          "id": "payment",
+          "name": "PaymentProcessor",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ processPayment(ticketId, amount, method): PaymentReceipt"],
+          "responsibility": "Abstraction for external Cash, Card, or UPI payment execution.",
+          "notes": "Invoked outside entryLock so slow gateways never stall entering cars."
+        },
+        {
+          "id": "service",
+          "name": "ParkingLotService",
+          "layer": "service",
+          "attributes": ["- floors: List<ParkingFloor>", "- activeTickets: ConcurrentHashMap", "- plateToTicketId: ConcurrentHashMap", "- entryLock: ReentrantLock", "- ticketSeq: AtomicLong"],
+          "methods": ["+ parkVehicle(vehicle, gate, entryTime): ParkingTicket", "+ exitVehicle(ticketId, gate, method, exitTime): PaymentReceipt", "+ setAllocationStrategy(s)", "+ setPricingStrategy(p)"],
+          "responsibility": "Facade orchestrating vehicle entry, dedup, ticket lifecycle, exit billing, and spot release.",
+          "notes": "Strategies are volatile for safe runtime swaps across gate threads."
+        },
+        {
+          "id": "board",
+          "name": "AvailabilityBoard",
+          "layer": "service",
+          "attributes": ["- floors: List<ParkingFloor>"],
+          "methods": ["+ formatSnapshot(): String", "+ getFreeCount(floor, spotType): int"],
+          "responsibility": "Renders O(1) free spot counts per floor and SpotType for LED signs.",
+          "notes": "Reads AtomicInteger counters without locking spot lists."
+        },
+        {
+          "id": "bestfit",
+          "name": "BestFitNearestFloorStrategy",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ findSpot(floors, vehicleType): Optional<ParkingSpot>"],
+          "responsibility": "Prefers exact SpotType match on the lowest floor before spilling to larger spots.",
+          "notes": "Prevents motorcycles from prematurely consuming Car or Truck bays."
+        },
+        {
+          "id": "hourly",
+          "name": "HourlyPricingStrategy",
+          "layer": "service",
+          "attributes": ["- hourlyRates: Map<VehicleType, BigDecimal>"],
+          "methods": ["+ calculateFee(type, entry, exit): BigDecimal"],
+          "responsibility": "Rounds partial hours up (min 1 hour) and multiplies by vehicle-type rate.",
+          "notes": "Pure function — trivial to unit test with fixed Instant values."
+        },
+        {
+          "id": "floor",
+          "name": "ParkingFloor",
+          "layer": "entity",
+          "attributes": ["- floorNumber: int", "- spots: List<ParkingSpot>", "- availableCounts: EnumMap<SpotType, AtomicInteger>"],
+          "methods": ["+ getSpots(): List<ParkingSpot>", "+ getAvailableCount(type): int", "+ decrementAvailable(type)", "+ incrementAvailable(type)"],
+          "responsibility": "Owns all bays on one physical level and maintains live per-type availability.",
+          "notes": "Counters update only after spot.tryOccupy() or spot.release() succeeds."
+        },
+        {
+          "id": "spot",
+          "name": "ParkingSpot",
+          "layer": "entity",
+          "attributes": ["- spotId: String", "- floorNumber: int", "- type: SpotType", "- occupied: AtomicBoolean", "- parkedVehicle: volatile Vehicle"],
+          "methods": ["+ canFit(type): boolean", "+ tryOccupy(vehicle): boolean", "+ release(): Optional<Vehicle>"],
+          "responsibility": "Enforces single-occupancy and size compatibility invariants for one bay.",
+          "notes": "AtomicBoolean CAS prevents double-parking even if called bypassing entryLock."
+        },
+        {
+          "id": "ticket",
+          "name": "ParkingTicket",
+          "layer": "entity",
+          "attributes": ["- ticketId: String", "- licensePlate: String", "- spotId: String", "- entryTime: Instant", "- exitTime: volatile Instant", "- status: volatile TicketStatus"],
+          "methods": ["+ markPaid(exitTime, amount)", "+ isActive(): boolean"],
+          "responsibility": "Tracks one parking session from entry issuance through exit settlement.",
+          "notes": "Immutable entry facts plus one-shot ACTIVE → PAID transition."
+        },
+        {
+          "id": "vehicle",
+          "name": "Vehicle",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ licensePlate: String", "+ type: VehicleType"],
+          "methods": ["+ Vehicle(plate, type)"],
+          "responsibility": "Immutable value object representing a vehicle arriving at a gate.",
+          "notes": "Normalizes license plate to uppercase trimmed format."
+        },
+        {
+          "id": "enums",
+          "name": "VehicleType / SpotType",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["MOTORCYCLE, CAR, TRUCK", "MOTO, CAR, TRUCK"],
+          "methods": ["+ canFit(VehicleType): boolean", "+ fitWasteScore(VehicleType): int"],
+          "responsibility": "Defines type-safe domain categories and upward spot-fit rules.",
+          "notes": "Eliminates fragile if/else string comparisons across the codebase."
+        }
+      ],
+      "relations": [
+        { "from": "bestfit", "to": "alloc", "type": "implements", "label": "implements" },
+        { "from": "hourly", "to": "pricing", "type": "implements", "label": "implements" },
+        { "from": "service", "to": "alloc", "type": "aggregation", "label": "uses", "mult": "1" },
+        { "from": "service", "to": "pricing", "type": "aggregation", "label": "uses", "mult": "1" },
+        { "from": "service", "to": "payment", "type": "aggregation", "label": "delegates", "mult": "1" },
+        { "from": "service", "to": "floor", "type": "composition", "label": "manages", "mult": "1..*" },
+        { "from": "service", "to": "ticket", "type": "association", "label": "issues", "mult": "0..*" },
+        { "from": "floor", "to": "spot", "type": "composition", "label": "owns", "mult": "1..*" },
+        { "from": "board", "to": "floor", "type": "dependency", "label": "reads counts" },
+        { "from": "spot", "to": "vehicle", "type": "association", "label": "holds", "mult": "0..1" },
+        { "from": "spot", "to": "enums", "type": "association", "label": "typed by" },
+        { "from": "vehicle", "to": "enums", "type": "association", "label": "typed by" }
+      ]
+    }
+  </script>
+</div>
+
+<h3>Try the Live Multi-Floor Parking Lot Simulator</h3>
+<p>Experiment with <strong>Best-Fit Nearest Floor</strong> vs <strong>First Available Spot</strong>, park motorcycles/cars/trucks across 3 floors to observe upward compatibility (<code>MOTO ⊆ CAR ⊆ TRUCK</code>), and click <strong>Exit</strong> on any occupied bay to trigger billing and spot release.</p>
+
+<div data-widget="sim-parking-lot"></div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram — Park &amp; Exit Workflows</h2>
+
+<p>The SVG sequence diagram below traces both critical flows: atomic <strong>Vehicle Entry</strong> (inside <code>entryLock</code>) and lock-decoupled <strong>Vehicle Exit &amp; Payment</strong> (payment executes outside the lock to protect throughput). Learn more in <a href="#/chapter/uml/sequence-diagrams">UML Sequence Diagrams</a>.</p>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 860 365" role="img" aria-label="Parking Lot Entry and Exit Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="pl-seq-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="pl-seq-ret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#10b981" stroke-width="1.6"></path>
+      </marker>
+    </defs>
+
+    <!-- Lifelines -->
+    <g font-family="var(--font-sans)" font-size="11" font-weight="700" text-anchor="middle">
+      <rect x="24" y="14" width="96" height="32" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+      <text x="72" y="34" fill="var(--text-primary)">Gate Terminal</text>
+      <line x1="72" y1="46" x2="72" y2="348" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="166" y="14" width="128" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="230" y="34" fill="var(--text-primary)">ParkingLotService</text>
+      <line x1="230" y1="46" x2="230" y2="348" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="334" y="14" width="118" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="393" y="34" fill="var(--text-primary)">AllocStrategy</text>
+      <line x1="393" y1="46" x2="393" y2="348" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="492" y="14" width="112" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="548" y="34" fill="var(--text-primary)">Spot / Floor</text>
+      <line x1="548" y1="46" x2="548" y2="348" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="640" y="14" width="96" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="1.4"></rect>
+      <text x="688" y="34" fill="var(--text-primary)">PricingStrat</text>
+      <line x1="688" y1="46" x2="688" y2="348" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="752" y="14" width="96" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f43f5e" stroke-width="1.4"></rect>
+      <text x="800" y="34" fill="var(--text-primary)">PaymentProc</text>
+      <line x1="800" y1="46" x2="800" y2="348" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <!-- Entry Frame -->
+    <rect x="18" y="58" width="585" height="126" rx="8" fill="rgba(139,92,246,0.06)" stroke="#8b5cf6" stroke-dasharray="5 3"></rect>
+    <text x="28" y="73" fill="#8b5cf6" font-family="var(--font-mono)" font-size="9.5" font-weight="700">ENTRY FLOW [inside entryLock]</text>
+
+    <g font-family="var(--font-mono)" font-size="9.3">
+      <line x1="72" y1="90" x2="226" y2="90" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#pl-seq-arrow)"></line>
+      <text x="150" y="84" text-anchor="middle" fill="#22d3ee">1. parkVehicle(v, gate)</text>
+
+      <line x1="230" y1="114" x2="389" y2="114" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#pl-seq-arrow)"></line>
+      <text x="311" y="108" text-anchor="middle" fill="var(--text-secondary)">2. findSpot(floors, type)</text>
+
+      <line x1="393" y1="134" x2="234" y2="134" stroke="#10b981" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#pl-seq-ret)"></line>
+      <text x="311" y="129" text-anchor="middle" fill="#10b981">3. Optional(F1-C1)</text>
+
+      <line x1="230" y1="156" x2="544" y2="156" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#pl-seq-arrow)"></line>
+      <text x="387" y="150" text-anchor="middle" fill="var(--text-secondary)">4. tryOccupy(v) + decrementAvailable()</text>
+
+      <line x1="230" y1="175" x2="76" y2="175" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#pl-seq-ret)"></line>
+      <text x="150" y="170" text-anchor="middle" fill="#10b981">5. ParkingTicket(TKT-101)</text>
+    </g>
+
+    <!-- Exit Frame -->
+    <rect x="18" y="198" width="830" height="142" rx="8" fill="rgba(16,185,129,0.05)" stroke="#10b981" stroke-dasharray="5 3"></rect>
+    <text x="28" y="213" fill="#10b981" font-family="var(--font-mono)" font-size="9.5" font-weight="700">EXIT FLOW [payment outside entryLock]</text>
+
+    <g font-family="var(--font-mono)" font-size="9.3">
+      <line x1="72" y1="230" x2="226" y2="230" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#pl-seq-arrow)"></line>
+      <text x="150" y="224" text-anchor="middle" fill="#22d3ee">6. exitVehicle(TKT-101, UPI)</text>
+
+      <line x1="230" y1="252" x2="684" y2="252" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#pl-seq-arrow)"></line>
+      <text x="458" y="246" text-anchor="middle" fill="var(--text-secondary)">7. calculateFee(CAR, entry, exit)</text>
+
+      <line x1="688" y1="270" x2="234" y2="270" stroke="#10b981" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#pl-seq-ret)"></line>
+      <text x="458" y="265" text-anchor="middle" fill="#10b981">8. ₹120.00</text>
+
+      <line x1="230" y1="292" x2="796" y2="292" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#pl-seq-arrow)"></line>
+      <text x="515" y="286" text-anchor="middle" fill="var(--text-secondary)">9. processPayment(TKT-101, ₹120.00, UPI)</text>
+
+      <line x1="230" y1="314" x2="544" y2="314" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#pl-seq-arrow)"></line>
+      <text x="387" y="308" text-anchor="middle" fill="var(--text-secondary)">10. removeTicket + release() + incrementAvailable()</text>
+
+      <line x1="230" y1="331" x2="76" y2="331" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#pl-seq-ret)"></line>
+      <text x="150" y="326" text-anchor="middle" fill="#10b981">11. PaymentReceipt(RCP-1)</text>
+    </g>
+  </svg>
+</div>
+
+<ol>
+  <li><strong>Duplicate check &amp; lock:</strong> <code>parkVehicle</code> acquires <code>entryLock</code>, verifies the plate isn't already in <code>plateToTicketId</code>, and asks <code>SpotAllocationStrategy</code> for a compatible bay.</li>
+  <li><strong>Atomic claim:</strong> Calling <code>spot.tryOccupy(vehicle)</code> performs an <code>AtomicBoolean</code> CAS flip from <code>false → true</code>. Only after success does <code>floor.decrementAvailable()</code> run and <code>ParkingTicket</code> enter both concurrent maps.</li>
+  <li><strong>Lock-free fee &amp; charge:</strong> On exit, <code>exitVehicle</code> validates the ticket from <code>activeTickets</code>, computes the fee, and invokes <code>PaymentProcessor</code> <em>without</em> holding <code>entryLock</code>.</li>
+  <li><strong>Single-winner settlement:</strong> <code>activeTickets.remove(ticketId, ticket)</code> ensures that even if two exit kiosks submit the same QR code simultaneously, only <strong>one</strong> thread releases the spot and increments floor counts.</li>
+</ol>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> State Management — Spot &amp; Ticket Lifecycles</h2>
+
+<p>Parking Lot states are intentionally lean (2 states per entity), so we do <strong>not</strong> force the Gang of Four State Pattern here — simple atomic transitions and guard clauses are cleaner and easier to maintain. See <a href="#/chapter/uml/state-diagrams">UML State Diagrams</a> for when full FSM classes pay off.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Entity</th><th>Current State</th><th>Event / Action</th><th>Next State</th><th>Guard &amp; Invalid Behavior</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>ParkingSpot</code></td><td><code>FREE</code></td><td><code>tryOccupy(vehicle)</code></td><td><code>OCCUPIED</code></td><td><code>canFit(vehicle.type())</code> must be true; CAS returns <code>false</code> if another thread won.</td></tr>
+      <tr><td><code>ParkingSpot</code></td><td><code>OCCUPIED</code></td><td><code>tryOccupy(vehicle)</code></td><td><code>OCCUPIED</code></td><td>Rejected — returns <code>false</code> without overwriting parked vehicle.</td></tr>
+      <tr><td><code>ParkingSpot</code></td><td><code>OCCUPIED</code></td><td><code>release()</code></td><td><code>FREE</code></td><td>Clears <code>parkedVehicle</code> first, then flips <code>occupied</code> to <code>false</code>.</td></tr>
+      <tr><td><code>ParkingSpot</code></td><td><code>FREE</code></td><td><code>release()</code></td><td><code>FREE</code></td><td>Idempotent no-op returning <code>Optional.empty()</code> (never double-increments count!).</td></tr>
+      <tr><td><code>ParkingTicket</code></td><td><code>ACTIVE</code></td><td><code>exitVehicle()</code> + payment OK</td><td><code>PAID</code></td><td>Atomically removed from <code>activeTickets</code>; records <code>exitTime</code> &amp; <code>amountPaid</code>.</td></tr>
+      <tr><td><code>ParkingTicket</code></td><td><code>ACTIVE</code></td><td><code>exitVehicle()</code> + payment FAIL</td><td><code>ACTIVE</code></td><td>Throws <code>PaymentFailedException</code>; ticket stays active and spot remains occupied.</td></tr>
+      <tr><td><code>ParkingTicket</code></td><td><code>PAID</code></td><td><code>exitVehicle()</code> (duplicate)</td><td><code>PAID</code></td><td>Throws <code>InvalidTicketException("Ticket already settled or unknown")</code>.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<p>Everything below is 100% pure Java 17 standard library organized into clean sub-packages under <code>com.sda.parking</code>. Switch tabs to inspect every file, followed by exact verified console output.</p>
+
+<div class="code-block" data-lang="bash">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">text</span><span>Package Structure — com.sda.parking</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>com/sda/parking/
+├── model/       VehicleType, SpotType, TicketStatus, PaymentMethod, PaymentStatus,
+│                Vehicle, EntryGate, ExitGate, PaymentReceipt,
+│                ParkingSpot, ParkingFloor, ParkingTicket
+├── exception/   ParkingLotFullException, InvalidTicketException, PaymentFailedException
+├── strategy/    SpotAllocationStrategy, BestFitNearestFloorStrategy, FirstAvailableStrategy,
+│                PricingStrategy, HourlyPricingStrategy, FlatDailyPricingStrategy,
+│                PaymentProcessor, DefaultPaymentProcessor
+├── service/     AvailabilityBoard, ParkingLotService
+└── ParkingLotDemo.java</code></pre>
+</div>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="pl-model">1. Model &amp; Exceptions</button>
+    <button type="button" class="tab-btn" data-tab="pl-entities">2. Spot, Floor &amp; Ticket</button>
+    <button type="button" class="tab-btn" data-tab="pl-strategies">3. Strategies &amp; Payment</button>
+    <button type="button" class="tab-btn" data-tab="pl-service">4. Service &amp; Board</button>
+    <button type="button" class="tab-btn" data-tab="pl-demo">5. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="pl-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>model/EnumsAndRecords.java + exception/*</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.parking.model;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.Objects;
+
+public enum VehicleType {
+    MOTORCYCLE(1),
+    CAR(2),
+    TRUCK(3);
+
+    private final int sizeRank;
+
+    VehicleType(int sizeRank) {
+        this.sizeRank = sizeRank;
+    }
+
+    public int getSizeRank() {
+        return sizeRank;
+    }
+}
+
+public enum SpotType {
+    MOTO(1),
+    CAR(2),
+    TRUCK(3);
+
+    private final int sizeRank;
+
+    SpotType(int sizeRank) {
+        this.sizeRank = sizeRank;
+    }
+
+    public boolean canFit(VehicleType vehicleType) {
+        return this.sizeRank &gt;= vehicleType.getSizeRank();
+    }
+
+    public int fitWasteScore(VehicleType vehicleType) {
+        return this.sizeRank - vehicleType.getSizeRank(); // 0 = exact fit
+    }
+}
+
+public enum TicketStatus { ACTIVE, PAID }
+public enum PaymentMethod { CASH, CARD, UPI }
+public enum PaymentStatus { SUCCESS, FAILED }
+
+public record Vehicle(String licensePlate, VehicleType type) {
+    public Vehicle {
+        if (licensePlate == null || licensePlate.isBlank()) {
+            throw new IllegalArgumentException("License plate must not be blank");
+        }
+        licensePlate = licensePlate.trim().toUpperCase();
+        Objects.requireNonNull(type, "Vehicle type must not be null");
+    }
+}
+
+public record EntryGate(String gateId) {
+    public EntryGate {
+        if (gateId == null || gateId.isBlank()) {
+            throw new IllegalArgumentException("Entry gate ID must not be blank");
+        }
+    }
+}
+
+public record ExitGate(String gateId) {
+    public ExitGate {
+        if (gateId == null || gateId.isBlank()) {
+            throw new IllegalArgumentException("Exit gate ID must not be blank");
+        }
+    }
+}
+
+public record PaymentReceipt(
+        String receiptId,
+        String ticketId,
+        BigDecimal amount,
+        PaymentMethod method,
+        PaymentStatus status,
+        Instant paidAt
+) {}
+
+// --- package com.sda.parking.exception ---
+public class ParkingLotFullException extends RuntimeException {
+    public ParkingLotFullException(String message) { super(message); }
+}
+
+public class InvalidTicketException extends RuntimeException {
+    public InvalidTicketException(String message) { super(message); }
+}
+
+public class PaymentFailedException extends RuntimeException {
+    public PaymentFailedException(String message) { super(message); }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="pl-entities">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>model/ParkingSpot.java, ParkingFloor.java, ParkingTicket.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.parking.model;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.Collections;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class ParkingSpot {
+    private final String spotId;
+    private final int floorNumber;
+    private final SpotType type;
+    private final AtomicBoolean occupied = new AtomicBoolean(false);
+    private volatile Vehicle parkedVehicle;
+
+    public ParkingSpot(String spotId, int floorNumber, SpotType type) {
+        this.spotId = Objects.requireNonNull(spotId);
+        this.floorNumber = floorNumber;
+        this.type = Objects.requireNonNull(type);
+    }
+
+    public boolean canFit(VehicleType vehicleType) {
+        return type.canFit(vehicleType);
+    }
+
+    public boolean tryOccupy(Vehicle vehicle) {
+        Objects.requireNonNull(vehicle);
+        if (!canFit(vehicle.type())) {
+            return false;
+        }
+        if (occupied.compareAndSet(false, true)) {
+            this.parkedVehicle = vehicle;
+            return true;
+        }
+        return false;
+    }
+
+    public Optional&lt;Vehicle&gt; release() {
+        Vehicle previous = this.parkedVehicle;
+        this.parkedVehicle = null;
+        if (occupied.compareAndSet(true, false)) {
+            return Optional.ofNullable(previous);
+        }
+        return Optional.empty();
+    }
+
+    public String getSpotId() { return spotId; }
+    public int getFloorNumber() { return floorNumber; }
+    public SpotType getType() { return type; }
+    public boolean isOccupied() { return occupied.get(); }
+    public Optional&lt;Vehicle&gt; getParkedVehicle() { return Optional.ofNullable(parkedVehicle); }
+}
+
+public class ParkingFloor {
+    private final int floorNumber;
+    private final List&lt;ParkingSpot&gt; spots;
+    private final Map&lt;SpotType, AtomicInteger&gt; availableCounts;
+
+    public ParkingFloor(int floorNumber, List&lt;ParkingSpot&gt; spots) {
+        this.floorNumber = floorNumber;
+        this.spots = List.copyOf(spots);
+        this.availableCounts = new EnumMap&lt;&gt;(SpotType.class);
+        for (SpotType type : SpotType.values()) {
+            availableCounts.put(type, new AtomicInteger(0));
+        }
+        for (ParkingSpot spot : this.spots) {
+            if (!spot.isOccupied()) {
+                availableCounts.get(spot.getType()).incrementAndGet();
+            }
+        }
+    }
+
+    public int getFloorNumber() { return floorNumber; }
+    public List&lt;ParkingSpot&gt; getSpots() { return Collections.unmodifiableList(spots); }
+    public int getAvailableCount(SpotType type) { return availableCounts.get(type).get(); }
+    public void decrementAvailable(SpotType type) { availableCounts.get(type).decrementAndGet(); }
+    public void incrementAvailable(SpotType type) { availableCounts.get(type).incrementAndGet(); }
+}
+
+public class ParkingTicket {
+    private final String ticketId;
+    private final String licensePlate;
+    private final VehicleType vehicleType;
+    private final String spotId;
+    private final int floorNumber;
+    private final String entryGateId;
+    private final Instant entryTime;
+
+    private volatile Instant exitTime;
+    private volatile BigDecimal amountPaid;
+    private volatile TicketStatus status;
+
+    public ParkingTicket(String ticketId, Vehicle vehicle, ParkingSpot spot,
+                         EntryGate gate, Instant entryTime) {
+        this.ticketId = Objects.requireNonNull(ticketId);
+        this.licensePlate = vehicle.licensePlate();
+        this.vehicleType = vehicle.type();
+        this.spotId = spot.getSpotId();
+        this.floorNumber = spot.getFloorNumber();
+        this.entryGateId = gate.gateId();
+        this.entryTime = Objects.requireNonNull(entryTime);
+        this.status = TicketStatus.ACTIVE;
+    }
+
+    public synchronized void markPaid(Instant exitTime, BigDecimal amount) {
+        if (this.status == TicketStatus.PAID) {
+            throw new IllegalStateException("Ticket already paid: " + ticketId);
+        }
+        this.exitTime = Objects.requireNonNull(exitTime);
+        this.amountPaid = Objects.requireNonNull(amount);
+        this.status = TicketStatus.PAID;
+    }
+
+    public String getTicketId() { return ticketId; }
+    public String getLicensePlate() { return licensePlate; }
+    public VehicleType getVehicleType() { return vehicleType; }
+    public String getSpotId() { return spotId; }
+    public int getFloorNumber() { return floorNumber; }
+    public String getEntryGateId() { return entryGateId; }
+    public Instant getEntryTime() { return entryTime; }
+    public Instant getExitTime() { return exitTime; }
+    public BigDecimal getAmountPaid() { return amountPaid; }
+    public TicketStatus getStatus() { return status; }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="pl-strategies">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>strategy/* — Allocation, Pricing &amp; Payment</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.parking.strategy;
+
+import com.sda.parking.model.ParkingFloor;
+import com.sda.parking.model.ParkingSpot;
+import com.sda.parking.model.PaymentMethod;
+import com.sda.parking.model.PaymentReceipt;
+import com.sda.parking.model.PaymentStatus;
+import com.sda.parking.model.VehicleType;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicLong;
+
+public interface SpotAllocationStrategy {
+    Optional&lt;ParkingSpot&gt; findSpot(List&lt;ParkingFloor&gt; floors, VehicleType vehicleType);
+}
+
+public class BestFitNearestFloorStrategy implements SpotAllocationStrategy {
+    @Override
+    public Optional&lt;ParkingSpot&gt; findSpot(List&lt;ParkingFloor&gt; floors, VehicleType vehicleType) {
+        return floors.stream()
+                .flatMap(floor -&gt; floor.getSpots().stream())
+                .filter(spot -&gt; !spot.isOccupied() &amp;&amp; spot.canFit(vehicleType))
+                .min(Comparator
+                        .comparingInt((ParkingSpot s) -&gt; s.getType().fitWasteScore(vehicleType))
+                        .thenComparingInt(ParkingSpot::getFloorNumber)
+                        .thenComparing(ParkingSpot::getSpotId));
+    }
+}
+
+public class FirstAvailableStrategy implements SpotAllocationStrategy {
+    @Override
+    public Optional&lt;ParkingSpot&gt; findSpot(List&lt;ParkingFloor&gt; floors, VehicleType vehicleType) {
+        for (ParkingFloor floor : floors) {
+            for (ParkingSpot spot : floor.getSpots()) {
+                if (!spot.isOccupied() &amp;&amp; spot.canFit(vehicleType)) {
+                    return Optional.of(spot);
+                }
+            }
+        }
+        return Optional.empty();
+    }
+}
+
+public interface PricingStrategy {
+    BigDecimal calculateFee(VehicleType vehicleType, Instant entryTime, Instant exitTime);
+}
+
+public class HourlyPricingStrategy implements PricingStrategy {
+    private final Map&lt;VehicleType, BigDecimal&gt; hourlyRates;
+
+    public HourlyPricingStrategy(Map&lt;VehicleType, BigDecimal&gt; rates) {
+        this.hourlyRates = new EnumMap&lt;&gt;(rates);
+    }
+
+    @Override
+    public BigDecimal calculateFee(VehicleType vehicleType, Instant entryTime, Instant exitTime) {
+        if (exitTime.isBefore(entryTime)) {
+            throw new IllegalArgumentException("Exit time cannot precede entry time");
+        }
+        long minutes = Duration.between(entryTime, exitTime).toMinutes();
+        long billedHours = Math.max(1L, (minutes + 59L) / 60L);
+        BigDecimal rate = hourlyRates.get(vehicleType);
+        return rate.multiply(BigDecimal.valueOf(billedHours)).setScale(2, RoundingMode.HALF_UP);
+    }
+}
+
+public class FlatDailyPricingStrategy implements PricingStrategy {
+    private final Map&lt;VehicleType, BigDecimal&gt; dailyRates;
+
+    public FlatDailyPricingStrategy(Map&lt;VehicleType, BigDecimal&gt; dailyRates) {
+        this.dailyRates = new EnumMap&lt;&gt;(dailyRates);
+    }
+
+    @Override
+    public BigDecimal calculateFee(VehicleType vehicleType, Instant entryTime, Instant exitTime) {
+        if (exitTime.isBefore(entryTime)) {
+            throw new IllegalArgumentException("Exit time cannot precede entry time");
+        }
+        long minutes = Duration.between(entryTime, exitTime).toMinutes();
+        long billedDays = Math.max(1L, (minutes + 1439L) / 1440L);
+        return dailyRates.get(vehicleType).multiply(BigDecimal.valueOf(billedDays))
+                .setScale(2, RoundingMode.HALF_UP);
+    }
+}
+
+public interface PaymentProcessor {
+    PaymentReceipt processPayment(String ticketId, BigDecimal amount, PaymentMethod method, Instant paidAt);
+}
+
+public class DefaultPaymentProcessor implements PaymentProcessor {
+    private final AtomicLong receiptSeq = new AtomicLong(1);
+
+    @Override
+    public PaymentReceipt processPayment(String ticketId, BigDecimal amount,
+                                         PaymentMethod method, Instant paidAt) {
+        if (amount.signum() &lt;= 0) {
+            return new PaymentReceipt("FAILED", ticketId, amount, method, PaymentStatus.FAILED, paidAt);
+        }
+        String receiptId = "RCP-" + receiptSeq.getAndIncrement();
+        return new PaymentReceipt(receiptId, ticketId, amount, method, PaymentStatus.SUCCESS, paidAt);
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="pl-service">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>service/AvailabilityBoard.java &amp; ParkingLotService.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.parking.service;
+
+import com.sda.parking.exception.InvalidTicketException;
+import com.sda.parking.exception.ParkingLotFullException;
+import com.sda.parking.exception.PaymentFailedException;
+import com.sda.parking.model.EntryGate;
+import com.sda.parking.model.ExitGate;
+import com.sda.parking.model.ParkingFloor;
+import com.sda.parking.model.ParkingSpot;
+import com.sda.parking.model.ParkingTicket;
+import com.sda.parking.model.PaymentMethod;
+import com.sda.parking.model.PaymentReceipt;
+import com.sda.parking.model.PaymentStatus;
+import com.sda.parking.model.SpotType;
+import com.sda.parking.model.Vehicle;
+import com.sda.parking.strategy.PaymentProcessor;
+import com.sda.parking.strategy.PricingStrategy;
+import com.sda.parking.strategy.SpotAllocationStrategy;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantLock;
+
+public class AvailabilityBoard {
+    private final List&lt;ParkingFloor&gt; floors;
+
+    public AvailabilityBoard(List&lt;ParkingFloor&gt; floors) {
+        this.floors = List.copyOf(floors);
+    }
+
+    public String formatSnapshot() {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i &lt; floors.size(); i++) {
+            ParkingFloor floor = floors.get(i);
+            if (i &gt; 0) sb.append(" | ");
+            sb.append("F").append(floor.getFloorNumber()).append("[")
+              .append("MOTO=").append(floor.getAvailableCount(SpotType.MOTO))
+              .append(", CAR=").append(floor.getAvailableCount(SpotType.CAR))
+              .append(", TRUCK=").append(floor.getAvailableCount(SpotType.TRUCK))
+              .append("]");
+        }
+        return sb.toString();
+    }
+}
+
+public class ParkingLotService {
+    private final List&lt;ParkingFloor&gt; floors;
+    private final Map&lt;String, ParkingSpot&gt; spotsById = new HashMap&lt;&gt;();
+    private final Map&lt;Integer, ParkingFloor&gt; floorsByNumber = new HashMap&lt;&gt;();
+
+    private final ConcurrentHashMap&lt;String, ParkingTicket&gt; activeTickets = new ConcurrentHashMap&lt;&gt;();
+    private final ConcurrentHashMap&lt;String, String&gt; plateToTicketId = new ConcurrentHashMap&lt;&gt;();
+    private final ReentrantLock entryLock = new ReentrantLock(true);
+    private final AtomicLong ticketSeq = new AtomicLong(101);
+
+    private volatile SpotAllocationStrategy allocationStrategy;
+    private volatile PricingStrategy pricingStrategy;
+    private final PaymentProcessor paymentProcessor;
+    private final AvailabilityBoard availabilityBoard;
+
+    public ParkingLotService(List&lt;ParkingFloor&gt; floors,
+                             SpotAllocationStrategy allocationStrategy,
+                             PricingStrategy pricingStrategy,
+                             PaymentProcessor paymentProcessor) {
+        this.floors = List.copyOf(floors);
+        this.allocationStrategy = Objects.requireNonNull(allocationStrategy);
+        this.pricingStrategy = Objects.requireNonNull(pricingStrategy);
+        this.paymentProcessor = Objects.requireNonNull(paymentProcessor);
+        this.availabilityBoard = new AvailabilityBoard(this.floors);
+        for (ParkingFloor floor : this.floors) {
+            floorsByNumber.put(floor.getFloorNumber(), floor);
+            for (ParkingSpot spot : floor.getSpots()) {
+                spotsById.put(spot.getSpotId(), spot);
+            }
+        }
+    }
+
+    public ParkingTicket parkVehicle(Vehicle vehicle, EntryGate gate, Instant entryTime) {
+        entryLock.lock();
+        try {
+            if (plateToTicketId.containsKey(vehicle.licensePlate())) {
+                throw new IllegalStateException(
+                        "Vehicle already parked: " + vehicle.licensePlate());
+            }
+            ParkingSpot spot = allocationStrategy.findSpot(floors, vehicle.type())
+                    .orElseThrow(() -&gt; new ParkingLotFullException(
+                            "No compatible spot available for " + vehicle.type()));
+
+            if (!spot.tryOccupy(vehicle)) {
+                throw new ParkingLotFullException("Spot contention occurred on " + spot.getSpotId());
+            }
+            floorsByNumber.get(spot.getFloorNumber()).decrementAvailable(spot.getType());
+
+            String ticketId = "TKT-" + ticketSeq.getAndIncrement();
+            ParkingTicket ticket = new ParkingTicket(ticketId, vehicle, spot, gate, entryTime);
+            activeTickets.put(ticketId, ticket);
+            plateToTicketId.put(vehicle.licensePlate(), ticketId);
+            return ticket;
+        } finally {
+            entryLock.unlock();
+        }
+    }
+
+    public PaymentReceipt exitVehicle(String ticketId, ExitGate gate,
+                                      PaymentMethod method, Instant exitTime) {
+        ParkingTicket ticket = activeTickets.get(ticketId);
+        if (ticket == null) {
+            throw new InvalidTicketException("Unknown or already settled ticket: " + ticketId);
+        }
+
+        // Compute fee and charge gateway OUTSIDE entryLock to keep entry gates fast.
+        BigDecimal fee = pricingStrategy.calculateFee(
+                ticket.getVehicleType(), ticket.getEntryTime(), exitTime);
+        PaymentReceipt receipt = paymentProcessor.processPayment(ticketId, fee, method, exitTime);
+        if (receipt.status() != PaymentStatus.SUCCESS) {
+            throw new PaymentFailedException("Payment failed for ticket: " + ticketId);
+        }
+
+        // Atomic single-winner settlement prevents double-release on concurrent exit scans.
+        if (!activeTickets.remove(ticketId, ticket)) {
+            throw new InvalidTicketException("Ticket already settled concurrently: " + ticketId);
+        }
+        plateToTicketId.remove(ticket.getLicensePlate(), ticketId);
+        ticket.markPaid(exitTime, fee);
+
+        ParkingSpot spot = spotsById.get(ticket.getSpotId());
+        if (spot.release().isPresent()) {
+            floorsByNumber.get(spot.getFloorNumber()).incrementAvailable(spot.getType());
+        }
+        return receipt;
+    }
+
+    public void setAllocationStrategy(SpotAllocationStrategy strategy) {
+        this.allocationStrategy = Objects.requireNonNull(strategy);
+    }
+
+    public void setPricingStrategy(PricingStrategy strategy) {
+        this.pricingStrategy = Objects.requireNonNull(strategy);
+    }
+
+    public AvailabilityBoard getAvailabilityBoard() {
+        return availabilityBoard;
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="pl-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>ParkingLotDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.parking;
+
+import com.sda.parking.model.*;
+import com.sda.parking.service.ParkingLotService;
+import com.sda.parking.strategy.*;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+
+public class ParkingLotDemo {
+    public static void main(String[] args) throws InterruptedException {
+        ParkingFloor f1 = new ParkingFloor(1, List.of(
+                new ParkingSpot("F1-M1", 1, SpotType.MOTO),
+                new ParkingSpot("F1-C1", 1, SpotType.CAR),
+                new ParkingSpot("F1-C2", 1, SpotType.CAR),
+                new ParkingSpot("F1-T1", 1, SpotType.TRUCK)
+        ));
+        ParkingFloor f2 = new ParkingFloor(2, List.of(
+                new ParkingSpot("F2-M1", 2, SpotType.MOTO),
+                new ParkingSpot("F2-C1", 2, SpotType.CAR),
+                new ParkingSpot("F2-C2", 2, SpotType.CAR),
+                new ParkingSpot("F2-T1", 2, SpotType.TRUCK)
+        ));
+
+        PricingStrategy hourly = new HourlyPricingStrategy(Map.of(
+                VehicleType.MOTORCYCLE, new BigDecimal("20"),
+                VehicleType.CAR, new BigDecimal("40"),
+                VehicleType.TRUCK, new BigDecimal("80")
+        ));
+        ParkingLotService lot = new ParkingLotService(
+                List.of(f1, f2),
+                new BestFitNearestFloorStrategy(),
+                hourly,
+                new DefaultPaymentProcessor()
+        );
+
+        EntryGate en1 = new EntryGate("EN-1");
+        EntryGate en2 = new EntryGate("EN-2");
+        ExitGate ex1 = new ExitGate("EX-1");
+        Instant t0 = Instant.parse("2026-01-15T09:00:00Z");
+
+        ParkingTicket t1 = lot.parkVehicle(new Vehicle("KA-01-M-100", VehicleType.MOTORCYCLE), en1, t0);
+        ParkingTicket t2 = lot.parkVehicle(new Vehicle("KA-01-C-200", VehicleType.CAR), en1, t0.plusSeconds(600));
+        ParkingTicket t3 = lot.parkVehicle(new Vehicle("KA-01-M-300", VehicleType.MOTORCYCLE), en2, t0.plusSeconds(900));
+        ParkingTicket t4 = lot.parkVehicle(new Vehicle("KA-01-T-400", VehicleType.TRUCK), en1, t0.plusSeconds(1200));
+        ParkingTicket t5 = lot.parkVehicle(new Vehicle("KA-01-C-500", VehicleType.CAR), en2, t0.plusSeconds(1500));
+
+        System.out.println(t1.getTicketId() + " -&gt; " + t1.getSpotId() + " (" + t1.getLicensePlate() + ")");
+        System.out.println(t2.getTicketId() + " -&gt; " + t2.getSpotId() + " (" + t2.getLicensePlate() + ")");
+        System.out.println(t3.getTicketId() + " -&gt; " + t3.getSpotId() + " (" + t3.getLicensePlate() + ")");
+        System.out.println(t4.getTicketId() + " -&gt; " + t4.getSpotId() + " (" + t4.getLicensePlate() + ")");
+        System.out.println(t5.getTicketId() + " -&gt; " + t5.getSpotId() + " (" + t5.getLicensePlate() + ")");
+        System.out.println("Board: " + lot.getAvailabilityBoard().formatSnapshot());
+
+        try {
+            lot.parkVehicle(new Vehicle("KA-01-C-200", VehicleType.CAR), en1, t0.plusSeconds(1800));
+        } catch (IllegalStateException e) {
+            System.out.println("Duplicate rejected: " + e.getMessage());
+        }
+
+        // Exit TKT-102 after 2h 20m (140 mins -&gt; 3 billed hours * 40 = 120.00)
+        PaymentReceipt rcpt = lot.exitVehicle(t2.getTicketId(), ex1, PaymentMethod.UPI, t0.plusSeconds(9000));
+        System.out.println("Exit " + rcpt.ticketId() + ": " + rcpt.receiptId()
+                + " | INR " + rcpt.amount() + " | " + rcpt.method() + " | " + rcpt.status());
+        System.out.println("Board after exit: " + lot.getAvailabilityBoard().formatSnapshot());
+
+        // Switch strategy at runtime and simulate 2 concurrent cars entering simultaneously
+        lot.setAllocationStrategy(new FirstAvailableStrategy());
+        CountDownLatch ready = new CountDownLatch(2);
+        CountDownLatch start = new CountDownLatch(1);
+        Set&lt;String&gt; assignedSpots = ConcurrentHashMap.newKeySet();
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        for (int i = 1; i &lt;= 2; i++) {
+            final String plate = "KA-02-C-60" + i;
+            pool.submit(() -&gt; {
+                ready.countDown();
+                try {
+                    start.await();
+                    ParkingTicket tk = lot.parkVehicle(new Vehicle(plate, VehicleType.CAR), en1, t0.plusSeconds(9600));
+                    assignedSpots.add(tk.getSpotId());
+                } catch (InterruptedException ignored) {
+                    Thread.currentThread().interrupt();
+                }
+            });
+        }
+        ready.await();
+        start.countDown();
+        pool.shutdown();
+        pool.awaitTermination(5, TimeUnit.SECONDS);
+        System.out.println("Concurrent unique spots assigned: " + assignedSpots.size());
+        System.out.println("Final board: " + lot.getAvailabilityBoard().formatSnapshot());
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>TKT-101 -&gt; F1-M1 (KA-01-M-100)
+TKT-102 -&gt; F1-C1 (KA-01-C-200)
+TKT-103 -&gt; F2-M1 (KA-01-M-300)
+TKT-104 -&gt; F1-T1 (KA-01-T-400)
+TKT-105 -&gt; F1-C2 (KA-01-C-500)
+Board: F1[MOTO=0, CAR=0, TRUCK=0] | F2[MOTO=0, CAR=2, TRUCK=1]
+Duplicate rejected: Vehicle already parked: KA-01-C-200
+Exit TKT-102: RCP-1 | INR 120.00 | UPI | SUCCESS
+Board after exit: F1[MOTO=0, CAR=1, TRUCK=0] | F2[MOTO=0, CAR=2, TRUCK=1]
+Concurrent unique spots assigned: 2
+Final board: F1[MOTO=0, CAR=0, TRUCK=0] | F2[MOTO=0, CAR=1, TRUCK=1]</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong>Best-Fit Spillover Check (<code>TKT-103</code>):</strong> When motorcycle <code>KA-01-M-300</code> arrives at <code>09:15</code>, <code>F1-M1</code> is already taken. Because <code>BestFitNearestFloorStrategy</code> ranks by <code>fitWasteScore(MOTORCYCLE)</code> <em>first</em>, <code>F2-M1</code> (score <code>0</code>) beats <code>F1-C2</code> (score <code>1</code>), preserving Floor 1's car bay for <code>KA-01-C-500</code>!</li>
+  <li><strong>Duplicate Entry Guard:</strong> Calling <code>parkVehicle("KA-01-C-200")</code> finds the plate inside <code>plateToTicketId</code> under <code>entryLock</code> and fails fast with <code>IllegalStateException</code> before touching any spot or incrementing <code>ticketSeq</code>.</li>
+  <li><strong>Exact Exit Duration Math (<code>TKT-102</code>):</strong> Entry was <code>t0 + 600s</code> (<code>09:10</code>) and exit was <code>t0 + 9000s</code> (<code>11:30</code>). Elapsed = <code>8400s = 140 min</code>. Formula <code>(140 + 59) / 60 = 3</code> billed hours × <code>₹40 = ₹120.00</code>.</li>
+  <li><strong>Concurrent Two-Thread Entry:</strong> Both threads release simultaneously at <code>start.countDown()</code>. The fair <code>ReentrantLock(true)</code> admits Thread A first (claims <code>F1-C1</code>) and Thread B second (claims <code>F2-C1</code>), yielding <code>assignedSpots.size() == 2</code> and leaving exactly <code>F2[CAR=1, TRUCK=1]</code> free.</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Principle</th><th>Exact Application in This Design</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong><a href="#/chapter/solid/srp">SRP</a></strong></td><td><code>ParkingSpot</code> manages occupancy invariants, <code>PricingStrategy</code> owns fee math, <code>AvailabilityBoard</code> handles display formatting, and <code>ParkingLotService</code> strictly orchestrates workflow.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/ocp">OCP</a></strong></td><td>Adding <code>WeekendSurgePricingStrategy</code> or <code>NearestToGateStrategy</code> adds a new class implementing an interface — zero edits inside <code>ParkingLotService</code>.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/lsp">LSP</a></strong></td><td>Both <code>BestFitNearestFloorStrategy</code> and <code>FirstAvailableStrategy</code> return <code>Optional.empty()</code> when full without throwing unexpected exceptions or breaking callers.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/isp">ISP</a></strong></td><td>Pricing, allocation, and payment are three lean single-method interfaces rather than one bloated <code>ParkingPolicy</code> contract.</td></tr>
+      <tr><td><strong><a href="#/chapter/solid/dip">DIP</a></strong></td><td><code>ParkingLotService</code> depends purely on interfaces (<code>SpotAllocationStrategy</code>, <code>PricingStrategy</code>, <code>PaymentProcessor</code>) via constructor injection, enabling effortless test stubs.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used (and Avoided!)</h2>
+
+<ul>
+  <li><strong>Strategy Pattern (Used):</strong> Applied to <code>SpotAllocationStrategy</code> and <code>PricingStrategy</code> because both policies genuinely vary by lot, time of day, and business rules (<a href="#/chapter/design-patterns/strategy">deep dive</a>).</li>
+  <li><strong>Dependency Injection / Ports &amp; Adapters (Used):</strong> <code>PaymentProcessor</code> isolates external payment gateways from domain orchestration.</li>
+  <li><strong>Singleton (Deliberately NOT Forced):</strong> Making <code>ParkingLotService</code> a global Singleton breaks unit test isolation and prevents managing multiple independent parking garages in the same JVM. Pass instances explicitly via constructor injection or Spring beans instead.</li>
+  <li><strong>State Pattern (Deliberately NOT Forced):</strong> With only two trivial states (<code>FREE</code>/<code>OCCUPIED</code>, <code>ACTIVE</code>/<code>PAID</code>), creating 4 state classes would add pure boilerplate over <code>AtomicBoolean</code> and <code>TicketStatus</code>.</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility — Adding New Requirements</h2>
+
+<ul>
+  <li><strong>EV Charging Spots:</strong> Add <code>EV_CAR</code> to <code>VehicleType</code> and <code>EV</code> to <code>SpotType</code> (or compose a <code>Set&lt;SpotFeature&gt;</code> like <code>EV_CHARGER</code>, <code>COVERED</code>, <code>ACCESSIBLE</code> so spots stay orthogonal without enum explosion), then add a new <code>PricingStrategy</code> that adds a flat charging surcharge.</li>
+  <li><strong>Nearest-to-Gate Allocation:</strong> Pass <code>EntryGate</code> into <code>findSpot(floors, vehicleType, gate)</code> and store pre-computed distances inside a <code>Map&lt;String, PriorityQueue&lt;ParkingSpot&gt;&gt;</code> keyed by gate ID + spot type for <code>O(log N)</code> lookup.</li>
+  <li><strong>Dynamic Weekend / Surge Pricing:</strong> Wrap any base <code>PricingStrategy</code> using a Decorator (e.g., <code>SurgePricingDecorator(base, 1.5)</code>) implementing <code>PricingStrategy</code> — zero changes to <code>ParkingLotService</code>!</li>
+  <li><strong>Lost Ticket Penalty:</strong> Add an overloaded <code>settleLostTicket(licensePlate, gate, method, exitTime)</code> looking up <code>plateToTicketId</code> and billing a configured flat penalty.</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Test Scenario</th><th>Input / Setup</th><th>Expected Outcome</th><th>Guard / Mechanism</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Full lot rejection</td><td>All compatible spots occupied; new <code>TRUCK</code> arrives</td><td>Throws <code>ParkingLotFullException</code>; ticket seq unchanged</td><td><code>Optional.orElseThrow</code></td></tr>
+      <tr><td>Moto spillover</td><td>All <code>MOTO</code> spots occupied; <code>CAR</code> spot free</td><td>Moto assigned to <code>CAR</code> spot; counter decrements <code>CAR</code></td><td><code>SpotType.canFit()</code></td></tr>
+      <tr><td>Truck rejected from car bay</td><td>Only <code>MOTO</code> and <code>CAR</code> bays free</td><td>Throws <code>ParkingLotFullException</code></td><td><code>sizeRank</code> comparison</td></tr>
+      <tr><td>Duplicate active plate</td><td>Park <code>KA-01-C-200</code> twice without exiting</td><td>Throws <code>IllegalStateException</code>; original ticket untouched</td><td><code>plateToTicketId</code> map</td></tr>
+      <tr><td>Zero-minute / 5-minute stay</td><td>Exit 5 minutes after entry</td><td>Bills minimum 1 hour (<code>₹40.00</code> for car)</td><td><code>Math.max(1L, ...)</code></td></tr>
+      <tr><td>Payment failure rollback</td><td>Stub <code>PaymentProcessor</code> returns <code>FAILED</code></td><td>Throws <code>PaymentFailedException</code>; spot stays occupied &amp; ticket <code>ACTIVE</code></td><td>Settlement runs after check</td></tr>
+      <tr><td>Double exit scan</td><td>Call <code>exitVehicle(TKT-102)</code> twice concurrently</td><td>Exactly one succeeds; second throws <code>InvalidTicketException</code></td><td><code>activeTickets.remove(k, v)</code></td></tr>
+      <tr><td>Clock skew protection</td><td><code>exitTime</code> earlier than <code>entryTime</code></td><td>Throws <code>IllegalArgumentException</code></td><td><code>HourlyPricingStrategy</code> guard</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why use both ReentrantLock AND AtomicBoolean on ParkingSpot? Isn't one redundant?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>They solve different layers cleanly: <code>entryLock</code> makes the multi-step sequence <strong>findSpot → occupy → decrementCounter → issueTicket → updatePlateIndex</strong> atomic and fair across gates (FIFO ordering with <code>new ReentrantLock(true)</code>). Meanwhile, <code>AtomicBoolean</code> inside <code>ParkingSpot</code> protects the spot's own single-occupancy invariant even if someone calls <code>spot.tryOccupy()</code> directly in a lock-free strategy or unit test, and guarantees visibility with <code>exitVehicle()</code> releasing the spot without grabbing <code>entryLock</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Your allocation scan is O(F × S). How would you optimize it for a 50,000-spot airport garage?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Replace the linear scan with a <strong><code>Map&lt;SpotType, PriorityQueue&lt;ParkingSpot&gt;&gt;</code></strong> (or <code>TreeSet</code> for O(log N) removal) storing only <em>free</em> spots ordered by <code>(floor, spotId)</code> — or one heap per <code>(EntryGate, SpotType)</code> ordered by physical walking distance! Entry pops the minimum in <code>O(log N)</code>; exit pushes the released spot back in <code>O(log N)</code>. This trades a tiny amount of memory for sub-millisecond allocation at scale.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why not hold entryLock during PaymentProcessor.processPayment()?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>External payment gateways (UPI/Card) routinely take <strong>300ms–5s</strong> over HTTP. Holding <code>entryLock</code> during network I/O would freeze every single entry gate across the entire garage until one slow card terminal finishes! By calculating and charging outside the lock and settling with <code>activeTickets.remove(ticketId, ticket)</code>, entry latency stays in single-digit microseconds.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How does this design change when moving from one JVM to a distributed production system?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Replace in-memory maps and <code>ReentrantLock</code> with a relational database row per spot using <strong>optimistic locking (<code>@Version</code>)</strong> or <strong>pessimistic <code>SELECT ... FOR UPDATE SKIP LOCKED</code></strong> inside an ACID transaction (<a href="#/chapter/database-design/concurrency-isolation">locking deep dive</a>). Use a unique partial index on <code>active_plate</code> to block duplicate entries across API pods, add an <strong>idempotency key</strong> to exit payments so retries never double-charge, and publish spot-change events to Kafka for live LED boards.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-parking-lot">
+  <script type="application/json">
+    {
+      "title": "Parking Lot LLD Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Under BestFitNearestFloorStrategy, Floor 1 has 0 MOTO spots and 1 free CAR spot, while Floor 2 has 1 free MOTO spot. Where is a MOTORCYCLE assigned?",
+          "options": [
+            "Floor 1 CAR spot because Floor 1 is lower.",
+            "Floor 2 MOTO spot because exact-fit waste score (0) beats Floor 1's CAR spot (1).",
+            "ParkingLotFullException is thrown because Floor 1 has no MOTO spots.",
+            "Randomly chosen between Floor 1 and Floor 2."
+          ],
+          "answer": 1,
+          "explanation": "BestFitNearestFloorStrategy compares fitWasteScore first (0 for MOTO→MOTO vs 1 for MOTO→CAR) and only then breaks ties by floor number, preserving precious Car spots on Floor 1."
+        },
+        {
+          "type": "True / False",
+          "question": "ParkingLotService should acquire entryLock before calling PaymentProcessor.processPayment() so exit and entry never overlap.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Payment calls perform slow external network I/O. Holding entryLock during payment would block all entering vehicles across the lot. Use activeTickets.remove(id, ticket) for atomic settlement instead."
+        },
+        {
+          "type": "Scenario",
+          "question": "Two exit scanners scan the exact same ticket QR code at the same millisecond after payment succeeds. What prevents the spot's available count from incrementing twice?",
+          "options": [
+            "Making ParkingTicket a Singleton.",
+            "Atomic single-winner removal via activeTickets.remove(ticketId, ticket) combined with AtomicBoolean CAS inside spot.release().",
+            "Sleeping 100ms before returning the receipt.",
+            "Catching NullPointerException on the second scan."
+          ],
+          "answer": 1,
+          "explanation": "Only the single thread whose activeTickets.remove(ticketId, ticket) returns true proceeds to release the spot and increment the counter; spot.release()'s CAS guard adds a second layer of safety."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which design choice best keeps ParkingLotService compliant with the Open/Closed Principle (OCP) when adding WeekendSurgePricing?",
+          "options": [
+            "Add an if (isWeekend) branch directly inside exitVehicle().",
+            "Create a WeekendParkingLotService subclass overriding exitVehicle().",
+            "Implement a new PricingStrategy class (or Decorator) and inject it into ParkingLotService without editing ParkingLotService.",
+            "Add a static boolean flag on VehicleType."
+          ],
+          "answer": 2,
+          "explanation": "Because ParkingLotService delegates fee computation to the PricingStrategy interface, new pricing rules plug in cleanly as new classes with zero edits to orchestration code."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Case Study</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> Typed enums encode compatibility (<code>MOTO ⊆ CAR ⊆ TRUCK</code>); <code>ParkingFloor</code>/<code>ParkingSpot</code> enforce occupancy invariants and O(1) counts; Strategy interfaces cleanly separate allocation, pricing, and payment; <code>ParkingLotService</code> guarantees thread-safe multi-gate operations without locking on payment I/O.</li>
+    <li><strong>Key Design Takeaway:</strong> Always separate <em>fast atomic state claims</em> from <em>slow external I/O</em>, and favor composition of lean policies over rigid subclass explosions.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/lld/15-step-lld-process">15-Step LLD Process</a> · <a href="#/chapter/uml/class-diagrams">UML Class Diagrams</a> · <a href="#/chapter/solid/ocp">Open/Closed Principle</a> · <a href="#/chapter/solid/dip">Dependency Inversion</a> · <a href="#/chapter/database-design/concurrency-isolation">Database Locking</a></li>
+    <li><strong>Next Beginner Case Study:</strong> <a href="#/chapter/lld-cases/library-management">Library Management System →</a></li>
+  </ul>
+</div>

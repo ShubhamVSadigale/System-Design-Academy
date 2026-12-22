@@ -1,0 +1,370 @@
+<!-- HLD Case Study 1: URL Shortener (TinyURL / bit.ly) -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ URL Shortener — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Traffic Profile:</strong> Heavily read-skewed (100:1 read:write ratio). Hypothetical target: ~100M new URLs/month (~40 writes/s avg) and ~10B redirects/month (~3,860 reads/s avg, ~12k peak).</li>
+      <li><strong>Key Generation:</strong> Base62 (<code>[a-zA-Z0-9]</code>) of 7 chars gives <code>62<sup>7</sup> ≈ 3.52 trillion</code> unique keys — plenty for 100+ years. Prefer a <strong>Key Generation Service (KGS)</strong> with pre-allocated ranges or DB-backed ticket ranges over retry-on-collision hashing.</li>
+      <li><strong>301 vs 302:</strong> <code>301 Moved Permanently</code> is cached by browsers (reduces server load, <em>breaks</em> accurate click analytics). <code>302 Found</code> hits your server every time (accurate analytics, slightly higher latency/load).</li>
+      <li><strong>Hot-Key Caching:</strong> Cache-aside in Redis (80/20 rule: top 20% URLs drive ~80% of redirects). Add L1 in-process cache + Bloom filter or negative caching to block non-existent key floods.</li>
+      <li><strong>Async Analytics:</strong> Never write click stats synchronously in the redirect path! Emit click events to Kafka and batch-aggregate into ClickHouse / OLAP.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Calculate Base62 keyspace, storage growth, QPS, and Redis memory footprint step by step.</li>
+    <li>Compare <strong>MD5/SHA256 truncation</strong>, <strong>centralized auto-increment</strong>, <strong>Snowflake IDs</strong>, and a <strong>Key Generation Service (KGS)</strong>.</li>
+    <li>Defend <strong>HTTP 301 vs 302</strong> trade-offs for latency, CDN offload, and analytics accuracy.</li>
+    <li>Design a collision-free, horizontally scalable, abuse-resistant redirect pipeline with async analytics.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🧥 Real-World Analogy — The Coat Check Ticket</div>
+  <p>Instead of carrying a bulky winter coat (a 240-character marketing URL with UTM parameters) everywhere, the coat-check desk hands you a tiny numbered plastic ticket like <code>aB9x2Kq</code> (7 characters). When you return, presenting that ticket lets the attendant look up the exact hook in O(1) time from a front-row rack (Redis) or the back room (database). Pre-printing batches of numbered tickets before the doors open is exactly what a <strong>Key Generation Service (KGS)</strong> does.</p>
+</div>
+
+<!-- SECTION A -->
+<h2 id="a-problem-understanding">A. Problem Understanding</h2>
+<p>A URL shortener maps arbitrarily long HTTP/HTTPS URLs to compact, globally unique short aliases (for example, <code>https://sho.rt/aB9x2Kq</code>). When any client visits the short URL, the service resolves the alias and issues an HTTP redirect to the original destination. Optionally, it supports custom aliases, expiration timestamps, link management for authenticated users, and click analytics (referrer, country, device, timestamp).</p>
+<p>Although the feature surface looks deceptively small, it is the classic entry point to HLD interviews because it exercises nearly every foundational pattern: <strong>unique distributed ID generation</strong>, <strong>read-heavy caching</strong>, <strong>HTTP semantics (301 vs 302)</strong>, <strong>data partitioning</strong>, <strong>async event streaming</strong>, and <strong>security against abuse/SSRF/enumeration</strong>.</p>
+
+<!-- SECTION B -->
+<h2 id="b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Shorten URL:</strong> Given a valid long URL, return a unique short URL.</li>
+      <li><strong>Redirect:</strong> Visiting a short code redirects the user to the original long URL.</li>
+      <li><strong>Custom Alias (Optional):</strong> Users may pick a human-readable alias (e.g., <code>/launch-2026</code>) if available.</li>
+      <li><strong>Expiration (TTL):</strong> Links may carry an explicit expiration date; expired links return <code>410 Gone</code> or <code>404 Not Found</code>.</li>
+      <li><strong>Analytics:</strong> Track total clicks, time-series volume, top referrers, and coarse geo/device breakdowns.</li>
+      <li><strong>Link Deletion / Update:</strong> Authenticated owners can deactivate or delete links they created.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Low Latency:</strong> Redirect p99 &lt; 20 ms (cache hit) and &lt; 60 ms (cache miss).</li>
+      <li><strong>High Availability:</strong> 99.99% uptime for redirects (reads are business-critical; writes can tolerate brief degradation).</li>
+      <li><strong>Read-Heavy Scale:</strong> 100:1 read-to-write ratio with graceful handling of viral links (hot keys).</li>
+      <li><strong>Predictability Resistance:</strong> Short codes should not trivially reveal total link count or allow trivial sequential scraping.</li>
+      <li><strong>Durability:</strong> Once a short URL is created, it must never silently disappear before expiration.</li>
+      <li><strong>Eventual Analytics:</strong> Click counts may lag by 10–60 seconds; never block redirects on analytics.</li>
+    </ul>
+  </div>
+</div>
+<p><strong>Scope &amp; Explicit Assumptions:</strong> We design the backend architecture, storage, caching, key generation, and async analytics pipeline. Full mobile/web UI, billing tiers, and enterprise SSO are out of scope. All traffic and cost numbers in Section C are <em>hypothetical planning estimates</em> stated to drive concrete architectural choices.</p>
+
+<!-- SECTION C -->
+<h2 id="c-capacity-estimation">C. Capacity Estimation (Hypothetical Estimates)</h2>
+<div class="callout callout-info">
+  <div class="callout-title">📐 Note on Estimates</div>
+  <p>The following values are <strong>hypothetical back-of-the-envelope estimates</strong> for a large public URL shortener over a 5-year retention horizon.</p>
+</div>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Step-by-Step Formula</th><th>Result (Hypothetical)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>New URLs / month</td><td>Given baseline assumption</td><td>100M writes / month</td></tr>
+      <tr><td>Average Write QPS</td><td><code>100,000,000 / (30 × 86,400 s) = 100M / 2.592M</code></td><td>~39 writes/s (peak ~120/s at 3×)</td></tr>
+      <tr><td>Redirect Reads / month</td><td>100:1 read-to-write ratio → <code>100M × 100</code></td><td>10B reads / month</td></tr>
+      <tr><td>Average Read QPS</td><td><code>10,000,000,000 / 2,592,000 s</code></td><td>~3,860 reads/s (peak ~12,000/s at 3×)</td></tr>
+      <tr><td>5-Year Total URLs</td><td><code>100M × 12 months × 5 years</code></td><td>6 billion URL records</td></tr>
+      <tr><td>Keyspace (7-char Base62)</td><td><code>62<sup>7</sup> = 3,521,614,606,208</code></td><td>~3.52 trillion keys (~586× headroom)</td></tr>
+      <tr><td>Avg Bytes per Record</td><td>short_code (8 B) + long_url (500 B) + timestamps/user_id/meta (~92 B)</td><td>~600 B / row</td></tr>
+      <tr><td>5-Year Raw Storage</td><td><code>6 × 10<sup>9</sup> × 600 B = 3.6 × 10<sup>12</sup> B</code></td><td>~3.6 TB (~10.8 TB with 3× replication)</td></tr>
+      <tr><td>Redis Cache (20% daily hot)</td><td>Daily reads ≈ 333M; assume 20% unique daily hot keys (~66M)? Typical working set ≈ 20% of 10M active daily URLs → <code>~2M–5M × 600 B</code></td><td>~1.2–3 GB hot set; provision 16–32 GB cluster with headroom</td></tr>
+      <tr><td>Read Bandwidth (Avg)</td><td><code>3,860 req/s × ~1 KB HTTP response headers</code></td><td>~3.9 MB/s (~31 Mbps); peak ~100 Mbps</td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Key Takeaway:</strong> 3.6 TB of primary mapping data is modest — a single modern Postgres primary could hold the hot indexes, though sharding across 4–8 logical shards provides HA, smaller blast radius, and clean multi-year growth. The real bottleneck is <strong>read latency under viral hot keys</strong> and <strong>click-event ingestion</strong> (3,860 events/s avg, 12k/s peak), not raw mapping storage.</p>
+
+<!-- SECTION D -->
+<h2 id="d-api-design">D. API Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Endpoint</th><th>Method</th><th>Auth</th><th>Purpose &amp; Status Codes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/api/v1/urls</code></td><td><code>POST</code></td><td>Optional (JWT/API key)</td><td>Create short URL. Body: <code>{ "long_url": "...", "custom_alias": "optional", "expires_at": "ISO-8601" }</code>. Returns <code>201 Created</code>, <code>400</code> invalid URL, <code>409</code> alias taken, <code>429</code> rate limited.</td></tr>
+      <tr><td><code>/{short_code}</code></td><td><code>GET</code></td><td>Public</td><td>Resolve alias and return <code>301</code> or <code>302</code> with <code>Location</code> header. Returns <code>404</code> not found or <code>410 Gone</code> expired.</td></tr>
+      <tr><td><code>/api/v1/urls/{short_code}</code></td><td><code>DELETE</code></td><td>Required (owner)</td><td>Soft-delete / deactivate link and purge cache. Returns <code>204 No Content</code> or <code>403</code>.</td></tr>
+      <tr><td><code>/api/v1/urls/{short_code}/stats</code></td><td><code>GET</code></td><td>Required (owner)</td><td>Fetch aggregated analytics (<code>?window=7d</code>): total clicks, daily series, top referrers, geo split.</td></tr>
+    </tbody>
+  </table>
+</div>
+<pre><code>// POST /api/v1/urls — 201 Created
+{
+  "short_code": "aB9x2Kq",
+  "short_url": "https://sho.rt/aB9x2Kq",
+  "long_url": "https://example.com/articles/system-design-guide?utm_source=newsletter",
+  "redirect_type": 302,
+  "expires_at": "2028-12-31T23:59:59Z"
+}</code></pre>
+
+<!-- SECTION E -->
+<h2 id="e-data-model">E. Data Model (Schema, DB Choice &amp; Indexes)</h2>
+<p><strong>Database Choice:</strong> Use a distributed relational store (PostgreSQL/Vitess-sharded MySQL) or wide-column/KV store (DynamoDB / Cassandra) for <code>urls</code>. Because writes are simple key-value inserts with occasional uniqueness checks on <code>custom_alias</code>, PostgreSQL (with unique constraints and easy secondary indexes) or DynamoDB (single-digit ms PK lookups) works well. Store click analytics separately in <strong>ClickHouse</strong> or a columnar OLAP store, never in the hot mapping table.</p>
+<pre><code>CREATE TABLE urls (
+  short_code    VARCHAR(16)  PRIMARY KEY,         -- Base62 key or custom alias
+  long_url      TEXT         NOT NULL,
+  user_id       BIGINT       NULL,                -- NULL for anonymous links
+  is_custom     BOOLEAN      NOT NULL DEFAULT FALSE,
+  redirect_code SMALLINT     NOT NULL DEFAULT 302,
+  is_active     BOOLEAN      NOT NULL DEFAULT TRUE,
+  created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+  expires_at    TIMESTAMPTZ  NULL
+);
+
+-- Secondary index for "My Links" dashboard
+CREATE INDEX idx_urls_user_created ON urls (user_id, created_at DESC) WHERE user_id IS NOT NULL;
+-- Partial index for background expiry reaper
+CREATE INDEX idx_urls_expires_at ON urls (expires_at) WHERE expires_at IS NOT NULL AND is_active = TRUE;
+
+-- Dedicated KGS pool table (if DB-backed key reservation)
+CREATE TABLE unused_keys (
+  short_code VARCHAR(16) PRIMARY KEY,
+  leased_by  VARCHAR(64) NULL,
+  leased_at  TIMESTAMPTZ NULL
+);
+
+-- Analytics rollup table in ClickHouse (OLAP)
+-- (short_code, bucket_hour, country_code, referrer_domain, click_count)</code></pre>
+<p><strong>Sharding Strategy:</strong> Shard <code>urls</code> by <code>consistent_hash(short_code)</code> across 8 shards for uniform key distribution and single-shard O(1) redirect lookups. Keep a small read-through user-to-short-code index or scatter-gather only for the infrequent "My Links" dashboard.</p>
+
+<!-- SECTION F -->
+<h2 id="f-high-level-architecture">F. High-Level Architecture</h2>
+<div style="margin:20px 0; padding:16px; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:var(--radius-md); overflow-x:auto;">
+  <svg viewBox="0 0 920 380" width="100%" style="max-width:920px; display:block; margin:0 auto; font-family:var(--font-sans);" role="img" aria-label="URL Shortener High-Level Architecture">
+    <defs>
+      <marker id="arr-url" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L10,5 L0,9 z" fill="var(--text-muted)"/>
+      </marker>
+    </defs>
+    <!-- Nodes -->
+    <rect x="20" y="145" width="110" height="70" rx="10" fill="var(--accent-blue-soft)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="75" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="600">Clients</text>
+    <text x="75" y="195" text-anchor="middle" fill="var(--text-muted)" font-size="10">Browser / API</text>
+
+    <rect x="170" y="145" width="120" height="70" rx="10" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="230" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="600">CDN / Edge</text>
+    <text x="230" y="195" text-anchor="middle" fill="var(--text-muted)" font-size="10">WAF · TLS · 301</text>
+
+    <rect x="330" y="145" width="120" height="70" rx="10" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="390" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="600">API Gateway</text>
+    <text x="390" y="195" text-anchor="middle" fill="var(--text-muted)" font-size="10">LB · Rate Limit</text>
+
+    <rect x="495" y="60" width="145" height="65" rx="10" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="567" y="89" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Write Service</text>
+    <text x="567" y="107" text-anchor="middle" fill="var(--text-muted)" font-size="10">Validate · Custom Alias</text>
+
+    <rect x="495" y="160" width="145" height="65" rx="10" fill="var(--accent-emerald-soft)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="567" y="189" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redirect Service</text>
+    <text x="567" y="207" text-anchor="middle" fill="var(--text-muted)" font-size="10">L1 Cache · 301/302</text>
+
+    <rect x="695" y="25" width="185" height="58" rx="10" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="787" y="51" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">KGS (Key Gen Service)</text>
+    <text x="787" y="68" text-anchor="middle" fill="var(--text-muted)" font-size="10">Pre-allocated Base62 Ranges</text>
+
+    <rect x="695" y="105" width="185" height="58" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="787" y="131" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redis Cluster</text>
+    <text x="787" y="148" text-anchor="middle" fill="var(--text-muted)" font-size="10">Hot URLs · Negative Cache</text>
+
+    <rect x="695" y="185" width="185" height="60" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="787" y="211" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Sharded DB (urls)</text>
+    <text x="787" y="229" text-anchor="middle" fill="var(--text-muted)" font-size="10">Postgres / DynamoDB · 8 Shards</text>
+
+    <rect x="495" y="275" width="145" height="65" rx="10" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="567" y="304" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Kafka Click Topic</text>
+    <text x="567" y="322" text-anchor="middle" fill="var(--text-muted)" font-size="10">Async Event Buffer</text>
+
+    <rect x="695" y="275" width="185" height="65" rx="10" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="787" y="304" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Analytics Pipeline</text>
+    <text x="787" y="322" text-anchor="middle" fill="var(--text-muted)" font-size="10">Flink / Consumers → ClickHouse</text>
+
+    <!-- Arrows -->
+    <line x1="130" y1="180" x2="168" y2="180" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <line x1="290" y1="180" x2="328" y2="180" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <line x1="450" y1="162" x2="493" y2="96" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <line x1="450" y1="190" x2="493" y2="192" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <line x1="640" y1="78" x2="693" y2="56" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <line x1="640" y1="108" x2="693" y2="205" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <line x1="640" y1="180" x2="693" y2="136" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <line x1="640" y1="204" x2="693" y2="215" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <line x1="567" y1="225" x2="567" y2="273" stroke="var(--accent-amber)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-url)"/>
+    <line x1="640" y1="307" x2="693" y2="307" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-url)"/>
+    <text x="580" y="255" fill="var(--accent-amber)" font-size="9">fire-and-forget</text>
+  </svg>
+</div>
+
+<!-- SECTION G -->
+<h2 id="g-request-and-data-flow">G. Request &amp; Data Flow</h2>
+<h3>1. Write Path (Create Short URL)</h3>
+<ol>
+  <li>Client sends <code>POST /api/v1/urls</code>. Gateway enforces rate limits (see <a href="#/chapter/case-studies/api-rate-limiter">Distributed API Rate Limiter</a>) and validates payload size.</li>
+  <li>Write Service validates URL scheme (<code>http/https</code> only), checks blocklist/safe-browsing cache to stop phishing/malware domains.</li>
+  <li>If <code>custom_alias</code> is provided, attempt atomic insert into <code>urls</code>; unique PK constraint prevents races (returns <code>409 Conflict</code> on collision).</li>
+  <li>Otherwise, fetch the next unused 7-character Base62 key from the local in-memory batch leased from KGS (no synchronous DB lock!).</li>
+  <li>Insert row into the appropriate DB shard by <code>hash(short_code)</code> and optionally warm Redis with TTL. Return <code>201 Created</code>.</li>
+</ol>
+<h3>2. Read Path (Redirect)</h3>
+<ol>
+  <li>Client requests <code>GET /aB9x2Kq</code>. If previously served with <code>301</code>, the browser/CDN may serve it directly without touching origin.</li>
+  <li>Otherwise, Redirect Service checks <strong>L1 in-process cache</strong> (Caffeine/LRU) → <strong>Redis Cluster</strong> → <strong>DB shard</strong>.</li>
+  <li>If absent, write a short-TTL negative sentinel (e.g., <code>NOT_FOUND</code> for 60s) or consult a Bloom filter to defeat cache-penetration attacks.</li>
+  <li>If expired (<code>expires_at &lt; now</code>) or inactive, return <code>410 Gone</code>; otherwise respond with <code>301</code>/<code>302</code> + <code>Location</code>.</li>
+  <li>Emit a compact click event asynchronously to Kafka (non-blocking). Stream consumers aggregate per hour/day into ClickHouse.</li>
+</ol>
+
+<!-- SECTION H -->
+<h2 id="h-deep-dives">H. Deep Dives</h2>
+<h3>1. Key Generation Strategies &amp; Collision Avoidance</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Approach</th><th>Pros</th><th>Cons</th><th>Verdict</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Hash (MD5/SHA-256) + Truncate to 7 chars</strong></td><td>Stateless, deterministic</td><td>High collision probability as DB grows (Birthday paradox); requires DB lookup + salt-retry loop.</td><td>Avoid at high write scale</td></tr>
+      <tr><td><strong>Single DB Auto-Increment → Base62</strong></td><td>Zero collisions</td><td>Single point of failure; sequential IDs leak creation volume &amp; allow scraping.</td><td>Fine for small apps only</td></tr>
+      <tr><td><strong>ZooKeeper / Range Ticket Server + Base62 (+ bit shuffle)</strong></td><td>Zero collisions, no per-write coordination, easy to scale horizontally</td><td>Slight gap in IDs on pod crash (harmless!).</td><td><strong>Recommended (simple &amp; fast)</strong></td></tr>
+      <tr><td><strong>Dedicated KGS (pre-generated DB + leased RAM batches)</strong></td><td>Random-looking codes, O(1) memory lease, zero runtime collisions</td><td>Slightly more moving parts (key filler + lease reaper).</td><td><strong>Recommended (non-guessable)</strong></td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Anti-enumeration tip:</strong> With a range ticket server, pass the 42-bit counter through a fast reversible <strong>Feistel cipher / permutation</strong> before Base62 encoding so consecutive URLs look completely random while mathematically guaranteeing zero collisions.</p>
+
+<h3>2. HTTP 301 vs 302 Redirect Semantics</h3>
+<ul>
+  <li><strong>301 Moved Permanently:</strong> Browsers and intermediate CDNs cache the destination aggressively. Cuts server load and redirect latency dramatically, <em>but</em> subsequent clicks never reach your servers — making click analytics severely under-counted and link edits/revocations slow to propagate.</li>
+  <li><strong>302 Found (Temporary):</strong> Browsers re-request your server on every click (unless explicit <code>Cache-Control</code> overrides it). Slightly higher load and p99 latency, <em>but</em> gives accurate real-time analytics, instant kill-switch revocation, and dynamic A/B or geo-routing.</li>
+</ul>
+
+<h3>3. Analytics Pipeline Without Hurting Redirect Latency</h3>
+<p>Never run <code>UPDATE urls SET clicks = clicks + 1</code> inside the redirect request! Row-level lock contention on a single viral tweet URL would stall PostgreSQL immediately. Instead, publish an event (<code>{code, ts, ip_country, ua_family, referrer}</code>) with async Kafka batching (e.g., <code>linger.ms=10</code>, <code>acks=1</code>) and aggregate in ClickHouse/OLAP. See <a href="#/chapter/hld/message-queues-event-driven">Message Queues &amp; Kafka</a> for partitioning details.</p>
+
+<!-- SECTION I -->
+<h2 id="i-scalability">I. Scalability</h2>
+<ul>
+  <li><strong>Stateless Compute:</strong> Both Redirect and Write services scale horizontally behind L7 load balancers (<a href="#/chapter/hld/load-balancing">Load Balancing</a>).</li>
+  <li><strong>Hot-Key Protection:</strong> A single celebrity URL receiving 50,000 req/s can overwhelm one Redis shard. Add a small <strong>L1 local cache</strong> (10–30s TTL) inside every Redirect pod so hot keys are served directly from pod RAM at &lt;1 ms.</li>
+  <li><strong>Cache Stampede Prevention:</strong> Use single-flight request coalescing per pod on cache misses, so 500 simultaneous misses for an expired key only send 1 DB query.</li>
+  <li><strong>Multi-Region Reads:</strong> Replicate the URL mapping store asynchronously to regional read replicas + regional Redis clusters so European/Asian users get local redirects.</li>
+</ul>
+
+<!-- SECTION J -->
+<h2 id="j-reliability">J. Reliability</h2>
+<ul>
+  <li><strong>Graceful Degradation:</strong> If Kafka is down or slow, drop or spool click events to a bounded ring buffer — <em>never</em> fail a user redirect because analytics is unhealthy.</li>
+  <li><strong>KGS Redundancy:</strong> Run KGS with a primary + standby database. Each Write pod caches a batch of e.g. 1,000 keys in RAM, so even if KGS restarts for 30 seconds, writes continue smoothly.</li>
+  <li><strong>Data Backups &amp; Idempotency:</strong> Continuous WAL archiving + daily snapshots on the DB; idempotency keys on <code>POST /api/v1/urls</code> prevent duplicate link creation on client retries.</li>
+</ul>
+
+<!-- SECTION K -->
+<h2 id="k-security">K. Security</h2>
+<ul>
+  <li><strong>Abuse &amp; Phishing Defense:</strong> Check destinations against threat feeds (e.g., Google Safe Browsing) both at creation time and asynchronously on newly trending URLs.</li>
+  <li><strong>Open Redirect / Scheme Validation:</strong> Explicitly allow only <code>http://</code> and <code>https://</code>; block <code>javascript:</code>, <code>data:</code>, <code>file:</code>, and internal RFC 1918 / cloud metadata IPs (<code>169.254.169.254</code>) if you ever fetch page previews (SSRF protection).</li>
+  <li><strong>Rate Limiting &amp; Enumeration:</strong> Per-IP and per-API-key quotas prevent attackers from exhausting the keyspace or scraping short codes.</li>
+</ul>
+
+<!-- SECTION L -->
+<h2 id="l-tradeoffs">L. Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>When to Pick Which</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Redirect Code</td><td><code>301</code> (browser-cached, cheapest)</td><td><code>302</code> (always hits server)</td><td>Pick <code>302</code> for analytics/revocation; <code>301</code> for static permanent links at minimum cost.</td></tr>
+      <tr><td>Key Generation</td><td>KGS random pool</td><td>Sharded range counter + Feistel permutation</td><td>Range counter + Feistel is simpler operationally and zero-DB-bloat; KGS handles custom exclusion lists easily.</td></tr>
+      <tr><td>Primary DB</td><td>PostgreSQL (sharded)</td><td>DynamoDB / Cassandra</td><td>Postgres for SQL richness &amp; unique custom alias constraints; DynamoDB for zero-ops massive multi-region scale.</td></tr>
+      <tr><td>Analytics Accuracy</td><td>Sync DB counter</td><td>Async Kafka → OLAP</td><td>Always async at scale; slight lag beats catastrophic row-lock contention.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION M -->
+<h2 id="m-interview-summary">M. Interview Summary</h2>
+<p>Summarize cleanly: <em>"Because URL shortening is 100:1 read-heavy with strict redirect latency, I separate the control/write path (KGS + Base62 + validation + sharded SQL/KV) from the ultra-fast read path (L1 pod cache → Redis Cluster → DB shard with negative caching). Click analytics are completely decoupled via Kafka into ClickHouse so hot viral links never touch a database lock. Defaulting to <code>302</code> keeps analytics accurate and links revocable, with optional <code>301</code> for cache-maxed static links."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why not just hash the long URL with MD5 and take the first 7 characters?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Taking only 7 Base62 characters (≈41.6 bits) creates a significant collision risk as the dataset scales into billions (by the Birthday Paradox, collisions occur much sooner than exhausting 3.5T keys). Even worse, two users shortening the same URL would collide unless you either share one record (breaking per-user analytics/deletion) or append random salts and retry DB lookups on every write.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you stop a malicious bot from flooding you with random non-existent short codes?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>This is classic <strong>cache penetration</strong>. Combine three layers: (1) strict per-IP rate limiting at the API gateway/WAF, (2) a memory-efficient <strong>Bloom filter</strong> (or Cuckoo filter) to reject definitely-absent codes in O(1) without touching the DB, and (3) short-TTL negative caching (<code>NOT_FOUND</code> for 30–60s) in Redis.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. One viral link suddenly receives 80,000 redirects/sec and spikes CPU on a single Redis shard. What do you do?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Add a tiny bounded <strong>L1 in-process cache</strong> (e.g., Caffeine with 10–30s TTL) inside each Redirect service instance so the viral key is served from local pod RAM instead of hitting Redis. Pair that with read replicas or key salting for Redis if needed, and consider edge CDN caching for <code>301</code> links.</p>
+  </div>
+</div>
+
+<div data-quiz-id="hld-cs-url-shortener">
+  <script type="application/json">
+    {
+      "title": "URL Shortener Architecture Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Approximately how many unique short codes are available with 7 Base62 characters (a-z, A-Z, 0-9)?",
+          "options": ["~3.5 million", "~35 billion", "~3.5 trillion", "~350 quadrillion"],
+          "answer": 2,
+          "explanation": "62^7 = 3,521,614,606,208 (~3.52 trillion), which gives massive headroom even for 100M new URLs per month over decades."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "You want accurate click analytics and instant link revocation after a URL is reported as phishing. Which HTTP redirect code should you return?",
+          "options": ["301 Moved Permanently with max-age=31536000", "302 Found (temporary redirect)", "200 OK with meta refresh", "304 Not Modified"],
+          "answer": 1,
+          "explanation": "302 Found instructs browsers not to permanently cache the target, so requests hit your servers for accurate click counting and immediate takedowns."
+        },
+        {
+          "type": "True / False",
+          "question": "Incrementing click_count directly in the primary URL row inside the redirect request path is recommended for strong consistency.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Synchronous row updates on a viral short URL cause severe lock contention and ruin redirect latency. Emit click events asynchronously to Kafka and aggregate in OLAP."
+        },
+        {
+          "type": "Scenario",
+          "question": "An attacker requests millions of random 7-character codes that do not exist, causing every request to miss Redis and hammer PostgreSQL. Which combination best mitigates this?",
+          "options": ["Switch from 302 to 301", "Add more Kafka partitions", "Bloom filter + negative caching + edge rate limiting", "Remove primary key index on short_code"],
+          "answer": 2,
+          "explanation": "This is cache penetration. Rate limiting caps request volume, a Bloom filter filters non-existent keys cheaply, and negative caching prevents repeat DB hits."
+        }
+      ]
+    }
+  </script>
+</div>

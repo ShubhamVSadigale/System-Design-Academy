@@ -1,0 +1,315 @@
+<!-- Phase 5: Database Design & Internals — Case Studies Part 2 (6–10) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ DB Case Studies Part 2 (6–10) — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>6. Library Management:</strong> Separate abstract <code>books</code> (ISBN/title) from physical <code>book_copies</code> (barcode/status); track loans with due dates, renewals, and fines.</li>
+      <li><strong>7. Hospital Management:</strong> Prevent double-booked doctor slots with <code>UNIQUE (doctor_id, slot_start)</code>; separate clinical EHR records (append-only notes, audit logs) from billing.</li>
+      <li><strong>8. Employee Management:</strong> Self-referencing <code>manager_id</code> org tree + recursive CTE queries; effective-dated salary/role history table (never overwrite compensation in place!).</li>
+      <li><strong>9. Ticket Booking:</strong> Prevent double-booking seats via <code>UNIQUE (show_id, seat_id)</code> + temporary TTL hold (`HOLD → BOOKED → RELEASED`) + conditional lock expiry cleanup.</li>
+      <li><strong>10. Chat Application:</strong> <code>conversations</code> + <code>conversation_members</code> (with <code>last_read_msg_id</code>) + <code>messages</code> partitioned/indexed by <code>(conversation_id, seq_id)</code>; Cassandra/ScyllaDB for massive message write scale.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Model physical-vs-logical entities (books vs. copies), hierarchical trees (org charts), and time-bounded inventory (doctor &amp; cinema seats).</li>
+    <li>Use interactive ER diagrams to trace unique constraints, composite PKs, and audit-safe medical/HR histories.</li>
+    <li>Design zero-double-booking seat reservation workflows and high-throughput chat message storage schemas.</li>
+  </ul>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 6: LIBRARY MANAGEMENT -->
+<!-- ===================================================================== -->
+<h2 id="cs-library"><span class="level-tag level-1">Case Study 6</span> Library Management System</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Catalog with multiple authors per book (M:N), multiple physical copies per title, member borrowing limits, due-date reminders, overdue fines, and wait-list reservations.</p>
+
+  <pre><code>CREATE TABLE books (
+  id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  isbn           CHAR(13)     NOT NULL UNIQUE,
+  title          VARCHAR(240) NOT NULL,
+  published_year SMALLINT     NULL,
+  INDEX idx_books_title (title)
+) ENGINE=InnoDB;
+
+CREATE TABLE book_copies (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  book_id     BIGINT UNSIGNED NOT NULL,
+  barcode     VARCHAR(40)     NOT NULL UNIQUE,
+  shelf_loc   VARCHAR(32)     NOT NULL,
+  status      ENUM('AVAILABLE','LOANED','RESERVED','LOST','MAINTENANCE') NOT NULL DEFAULT 'AVAILABLE',
+  INDEX idx_copy_book_status (book_id, status),
+  CONSTRAINT fk_copy_book FOREIGN KEY (book_id) REFERENCES books(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE loans (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  copy_id     BIGINT UNSIGNED NOT NULL,
+  member_id   BIGINT UNSIGNED NOT NULL,
+  checked_out DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  due_at      DATETIME        NOT NULL,
+  returned_at DATETIME        NULL,
+  fine_amount DECIMAL(8,2)    NOT NULL DEFAULT 0.00,
+  INDEX idx_loan_member_active (member_id, returned_at),
+  INDEX idx_loan_due (returned_at, due_at),
+  CONSTRAINT fk_loan_copy FOREIGN KEY (copy_id) REFERENCES book_copies(id)
+) ENGINE=InnoDB;
+
+-- Find all overdue active loans
+SELECT l.id, l.member_id, b.title, bc.barcode, l.due_at,
+       DATEDIFF(NOW(), l.due_at) AS days_overdue
+FROM loans l
+JOIN book_copies bc ON bc.id = l.copy_id
+JOIN books b        ON b.id  = bc.book_id
+WHERE l.returned_at IS NULL AND l.due_at &lt; NOW()
+ORDER BY l.due_at ASC;</code></pre>
+  <p><strong>Design Rationale:</strong> Separating <code>books</code> (metadata) from <code>book_copies</code> (physical inventory) lets you loan out Copy #3 while Copy #1 is being repaired and avoids duplicating ISBN/title across 20 identical copies.</p>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 7: HOSPITAL MANAGEMENT -->
+<!-- ===================================================================== -->
+<h2 id="cs-hospital"><span class="level-tag level-2">Case Study 7</span> Hospital Management &amp; Appointment System</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Doctors with specialties and shift schedules, collision-free patient appointments, append-only clinical visit notes/prescriptions, HIPAA-style access audit logs, and insurance billing.</p>
+
+  <div data-widget="db-er-inspector">
+    <script type="application/json">
+      {
+        "title": "Hospital Management ER Diagram",
+        "entities": [
+          { "id": "patients", "name": "patients", "columns": ["PK id BIGINT", "UQ mrn VARCHAR(32)", "full_name VARCHAR(160)", "dob DATE", "blood_group VARCHAR(4)"] },
+          { "id": "doctors", "name": "doctors", "columns": ["PK id BIGINT", "UQ license_no", "full_name VARCHAR(160)", "specialty VARCHAR(80)", "dept_id BIGINT"] },
+          { "id": "appointments", "name": "appointments", "columns": ["PK id BIGINT", "FK patient_id", "FK doctor_id", "slot_start DATETIME", "status ENUM", "UQ(doctor_id,slot_start)"] },
+          { "id": "encounters", "name": "encounters", "columns": ["PK id BIGINT", "FK appointment_id", "diagnosis_code VARCHAR(16)", "notes TEXT", "created_at DATETIME"] },
+          { "id": "prescriptions", "name": "prescriptions", "columns": ["PK id BIGINT", "FK encounter_id", "drug_name VARCHAR(120)", "dosage VARCHAR(60)", "duration_days INT"] },
+          { "id": "audit_logs", "name": "phi_audit_logs", "columns": ["PK id BIGINT", "actor_id BIGINT", "patient_id BIGINT", "action VARCHAR(32)", "accessed_at DATETIME"] }
+        ],
+        "relations": [
+          { "from": "patients", "to": "appointments", "card": "1:N", "label": "books" },
+          { "from": "doctors", "to": "appointments", "card": "1:N", "label": "hosts" },
+          { "from": "appointments", "to": "encounters", "card": "1:1", "label": "produces" },
+          { "from": "encounters", "to": "prescriptions", "card": "1:N", "label": "issues" },
+          { "from": "patients", "to": "audit_logs", "card": "1:N", "label": "tracked" }
+        ]
+      }
+    </script>
+  </div>
+
+  <pre><code>CREATE TABLE appointments (
+  id         BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  patient_id BIGINT UNSIGNED NOT NULL,
+  doctor_id  BIGINT UNSIGNED NOT NULL,
+  slot_start DATETIME        NOT NULL,
+  slot_end   DATETIME        NOT NULL,
+  status     ENUM('BOOKED','CHECKED_IN','COMPLETED','CANCELLED','NO_SHOW') NOT NULL DEFAULT 'BOOKED',
+  -- Active slot guard via generated column (allows re-booking cancelled slots!)
+  active_slot DATETIME GENERATED ALWAYS AS (
+    IF(status IN ('BOOKED','CHECKED_IN','COMPLETED'), slot_start, NULL)
+  ) STORED,
+  UNIQUE KEY uq_doc_active_slot (doctor_id, active_slot),
+  INDEX idx_appt_patient (patient_id, slot_start DESC),
+  CHECK (slot_end &gt; slot_start)
+) ENGINE=InnoDB;</code></pre>
+  <p><strong>Clever MySQL 8+ Trick:</strong> Because <code>UNIQUE</code> ignores <code>NULL</code> values in SQL, the generated column <code>active_slot</code> enforces zero double-booking for active appointments while automatically freeing the slot if an appointment is <code>CANCELLED</code>.</p>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 8: EMPLOYEE MANAGEMENT -->
+<!-- ===================================================================== -->
+<h2 id="cs-employee"><span class="level-tag level-2">Case Study 8</span> Employee Management &amp; Org Hierarchy</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Departments, manager-subordinate reporting tree, effective-dated compensation history (payroll audits), and leave requests without overlapping date ranges.</p>
+
+  <pre><code>CREATE TABLE employees (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  emp_code    VARCHAR(20)     NOT NULL UNIQUE,
+  full_name   VARCHAR(160)    NOT NULL,
+  dept_id     BIGINT UNSIGNED NOT NULL,
+  manager_id  BIGINT UNSIGNED NULL,
+  hired_on    DATE            NOT NULL,
+  status      ENUM('ACTIVE','ON_LEAVE','TERMINATED') NOT NULL DEFAULT 'ACTIVE',
+  INDEX idx_emp_dept (dept_id),
+  INDEX idx_emp_manager (manager_id),
+  CONSTRAINT fk_emp_manager FOREIGN KEY (manager_id) REFERENCES employees(id)
+) ENGINE=InnoDB;
+
+CREATE TABLE compensation_history (
+  id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  employee_id    BIGINT UNSIGNED NOT NULL,
+  base_salary    DECIMAL(14,2)   NOT NULL CHECK (base_salary &gt;= 0),
+  currency       CHAR(3)         NOT NULL DEFAULT 'INR',
+  effective_from DATE            NOT NULL,
+  effective_to   DATE            NULL, -- NULL means currently active
+  UNIQUE KEY uq_emp_eff (employee_id, effective_from),
+  CONSTRAINT fk_comp_emp FOREIGN KEY (employee_id) REFERENCES employees(id)
+) ENGINE=InnoDB;
+
+-- Recursive CTE: Full reporting subtree beneath VP (id = 101)
+WITH RECURSIVE org_tree AS (
+  SELECT id, full_name, manager_id, 0 AS depth
+  FROM employees WHERE id = 101
+  UNION ALL
+  SELECT e.id, e.full_name, e.manager_id, o.depth + 1
+  FROM employees e
+  JOIN org_tree o ON e.manager_id = o.id
+)
+SELECT id, full_name, manager_id, depth FROM org_tree ORDER BY depth, id;</code></pre>
+  <p><strong>Common Mistake:</strong> Updating <code>employees.salary</code> in place destroys historical payroll accuracy (you can no longer answer "what did Alice earn last July?"). Always keep effective-dated rows.</p>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 9: TICKET BOOKING -->
+<!-- ===================================================================== -->
+<h2 id="cs-ticket-booking"><span class="level-tag level-3">Case Study 9</span> Ticket Booking System (Movie / Concert Seats)</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> High-contention flash sales (100K users fighting for 2,000 concert seats), temporary 7-minute seat hold during payment checkout, zero double-booking guaranteed, automatic release of abandoned holds.</p>
+
+  <div data-widget="db-er-inspector">
+    <script type="application/json">
+      {
+        "title": "Ticket Booking & Seat Lock ER Diagram",
+        "entities": [
+          { "id": "events", "name": "events", "columns": ["PK id BIGINT", "title VARCHAR(200)", "venue_id BIGINT", "starts_at DATETIME"] },
+          { "id": "seats", "name": "venue_seats", "columns": ["PK id BIGINT", "venue_id BIGINT", "row_label VARCHAR(4)", "seat_num INT", "tier ENUM"] },
+          { "id": "show_seats", "name": "show_seats", "columns": ["PK id BIGINT", "FK event_id", "FK seat_id", "UQ(event_id,seat_id)", "status ENUM", "hold_expires_at DATETIME"] },
+          { "id": "bookings", "name": "bookings", "columns": ["PK id BIGINT", "FK user_id", "FK event_id", "UQ idempotency_key", "status ENUM", "total_price DECIMAL"] }
+        ],
+        "relations": [
+          { "from": "events", "to": "show_seats", "card": "1:N", "label": "inventory" },
+          { "from": "seats", "to": "show_seats", "card": "1:N", "label": "mapped to" },
+          { "from": "bookings", "to": "show_seats", "card": "1:N", "label": "locks/sells" }
+        ]
+      }
+    </script>
+  </div>
+
+  <pre><code>CREATE TABLE show_seats (
+  id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  event_id        BIGINT UNSIGNED NOT NULL,
+  seat_id         BIGINT UNSIGNED NOT NULL,
+  booking_id      BIGINT UNSIGNED NULL,
+  price           DECIMAL(10,2)   NOT NULL,
+  status          ENUM('AVAILABLE','HELD','BOOKED') NOT NULL DEFAULT 'AVAILABLE',
+  hold_expires_at DATETIME        NULL,
+  version         INT UNSIGNED    NOT NULL DEFAULT 0,
+  UNIQUE KEY uq_event_seat (event_id, seat_id),
+  INDEX idx_ss_event_status (event_id, status),
+  INDEX idx_ss_expired (status, hold_expires_at)
+) ENGINE=InnoDB;
+
+-- Step 1: Atomic 7-minute hold for 2 seats (either BOTH hold or ROLLBACK!)
+START TRANSACTION;
+UPDATE show_seats
+   SET status = 'HELD',
+       booking_id = 55001,
+       hold_expires_at = DATE_ADD(NOW(), INTERVAL 7 MINUTE),
+       version = version + 1
+ WHERE event_id = 900
+   AND seat_id IN (12, 13)
+   AND (status = 'AVAILABLE' OR (status = 'HELD' AND hold_expires_at &lt; NOW()));
+-- Application checks ROW_COUNT() === 2; else ROLLBACK &amp; return 409 Conflict!
+COMMIT;
+
+-- Step 2: Confirm after payment webhook succeeds
+UPDATE show_seats
+   SET status = 'BOOKED', hold_expires_at = NULL
+ WHERE booking_id = 55001 AND status = 'HELD';</code></pre>
+  <p><strong>Interview Note:</strong> Notice the condition <code>(status = 'AVAILABLE' OR (status = 'HELD' AND hold_expires_at &lt; NOW()))</code>! Even if the background expiration worker is lagging by 30 seconds, the next buyer immediately reclaims expired holds safely inside InnoDB's row lock.</p>
+</div>
+
+<!-- ===================================================================== -->
+<!-- CASE STUDY 10: CHAT APPLICATION -->
+<!-- ===================================================================== -->
+<h2 id="cs-chat"><span class="level-tag level-3">Case Study 10</span> Real-Time Chat Application (1:1 &amp; Group Messaging)</h2>
+<div class="deep-dive-only">
+  <p><strong>Requirements:</strong> Direct 1:1 chats and group channels (up to 10K members), strictly ordered messages, unread badge counts, read receipts, attachments, and fast infinite scroll backward in history.</p>
+
+  <pre><code>CREATE TABLE conversations (
+  id          BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  type        ENUM('DIRECT','GROUP') NOT NULL,
+  title       VARCHAR(160) NULL,
+  created_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3)
+) ENGINE=InnoDB;
+
+CREATE TABLE conversation_members (
+  conversation_id  BIGINT UNSIGNED NOT NULL,
+  user_id          BIGINT UNSIGNED NOT NULL,
+  role             ENUM('MEMBER','ADMIN') NOT NULL DEFAULT 'MEMBER',
+  last_read_msg_id BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  joined_at        DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  PRIMARY KEY (conversation_id, user_id),
+  INDEX idx_cm_user (user_id, conversation_id)
+) ENGINE=InnoDB;
+
+CREATE TABLE messages (
+  id               BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY, -- or Snowflake/UUIDv7
+  conversation_id  BIGINT UNSIGNED NOT NULL,
+  sender_id        BIGINT UNSIGNED NOT NULL,
+  body             TEXT            NOT NULL,
+  msg_type         ENUM('TEXT','IMAGE','FILE','SYSTEM') NOT NULL DEFAULT 'TEXT',
+  created_at       DATETIME(3)     NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+  INDEX idx_msg_conv_id (conversation_id, id DESC)
+) ENGINE=InnoDB;
+
+-- Load latest 50 messages before cursor id = 982001
+SELECT id, sender_id, body, msg_type, created_at
+FROM messages
+WHERE conversation_id = 7710 AND id &lt; 982001
+ORDER BY id DESC
+LIMIT 50;
+
+-- Unread count for user 42 in conversation 7710
+SELECT COUNT(*) AS unread
+FROM messages m
+JOIN conversation_members cm
+  ON cm.conversation_id = m.conversation_id AND cm.user_id = 42
+WHERE m.conversation_id = 7710 AND m.id &gt; cm.last_read_msg_id;</code></pre>
+  <p><strong>Scaling Beyond 10B Messages:</strong> Replace MySQL <code>messages</code> with <strong>Cassandra / ScyllaDB</strong> using <code>PRIMARY KEY ((conversation_id, bucket_month), message_id)</code> with descending clustering order, while keeping <code>conversations</code> and <code>conversation_members</code> in PostgreSQL/MySQL.</p>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="db-case-studies-2">
+  <script type="application/json">
+    {
+      "title": "Database Case Studies Part 2 — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In the cinema/concert ticket booking schema, why check `ROW_COUNT() === 2` when holding seats 12 and 13?",
+          "options": ["MySQL requires it syntactically", "To guarantee all-or-nothing hold: if only 1 of 2 seats is free, roll back so the user isn't left with half an order", "To speed up B+Tree traversal", "To disable gap locking"],
+          "answer": 1,
+          "explanation": "Checking ROW_COUNT() equals the exact requested seat count ensures atomic group seat locking and prevents partial double-booked reservations."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which SQL feature in MySQL 8+ best traverses an arbitrarily deep manager-to-subordinate employee hierarchy?",
+          "options": ["GROUP BY ROLLUP", "WITH RECURSIVE CTE", "CROSS JOIN", "FULLTEXT index"],
+          "answer": 1,
+          "explanation": "A recursive Common Table Expression (WITH RECURSIVE) walks parent-child adjacency lists cleanly in a single SQL query."
+        },
+        {
+          "type": "True / False",
+          "question": "In a Hospital Appointment table, a generated column returning NULL for CANCELLED appointments allows re-booking the same doctor slot while still preventing active double-bookings.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True. Standard SQL UNIQUE constraints allow multiple NULLs, so only active statuses participate in the uniqueness check."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Separate catalog metadata from physical inventory (<code>books</code> vs. <code>book_copies</code>), preserve history with effective-dated tables, and use <code>WITH RECURSIVE</code> for org trees.</li>
+    <li>Enforce zero double-booking with generated-column <code>UNIQUE</code> constraints (hospitals) or time-bounded conditional holds (ticket booking).</li>
+  </ul>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Continue to <a href="#/chapter/database-design/production-engineering">Production Database Engineering</a> to learn connection pooling, HikariCP, caching strategies, backups, and zero-downtime migrations.</p>

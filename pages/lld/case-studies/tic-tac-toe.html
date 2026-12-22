@@ -1,0 +1,963 @@
+<!-- LLD Beginner Case Study 5: Tic-Tac-Toe -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Tic-Tac-Toe LLD — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Extensible Board:</strong> Parameterized <code>N×N</code> grid (not hardcoded 3×3!) supporting <strong>2+ players</strong> with unique <code>Symbol</code>s.</li>
+      <li><strong>O(1) Win Detection:</strong> <code>OrderOneRowColDiagWinStrategy</code> maintains per-player <code>rowCounts[r]</code>, <code>colCounts[c]</code>, <code>diagCount</code> (<code>r == c</code>), and <code>antiDiagCount</code> (<code>r + c == N - 1</code>). Checking win takes <strong>O(1)</strong> time and <strong>O(P × N)</strong> space!</li>
+      <li><strong>Turn Rotation &amp; Undo:</strong> <code>Deque&lt;Player&gt;</code> (<code>pollFirst → addLast</code> on move; <code>pollLast → addFirst</code> on undo) paired with an undo stack (<code>Deque&lt;Move&gt;</code>) that decrements the exact same <code>O(1)</code> counters!</li>
+      <li><strong>Pluggable Player Strategies:</strong> <code>MoveStrategy</code> interface decouples Human (Scripted/Console) vs Bot (<code>FirstEmptyBotStrategy</code>, <code>SmartBlockWinBotStrategy</code>) cleanly.</li>
+      <li><strong>Common Bug:</strong> Forgetting to decrement <code>diagCount</code> / <code>antiDiagCount</code> on <code>undoLastMove()</code> or failing to guard center cell (counted in <em>both</em> main and anti-diagonal!).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Generalize a classic game cleanly to an <strong>extensible N×N board</strong> with pluggable win rules and N players.</li>
+    <li>Replace brute-force <code>O(N²)</code> / <code>O(N)</code> board scans with <strong>O(1) incremental win detection</strong> that supports exact <strong>O(1) undo</strong>.</li>
+    <li>Coordinate fair turns and reversible moves using <strong><code>ArrayDeque</code></strong> as both a circular turn queue and an undo stack.</li>
+    <li>Apply the <strong>Strategy Pattern</strong> cleanly for both Player AI (Human vs Smart Bot) and Winning rules.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p><strong>Tic-Tac-Toe</strong> looks deceptively simple until an interviewer asks: <em>"Now make it work on a <code>10×10</code> board with 3 players, a smart bot, full undo, and O(1) win checking!"</em> Hardcoded 3×3 <code>if</code> statements collapse immediately. Great LLD models the board dimension, players, turn rotation, move history, input strategy, and win rules as clean, independent abstractions.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Scorekeeper Tally Sheet</div>
+  <p>Instead of walking around a giant chessboard recounting every row, column, and diagonal after every single move, a smart scorekeeper keeps a <strong>tally counter</strong> for each row, column, and both diagonals per player. Whenever Player X marks cell <code>(1, 1)</code> on a 3×3 board, the scorekeeper bumps X's Row 1, Col 1, Main Diagonal, and Anti-Diagonal counters by 1. The instant <em>any</em> counter hits <code>N</code>, the game ends in <strong>O(1)</strong> time!</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Run an extensible, rule-enforcing <code>N×N</code> turn-based game loop with <strong>O(1) win checking</strong>, reversible <strong>undo</strong>, and interchangeable Human/Bot move strategies.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Human Player:</strong> Supplies row/col coordinates (via console or scripted input strategy).</li>
+      <li><strong>Bot Player (AI):</strong> Computes next valid move algorithmically (First-Empty or Smart Win/Block).</li>
+      <li><strong>Game Referee / Engine:</strong> Validates bounds &amp; occupancy, updates board &amp; counters, rotates turns, handles undo, detects Win/Draw.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>Initialize Game:</strong> Configure board size <code>N</code> (<code>N ≥ 3</code>), register ≥ 2 players with unique symbols, inject <code>WinningStrategy</code>.</li>
+  <li><strong>Execute Turn:</strong> Poll active player from turn deque, fetch move from <code>MoveStrategy</code>, validate bounds &amp; empty cell, record on board &amp; undo stack, update O(1) win counters, rotate player to back of deque, evaluate <code>WIN</code> / <code>DRAW</code>.</li>
+  <li><strong>Undo Last Move:</strong> Pop top <code>Move</code> from undo stack, restore player to front of turn deque, clear board cell, decrement O(1) win counters, reset status to <code>IN_PROGRESS</code>.</li>
+  <li><strong>Run Game Loop:</strong> Repeat turns cleanly until <code>GameStatus != IN_PROGRESS</code>.</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Support arbitrary <code>N×N</code> boards (<code>N ≥ 3</code>) and 2+ distinct players with unique symbols.</li>
+      <li>Reject out-of-bounds moves, occupied cells, and moves attempted after <code>WIN</code>/<code>DRAW</code>.</li>
+      <li>Detect full row, column, main diagonal, or anti-diagonal wins in <strong>O(1)</strong> time per move.</li>
+      <li>Detect <strong>DRAW</strong> when filled cells equal <code>N × N</code> with no winner.</li>
+      <li>Support pluggable <code>MoveStrategy</code> implementations (Human, First-Empty Bot, Smart Win/Block Bot).</li>
+      <li>Support exact <strong>undo</strong> (even across multiple consecutive undos) restoring board, counters, turn order, and status.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Win Check Complexity:</strong> Strictly <code>O(1)</code> time per move; <code>O(P × N)</code> auxiliary memory (where <code>P</code> = player count).</li>
+      <li><strong>Extensibility (OCP):</strong> Adding a new AI bot (e.g., Minimax) or win rule (e.g., 4-corners win) requires zero edits to <code>GameEngine</code>.</li>
+      <li><strong>Clean Separation:</strong> Zero <code>System.in</code> / <code>Scanner</code> coupling inside <code>Board</code> or <code>GameEngine</code> — makes unit tests instantaneous!</li>
+      <li><strong>Zero Duplicate Logic:</strong> <code>SmartBlockWinBotStrategy</code> queries <code>WinningStrategy.wouldWin()</code> directly instead of re-implementing row/col checks.</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions</h3>
+<ul>
+  <li>Single-JVM local game session (multiplayer WebSocket rooms &amp; matchmaking are HLD extensions).</li>
+  <li>Standard winning condition: <code>N</code> contiguous matching symbols across any full row, full column, main diagonal, or anti-diagonal (<code>k-in-a-row</code> on huge boards is covered in Section M).</li>
+  <li>Players must hold unique <code>char</code> symbols and at least 2 players must join before a match begins.</li>
+</ul>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Question</th><th>Why It Matters</th><th>Our Design Decision</th></tr></thead>
+    <tbody>
+      <tr><td>Is the board strictly 3×3 or configurable N×N?</td><td>Rules out hardcoded 9-cell arrays and 8 static winning tuples.</td><td>Configurable <code>N×N</code> (<code>N ≥ 3</code>) with dynamic counter arrays.</td></tr>
+      <tr><td>Can there be more than 2 players?</td><td>Drives using <code>Deque&lt;Player&gt;</code> instead of a boolean <code>isXTurn</code> toggle!</td><td>Yes — circular <code>ArrayDeque&lt;Player&gt;</code> handles 2, 3, or P players seamlessly.</td></tr>
+      <tr><td>What counts as a win on N×N?</td><td>Full line of <code>N</code> vs sliding window of <code>K</code> (Gomoku).</td><td>Interface <code>WinningStrategy</code>; default checks full line of <code>N</code> in <code>O(1)</code>.</td></tr>
+      <tr><td>Does the game need Undo support?</td><td>Requires move history stack AND reversible incremental counters.</td><td>Yes — <code>undoStack</code> + <code>winStrategy.undoMove(lastMove)</code> in <code>O(1)</code>.</td></tr>
+      <tr><td>Should Human and Bot players share one uniform interface?</td><td>Eliminates <code>if (player.isBot())</code> branching inside the game loop!</td><td>Yes — <code>Player</code> composes a <code>MoveStrategy</code>; <code>GameEngine</code> treats all players uniformly.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Entity / Type</th><th>Kind</th><th>Why It Exists &amp; Responsibilities</th></tr></thead>
+    <tbody>
+      <tr><td><code>GameStatus</code></td><td>Enum</td><td>Tracks <code>IN_PROGRESS</code>, <code>WIN</code>, <code>DRAW</code>.</td></tr>
+      <tr><td><code>Position</code></td><td>Record</td><td>Immutable <code>(row, col)</code> coordinate pair.</td></tr>
+      <tr><td><code>Move</code></td><td>Record</td><td>Immutable record of <code>(Player, row, col)</code> pushed onto <code>undoStack</code>.</td></tr>
+      <tr><td><code>Player</code></td><td>Entity</td><td>Holds name, unique symbol, and injected <code>MoveStrategy</code> (Human or Bot).</td></tr>
+      <tr><td><code>Board</code></td><td>Entity</td><td>Owns <code>char[N][N]</code> grid, tracks <code>filledCells</code>, enforces bounds/empty invariants, formats board snapshot.</td></tr>
+      <tr><td><code>MoveStrategy</code></td><td>Interface</td><td>Computes next <code>Position</code> for a player given the current read-only board view and win strategy.</td></tr>
+      <tr><td><code>WinningStrategy</code></td><td>Interface</td><td>Tracks incremental win state: <code>applyAndCheckWin</code>, <code>undoMove</code>, <code>wouldWin</code>.</td></tr>
+      <tr><td><code>OrderOneRowColDiagWinStrategy</code></td><td>Strategy Impl</td><td>Maintains per-player row, col, diag, and anti-diag counts for <code>O(1)</code> win &amp; undo.</td></tr>
+      <tr><td><code>GameEngine</code></td><td>Service / Loop</td><td>Owns <code>Board</code>, <code>turnQueue</code>, <code>undoStack</code>, <code>WinningStrategy</code>, status &amp; winner; drives turns &amp; undo cleanly.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Class Design &amp; O(1) Math Insight</h2>
+
+<p>For any cell <code>(r, c)</code> on an <code>N×N</code> board, remember the <strong>two diagonal equations</strong>:</p>
+<ul>
+  <li><strong>Main Diagonal (top-left → bottom-right):</strong> <code>r == c</code></li>
+  <li><strong>Anti-Diagonal (top-right → bottom-left):</strong> <code>r + c == N - 1</code></li>
+  <li><strong>Subtle Center-Cell Bug Guard:</strong> On odd-sized boards (like <code>3×3</code>), center cell <code>(1, 1)</code> satisfies <em>both</em> equations! Always use two independent <code>if</code> statements — never <code>if ... else if</code> — for both <code>applyAndCheckWin()</code> and <code>undoMove()</code>!</li>
+</ul>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Tic-Tac-Toe (Extensible N×N) — Interactive UML Class Diagram",
+      "subtitle": "Click any class to inspect O(1) win strategy, turn deque, undo stack & pluggable AI strategies",
+      "classes": [
+        {
+          "id": "winstrat",
+          "name": "WinningStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ applyAndCheckWin(move): boolean", "+ undoMove(move)", "+ wouldWin(player, row, col): boolean"],
+          "responsibility": "Contract for extensible win detection, reversible undo, and non-mutating AI previews.",
+          "notes": "Decouples board rules from GameEngine loop (OCP)."
+        },
+        {
+          "id": "movestrat",
+          "name": "MoveStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ chooseMove(board, self, opponents, winStrategy): Position"],
+          "responsibility": "Uniform contract for Human input and Bot AI move selection.",
+          "notes": "Eliminates if (player.isBot()) branches in GameEngine."
+        },
+        {
+          "id": "engine",
+          "name": "GameEngine",
+          "layer": "service",
+          "attributes": ["- board: Board", "- turnQueue: Deque<Player>", "- undoStack: Deque<Move>", "- winningStrategy: WinningStrategy", "- status: GameStatus", "- winner: Player"],
+          "methods": ["+ playNextTurn(): Move", "+ playMove(player, row, col): Move", "+ undoLastMove(): Move", "+ runToCompletion()", "+ getStatus(): GameStatus"],
+          "responsibility": "Coordinates turn rotation, validation, board updates, O(1) win checks & reversible undo.",
+          "notes": "Single entry point for both interactive loops and unit tests."
+        },
+        {
+          "id": "orderone",
+          "name": "OrderOneRowColDiagWinStrategy",
+          "layer": "service",
+          "attributes": ["- size: int", "- countsByPlayer: Map<Character, PlayerCounts>"],
+          "methods": ["+ applyAndCheckWin(move): boolean", "+ undoMove(move)", "+ wouldWin(player, r, c): boolean"],
+          "responsibility": "Tracks row, col, diag, and anti-diag counts per symbol for O(1) win & undo.",
+          "notes": "Independent if checks handle center cell belonging to both diagonals."
+        },
+        {
+          "id": "smartbot",
+          "name": "SmartBlockWinBotStrategy",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+ chooseMove(board, self, opps, win): Position"],
+          "responsibility": "Plays immediate winning move, else blocks opponent's winning move, else center/first empty.",
+          "notes": "Reuses winStrategy.wouldWin() — zero duplicated line-scan code!"
+        },
+        {
+          "id": "human",
+          "name": "ScriptedHumanMoveStrategy",
+          "layer": "service",
+          "attributes": ["- scriptedMoves: Deque<Position>"],
+          "methods": ["+ chooseMove(...): Position"],
+          "responsibility": "Deterministic human input provider for tests & demos (swappable with Scanner).",
+          "notes": "Same interface handles CLI, GUI click, or WebSocket event."
+        },
+        {
+          "id": "board",
+          "name": "Board",
+          "layer": "entity",
+          "attributes": ["- size: int", "- grid: char[][]", "- filledCells: int"],
+          "methods": ["+ place(r, c, symbol)", "+ clear(r, c)", "+ isEmpty(r, c): boolean", "+ isFull(): boolean", "+ render(): String"],
+          "responsibility": "Enforces N×N bounds and cell occupancy invariants.",
+          "notes": "Uses '.' sentinel for empty cells."
+        },
+        {
+          "id": "player",
+          "name": "Player",
+          "layer": "entity",
+          "attributes": ["- name: String", "- symbol: char", "- moveStrategy: MoveStrategy"],
+          "methods": ["+ chooseMove(board, opps, win): Position"],
+          "responsibility": "Represents one participant holding a unique symbol and MoveStrategy.",
+          "notes": "Supports 2, 3, or more players effortlessly."
+        },
+        {
+          "id": "move",
+          "name": "Move / Position",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ player: Player", "+ row: int", "+ col: int"],
+          "methods": [],
+          "responsibility": "Immutable command snapshot stored inside undoStack.",
+          "notes": "Allows exact reversal of board state, counters & turn order."
+        },
+        {
+          "id": "status",
+          "name": "GameStatus",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["IN_PROGRESS, WIN, DRAW"],
+          "methods": [],
+          "responsibility": "Explicit terminal vs active game states.",
+          "notes": "Prevents further moves once game completes."
+        }
+      ],
+      "relations": [
+        { "from": "orderone", "to": "winstrat", "type": "implements" },
+        { "from": "smartbot", "to": "movestrat", "type": "implements" },
+        { "from": "human", "to": "movestrat", "type": "implements" },
+        { "from": "engine", "to": "board", "type": "composition", "label": "owns", "mult": "1" },
+        { "from": "engine", "to": "winstrat", "type": "aggregation", "label": "checks via", "mult": "1" },
+        { "from": "engine", "to": "player", "type": "aggregation", "label": "turnQueue", "mult": "2..*" },
+        { "from": "engine", "to": "move", "type": "composition", "label": "undoStack", "mult": "0..*" },
+        { "from": "player", "to": "movestrat", "type": "aggregation", "label": "uses", "mult": "1" },
+        { "from": "smartbot", "to": "winstrat", "type": "dependency", "label": "wouldWin()" },
+        { "from": "engine", "to": "status", "type": "association", "label": "tracks" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram — Execute Turn &amp; O(1) Win Check</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 840 285" role="img" aria-label="Tic-Tac-Toe Turn Execution and O(1) Win Check Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="ttt-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="ttt-ret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#10b981" stroke-width="1.6"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="11" font-weight="700" text-anchor="middle">
+      <rect x="26" y="14" width="114" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="83" y="34" fill="var(--text-primary)">GameEngine</text>
+      <line x1="83" y1="46" x2="83" y2="268" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="190" y="14" width="126" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="253" y="34" fill="var(--text-primary)">MoveStrategy</text>
+      <line x1="253" y1="46" x2="253" y2="268" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="370" y="14" width="110" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="425" y="34" fill="var(--text-primary)">Board</text>
+      <line x1="425" y1="46" x2="425" y2="268" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="530" y="14" width="134" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="1.4"></rect>
+      <text x="597" y="34" fill="var(--text-primary)">WinningStrategy</text>
+      <line x1="597" y1="46" x2="597" y2="268" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="706" y="14" width="112" height="32" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+      <text x="762" y="34" fill="var(--text-primary)">Deque / Stack</text>
+      <line x1="762" y1="46" x2="762" y2="268" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="9.3">
+      <line x1="83" y1="78" x2="249" y2="78" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#ttt-arr)"></line>
+      <text x="166" y="72" text-anchor="middle" fill="#22d3ee">1. chooseMove(board, O, [X], win)</text>
+
+      <line x1="253" y1="106" x2="87" y2="106" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ttt-ret)"></line>
+      <text x="166" y="100" text-anchor="middle" fill="#10b981">2. Position(2, 0)</text>
+
+      <line x1="83" y1="138" x2="421" y2="138" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#ttt-arr)"></line>
+      <text x="252" y="132" text-anchor="middle" fill="var(--text-secondary)">3. place(2, 0, 'O') [bounds &amp; empty guard]</text>
+
+      <line x1="83" y1="170" x2="593" y2="170" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#ttt-arr)"></line>
+      <text x="338" y="164" text-anchor="middle" fill="var(--text-secondary)">4. applyAndCheckWin(Move(O, 2, 0)) [O(1)]</text>
+
+      <line x1="597" y1="198" x2="87" y2="198" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#ttt-ret)"></line>
+      <text x="338" y="192" text-anchor="middle" fill="#10b981">5. true (antiDiagCount == 3!)</text>
+
+      <line x1="83" y1="232" x2="758" y2="232" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#ttt-arr)"></line>
+      <text x="420" y="226" text-anchor="middle" fill="var(--text-secondary)">6. push(move) + rotate turnQueue + status=WIN</text>
+    </g>
+  </svg>
+</div>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> State Management Table</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Current State</th><th>Event</th><th>Condition</th><th>Next State</th></tr></thead>
+    <tbody>
+      <tr><td><code>IN_PROGRESS</code></td><td>Valid move placed</td><td><code>applyAndCheckWin() == true</code></td><td><code>WIN</code> (sets <code>winner</code>)</td></tr>
+      <tr><td><code>IN_PROGRESS</code></td><td>Valid move placed</td><td>No win &amp; <code>board.isFull()</code></td><td><code>DRAW</code></td></tr>
+      <tr><td><code>IN_PROGRESS</code></td><td>Valid move placed</td><td>No win &amp; board has empty cells</td><td><code>IN_PROGRESS</code> (next player rotates)</td></tr>
+      <tr><td><code>WIN</code> / <code>DRAW</code></td><td><code>playNextTurn()</code> / <code>playMove()</code></td><td>Game already finished</td><td>Throws <code>IllegalStateException</code></td></tr>
+      <tr><td><code>IN_PROGRESS</code> / <code>WIN</code> / <code>DRAW</code></td><td><code>undoLastMove()</code></td><td><code>undoStack</code> non-empty</td><td><code>IN_PROGRESS</code> (restores cell, counters &amp; turn!)</td></tr>
+      <tr><td><code>IN_PROGRESS</code></td><td><code>undoLastMove()</code></td><td><code>undoStack</code> empty</td><td>Throws <code>IllegalStateException</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="ttt-model">1. Model &amp; Board</button>
+    <button type="button" class="tab-btn" data-tab="ttt-strategies">2. Win &amp; Move Strategies</button>
+    <button type="button" class="tab-btn" data-tab="ttt-engine">3. GameEngine</button>
+    <button type="button" class="tab-btn" data-tab="ttt-demo">4. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="ttt-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>com.sda.tictactoe.model</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.tictactoe.model;
+
+import com.sda.tictactoe.strategy.MoveStrategy;
+import com.sda.tictactoe.strategy.WinningStrategy;
+
+import java.util.Arrays;
+import java.util.List;
+import java.util.Objects;
+
+public enum GameStatus { IN_PROGRESS, WIN, DRAW }
+
+public record Position(int row, int col) {}
+
+public record Move(Player player, int row, int col) {}
+
+public class Player {
+    private final String name;
+    private final char symbol;
+    private final MoveStrategy moveStrategy;
+
+    public Player(String name, char symbol, MoveStrategy moveStrategy) {
+        if (name == null || name.isBlank()) throw new IllegalArgumentException("Player name blank");
+        if (symbol == Board.EMPTY) throw new IllegalArgumentException("Symbol cannot be '.'");
+        this.name = name;
+        this.symbol = symbol;
+        this.moveStrategy = Objects.requireNonNull(moveStrategy);
+    }
+
+    public Position chooseMove(Board board, List&lt;Player&gt; opponents, WinningStrategy winStrategy) {
+        return moveStrategy.chooseMove(board, this, opponents, winStrategy);
+    }
+
+    public String getName() { return name; }
+    public char getSymbol() { return symbol; }
+}
+
+public class Board {
+    public static final char EMPTY = '.';
+
+    private final int size;
+    private final char[][] grid;
+    private int filledCells = 0;
+
+    public Board(int size) {
+        if (size &lt; 3) {
+            throw new IllegalArgumentException("Board size must be at least 3");
+        }
+        this.size = size;
+        this.grid = new char[size][size];
+        for (char[] row : grid) {
+            Arrays.fill(row, EMPTY);
+        }
+    }
+
+    public void place(int row, int col, char symbol) {
+        validateBounds(row, col);
+        if (grid[row][col] != EMPTY) {
+            throw new IllegalArgumentException("Cell (" + row + "," + col + ") is already occupied");
+        }
+        grid[row][col] = symbol;
+        filledCells++;
+    }
+
+    public void clear(int row, int col) {
+        validateBounds(row, col);
+        if (grid[row][col] != EMPTY) {
+            grid[row][col] = EMPTY;
+            filledCells--;
+        }
+    }
+
+    public boolean isEmpty(int row, int col) {
+        validateBounds(row, col);
+        return grid[row][col] == EMPTY;
+    }
+
+    public char getCell(int row, int col) {
+        validateBounds(row, col);
+        return grid[row][col];
+    }
+
+    public boolean isFull() { return filledCells == size * size; }
+    public int getSize() { return size; }
+    public int getFilledCells() { return filledCells; }
+
+    public String render() {
+        StringBuilder sb = new StringBuilder();
+        for (int r = 0; r &lt; size; r++) {
+            for (int c = 0; c &lt; size; c++) {
+                if (c &gt; 0) sb.append(' ');
+                sb.append(grid[r][c]);
+            }
+            if (r &lt; size - 1) sb.append('\n');
+        }
+        return sb.toString();
+    }
+
+    private void validateBounds(int row, int col) {
+        if (row &lt; 0 || row &gt;= size || col &lt; 0 || col &gt;= size) {
+            throw new IndexOutOfBoundsException("Move (" + row + "," + col + ") outside " + size + "x" + size);
+        }
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="ttt-strategies">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>strategy/* — O(1) Win Strategy + Human &amp; Bot AI</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.tictactoe.strategy;
+
+import com.sda.tictactoe.model.Board;
+import com.sda.tictactoe.model.Move;
+import com.sda.tictactoe.model.Player;
+import com.sda.tictactoe.model.Position;
+
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+public interface WinningStrategy {
+    boolean applyAndCheckWin(Move move);
+    void undoMove(Move move);
+    boolean wouldWin(Player player, int row, int col);
+}
+
+public class OrderOneRowColDiagWinStrategy implements WinningStrategy {
+    private static final class PlayerCounts {
+        final int[] rows;
+        final int[] cols;
+        int diag;
+        int antiDiag;
+
+        PlayerCounts(int size) {
+            this.rows = new int[size];
+            this.cols = new int[size];
+        }
+    }
+
+    private final int size;
+    private final Map&lt;Character, PlayerCounts&gt; countsBySymbol = new HashMap&lt;&gt;();
+
+    public OrderOneRowColDiagWinStrategy(int size) {
+        this.size = size;
+    }
+
+    @Override
+    public boolean applyAndCheckWin(Move move) {
+        PlayerCounts pc = countsBySymbol.computeIfAbsent(
+                move.player().getSymbol(), k -&gt; new PlayerCounts(size));
+        int r = move.row();
+        int c = move.col();
+
+        boolean won = (++pc.rows[r] == size) | (++pc.cols[c] == size);
+        // Two INDEPENDENT ifs: center cell on odd N belongs to BOTH diagonals!
+        if (r == c &amp;&amp; ++pc.diag == size) {
+            won = true;
+        }
+        if (r + c == size - 1 &amp;&amp; ++pc.antiDiag == size) {
+            won = true;
+        }
+        return won;
+    }
+
+    @Override
+    public void undoMove(Move move) {
+        PlayerCounts pc = countsBySymbol.get(move.player().getSymbol());
+        if (pc == null) return;
+        int r = move.row();
+        int c = move.col();
+        pc.rows[r]--;
+        pc.cols[c]--;
+        if (r == c) pc.diag--;
+        if (r + c == size - 1) pc.antiDiag--;
+    }
+
+    @Override
+    public boolean wouldWin(Player player, int row, int col) {
+        PlayerCounts pc = countsBySymbol.get(player.getSymbol());
+        if (pc == null) return false;
+        if (pc.rows[row] == size - 1 || pc.cols[col] == size - 1) return true;
+        if (row == col &amp;&amp; pc.diag == size - 1) return true;
+        return row + col == size - 1 &amp;&amp; pc.antiDiag == size - 1;
+    }
+}
+
+public interface MoveStrategy {
+    Position chooseMove(Board board, Player self, List&lt;Player&gt; opponents, WinningStrategy winStrategy);
+}
+
+public class ScriptedHumanMoveStrategy implements MoveStrategy {
+    private final Deque&lt;Position&gt; moves;
+
+    public ScriptedHumanMoveStrategy(List&lt;Position&gt; moves) {
+        this.moves = new ArrayDeque&lt;&gt;(moves);
+    }
+
+    @Override
+    public Position chooseMove(Board board, Player self, List&lt;Player&gt; opponents, WinningStrategy winStrategy) {
+        if (moves.isEmpty()) {
+            throw new IllegalStateException("No more scripted moves for " + self.getName());
+        }
+        return moves.pollFirst();
+    }
+}
+
+public class FirstEmptyBotStrategy implements MoveStrategy {
+    @Override
+    public Position chooseMove(Board board, Player self, List&lt;Player&gt; opponents, WinningStrategy winStrategy) {
+        for (int r = 0; r &lt; board.getSize(); r++) {
+            for (int c = 0; c &lt; board.getSize(); c++) {
+                if (board.isEmpty(r, c)) return new Position(r, c);
+            }
+        }
+        throw new IllegalStateException("Board is full");
+    }
+}
+
+public class SmartBlockWinBotStrategy implements MoveStrategy {
+    @Override
+    public Position chooseMove(Board board, Player self, List&lt;Player&gt; opponents, WinningStrategy winStrategy) {
+        int n = board.getSize();
+        // 1. Take immediate winning move if available
+        for (int r = 0; r &lt; n; r++) {
+            for (int c = 0; c &lt; n; c++) {
+                if (board.isEmpty(r, c) &amp;&amp; winStrategy.wouldWin(self, r, c)) {
+                    return new Position(r, c);
+                }
+            }
+        }
+        // 2. Otherwise block any opponent's immediate win
+        for (Player opp : opponents) {
+            for (int r = 0; r &lt; n; r++) {
+                for (int c = 0; c &lt; n; c++) {
+                    if (board.isEmpty(r, c) &amp;&amp; winStrategy.wouldWin(opp, r, c)) {
+                        return new Position(r, c);
+                    }
+                }
+            }
+        }
+        // 3. Prefer center cell on odd boards, then first empty row-major
+        int mid = n / 2;
+        if (board.isEmpty(mid, mid)) return new Position(mid, mid);
+        for (int r = 0; r &lt; n; r++) {
+            for (int c = 0; c &lt; n; c++) {
+                if (board.isEmpty(r, c)) return new Position(r, c);
+            }
+        }
+        throw new IllegalStateException("Board is full");
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="ttt-engine">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>GameEngine.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.tictactoe;
+
+import com.sda.tictactoe.model.Board;
+import com.sda.tictactoe.model.GameStatus;
+import com.sda.tictactoe.model.Move;
+import com.sda.tictactoe.model.Player;
+import com.sda.tictactoe.model.Position;
+import com.sda.tictactoe.strategy.WinningStrategy;
+
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+
+public class GameEngine {
+    private final Board board;
+    private final Deque&lt;Player&gt; turnQueue = new ArrayDeque&lt;&gt;();
+    private final Deque&lt;Move&gt; undoStack = new ArrayDeque&lt;&gt;();
+    private final List&lt;Player&gt; allPlayers;
+    private final WinningStrategy winningStrategy;
+
+    private GameStatus status = GameStatus.IN_PROGRESS;
+    private Player winner;
+
+    public GameEngine(int boardSize, List&lt;Player&gt; players, WinningStrategy winningStrategy) {
+        if (players == null || players.size() &lt; 2) {
+            throw new IllegalArgumentException("At least 2 players are required");
+        }
+        Set&lt;Character&gt; seen = new HashSet&lt;&gt;();
+        for (Player p : players) {
+            if (!seen.add(p.getSymbol())) {
+                throw new IllegalArgumentException("Duplicate player symbol: " + p.getSymbol());
+            }
+        }
+        this.board = new Board(boardSize);
+        this.allPlayers = List.copyOf(players);
+        this.turnQueue.addAll(players);
+        this.winningStrategy = Objects.requireNonNull(winningStrategy);
+    }
+
+    public Move playNextTurn() {
+        ensureInProgress();
+        Player current = turnQueue.peekFirst();
+        List&lt;Player&gt; opponents = allPlayers.stream()
+                .filter(p -&gt; p != current)
+                .toList();
+        Position pos = current.chooseMove(board, opponents, winningStrategy);
+        return applyTurn(pos.row(), pos.col());
+    }
+
+    private Move applyTurn(int row, int col) {
+        Player current = turnQueue.pollFirst();
+        try {
+            board.place(row, col, current.getSymbol());
+        } catch (RuntimeException ex) {
+            // Keep turn order intact if move validation fails
+            turnQueue.addFirst(current);
+            throw ex;
+        }
+        Move move = new Move(current, row, col);
+        undoStack.push(move);
+        turnQueue.addLast(current);
+
+        if (winningStrategy.applyAndCheckWin(move)) {
+            this.status = GameStatus.WIN;
+            this.winner = current;
+        } else if (board.isFull()) {
+            this.status = GameStatus.DRAW;
+        }
+        return move;
+    }
+
+    public Move undoLastMove() {
+        if (undoStack.isEmpty()) {
+            throw new IllegalStateException("No moves to undo");
+        }
+        Move last = undoStack.pop();
+        Player lastPlayer = turnQueue.pollLast();
+        turnQueue.addFirst(lastPlayer);
+
+        board.clear(last.row(), last.col());
+        winningStrategy.undoMove(last);
+        this.status = GameStatus.IN_PROGRESS;
+        this.winner = null;
+        return last;
+    }
+
+    public void runToCompletion() {
+        while (status == GameStatus.IN_PROGRESS) {
+            playNextTurn();
+        }
+    }
+
+    private void ensureInProgress() {
+        if (status != GameStatus.IN_PROGRESS) {
+            throw new IllegalStateException("Game already finished with status: " + status);
+        }
+    }
+
+    public Board getBoard() { return board; }
+    public GameStatus getStatus() { return status; }
+    public Optional&lt;Player&gt; getWinner() { return Optional.ofNullable(winner); }
+    public Player getCurrentPlayer() { return turnQueue.peekFirst(); }
+    public int getMoveCount() { return undoStack.size(); }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="ttt-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>TicTacToeDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.tictactoe;
+
+import com.sda.tictactoe.model.Move;
+import com.sda.tictactoe.model.Player;
+import com.sda.tictactoe.model.Position;
+import com.sda.tictactoe.strategy.FirstEmptyBotStrategy;
+import com.sda.tictactoe.strategy.OrderOneRowColDiagWinStrategy;
+import com.sda.tictactoe.strategy.ScriptedHumanMoveStrategy;
+import com.sda.tictactoe.strategy.SmartBlockWinBotStrategy;
+
+import java.util.List;
+
+public class TicTacToeDemo {
+    public static void main(String[] args) {
+        System.out.println("=== Game 1: 3x3 Human vs SmartBot (with Undo) ===");
+        Player x = new Player("Alice", 'X', new ScriptedHumanMoveStrategy(List.of(
+                new Position(0, 0),
+                new Position(0, 1),
+                new Position(1, 0)
+        )));
+        Player o = new Player("Bot", 'O', new SmartBlockWinBotStrategy());
+
+        GameEngine g1 = new GameEngine(3, List.of(x, o), new OrderOneRowColDiagWinStrategy(3));
+        for (int i = 0; i &lt; 4; i++) {
+            Move m = g1.playNextTurn();
+            System.out.println("Move " + (i + 1) + ": " + m.player().getName()
+                    + " (" + m.player().getSymbol() + ") -&gt; (" + m.row() + "," + m.col() + ")");
+        }
+
+        Move undone = g1.undoLastMove();
+        System.out.println("Undid: " + undone.player().getSymbol()
+                + " at (" + undone.row() + "," + undone.col()
+                + ") | next=" + g1.getCurrentPlayer().getName());
+
+        while (g1.getStatus().name().equals("IN_PROGRESS")) {
+            Move m = g1.playNextTurn();
+            System.out.println("Play: " + m.player().getName()
+                    + " (" + m.player().getSymbol() + ") -&gt; (" + m.row() + "," + m.col() + ")");
+        }
+        System.out.println("Result: " + g1.getStatus()
+                + " | Winner=" + g1.getWinner().map(Player::getName).orElse("NONE"));
+        System.out.println(g1.getBoard().render());
+
+        System.out.println("=== Game 2: 4x4 Extensible Board ===");
+        Player p1 = new Player("Rohan", 'X', new ScriptedHumanMoveStrategy(List.of(
+                new Position(1, 0), new Position(1, 1), new Position(1, 2), new Position(1, 3)
+        )));
+        Player p2 = new Player("NaiveBot", 'O', new FirstEmptyBotStrategy());
+        GameEngine g2 = new GameEngine(4, List.of(p1, p2), new OrderOneRowColDiagWinStrategy(4));
+        g2.runToCompletion();
+        System.out.println("Result: " + g2.getStatus()
+                + " | Winner=" + g2.getWinner().map(Player::getName).orElse("NONE")
+                + " | Moves=" + g2.getMoveCount());
+        System.out.println(g2.getBoard().render());
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>=== Game 1: 3x3 Human vs SmartBot (with Undo) ===
+Move 1: Alice (X) -&gt; (0,0)
+Move 2: Bot (O) -&gt; (1,1)
+Move 3: Alice (X) -&gt; (0,1)
+Move 4: Bot (O) -&gt; (0,2)
+Undid: O at (0,2) | next=Bot
+Play: Bot (O) -&gt; (0,2)
+Play: Alice (X) -&gt; (1,0)
+Play: Bot (O) -&gt; (2,0)
+Result: WIN | Winner=Bot
+X X O
+X O .
+O . .
+=== Game 2: 4x4 Extensible Board ===
+Result: WIN | Winner=Rohan | Moves=7
+O O O .
+X X X X
+. . . .
+. . . .</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong>Center Cell + Independent <code>if</code>s:</strong> When Bot places <code>O</code> at <code>(1, 1)</code> on Move 2, <em>both</em> <code>pc.diag</code> and <code>pc.antiDiag</code> increment to <code>1</code>. Notice the bitwise <code>|</code> (non-short-circuiting!) in <code>applyAndCheckWin()</code>: even if <code>++pc.rows[r] == size</code> were true, <code>++pc.cols[c]</code> MUST still increment so a subsequent <code>undoMove()</code> never decrements an un-incremented column counter!</li>
+  <li><strong>Smart Block &amp; Reversal:</strong> After Alice puts <code>X</code> at <code>(0, 0)</code> and <code>(0, 1)</code>, <code>row0</code> equals <code>2</code>. Bot calls <code>wouldWin(Alice, 0, 2)</code> → <code>true</code> → blocks at <code>(0, 2)</code>. <code>undoLastMove()</code> clears <code>(0, 2)</code>, decrements Bot's <code>row0</code>, <code>col2</code>, and <code>antiDiag</code> (<code>2 → 1</code>), and puts Bot right back at the front of <code>turnQueue</code>.</li>
+  <li><strong>Instant O(1) Win:</strong> After re-blocking <code>(0, 2)</code> (<code>antiDiag = 2</code>) and Alice playing <code>(1, 0)</code>, Bot checks <code>wouldWin(Bot, 2, 0)</code> → <code>2 + 0 == 2</code> and <code>antiDiag == 2</code> → plays <code>(2, 0)</code> and wins immediately on the anti-diagonal!</li>
+  <li><strong>4×4 Proof:</strong> <code>GameEngine</code> and <code>OrderOneRowColDiagWinStrategy</code> require zero code changes to run on a <code>4×4</code> board where Rohan wins Row 1 in 7 total moves.</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<ul>
+  <li><strong><a href="#/chapter/solid/srp">SRP</a>:</strong> <code>Board</code> enforces grid bounds/occupancy, <code>OrderOneRowColDiagWinStrategy</code> handles win math, <code>MoveStrategy</code> generates player decisions, and <code>GameEngine</code> runs turn orchestration.</li>
+  <li><strong><a href="#/chapter/solid/ocp">OCP</a>:</strong> Plug in a Minimax AI bot, a Console <code>Scanner</code> player, or a <code>FourCornersWinningStrategy</code> without editing <code>GameEngine</code>.</li>
+  <li><strong><a href="#/chapter/solid/lsp">LSP</a>:</strong> Human and Bot strategies are 100% interchangeable inside <code>Player</code>.</li>
+  <li><strong><a href="#/chapter/solid/dip">DIP</a>:</strong> <code>GameEngine</code> depends strictly on <code>WinningStrategy</code> and <code>MoveStrategy</code> abstractions.</li>
+</ul>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used (and Avoided)</h2>
+
+<ul>
+  <li><strong>Strategy Pattern (<a href="#/chapter/design-patterns/strategy">deep dive</a>):</strong> Drives both <code>MoveStrategy</code> (AI/Human) and <code>WinningStrategy</code> (O(1) line counters).</li>
+  <li><strong>Command Snapshot (lightweight):</strong> Immutable <code>Move</code> records on <code>undoStack</code> make reversal trivial without full Command boilerplate.</li>
+  <li><strong>No Forced Singleton or Factory:</strong> Multiple games can run simultaneously in unit tests or multiplayer servers as plain <code>new GameEngine(...)</code> instances.</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility</h2>
+
+<ul>
+  <li><strong>K-in-a-Row (Gomoku / Connect-K):</strong> Add <code>KInARowWinningStrategy(k)</code> scanning just the 4 axes extending outward up to <code>k - 1</code> steps from the last placed cell — <code>O(K)</code> per move even on a <code>100×100</code> board!</li>
+  <li><strong>Unbeatable 3×3 AI:</strong> Add <code>MinimaxBotStrategy implements MoveStrategy</code> using alpha-beta pruning.</li>
+  <li><strong>3-Player Mode:</strong> Simply pass <code>List.of(p1, p2, p3)</code> into <code>GameEngine</code> with a <code>5×5</code> board — turn deque and per-symbol counters already support it!</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Scenario</th><th>Input / Setup</th><th>Expected Outcome</th></tr></thead>
+    <tbody>
+      <tr><td>Short-circuit undo bug</td><td>Win on Row 0 while playing <code>(0,2)</code>, then immediately undo</td><td><code>undoMove</code> decrements <code>row0</code>, <code>col2</code>, AND <code>antiDiag</code> accurately because <code>|</code> (not <code>||</code>) incremented every counter!</td></tr>
+      <tr><td>Center cell double diagonal</td><td>Play &amp; undo <code>(1,1)</code> on 3×3 board</td><td>Both <code>diag</code> and <code>antiDiag</code> increment and decrement identically</td></tr>
+      <tr><td>Occupied cell / out of bounds</td><td>Human tries <code>(0,0)</code> twice or <code>(5,5)</code></td><td>Throws exception; <code>turnQueue</code> keeps current player at front!</td></tr>
+      <tr><td>Duplicate symbols</td><td>Construct game with two <code>'X'</code> players</td><td>Throws <code>IllegalArgumentException</code></td></tr>
+      <tr><td>Board too small</td><td><code>new Board(2)</code></td><td>Throws <code>IllegalArgumentException</code></td></tr>
+      <tr><td>Full draw game</td><td>9 moves with zero lines completed</td><td><code>status == DRAW</code>; <code>getWinner()</code> empty</td></tr>
+      <tr><td>Undo from empty stack</td><td>Call <code>undoLastMove()</code> before move 1</td><td>Throws <code>IllegalStateException</code></td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Catch the sneaky bug if applyAndCheckWin() used || instead of | — why does that matter?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>With short-circuit <code>||</code>, if <code>++pc.rows[r] == size</code> evaluates to <code>true</code>, Java skips evaluating <code>++pc.cols[c]</code> and both diagonal increments! Then if the player calls <code>undoLastMove()</code>, <code>undoMove()</code> blindly decrements <em>all</em> of them — turning <code>pc.cols[c]</code> negative and corrupting future <code>wouldWin()</code> checks! Using non-short-circuit <code>|</code> (or separate statements) guarantees exact symmetry between apply and undo.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. What is the time and space complexity of OrderOneRowColDiagWinStrategy?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Time:</strong> <code>O(1)</code> per move and <code>O(1)</code> per undo (at most 4 integer increments/decrements). <strong>Space:</strong> <code>O(P × N)</code> where <code>P</code> is the number of players and <code>N</code> is the board dimension — far smaller than copying the board or rescanning <code>O(N²)</code> cells.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why use Deque&lt;Player&gt; instead of an int currentPlayerIndex = (idx + 1) % players.size()?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Both run in <code>O(1)</code>! <code>Deque&lt;Player&gt;</code> shines when you later add features like <em>skipping a player's turn</em>, <em>disqualifying a player mid-game</em>, or <em>reversing turn order</em> — no modular arithmetic wraparound bugs (like negative <code>(-1) % P</code> in Java during undo!). Notice <code>pollLast()</code> + <code>addFirst()</code> is completely immune to negative modulo bugs.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How would you build online multiplayer Tic-Tac-Toe across two browsers?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Keep <code>GameEngine</code> pure and stateless regarding I/O! Wrap one instance per <code>gameId</code> behind a WebSocket room controller with optimistic concurrency (<code>moveNumber</code> sequence checks so duplicate client retries are idempotent), persist moves in Redis/PostgreSQL for crash recovery, and broadcast board deltas to both connected sockets plus spectators.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-tic-tac-toe">
+  <script type="application/json">
+    {
+      "title": "Tic-Tac-Toe LLD Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "On a 5×5 board, which equations identify whether cell (r, c) sits on the main diagonal or anti-diagonal?",
+          "options": [
+            "r == c and r + c == 5",
+            "r == c and r + c == 4",
+            "r - c == 1 and r + c == 4",
+            "r == 2 and c == 2"
+          ],
+          "answer": 1,
+          "explanation": "Zero-indexed N×N diagonals satisfy r == c (main) and r + c == N - 1 (anti). For N = 5, N - 1 = 4."
+        },
+        {
+          "type": "True / False",
+          "question": "Using short-circuit || inside applyAndCheckWin() is safe when undoMove() is supported.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Short-circuit || skips incrementing remaining counters once an earlier check hits N, causing undoMove() to underflow those counters."
+        },
+        {
+          "type": "Scenario",
+          "question": "Which data structure pair cleanly supports 3-player turns plus multi-step undo with zero negative-modulo bugs?",
+          "options": [
+            "Single boolean isXTurn",
+            "Turn Deque<Player> (ArrayDeque) + Undo Stack Deque<Move>",
+            "HashSet<Player>",
+            "PriorityQueue<Move>"
+          ],
+          "answer": 1,
+          "explanation": "Turn rotation uses pollFirst/addLast, and undo cleanly mirrors it with pollLast/addFirst paired with popping the Move stack."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "How does SmartBlockWinBotStrategy avoid duplicating row/column/diagonal win-checking logic?",
+          "options": [
+            "By copying Board into a static global array.",
+            "By querying winStrategy.wouldWin(player, row, col) directly through the WinningStrategy interface.",
+            "By subclassing GameEngine.",
+            "By hardcoding all 8 winning lines for 3×3."
+          ],
+          "answer": 1,
+          "explanation": "Delegating non-mutating threat checks to WinningStrategy keeps rules in one single source of truth and works on any N×N board."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Level!</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> Extensible <code>N×N</code> <code>Board</code>, <code>O(1)</code> incremental &amp; reversible <code>OrderOneRowColDiagWinStrategy</code>, uniform Human/Bot <code>MoveStrategy</code>, <code>ArrayDeque</code> turn rotation, and stack-backed undo.</li>
+    <li><strong>Congratulations!</strong> You have completed all <strong>5 Beginner LLD Case Studies</strong> (Parking Lot, Library, Vending Machine, ATM, and Tic-Tac-Toe).</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/strategy">Strategy Pattern</a> · <a href="#/chapter/solid/ocp">Open/Closed Principle</a> · <a href="#/chapter/lld/extensible-systems">Designing Extensible Systems</a></li>
+    <li><strong>Next Intermediate Case Study:</strong> <a href="#/chapter/lld-cases/elevator-system">Elevator System (LOOK Scheduling + Live Simulator) →</a></li>
+  </ul>
+</div>

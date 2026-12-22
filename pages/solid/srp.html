@@ -1,0 +1,465 @@
+<!-- Phase 2 SOLID Chapter 1: Single Responsibility Principle (SRP) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ SRP — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Formal Definition (Robert C. Martin):</strong> <em>"A module should be responsible to one, and only one, actor."</em> Equivalently: <strong>one reason to change</strong>.</li>
+      <li><strong>What SRP Does NOT Mean:</strong> It does <em>not</em> mean "a class must only have one method." It means grouping methods that change together for the <strong>same stakeholder/actor</strong> (high cohesion).</li>
+      <li><strong>Classic Smell:</strong> A "God Class" like <code>PaymentService</code> doing validation, card charging, SQL persistence, PDF generation, and SMTP emailing — 4 teams collide on the same file.</li>
+      <li><strong>Core Refactoring:</strong> Split by responsibility into <code>PaymentValidator</code>, <code>PaymentProcessor</code> (orchestrator), <code>PaymentRepository</code>, and <code>ReceiptNotifier</code>.</li>
+      <li><strong>Spring Boot Mapping:</strong> Natural separation into <code>@RestController</code> (HTTP), <code>@Service</code> (business policy), <code>@Repository</code> (persistence), and dedicated adapters/listeners (email, PDF, Kafka).</li>
+      <li><strong>Warning (Over-Splitting):</strong> Don't shred a cohesive 60-line class into 10 micro-classes with trivial pass-through calls — wait until distinct change axes actually exist.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain SRP accurately as <strong>"one actor / one reason to change"</strong> rather than the misleading "one method per class" myth.</li>
+    <li>Spot God Classes and tangled change axes in legacy Java services before they cause production regressions.</li>
+    <li>Refactor a real multi-responsibility <code>PaymentService</code> into cohesive, independently testable collaborators.</li>
+    <li>Apply SRP cleanly in Spring Boot layered architectures and avoid unnecessary micro-class fragmentation.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why One Class Shouldn't Do Everything</h2>
+
+<div class="deep-dive-only">
+  <p>Think about the first time you wrote a feature under a tight deadline. You created a single <code>PaymentService.java</code> class. First you added card validation. Then you called the bank gateway. Then someone asked to save the transaction in MySQL, so you dropped JDBC SQL straight inside the same method. Next sprint, Product asked for a PDF receipt emailed to the buyer — so you added HTML templates and JavaMail right below the SQL <code>INSERT</code>. Six months later, that single file is 1,800 lines long, nobody wants to touch it, and changing a footer logo in the receipt email somehow breaks Friday night credit-card settlements.</p>
+
+  <p><strong>Simple Definition:</strong> The <strong>Single Responsibility Principle (SRP)</strong> states that every class or module should own <strong>one clear job</strong> — and therefore have only <strong>one reason to change</strong>. When a requirement changes, you should know <em>exactly</em> which small class to open, and editing it should never accidentally disturb unrelated behavior.</p>
+
+  <h3>Why SRP Was Introduced &amp; What Problem It Solves</h3>
+  <p>Coined by Robert C. Martin (building on Tom DeMarco and Meilir Page-Jones's work on <a href="#/chapter/oop/cohesion">cohesion</a>), SRP addresses the #1 killer of growing codebases: <strong>fragile, tangled changes</strong>. In small scripts, cramming everything into one file feels fast. In team software maintained for years, different stakeholders — Finance, Security, Database Ops, Marketing — evolve their rules on completely different schedules. When all those rules share one class, every stakeholder's PR causes merge conflicts, forces full regression re-testing, and bloats the blast radius of tiny typos into system-wide outages.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🍽️ Real-World Analogy — The Restaurant Kitchen vs One Overwhelmed Person</div>
+    <p>Picture a brand-new food stall where one person takes orders, chops vegetables, cooks on the wok, prints bills, washes dishes, and handles deliveries. If the payment machine jams, <em>cooking stops</em>. If the menu layout changes, the chef has to pause mid-stir-fry to relearn printing.</p>
+    <p>A real restaurant separates roles: the <strong>Waiter</strong> takes orders, the <strong>Chef</strong> cooks, the <strong>Cashier</strong> handles billing, and the <strong>Cleaner</strong> resets tables. Each role has one primary reason to change — if the restaurant switches from cash to UPI, only the Cashier changes workflow; the Chef cooks the exact same pasta undisturbed. That is SRP.</p>
+  </div>
+</div>
+
+<div data-widget="anim-srp"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> "One Actor" Precision &amp; Cohesion</h2>
+
+<div class="deep-dive-only">
+  <p>In senior interviews, saying <em>"SRP means a class should only do one thing"</em> often invites a tough follow-up: <em>"Then shouldn't every class have just one method?"</em> The precise formulation from <em>Clean Architecture</em> clears up the confusion immediately:</p>
+
+  <div class="callout callout-tip">
+    <div class="callout-title">💡 Uncle Bob's Sharp Definition</div>
+    <p><strong>"A module should be responsible to one, and only one, actor."</strong> An <em>actor</em> is a group of users or stakeholders who request changes together — e.g., Finance (tax/ledger rules), Security/Risk (fraud checks), DB Engineering (schema/persistence), or Marketing/Brand (email receipt templates).</p>
+  </div>
+
+  <p>Notice how SRP connects directly to <a href="#/chapter/oop/cohesion">high cohesion</a> and <a href="#/chapter/oop/coupling">low coupling</a>:</p>
+  <ul>
+    <li><strong>Inside one actor's class, multiple methods belong together.</strong> For example, <code>PaymentRepository</code> can have <code>save()</code>, <code>findById()</code>, and <code>findByCustomer()</code>. They all serve the persistence actor and change together if the SQL schema or ORM changes.</li>
+    <li><strong>Across different actors, methods must be separated.</strong> <code>calculateFee()</code> (Finance) and <code>formatEmailHtml()</code> (Marketing) change for totally unrelated reasons — putting them in one class artificially couples Finance to Marketing.</li>
+    <li><strong>Orchestration is itself a valid responsibility.</strong> After splitting helpers out, you still need a clean conductor (like <code>PaymentProcessor</code>) whose single job is coordinating the end-to-end payment workflow: validate → charge → persist → notify.</li>
+  </ul>
+
+  <h3>How to Detect an SRP Violation in Code Review</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Diagnostic Signal</th>
+          <th>Example Symptom</th>
+          <th>What It Tells You</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>"And" Description Test</strong></td>
+          <td>"This class validates input <em>and</em> calls Stripe <em>and</em> runs SQL <em>and</em> sends emails."</td>
+          <td>Each "and" usually hides a separate change axis.</td>
+        </tr>
+        <tr>
+          <td><strong>Unrelated Imports</strong></td>
+          <td>One file imports <code>java.sql.*</code>, <code>jakarta.mail.*</code>, <code>com.itextpdf.*</code>, and <code>com.stripe.*</code>.</td>
+          <td>Infrastructure concerns leaked into business logic.</td>
+        </tr>
+        <tr>
+          <td><strong>Frequent Git Merge Conflicts</strong></td>
+          <td>3 different squads edit <code>PaymentService.java</code> every sprint.</td>
+          <td>Multiple actors share one physical source module.</td>
+        </tr>
+        <tr>
+          <td><strong>Painful Unit Tests</strong></td>
+          <td>Testing an amount validation rule requires mocking JDBC, SMTP, and HTTP clients.</td>
+          <td>Responsibilities are fused — you can't isolate policy from I/O.</td>
+        </tr>
+        <tr>
+          <td><strong>Low LCOM / Disjoint Fields</strong></td>
+          <td>Methods 1–3 only touch <code>jdbcTemplate</code>; methods 4–6 only touch <code>mailSender</code>.</td>
+          <td>Two distinct classes are trapped inside one body.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<h2 id="before-after-refactoring"><span class="level-tag level-3">Level 3 – Refactoring</span> Before &amp; After in Java</h2>
+
+<p class="deep-dive-only">Watch how refactoring a 5-responsibility God Class eliminates tangled side effects while keeping every individual class short, readable, and easy to unit test in milliseconds.</p>
+
+<div class="compare-grid">
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Before — SRP Violation (God Class)</div>
+    <p style="font-size:0.84rem; color:var(--text-muted); margin-top:0;">Four unrelated actors (Security, Finance, DBA, Marketing) all edit this single class.</p>
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>BadPaymentService.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>public class BadPaymentService {
+
+    public String processPayment(String customerEmail, double amount, String cardNumber) {
+        // 1. Validation &amp; fraud actor (Security)
+        if (amount &lt;= 0 || amount &gt; 500_000) {
+            throw new IllegalArgumentException("Invalid amount: " + amount);
+        }
+        if (cardNumber == null || cardNumber.length() &lt; 12) {
+            throw new IllegalArgumentException("Invalid card");
+        }
+
+        // 2. Payment charging actor (Finance / Gateway)
+        String txnId = "TXN-" + System.nanoTime();
+        System.out.println("Charging card ending "
+                + cardNumber.substring(cardNumber.length() - 4)
+                + " for " + amount);
+
+        // 3. Persistence actor (DBA / Schema)
+        System.out.println("INSERT INTO payments (txn_id, email, amount) VALUES ('"
+                + txnId + "', '" + customerEmail + "', " + amount + ")");
+
+        // 4. Receipt formatting &amp; SMTP actor (Marketing / Comms)
+        String html = "&lt;h1&gt;Thanks!&lt;/h1&gt;&lt;p&gt;Paid: " + amount + " Ref: " + txnId + "&lt;/p&gt;";
+        System.out.println("SMTP SEND to " + customerEmail + ": " + html);
+
+        return txnId;
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="compare-card good">
+    <div class="compare-label">✓ After — Cohesive SRP Collaborators</div>
+    <p style="font-size:0.84rem; color:var(--text-muted); margin-top:0;">Each actor owns exactly one focused class; <code>PaymentProcessor</code> only orchestrates.</p>
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>Refactored SRP Classes</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>public record PaymentCommand(String customerEmail, double amount, String cardNumber) {}
+
+// Actor 1: Validation / Risk rules
+public class PaymentValidator {
+    public void validate(PaymentCommand cmd) {
+        if (cmd.amount() &lt;= 0 || cmd.amount() &gt; 500_000) {
+            throw new IllegalArgumentException("Invalid amount: " + cmd.amount());
+        }
+        if (cmd.cardNumber() == null || cmd.cardNumber().length() &lt; 12) {
+            throw new IllegalArgumentException("Invalid card number");
+        }
+    }
+}
+
+// Actor 2: Persistence (DBA / Storage)
+public class PaymentRepository {
+    public void save(String txnId, PaymentCommand cmd) {
+        System.out.println("Saved payment " + txnId + " for " + cmd.customerEmail());
+    }
+}
+
+// Actor 3: Receipt Formatting &amp; Delivery (Marketing / Comms)
+public class ReceiptNotifier {
+    public void sendReceipt(String email, String txnId, double amount) {
+        String html = "&lt;h1&gt;Receipt&lt;/h1&gt;&lt;p&gt;Paid " + amount + " (" + txnId + ")&lt;/p&gt;";
+        System.out.println("Email sent to " + email + ": " + html);
+    }
+}
+
+// Actor 4: Workflow Orchestration (Core Payment Policy)
+public class PaymentProcessor {
+    private final PaymentValidator validator;
+    private final PaymentRepository repository;
+    private final ReceiptNotifier notifier;
+
+    public PaymentProcessor(PaymentValidator validator,
+                            PaymentRepository repository,
+                            ReceiptNotifier notifier) {
+        this.validator = validator;
+        this.repository = repository;
+        this.notifier = notifier;
+    }
+
+    public String process(PaymentCommand cmd) {
+        validator.validate(cmd);
+        String txnId = "TXN-" + System.nanoTime();
+        repository.save(txnId, cmd);
+        notifier.sendReceipt(cmd.customerEmail(), txnId, cmd.amount());
+        return txnId;
+    }
+}</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="uml-diagram">UML Class Diagram — God Class Split</h2>
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 780 280" role="img" aria-label="SRP UML Class Diagram showing PaymentProcessor delegating to PaymentValidator, PaymentRepository, and ReceiptNotifier">
+    <defs>
+      <marker id="srp-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+    <!-- PaymentProcessor -->
+    <g transform="translate(275,20)">
+      <rect width="230" height="88" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="2"/>
+      <line x1="0" y1="30" x2="230" y2="30" stroke="var(--border-default)"/>
+      <text x="115" y="20" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="13" font-weight="700">PaymentProcessor</text>
+      <text x="12" y="48" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">- validator: PaymentValidator</text>
+      <text x="12" y="63" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">- repository: PaymentRepository</text>
+      <text x="12" y="78" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="10">+ process(cmd): String</text>
+    </g>
+    <!-- Collaborators -->
+    <g transform="translate(24,172)">
+      <rect width="215" height="78" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <line x1="0" y1="28" x2="215" y2="28" stroke="var(--border-default)"/>
+      <text x="107" y="19" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">PaymentValidator</text>
+      <text x="12" y="47" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">Actor: Security / Risk</text>
+      <text x="12" y="64" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="10">+ validate(cmd): void</text>
+    </g>
+    <g transform="translate(282,172)">
+      <rect width="215" height="78" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <line x1="0" y1="28" x2="215" y2="28" stroke="var(--border-default)"/>
+      <text x="107" y="19" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">PaymentRepository</text>
+      <text x="12" y="47" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">Actor: Database / DBA</text>
+      <text x="12" y="64" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="10">+ save(txnId, cmd): void</text>
+    </g>
+    <g transform="translate(540,172)">
+      <rect width="215" height="78" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <line x1="0" y1="28" x2="215" y2="28" stroke="var(--border-default)"/>
+      <text x="107" y="19" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">ReceiptNotifier</text>
+      <text x="12" y="47" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="10">Actor: Marketing / Comms</text>
+      <text x="12" y="64" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="10">+ sendReceipt(...): void</text>
+    </g>
+    <!-- Arrows -->
+    <line x1="330" y1="108" x2="140" y2="172" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#srp-arrow)"/>
+    <line x1="390" y1="108" x2="390" y2="172" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#srp-arrow)"/>
+    <line x1="450" y1="108" x2="640" y2="172" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#srp-arrow)"/>
+    <text x="200" y="138" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">delegates</text>
+    <text x="398" y="146" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">persists</text>
+    <text x="545" y="138" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">notifies</text>
+  </svg>
+</div>
+
+<h2 id="spring-boot-application"><span class="level-tag level-4">Level 4 – Spring Boot</span> Practical SRP in Production Spring Boot</h2>
+
+<div class="deep-dive-only">
+  <p>Spring Boot's stereotype annotations practically invite SRP — yet developers still sneak SQL, email templates, and HTTP status mapping inside one giant <code>@Service</code> method. Notice how clean each layer stays when every stereotype holds strictly one actor's job, and non-critical side effects like receipt emails listen via <code>ApplicationEventPublisher</code>:</p>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>Spring Boot SRP Layering</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>@RestController
+@RequestMapping("/api/payments")
+public class PaymentController {                  // Actor: HTTP / REST Contract
+    private final PaymentProcessor processor;
+
+    public PaymentController(PaymentProcessor processor) {
+        this.processor = processor;
+    }
+
+    @PostMapping
+    public ResponseEntity&lt;PaymentResponse&gt; charge(@Valid @RequestBody PaymentRequestDto dto) {
+        String txnId = processor.process(new PaymentCommand(dto.email(), dto.amount(), dto.card()));
+        return ResponseEntity.status(HttpStatus.CREATED).body(new PaymentResponse(txnId, "SUCCEEDED"));
+    }
+}
+
+@Service
+public class PaymentProcessor {                   // Actor: Core Payment Orchestration
+    private final PaymentValidator validator;
+    private final PaymentRepository repository;
+    private final ApplicationEventPublisher events;
+
+    public PaymentProcessor(PaymentValidator validator,
+                            PaymentRepository repository,
+                            ApplicationEventPublisher events) {
+        this.validator = validator;
+        this.repository = repository;
+        this.events = events;
+    }
+
+    @Transactional
+    public String process(PaymentCommand cmd) {
+        validator.validate(cmd);
+        String txnId = "TXN-" + UUID.randomUUID();
+        repository.save(PaymentEntity.of(txnId, cmd));
+        // Decouple receipt email from transaction commit!
+        events.publishEvent(new PaymentSucceededEvent(txnId, cmd.customerEmail(), cmd.amount()));
+        return txnId;
+    }
+}
+
+@Component
+public class ReceiptEventListener {               // Actor: Marketing / Customer Comms
+    private final ReceiptNotifier notifier;
+
+    public ReceiptEventListener(ReceiptNotifier notifier) {
+        this.notifier = notifier;
+    }
+
+    @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
+    public void onPaymentSucceeded(PaymentSucceededEvent event) {
+        notifier.sendReceipt(event.email(), event.txnId(), event.amount());
+    }
+}</code></pre>
+</div>
+
+<h2 id="advantages-limitations">Advantages, Limitations &amp; Common Mistakes</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Key Advantages</h4>
+    <ul style="font-size:0.88rem;">
+      <li><strong>Smaller blast radius:</strong> Changing receipt branding cannot break card charging.</li>
+      <li><strong>Fast isolated unit tests:</strong> Test <code>PaymentValidator</code> directly without booting Spring, MySQL, or SMTP.</li>
+      <li><strong>Fewer merge conflicts:</strong> Parallel squads own separate files cleanly.</li>
+      <li><strong>Higher reuse:</strong> <code>ReceiptNotifier</code> works for invoices, refunds, and subscriptions too.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Limitations (Don't Over-Abstract!)</h4>
+    <ul style="font-size:0.88rem;">
+      <li><strong>Class proliferation ("Lasagna Code"):</strong> Splitting a tiny 50-line CRUD flow into 12 one-line files kills readability and makes debugging jump across 8 tabs.</li>
+      <li><strong>Premature separation:</strong> Two lines that <em>always</em> change together (e.g., building a user's display name and greeting) shouldn't be split just to look "clean."</li>
+      <li><strong>Rule of thumb:</strong> Split when responsibilities belong to <em>different actors</em> or need <em>independent tests/dependencies</em>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Three Common SRP Mistakes in Java</div>
+  <ul>
+    <li><strong>Mistake 1 — "One method per class":</strong> Creating <code>AmountPositiveChecker</code>, <code>CardLengthChecker</code>, and <code>CurrencyChecker</code> when all validation rules belong to the single Risk/Validation actor makes code harder to navigate than one cohesive <code>PaymentValidator</code>.</li>
+    <li><strong>Mistake 2 — Hiding God logic in static Utils:</strong> Dumping unrelated helpers into <code>PaymentUtils.java</code> creates a disguised God Class with no clear owner.</li>
+    <li><strong>Mistake 3 — Anemic Entities:</strong> Stripping domain validation out of entities like <code>Money</code> or <code>Order</code> completely confuses SRP with dumping everything into bloated services. Enforcing an object's own invariants belongs inside that object (<a href="#/chapter/oop/encapsulation">encapsulation</a>).</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Answers</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Does SRP mean a Java class should only contain one method?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>No — that is the #1 SRP myth.</strong> SRP means a class should be responsible to <strong>one actor / one reason to change</strong>. A <code>PaymentRepository</code> with <code>save()</code>, <code>findById()</code>, and <code>updateStatus()</code> has three methods, yet all three serve the same persistence actor and evolve together.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How is SRP different from Separation of Concerns (SoC) and High Cohesion?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>SoC</strong> is the broad architectural habit of dividing a system into distinct layers or features (UI vs business vs DB). <strong>Cohesion</strong> measures how tightly the elements inside a module belong together. <strong>SRP</strong> operationalizes both at the class/module level using a concrete test: <em>"Which stakeholder/actor could force this file to change?"</em></p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. After refactoring PaymentService, isn't PaymentProcessor still doing multiple things because it calls validate, save, and notify?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>No — its single responsibility is <strong>workflow orchestration</strong> (defining the sequence and transaction boundary). It does <em>not</em> know regex card rules, SQL syntax, or HTML receipt templates. Notice that if Marketing changes the email look or the DBA migrates MySQL to PostgreSQL, <code>PaymentProcessor</code> doesn't change by a single line.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. In a real Spring Boot PR, when would you push back against someone splitting a class for "SRP"?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When the split introduces <strong>indirection with zero decoupling benefit</strong> — for example, breaking a 40-line mapper or single-actor validator into 5 tiny single-line classes that always change together in the same PR. Good engineering balances cohesion against cognitive load.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="solid-srp">
+  <script type="application/json">
+    {
+      "title": "Single Responsibility Principle (SRP) Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which phrasing captures Robert C. Martin's exact modern definition of SRP?",
+          "options": [
+            "Every class must contain exactly one public method.",
+            "Every module should be responsible to one, and only one, actor (stakeholder group).",
+            "Every database table must have a matching controller.",
+            "Business logic should be placed in static utility classes."
+          ],
+          "answer": 1,
+          "explanation": "Actors represent distinct stakeholder groups whose requirements change independently. Grouping code by actor keeps modules cohesive and prevents unrelated teams from colliding."
+        },
+        {
+          "type": "True / False",
+          "question": "A Spring @Repository class with save(), findById(), and findByStatus() methods violates SRP because it has three methods.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! All three methods belong to the same persistence responsibility and change for the same actor (data storage / schema changes)."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your team notices that editing the footer disclaimer in customer PDF receipts caused a regression that blocked credit card payments. Which design improvement directly prevents this class of bug?",
+          "options": [
+            "Add more comments inside the existing PaymentService method.",
+            "Extract receipt rendering/notification into a separate ReceiptNotifier component invoked cleanly after payment commits.",
+            "Convert all private methods to public static.",
+            "Make PaymentService a Singleton."
+          ],
+          "answer": 1,
+          "explanation": "Separating receipt generation/emailing from core payment execution isolates Marketing/Comms changes from Finance/Checkout logic."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which smell in a Java file most strongly hints at an SRP violation?",
+          "options": [
+            "A class implements Comparable to sort records by date.",
+            "A single service imports java.sql, jakarta.mail, com.itextpdf, and HTTP client libraries simultaneously.",
+            "A domain class has both equals() and hashCode() overridden.",
+            "A controller delegates straight to a @Service via constructor injection."
+          ],
+          "answer": 1,
+          "explanation": "Mixing SQL, SMTP email, PDF generation, and gateway HTTP imports in one class is a dead giveaway that multiple unrelated change axes are fused together."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Related Chapters</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>SRP = One actor, one reason to change</strong> — not "one method per class."</li>
+    <li>Separate <strong>policy</strong> (orchestration), <strong>validation/risk</strong>, <strong>persistence</strong>, and <strong>notification/formatting</strong> so unrelated edits never collide.</li>
+    <li>In Spring Boot, pair clean stereotypes with <code>@TransactionalEventListener(AFTER_COMMIT)</code> to keep side effects out of critical transactions.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/cohesion">Cohesion</a> · <a href="#/chapter/oop/coupling">Coupling</a> · <a href="#/chapter/solid/solid-together">How All 5 SOLID Principles Work Together</a> · <a href="#/chapter/solid/payment-processing-project">Payment Processing Mini-Project</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/solid/ocp">Open/Closed Principle (OCP) →</a></li>
+  </ul>
+</div>

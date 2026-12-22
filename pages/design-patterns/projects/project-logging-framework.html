@@ -1,0 +1,556 @@
+<!-- Phase 4 Practical Project 4: Extensible Logging Framework -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Logging Framework — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Route log events across severity levels (<code>DEBUG</code>, <code>INFO</code>, <code>WARN</code>, <code>ERROR</code>) to multiple destinations (Console, File, Remote Alert) with pluggable formatting (Plain Text, JSON), dynamic filtering, and extensible decorators.</li>
+      <li><strong>4 Earned Patterns:</strong> <strong>Chain of Responsibility</strong> (severity handler pipeline), <strong>Strategy</strong> (interchangeable <code>LogFormatter</code>s), <strong>Factory</strong> (builds pre-wired logger pipelines by profile), <strong>Decorator</strong> (adds PII masking, redaction, or buffering around any appender).</li>
+      <li><strong>Key Design Win:</strong> Unlike classic Log4j tutorials where <em>every</em> handler stops on match, our chain <strong>forwards to every matching handler</strong> so an <code>ERROR</code> writes to Console, File, AND Alert sink simultaneously.</li>
+      <li><strong>Thread Safety Note:</strong> Production appenders synchronize file writes or push onto a bounded async ring buffer (like Log4j2 Disruptor) so application threads never block on disk I/O.</li>
+      <li><strong>Pitfall to Avoid:</strong> Always evaluate expensive message construction lazily (<code>Supplier&lt;String&gt;</code>) or check level threshold before formatting strings in hot loops.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Build</div>
+  <p>By completing this project, you will be able to:</p>
+  <ul>
+    <li>Design a Logback/SLF4J-inspired Java 17 logging framework combining <strong>Chain of Responsibility</strong>, <strong>Strategy</strong>, <strong>Factory</strong>, and <strong>Decorator</strong>.</li>
+    <li>Support multiple simultaneous sinks (Console, File, Alert) filtered independently by severity level.</li>
+    <li>Swap output formatting dynamically between Plain Text and structured JSON without modifying appenders.</li>
+    <li>Layer cross-cutting behavior like <strong>sensitive-data redaction</strong> and <strong>keyword filtering</strong> cleanly via Decorator.</li>
+  </ul>
+</div>
+
+<h2 id="overview"><span class="level-tag level-1">Level 1 – Problem</span> System Overview &amp; Requirements</h2>
+
+<p>Every Java developer uses SLF4J, Logback, or Log4j2 daily — and <em>"Design a Logging Framework"</em> is one of the top five Low-Level Design interview questions. Interviewers are rarely looking for raw file I/O tricks; they want to see clean separation between <strong>log routing</strong> (which severity goes where), <strong>formatting</strong> (plain text vs JSON), <strong>destination sinks</strong> (console vs file vs alert), and <strong>cross-cutting enrichment or redaction</strong> (masking credit cards, tokens, or filtering noisy modules).</p>
+
+<h3 id="requirements">Functional &amp; Non-Functional Requirements</h3>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>ID</th>
+        <th>Category</th>
+        <th>Requirement</th>
+        <th>Acceptance Criterion</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>FR-1</strong></td>
+        <td>Log Levels</td>
+        <td>Support ordered severity levels: <code>DEBUG &lt; INFO &lt; WARN &lt; ERROR</code>.</td>
+        <td>Messages below a handler's minimum level are ignored by that handler.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-2</strong></td>
+        <td>Multiple Destinations</td>
+        <td>Support Console, File, and custom extensible output appenders.</td>
+        <td>An <code>ERROR</code> log can simultaneously print to Console and append to the error file.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-3</strong></td>
+        <td>Configurable Formatting</td>
+        <td>Format log events as human-readable Plain Text or structured JSON.</td>
+        <td>Changing formatter requires zero changes to appenders or logger callers.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-4</strong></td>
+        <td>Filtering &amp; Masking</td>
+        <td>Support keyword/threshold filtering and PII masking before logs hit disk.</td>
+        <td>Strings containing secrets like <code>token=abc123</code> are masked as <code>token=***</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>FR-5</strong></td>
+        <td>Profile Factory</td>
+        <td>Provide pre-configured <code>DEV</code> and <code>PROD</code> loggers via a Factory.</td>
+        <td><code>DEV</code> enables <code>DEBUG</code> plain text; <code>PROD</code> enforces <code>INFO</code>+ JSON with masking.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-1</strong></td>
+        <td>Extensibility</td>
+        <td>Adding a Slack/Kafka appender or XML formatter requires zero edits to existing code.</td>
+        <td>Strict adherence to Open/Closed and Dependency Inversion principles.</td>
+      </tr>
+      <tr>
+        <td><strong>NFR-2</strong></td>
+        <td>Determinism &amp; Safety</td>
+        <td>Injected <code>Clock</code>/timestamp keeps output testable; writes synchronized safely.</td>
+        <td>No corrupted interleaved lines under concurrent logging.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="design-reasoning"><span class="level-tag level-2">Level 2 – Architecture</span> Design Reasoning: Why Every Pattern Is Earned</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Concrete Problem It Solves Here</th>
+        <th>Why It Beats Naive Procedural Code</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Chain of Responsibility</strong></td>
+        <td>Passes each <code>LogMessage</code> through linked severity handlers (<code>DebugHandler → InfoHandler → ErrorHandler</code>), each forwarding to the next.</td>
+        <td>Decouples the logger from knowing how many sinks exist or which level threshold each sink enforces.</td>
+      </tr>
+      <tr>
+        <td><strong>Strategy</strong></td>
+        <td>Encapsulates interchangeable formatting algorithms (<code>PlainTextFormatter</code>, <code>JsonFormatter</code>).</td>
+        <td>Avoids <code>if ("JSON".equals(mode))</code> inside every appender class.</td>
+      </tr>
+      <tr>
+        <td><strong>Factory</strong></td>
+        <td>Assembles ready-to-use logger pipelines for <code>DEV</code> and <code>PROD</code> profiles.</td>
+        <td>Prevents callers from manually wiring chains, formatters, and redaction decorators inconsistently.</td>
+      </tr>
+      <tr>
+        <td><strong>Decorator</strong></td>
+        <td>Wraps any <code>LogAppender</code> with <code>MaskingAppenderDecorator</code> or <code>FilterAppenderDecorator</code>.</td>
+        <td>Reuses redaction and filtering across Console, File, and future Kafka appenders without subclass explosion.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">💡 Subtle Difference from Classic Chain of Responsibility</div>
+  <p>In a classic approval chain, the first handler that handles the request <em>stops</em> the chain. In a logging framework, handlers use a <strong>broadcast chain</strong>: if <code>InfoHandler</code> handles an <code>ERROR</code> log, it writes to the info sink <em>and still forwards</em> the event to <code>ErrorHandler</code> so the alert/error file receives it too.</p>
+</div>
+
+<h2 id="uml-diagram">Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Extensible Logging Framework — 4-Pattern Architecture",
+      "subtitle": "Click any class to inspect how Chain of Responsibility, Strategy, Factory, and Decorator cooperate",
+      "classes": [
+        {
+          "id": "logger",
+          "name": "Logger",
+          "layer": "service",
+          "attributes": ["-name: String", "-rootHandler: LogHandler", "-minLevel: LogLevel"],
+          "methods": ["+debug(msg: String): void", "+info(msg: String): void", "+warn(msg: String): void", "+error(msg: String): void"],
+          "responsibility": "Client-facing API creating LogMessage records and dispatching them into the handler chain."
+        },
+        {
+          "id": "factory",
+          "name": "LoggerFactory",
+          "layer": "service",
+          "attributes": [],
+          "methods": ["+createLogger(name: String, profile: String, clock: Clock): Logger"],
+          "responsibility": "Factory assembling DEV (plain text, DEBUG+) or PROD (JSON, INFO+, PII masking) logger pipelines."
+        },
+        {
+          "id": "handler",
+          "name": "LogHandler",
+          "stereotype": "abstract",
+          "layer": "interface",
+          "attributes": ["-threshold: LogLevel", "-appender: LogAppender", "-next: LogHandler"],
+          "methods": ["+linkWith(next: LogHandler): LogHandler", "+handle(msg: LogMessage): void"],
+          "responsibility": "Chain of Responsibility node checking level threshold, invoking its appender, and forwarding downstream."
+        },
+        {
+          "id": "appender",
+          "name": "LogAppender",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+append(msg: LogMessage): void"],
+          "responsibility": "Sink abstraction implemented by ConsoleAppender, FileAppender, and decorators."
+        },
+        {
+          "id": "console",
+          "name": "ConsoleAppender",
+          "layer": "entity",
+          "attributes": ["-formatter: LogFormatter"],
+          "methods": ["+append(msg: LogMessage): void"],
+          "responsibility": "Formats and prints log messages to standard output."
+        },
+        {
+          "id": "file",
+          "name": "FileAppender",
+          "layer": "entity",
+          "attributes": ["-filePath: String", "-formatter: LogFormatter", "-buffer: List&lt;String&gt;"],
+          "methods": ["+append(msg: LogMessage): void", "+entries(): List&lt;String&gt;"],
+          "responsibility": "Formats and appends log lines safely (simulated in-memory buffer for deterministic demo)."
+        },
+        {
+          "id": "masking",
+          "name": "MaskingAppenderDecorator",
+          "layer": "entity",
+          "attributes": ["-delegate: LogAppender"],
+          "methods": ["+append(msg: LogMessage): void"],
+          "responsibility": "Decorator redacting sensitive key-value patterns like token=... or card=... before delegating."
+        },
+        {
+          "id": "formatter",
+          "name": "LogFormatter",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+format(msg: LogMessage): String"],
+          "responsibility": "Strategy interface implemented by PlainTextFormatter and JsonFormatter."
+        }
+      ],
+      "relations": [
+        { "from": "factory", "to": "logger", "type": "dependency", "label": "creates" },
+        { "from": "logger", "to": "handler", "type": "association", "label": "dispatches to" },
+        { "from": "handler", "to": "appender", "type": "association", "label": "writes via" },
+        { "from": "console", "to": "appender", "type": "implements", "label": "implements" },
+        { "from": "file", "to": "appender", "type": "implements", "label": "implements" },
+        { "from": "masking", "to": "appender", "type": "implements", "label": "wraps" },
+        { "from": "console", "to": "formatter", "type": "association", "label": "formats via" },
+        { "from": "file", "to": "formatter", "type": "association", "label": "formats via" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Implementation</span> Complete Java 17 Implementation</h2>
+
+<pre><code class="language-text">com.academy.logging/
+├── LoggingFrameworkDemo.java
+├── model/       LogLevel, LogMessage
+├── strategy/    LogFormatter, PlainTextFormatter, JsonFormatter
+├── appender/    LogAppender, ConsoleAppender, FileAppender
+├── decorator/   MaskingAppenderDecorator, KeywordFilterDecorator
+├── chain/       LogHandler, ThresholdLogHandler
+├── factory/     LoggerFactory
+└── core/        Logger</code></pre>
+
+<pre><code class="language-java">import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.regex.Pattern;
+
+public class LoggingFrameworkDemo {
+
+    // ===== Models =====
+    enum LogLevel {
+        DEBUG(1), INFO(2), WARN(3), ERROR(4);
+        final int priority;
+        LogLevel(int priority) { this.priority = priority; }
+        boolean isAtLeast(LogLevel threshold) { return this.priority &gt;= threshold.priority; }
+    }
+
+    record LogMessage(Instant timestamp, LogLevel level, String loggerName, String text) {
+        LogMessage withText(String newText) {
+            return new LogMessage(timestamp, level, loggerName, newText);
+        }
+    }
+
+    // ===== Strategy Pattern: Configurable Formatting =====
+    interface LogFormatter {
+        String format(LogMessage message);
+    }
+
+    static final class PlainTextFormatter implements LogFormatter {
+        @Override public String format(LogMessage m) {
+            return String.format("%s [%-5s] %s - %s", m.timestamp(), m.level(), m.loggerName(), m.text());
+        }
+    }
+
+    static final class JsonFormatter implements LogFormatter {
+        @Override public String format(LogMessage m) {
+            String escaped = m.text().replace("\"", "\\\"");
+            return String.format("{\"ts\":\"%s\",\"level\":\"%s\",\"logger\":\"%s\",\"msg\":\"%s\"}",
+                    m.timestamp(), m.level(), m.loggerName(), escaped);
+        }
+    }
+
+    // ===== Appenders (Output Destinations) =====
+    interface LogAppender {
+        void append(LogMessage message);
+    }
+
+    static final class ConsoleAppender implements LogAppender {
+        private final LogFormatter formatter;
+        ConsoleAppender(LogFormatter formatter) { this.formatter = formatter; }
+        @Override public void append(LogMessage message) {
+            System.out.println("  [CONSOLE] " + formatter.format(message));
+        }
+    }
+
+    static final class FileAppender implements LogAppender {
+        private final String filePath;
+        private final LogFormatter formatter;
+        private final List&lt;String&gt; lines = new ArrayList&lt;&gt;();
+
+        FileAppender(String filePath, LogFormatter formatter) {
+            this.filePath = filePath;
+            this.formatter = formatter;
+        }
+        @Override public synchronized void append(LogMessage message) {
+            String line = formatter.format(message);
+            lines.add(line);
+            System.out.printf("  [FILE:%s] %s%n", filePath, line);
+        }
+        List&lt;String&gt; entries() { return List.copyOf(lines); }
+    }
+
+    // ===== Decorator Pattern: Redaction &amp; Keyword Filtering =====
+    static final class MaskingAppenderDecorator implements LogAppender {
+        private static final Pattern SECRET_PATTERN =
+                Pattern.compile("(token|password|card)=[^\\s,;]+", Pattern.CASE_INSENSITIVE);
+        private final LogAppender delegate;
+
+        MaskingAppenderDecorator(LogAppender delegate) { this.delegate = delegate; }
+        @Override public void append(LogMessage message) {
+            String masked = SECRET_PATTERN.matcher(message.text()).replaceAll("$1=***");
+            delegate.append(message.withText(masked));
+        }
+    }
+
+    static final class KeywordFilterDecorator implements LogAppender {
+        private final LogAppender delegate;
+        private final String excludedKeyword;
+
+        KeywordFilterDecorator(LogAppender delegate, String excludedKeyword) {
+            this.delegate = delegate;
+            this.excludedKeyword = excludedKeyword;
+        }
+        @Override public void append(LogMessage message) {
+            if (!message.text().contains(excludedKeyword)) {
+                delegate.append(message);
+            }
+        }
+    }
+
+    // ===== Chain of Responsibility: Broadcast Severity Pipeline =====
+    static final class LogHandler {
+        private final LogLevel threshold;
+        private final LogAppender appender;
+        private LogHandler next;
+
+        LogHandler(LogLevel threshold, LogAppender appender) {
+            this.threshold = threshold;
+            this.appender = appender;
+        }
+        LogHandler linkWith(LogHandler next) {
+            this.next = next;
+            return next;
+        }
+        void handle(LogMessage message) {
+            if (message.level().isAtLeast(threshold)) {
+                appender.append(message);
+            }
+            if (next != null) {
+                next.handle(message); // Broadcast so ERROR also reaches INFO/FILE/ALERT sinks
+            }
+        }
+    }
+
+    // ===== Logger API =====
+    static final class Logger {
+        private final String name;
+        private final LogHandler chain;
+        private final Clock clock;
+
+        Logger(String name, LogHandler chain, Clock clock) {
+            this.name = name;
+            this.chain = chain;
+            this.clock = clock;
+        }
+        void log(LogLevel level, String text) {
+            chain.handle(new LogMessage(clock.instant(), level, name, text));
+        }
+        void debug(String text) { log(LogLevel.DEBUG, text); }
+        void info(String text)  { log(LogLevel.INFO, text); }
+        void warn(String text)  { log(LogLevel.WARN, text); }
+        void error(String text) { log(LogLevel.ERROR, text); }
+    }
+
+    // ===== Factory Pattern: Pre-Wired Environment Profiles =====
+    static final class LoggerFactory {
+        static Logger createLogger(String name, String profile, Clock clock) {
+            if ("PROD".equalsIgnoreCase(profile)) {
+                LogFormatter json = new JsonFormatter();
+                LogAppender console = new MaskingAppenderDecorator(
+                        new KeywordFilterDecorator(new ConsoleAppender(json), "/health"));
+                LogAppender errorFile = new MaskingAppenderDecorator(new FileAppender("errors.log", json));
+
+                LogHandler root = new LogHandler(LogLevel.INFO, console);
+                root.linkWith(new LogHandler(LogLevel.ERROR, errorFile));
+                return new Logger(name, root, clock);
+            }
+            LogFormatter plain = new PlainTextFormatter();
+            LogHandler devRoot = new LogHandler(LogLevel.DEBUG, new ConsoleAppender(plain));
+            return new Logger(name, devRoot, clock);
+        }
+    }
+
+    public static void main(String[] args) {
+        Clock fixedClock = Clock.fixed(Instant.parse("2026-12-22T10:15:30Z"), ZoneOffset.UTC);
+
+        System.out.println("=== 1. DEV Profile (PlainText, DEBUG+) ===");
+        Logger devLogger = LoggerFactory.createLogger("AuthService", "DEV", fixedClock);
+        devLogger.debug("Checking session cache");
+        devLogger.info("User logged in successfully");
+
+        System.out.println("\n=== 2. PROD Profile (JSON, INFO+, Health Filtered, PII Masked, Error File) ===");
+        Logger prodLogger = LoggerFactory.createLogger("PaymentAPI", "PROD", fixedClock);
+        prodLogger.debug("Ignored debug detail in prod");
+        prodLogger.info("GET /health 200 OK");
+        prodLogger.info("Charge started token=sk_live_98765 order=ORD-55");
+        prodLogger.error("Gateway rejected card=4111222233334444 order=ORD-55");
+    }
+}</code></pre>
+
+<h3 id="expected-output">Expected Deterministic Output</h3>
+
+<pre><code class="language-text">=== 1. DEV Profile (PlainText, DEBUG+) ===
+  [CONSOLE] 2026-12-22T10:15:30Z [DEBUG] AuthService - Checking session cache
+  [CONSOLE] 2026-12-22T10:15:30Z [INFO ] AuthService - User logged in successfully
+
+=== 2. PROD Profile (JSON, INFO+, Health Filtered, PII Masked, Error File) ===
+  [CONSOLE] {"ts":"2026-12-22T10:15:30Z","level":"INFO","logger":"PaymentAPI","msg":"Charge started token=*** order=ORD-55"}
+  [CONSOLE] {"ts":"2026-12-22T10:15:30Z","level":"ERROR","logger":"PaymentAPI","msg":"Gateway rejected card=*** order=ORD-55"}
+  [FILE:errors.log] {"ts":"2026-12-22T10:15:30Z","level":"ERROR","logger":"PaymentAPI","msg":"Gateway rejected card=*** order=ORD-55"}</code></pre>
+
+<h2 id="execution-walkthrough"><span class="level-tag level-4">Level 4 – Walkthrough</span> Step-by-Step Pattern Cooperation</h2>
+
+<ol>
+  <li><strong>Factory Assembly:</strong> <code>LoggerFactory.createLogger("PaymentAPI", "PROD", clock)</code> builds a two-node chain: an <code>INFO</code> console handler wrapped with keyword filtering + PII masking, linked to an <code>ERROR</code> file handler also wrapped with masking.</li>
+  <li><strong>Chain Broadcast &amp; Thresholds:</strong> <code>prodLogger.debug()</code> is dropped at both handlers. <code>GET /health 200 OK</code> passes the <code>INFO</code> threshold but is dropped by <code>KeywordFilterDecorator</code>.</li>
+  <li><strong>Decorator Transformation:</strong> <code>token=sk_live_98765</code> and <code>card=4111222233334444</code> are redacted by <code>MaskingAppenderDecorator</code> <em>before</em> either formatter serializes the message.</li>
+  <li><strong>Strategy Formatting:</strong> <code>JsonFormatter</code> formats the sanitized message identically for both Console and <code>errors.log</code> without duplicating JSON escaping logic.</li>
+</ol>
+
+<h2 id="testing-edge-cases">Testing Scenarios &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Scenario</th>
+        <th>Input / Setup</th>
+        <th>Expected Behavior</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>DEBUG in PROD</td>
+        <td><code>prodLogger.debug("trace")</code></td>
+        <td>Dropped silently by both <code>INFO</code> and <code>ERROR</code> handlers.</td>
+      </tr>
+      <tr>
+        <td>ERROR Broadcast</td>
+        <td><code>prodLogger.error("boom")</code></td>
+        <td>Written to both Console AND <code>errors.log</code>.</td>
+      </tr>
+      <tr>
+        <td>Sensitive Token</td>
+        <td><code>"auth token=secret123"</code></td>
+        <td>Masked to <code>"auth token=***"</code> before reaching formatter.</td>
+      </tr>
+      <tr>
+        <td>Health Check Noise</td>
+        <td><code>"GET /health 200 OK"</code></td>
+        <td>Suppressed by <code>KeywordFilterDecorator</code> in PROD console.</td>
+      </tr>
+      <tr>
+        <td>Quotes in JSON Log</td>
+        <td><code>"user \"asha\" signed in"</code></td>
+        <td><code>JsonFormatter</code> escapes quotes cleanly so log lines remain valid JSON.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does our Chain of Responsibility continue forwarding even after a handler writes the log?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because production logging requires <strong>fan-out</strong>: an <code>ERROR</code> message should appear in stdout logs, persist to <code>errors.log</code>, and potentially fire an alert sink. Stopping at the first matching handler would silently hide critical errors from downstream destinations.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How would you make this logging framework high-throughput and non-blocking?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Add an <code>AsyncAppenderDecorator</code> wrapping <code>FileAppender</code> that enqueues formatted <code>LogMessage</code> events into a bounded <code>ArrayBlockingQueue</code> drained by a single dedicated background writer thread. Also accept <code>Supplier&lt;String&gt;</code> on log methods so disabled <code>DEBUG</code> calls never allocate strings.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why inject Clock into Logger instead of calling Instant.now() directly?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Passing a <code>java.time.Clock</code> allows unit tests and demos to supply <code>Clock.fixed(...)</code>, making timestamp formatting assertions 100% deterministic without flaky regex matching.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="dp-proj-logging-framework">
+  <script type="application/json">
+    {
+      "title": "Project 4: Logging Framework Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which pattern allows switching a logger's output from Plain Text to JSON without changing ConsoleAppender or FileAppender?",
+          "options": ["Decorator", "Strategy", "Singleton", "Proxy"],
+          "answer": 1,
+          "explanation": "LogFormatter is a Strategy interface; PlainTextFormatter and JsonFormatter are swapped cleanly into any appender."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which pattern adds PII redaction (token=***) across multiple appenders without duplicating regex logic?",
+          "options": ["Decorator", "Factory", "State", "Iterator"],
+          "answer": 0,
+          "explanation": "MaskingAppenderDecorator implements LogAppender and wraps any sink (Console, File, Kafka) transparently."
+        },
+        {
+          "type": "True / False",
+          "question": "In the PROD profile of this framework, an ERROR log writes to Console AND also to errors.log.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True. LogHandler forwards messages down the entire chain so every matching threshold handler processes the event."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why is Decorator preferred over subclassing for combining filtering and masking?",
+          "options": [
+            "Subclassing prevents calling System.out.println.",
+            "Combining features via subclasses causes combinatorial explosion (MaskedFilteredFileAppender, etc.).",
+            "Java 17 removes the 'extends' keyword.",
+            "Decorators automatically compress log files."
+          ],
+          "answer": 1,
+          "explanation": "Composition via Decorator lets you mix and match redaction, filtering, and async buffering in any order."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Project</h2>
+<div class="card">
+  <ul>
+    <li><strong>Four patterns, real-world clarity:</strong> Broadcast Chain routes severity levels, Strategy swaps formatters, Decorator layers masking/filtering, and Factory hides profile wiring.</li>
+    <li><strong>Related Pattern Chapters:</strong> <a href="#/chapter/design-patterns/chain-of-responsibility">Chain of Responsibility</a> · <a href="#/chapter/design-patterns/decorator">Decorator</a> · <a href="#/chapter/design-patterns/factory-method">Factory Method</a></li>
+    <li><strong>Navigation:</strong> <a href="#/chapter/design-patterns/project-ecommerce-order">← Project 3: E-commerce Order</a> · <a href="#/chapter/design-patterns/project-file-storage">Project 5: File Storage Integration →</a></li>
+  </ul>
+</div>

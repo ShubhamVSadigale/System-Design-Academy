@@ -1,0 +1,337 @@
+<!-- HLD Case Study 5: Large-Scale Notification Service -->
+<!-- Complete 13-Section Architecture Blueprint (A–M) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Notification Service — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Decoupled Async Pipeline:</strong> Producers call Notification API (returns <code>202 Accepted</code>) → validate + check preferences + rate-limit + dedup → publish to <strong>per-channel, per-priority Kafka topics</strong>.</li>
+      <li><strong>Why Separate Topics/Workers?</strong> A slow SMS gateway or a 10M-user marketing blast must <em>never</em> delay a 1-second OTP/password-reset email!</li>
+      <li><strong>Idempotency &amp; Deduplication:</strong> Enforce <code>idempotency_key</code> in Redis/DB so retried Kafka deliveries don't spam the same user twice.</li>
+      <li><strong>Provider Failover:</strong> Wrap third-party PSPs (SendGrid/SES, Twilio/Vonage, FCM/APNs) behind Adapter interfaces + circuit breakers + exponential backoff retries + DLQ.</li>
+      <li><strong>Observability:</strong> Track delivery state machine (<code>QUEUED → SENT → DELIVERED / BOUNCED / FAILED</code>) via provider webhooks.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Architect a <strong>multi-channel fan-out pipeline</strong> (Email, SMS, Push, In-App) with strict priority isolation.</li>
+    <li>Prevent duplicate alerts with <strong>idempotency keys</strong>, user preferences, quiet hours, and per-user rate limits.</li>
+    <li>Design resilient <strong>provider failover</strong>, exponential backoff retries, and dead-letter queues (DLQ).</li>
+    <li>Handle large-scale bulk campaigns without starving latency-critical transactional OTP messages.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📮 Real-World Analogy — The Hospital Mailroom</div>
+  <p>A hospital doesn't throw a "Code Blue" alert into the same mailbag as monthly newsletters. Urgent alerts get dedicated express couriers (<strong>P0 transactional topic</strong>); bulk flyers go on overnight trucks (<strong>P2 promotional topic</strong>). Before sending anything, the clerk checks "Do Not Disturb" stickers (<strong>user preferences</strong>), verifies they didn't already mail this exact notice (<strong>dedup</strong>), and switches to FedEx if UPS is down (<strong>provider failover</strong>).</p>
+</div>
+
+<!-- SECTION A -->
+<h2 id="a-problem-understanding">A. Problem Understanding</h2>
+<p>A centralized notification platform serves every internal product team — sending billions of messages across <strong>Push (FCM/APNs)</strong>, <strong>SMS</strong>, <strong>Email</strong>, and <strong>In-App</strong> channels. Notifications vary wildly in urgency (OTPs must arrive in &lt;2s; weekly digests can wait hours), cost (SMS costs 50× more than push), and reliability of external third-party vendors.</p>
+
+<!-- SECTION B -->
+<h2 id="b-requirements">B. Requirements (FR, NFR, Assumptions &amp; Scope)</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Multi-Channel Dispatch:</strong> Send Email, SMS, Mobile Push, and In-App notifications via a unified API.</li>
+      <li><strong>Priority Tiers:</strong> Support <code>CRITICAL</code> (OTP/security), <code>TRANSACTIONAL</code> (receipts), and <code>MARKETING</code> (bulk promos).</li>
+      <li><strong>Templates &amp; Localization:</strong> Render versioned templates with user variables and locale.</li>
+      <li><strong>User Preferences &amp; Quiet Hours:</strong> Respect opt-outs per channel/category (never opt out of security OTPs).</li>
+      <li><strong>Delivery Tracking:</strong> Ingest vendor webhooks for sent/delivered/bounced/opened statuses.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Low Latency (Critical):</strong> P0 OTP end-to-end delivery p95 &lt; 2–3 s.</li>
+      <li><strong>High Availability:</strong> 99.99% ingestion API availability; zero dropped notifications on worker crash.</li>
+      <li><strong>At-Least-Once + Dedup:</strong> Never silently drop; deduplicate aggressively so users aren't spammed.</li>
+      <li><strong>Fault Isolation:</strong> Outage in one vendor/channel or a marketing blast cannot impact other channels/priorities.</li>
+    </ul>
+  </div>
+</div>
+<p><strong>Scope &amp; Assumptions:</strong> Covers ingestion, preference/rate-limit gating, Kafka fan-out, channel workers, provider failover, and webhook tracking. Running our own SMTP/telecom carrier infrastructure is out of scope. Section C metrics are <em>hypothetical estimates</em>.</p>
+
+<!-- SECTION C -->
+<h2 id="c-capacity-estimation">C. Capacity Estimation (Hypothetical Estimates)</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Step-by-Step Formula</th><th>Result (Hypothetical)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Total Notifications / day</td><td>10M Push + 5M Email + 1M SMS + 4M In-App (Wait: large scale → 10×!)</td><td>200M notifications / day</td></tr>
+      <tr><td>Average Throughput</td><td><code>200,000,000 / 86,400 s</code></td><td>~2,315 messages / s</td></tr>
+      <tr><td>Peak Throughput (Campaigns)</td><td>10× burst during breaking news / sale launch</td><td>~23,000 messages / s</td></tr>
+      <tr><td>Avg Event Payload</td><td>Recipient, template ID, vars, metadata</td><td>~1 KB / event</td></tr>
+      <tr><td>Daily Event Log Storage</td><td><code>200M × 1 KB = 200 GB / day</code> (30-day hot + cold archive)</td><td>~6 TB / month raw</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION D -->
+<h2 id="d-api-design">D. API Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Endpoint</th><th>Method</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/api/v1/notifications</code></td><td><code>POST</code></td><td>Enqueue single notification with <code>Idempotency-Key</code>, <code>priority</code>, <code>channels[]</code>, <code>template_id</code>, <code>vars</code>. Returns <code>202 Accepted</code>.</td></tr>
+      <tr><td><code>/api/v1/notifications/bulk</code></td><td><code>POST</code></td><td>Submit campaign job referencing a user-segment ID (async fan-out expands recipients).</td></tr>
+      <tr><td><code>/api/v1/users/{id}/preferences</code></td><td><code>GET / PUT</code></td><td>Read/update per-category channel opt-ins and quiet-hour window.</td></tr>
+      <tr><td><code>/api/v1/webhooks/{provider}</code></td><td><code>POST</code></td><td>Receive async delivery receipts, bounces, and complaints (signature-verified).</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION E -->
+<h2 id="e-data-model">E. Data Model (Schema, DB Choice &amp; Indexes)</h2>
+<p>PostgreSQL stores templates, preferences, and device tokens (strong consistency); Cassandra/DynamoDB (or partitioned Postgres/ClickHouse) stores high-volume notification delivery logs with TTL; Redis handles fast dedup keys and per-user frequency caps.</p>
+<pre><code>CREATE TABLE user_preferences (
+  user_id      UUID NOT NULL,
+  category     VARCHAR(32) NOT NULL, -- SECURITY, ORDER, PROMO
+  email_opt_in BOOLEAN NOT NULL DEFAULT TRUE,
+  sms_opt_in   BOOLEAN NOT NULL DEFAULT FALSE,
+  push_opt_in  BOOLEAN NOT NULL DEFAULT TRUE,
+  quiet_start  TIME NULL,
+  quiet_end    TIME NULL,
+  timezone     VARCHAR(40) NOT NULL DEFAULT 'UTC',
+  PRIMARY KEY (user_id, category)
+);
+
+CREATE TABLE device_tokens (
+  token_id     UUID PRIMARY KEY,
+  user_id      UUID NOT NULL,
+  platform     VARCHAR(10) NOT NULL, -- IOS, ANDROID, WEB
+  push_token   TEXT NOT NULL UNIQUE,
+  is_active    BOOLEAN NOT NULL DEFAULT TRUE,
+  updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_devices_user ON device_tokens (user_id) WHERE is_active = TRUE;
+
+-- High-volume Delivery Log (Cassandra / partitioned Postgres)
+-- notification_id, idempotency_key, user_id, channel, provider, status, attempts, sent_at</code></pre>
+
+<!-- SECTION F -->
+<h2 id="f-high-level-architecture">F. High-Level Architecture</h2>
+<div style="margin:20px 0; padding:16px; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:var(--radius-md); overflow-x:auto;">
+  <svg viewBox="0 0 920 380" width="100%" style="max-width:920px; display:block; margin:0 auto; font-family:var(--font-sans);" role="img" aria-label="Notification Service High-Level Architecture">
+    <defs>
+      <marker id="arr-nt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,1 L10,5 L0,9 z" fill="var(--text-muted)"/>
+      </marker>
+    </defs>
+    <rect x="20" y="145" width="120" height="72" rx="10" fill="var(--accent-blue-soft)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="80" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Internal Services</text>
+    <text x="80" y="194" text-anchor="middle" fill="var(--text-muted)" font-size="10">Auth · Orders · Promo</text>
+
+    <rect x="175" y="130" width="145" height="102" rx="10" fill="var(--accent-purple-soft)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="247" y="162" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Notification API</text>
+    <text x="247" y="180" text-anchor="middle" fill="var(--text-muted)" font-size="10">Validate · Dedup</text>
+    <text x="247" y="195" text-anchor="middle" fill="var(--text-muted)" font-size="10">Prefs · Rate Limit</text>
+    <text x="247" y="212" text-anchor="middle" fill="var(--accent-purple)" font-size="9">returns 202 Accepted</text>
+
+    <rect x="175" y="35" width="145" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="247" y="61" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Redis + Prefs DB</text>
+    <text x="247" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="9">Dedup · Caps · Templates</text>
+
+    <!-- Kafka Topics -->
+    <rect x="365" y="45" width="145" height="58" rx="8" fill="var(--accent-rose-soft)" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="437" y="71" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Kafka: push.p0/p2</text>
+    <text x="437" y="87" text-anchor="middle" fill="var(--text-muted)" font-size="9">Priority-isolated</text>
+
+    <rect x="365" y="125" width="145" height="58" rx="8" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="437" y="151" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Kafka: sms.p0/p2</text>
+    <text x="437" y="167" text-anchor="middle" fill="var(--text-muted)" font-size="9">Priority-isolated</text>
+
+    <rect x="365" y="205" width="145" height="58" rx="8" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="437" y="231" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Kafka: email.p0/p2</text>
+    <text x="437" y="247" text-anchor="middle" fill="var(--text-muted)" font-size="9">Priority-isolated</text>
+
+    <rect x="365" y="290" width="145" height="54" rx="8" fill="var(--bg-elevated)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="437" y="314" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Retry &amp; DLQ Topics</text>
+    <text x="437" y="329" text-anchor="middle" fill="var(--text-muted)" font-size="9">Exp Backoff · Alert</text>
+
+    <!-- Workers -->
+    <rect x="555" y="45" width="145" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="627" y="71" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Push Workers</text>
+    <text x="627" y="87" text-anchor="middle" fill="var(--text-muted)" font-size="9">Render + Circuit Breaker</text>
+
+    <rect x="555" y="125" width="145" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="627" y="151" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">SMS Workers</text>
+    <text x="627" y="167" text-anchor="middle" fill="var(--text-muted)" font-size="9">Primary → Fallback</text>
+
+    <rect x="555" y="205" width="145" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="627" y="231" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Email Workers</text>
+    <text x="627" y="247" text-anchor="middle" fill="var(--text-muted)" font-size="9">Primary → Fallback</text>
+
+    <!-- External Providers -->
+    <rect x="745" y="45" width="150" height="58" rx="8" fill="var(--accent-blue-soft)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="820" y="71" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">FCM / APNs</text>
+    <text x="820" y="87" text-anchor="middle" fill="var(--text-muted)" font-size="9">Push Gateways</text>
+
+    <rect x="745" y="125" width="150" height="58" rx="8" fill="var(--accent-amber-soft)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="820" y="151" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Twilio / Vonage</text>
+    <text x="820" y="167" text-anchor="middle" fill="var(--text-muted)" font-size="9">SMS Failover Pair</text>
+
+    <rect x="745" y="205" width="150" height="58" rx="8" fill="var(--accent-cyan-soft)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="820" y="231" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">SES / SendGrid</text>
+    <text x="820" y="247" text-anchor="middle" fill="var(--text-muted)" font-size="9">Email Failover Pair</text>
+
+    <rect x="555" y="290" width="340" height="54" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="725" y="314" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Webhook Handler + Delivery Log Store</text>
+    <text x="725" y="329" text-anchor="middle" fill="var(--text-muted)" font-size="9">Status: SENT · DELIVERED · BOUNCED · UNSUBSCRIBE</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="181" x2="173" y2="181" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="247" y1="130" x2="247" y2="95" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="320" y1="155" x2="363" y2="75" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="320" y1="175" x2="363" y2="154" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="320" y1="196" x2="363" y2="234" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="510" y1="74" x2="553" y2="74" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="510" y1="154" x2="553" y2="154" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="510" y1="234" x2="553" y2="234" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="700" y1="74" x2="743" y2="74" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="700" y1="154" x2="743" y2="154" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="700" y1="234" x2="743" y2="234" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#arr-nt)"/>
+    <line x1="627" y1="263" x2="480" y2="288" stroke="var(--accent-rose)" stroke-width="1.2" stroke-dasharray="4 3" marker-end="url(#arr-nt)"/>
+    <line x1="820" y1="263" x2="820" y2="288" stroke="var(--accent-purple)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#arr-nt)"/>
+  </svg>
+</div>
+
+<!-- SECTION G -->
+<h2 id="g-request-and-data-flow">G. Request &amp; Data Flow</h2>
+<ol>
+  <li><strong>Ingest &amp; Gate:</strong> Upstream service sends <code>POST /notifications</code> with <code>Idempotency-Key</code>. Notification API checks Redis <code>SET key 1 NX EX 86400</code> (dedup), checks user preferences/quiet hours, checks per-user rate limit (e.g., max 5 promos/day), and immediately publishes one event per target channel to its priority-specific Kafka topic. Returns <code>202 Accepted</code>.</li>
+  <li><strong>Worker Dispatch:</strong> Dedicated consumer group fetches message, resolves template + contact token/address, checks provider circuit breaker, and calls primary vendor adapter (e.g., Twilio). On 5xx/timeout, retries with exponential backoff or fails over to secondary vendor (e.g., Vonage).</li>
+  <li><strong>Feedback Loop:</strong> Vendor webhooks update delivery status in the log store. Hard email bounces or invalid FCM tokens automatically deactivate the address/token so we stop wasting quota and protect sender reputation.</li>
+</ol>
+
+<!-- SECTION H -->
+<h2 id="h-deep-dives">H. Deep Dives</h2>
+<h3>1. Priority Isolation (Noisy-Neighbor Prevention)</h3>
+<p>Always run <strong>separate Kafka topics and consumer fleets</strong> for <code>P0 (OTP/Security)</code> vs <code>P2 (Marketing)</code>. If marketing launches a 10M-user campaign at noon, P2 consumer lag temporarily rises — while P0 OTPs still clear in milliseconds on dedicated workers.</p>
+
+<h3>2. Deduplication Under At-Least-Once Delivery</h3>
+<p>Kafka delivers at-least-once when workers rebalance or crash after calling Twilio but before committing offsets. Store a deterministic dedup key (<code>event_id + channel</code>) in Redis with 24h TTL before sending, and pass the vendor's native idempotency key header if supported.</p>
+
+<h3>3. Adaptive Provider Failover</h3>
+<p>Use a Strategy/Adapter abstraction per channel (<code>SmsProvider</code> → <code>TwilioAdapter</code>, <code>VonageAdapter</code>). Track rolling error rate per provider: if Twilio's p99 jumps or 5xx rate exceeds 10% over 30s, a circuit breaker shifts 100% of traffic to Vonage and probes Twilio periodically until healthy.</p>
+
+<!-- SECTION I -->
+<h2 id="i-scalability">I. Scalability</h2>
+<ul>
+  <li><strong>Partitioned Fan-out:</strong> Scale channel workers horizontally up to the Kafka partition count. For bulk campaigns, stream recipient batches asynchronously instead of passing 10M IDs in one HTTP call.</li>
+  <li><strong>Template Caching:</strong> Cache compiled templates in worker RAM with short TTL/invalidation pub-sub to eliminate per-message DB reads.</li>
+</ul>
+
+<!-- SECTION J -->
+<h2 id="j-reliability">J. Reliability</h2>
+<ul>
+  <li><strong>DLQ Replay Tooling:</strong> Exhausted retries land in a Dead-Letter Queue with full error context so operators can inspect, fix bugs/quotas, and safely replay.</li>
+  <li><strong>Graceful Backpressure:</strong> Pause P2 consumer polling if provider rate quotas return <code>429</code>, preserving quota strictly for P0 traffic.</li>
+</ul>
+
+<!-- SECTION K -->
+<h2 id="k-security">K. Security</h2>
+<ul>
+  <li><strong>PII Encryption &amp; Masking:</strong> Never dump raw OTP codes, phone numbers, or email bodies into plaintext application logs.</li>
+  <li><strong>Webhook Signatures:</strong> Verify HMAC signatures on vendor delivery webhooks to prevent forged bounce/unsubscribe events.</li>
+  <li><strong>HTML Escaping in Templates:</strong> Auto-escape user-supplied template variables to prevent phishing/XSS injection inside HTML emails.</li>
+</ul>
+
+<!-- SECTION L -->
+<h2 id="l-tradeoffs">L. Trade-offs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Delivery Semantics</td><td>Exactly-once (hard across HTTP PSPs)</td><td>At-least-once + dedup key</td><td>HTTP vendors don't support 2PC; dedup keys get you practical exactly-once with minimal overhead.</td></tr>
+      <tr><td>Topic Layout</td><td>Single shared topic</td><td>Per-channel × per-priority topics</td><td>More topics to manage, but guarantees strict fault and latency isolation.</td></tr>
+      <tr><td>Quiet Hours</td><td>Drop notification</td><td>Defer via delayed scheduler</td><td>Drop ephemeral promos; defer non-urgent digests until morning window.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- SECTION M -->
+<h2 id="m-interview-summary">M. Interview Summary</h2>
+<p>Close crisply: <em>"Producers get fast <code>202 Accepted</code> from a stateless ingestion gateway that enforces idempotency, preferences, and frequency caps before fanning out to priority-isolated Kafka topics per channel. Dedicated workers render cached templates and route through circuit-broken multi-provider adapters with retry/DLQ and webhook feedback loops."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. How do you ensure a 10-million-user marketing email blast never delays a user's OTP login SMS?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Separate them structurally across both queues and compute (bulkhead pattern): dedicated Kafka topics (<code>sms.p0</code> vs <code>email.p2</code>), separate consumer worker pools, and separate vendor API rate-limit buckets. Bulk campaign lag can never block P0 head-of-line processing.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. Why might a user receive the same SMS twice, and how do you prevent it?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Two classic causes: (1) upstream caller retried the API request on network timeout, or (2) a worker called Twilio successfully and crashed before committing its Kafka offset. Guard both with a deterministic <code>idempotency_key</code> stored atomically in Redis/DB with a TTL, plus short-window per-message dedup before invoking the provider.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. Why are vendor webhooks critical even after the provider returns 200 OK to your send call?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>A <code>200 OK</code> only means the vendor <em>accepted</em> the request into its queue — not that the user received it. Webhooks tell you about downstream hard bounces, spam complaints, invalid device tokens, and carrier blocks so you can prune bad targets automatically and protect sender deliverability reputation.</p>
+  </div>
+</div>
+
+<div data-quiz-id="hld-cs-notification-service">
+  <script type="application/json">
+    {
+      "title": "Notification Service Architecture Quiz",
+      "questions": [
+        {
+          "type": "Architecture Decision",
+          "question": "Why should notifications be partitioned into separate Kafka topics by BOTH channel AND priority?",
+          "options": ["Kafka only supports one consumer per topic", "To prevent a slow vendor or bulk promo campaign from blocking urgent OTP/security alerts", "To avoid using Redis", "To bypass TLS encryption"],
+          "answer": 1,
+          "explanation": "Priority and channel isolation (bulkheads) guarantee head-of-line blocking in marketing or one degraded vendor cannot stall critical transactional messages."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which HTTP status code is most appropriate for an asynchronous notification ingestion endpoint that queues messages for delivery?",
+          "options": ["200 OK with full delivery confirmation", "202 Accepted", "301 Moved Permanently", "409 Conflict"],
+          "answer": 1,
+          "explanation": "202 Accepted clearly communicates that the request passed validation and was durably enqueued, while delivery happens asynchronously."
+        },
+        {
+          "type": "True / False",
+          "question": "If a user opts out of marketing emails, the system should also block their password-reset and 2FA security notifications.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Security and legally required transactional notices bypass promotional opt-out flags and quiet hours."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your primary SMS vendor starts returning 503 errors on 40% of requests. What is the cleanest resilience mechanism?",
+          "options": ["Drop all SMS messages until tomorrow", "Open a circuit breaker and automatically fail over traffic to a secondary SMS adapter", "Retry in a tight infinite loop", "Send OTPs in plaintext logs"],
+          "answer": 1,
+          "explanation": "Wrapping vendor calls in an Adapter + Circuit Breaker enables seamless failover to a backup provider while periodically probing the primary for recovery."
+        }
+      ]
+    }
+  </script>
+</div>

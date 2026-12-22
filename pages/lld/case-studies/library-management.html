@@ -1,0 +1,1187 @@
+<!-- LLD Beginner Case Study 2: Library Management System -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(139,92,246,0.42); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Library Management System — Quick Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Separation:</strong> <code>Book</code> (catalog metadata: ISBN, title, author, subject) vs <code>BookItem</code> (physical barcode copy on a <code>Rack</code> with mutable status).</li>
+      <li><strong>Key Rules:</strong> Per-member lending limit (e.g., 5 active loans), 14-day loan window, FIFO <code>Reservation</code> queue per ISBN with hold expiry, tiered overdue fine calculation.</li>
+      <li><strong>Search Index:</strong> <code>CatalogSearchService</code> keeps normalized inverted maps (<code>titleTokens</code>, <code>authorTokens</code>, <code>subject</code>, <code>isbn</code>) for <code>O(1)</code> token lookup instead of scanning every book.</li>
+      <li><strong>Patterns Used:</strong> <strong>Strategy</strong> (<code>FineCalculationStrategy</code>), <strong>Dependency Inversion</strong> (<code>LibraryNotifier</code>), FIFO <strong>Queue</strong> (<code>ArrayDeque&lt;Reservation&gt;</code>).</li>
+      <li><strong>Key State Transition on Return:</strong> If a waiting reservation exists for the ISBN, returned copy jumps <code>LOANED → RESERVED</code> (never <code>AVAILABLE</code>!) so walk-ins cannot steal it!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <ul>
+    <li>Model the crucial distinction between <strong>logical catalog titles</strong> (<code>Book</code>) and <strong>physical borrowable copies</strong> (<code>BookItem</code>).</li>
+    <li>Design a clean <strong>FIFO reservation queue</strong> with pickup holds, stale-hold expiry, and walk-in conflict prevention.</li>
+    <li>Build an <strong>in-memory inverted search index</strong> across title, author, subject, and ISBN without linear full-catalog scans.</li>
+    <li>Encapsulate overdue fine policies cleanly behind a testable <strong>Strategy</strong> interface with exact <code>BigDecimal</code> math and <code>LocalDate</code> injection.</li>
+  </ul>
+</div>
+
+<h2 id="a-problem-understanding"><span class="level-tag level-1">A · Understand</span> Problem Understanding</h2>
+
+<p>A <strong>Library Management System (LMS)</strong> tracks a library's catalog, physical book copies across shelves, registered members, borrowing limits, returns, wait-list reservations, and overdue fines. The #1 beginner mistake in this problem is merging "book title" and "physical copy" into one class — as soon as a library owns 4 copies of <em>Effective Java</em> on different racks (2 loaned, 1 reserved, 1 available), a single <code>Book</code> object breaks down completely.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Movie Catalog vs Physical Seats</div>
+  <p>A <code>Book</code> is like a movie title in a cinema listing (<em>"Dune: Part Two"</em> — director, genre, ISBN-like catalog ID). A <code>BookItem</code> is like an individual numbered DVD/copy on Shelf <code>A-1</code> with its own barcode sticker. You can <strong>reserve</strong> a title when every copy is checked out, and you <strong>borrow</strong> a specific barcoded copy.</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Primary Objective</h4>
+    <p style="margin-bottom:0;">Make discovering, borrowing, returning, and reserving books fast, fair (FIFO wait-lists), and invariant-safe (never double-loaning a copy or letting a member bypass borrowing limits).</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">System Actors</h4>
+    <ul style="margin-bottom:0;">
+      <li><strong>Member:</strong> Searches catalog, borrows available copies, reserves unavailable titles, returns books, pays fines.</li>
+      <li><strong>Librarian:</strong> Adds catalog titles, shelves barcoded copies onto racks, registers members, runs hold-expiry sweeps.</li>
+      <li><strong>Notification Service:</strong> Alerts the next waiting member when a reserved copy is ready for pickup.</li>
+    </ul>
+  </div>
+</div>
+
+<h3>Main Use Cases</h3>
+<ol>
+  <li><strong>Search Catalog:</strong> Query books by title keyword, author keyword, subject, or exact ISBN.</li>
+  <li><strong>Checkout Book Copy:</strong> Enforce member account status, borrowing limit, and copy availability/reservation ownership before issuing a 14-day loan.</li>
+  <li><strong>Return Book Copy:</strong> Close the active loan, compute any tiered overdue fine, and either assign the copy to the next waiting reservation (<code>RESERVED</code>) or place it back as <code>AVAILABLE</code>.</li>
+  <li><strong>Reserve Title:</strong> Queue a member FIFO when zero copies of an ISBN are currently available.</li>
+  <li><strong>Expire Unclaimed Holds:</strong> Release a <code>READY_FOR_PICKUP</code> reservation whose pickup window has passed, handing the copy to the next person in line or back to <code>AVAILABLE</code>.</li>
+</ol>
+
+<h2 id="b-requirements"><span class="level-tag level-1">B · Scope</span> Requirements, Assumptions &amp; Boundaries</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Add catalog titles (<code>Book</code>) and multiple physical copies (<code>BookItem</code>) assigned to numbered <code>Rack</code> locations.</li>
+      <li>Register library members with configurable lending limits (default: <code>5</code> concurrent books).</li>
+      <li>Index and search the catalog by <strong>title, author, subject, and ISBN</strong>.</li>
+      <li>Allow checkout of an <code>AVAILABLE</code> copy, or a <code>RESERVED</code> copy strictly by the member holding the active head reservation.</li>
+      <li>Calculate overdue fines via a pluggable <strong>FineCalculationStrategy</strong> (default tiered: ₹10/day days 1–5, ₹20/day thereafter).</li>
+      <li>Support FIFO <strong>reservation queues</strong> per ISBN when all copies are checked out; notify on return.</li>
+      <li>Support expiring unclaimed pickup holds after <code>3</code> days and passing the copy onward.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Fast Catalog Lookups:</strong> Tokenized inverted index delivers <code>O(1)</code> map lookups per search term rather than <code>O(N)</code> full scans.</li>
+      <li><strong>Fairness &amp; Integrity:</strong> Strict FIFO reservation ordering; a walk-in member cannot hijack a returned book reserved by someone waiting.</li>
+      <li><strong>Precision &amp; Testability:</strong> Inject <code>LocalDate</code> into checkout/return/reserve calls and use <code>BigDecimal</code> scale 2 for fines.</li>
+      <li><strong>Extensibility (OCP):</strong> Swap fine policies or notification channels (email/SMS) without modifying <code>LibraryService</code>.</li>
+      <li><strong>Thread Safety Note:</strong> Operations on a single library desk serialize cleanly via <code>synchronized</code>/<code>ReentrantLock</code> (explicitly modeled on <code>LibraryService</code>).</li>
+    </ol>
+  </div>
+</div>
+
+<h3>Explicit Assumptions</h3>
+<ul>
+  <li>Single physical branch with in-memory storage (database persistence &amp; full-text Elasticsearch are HLD extensions).</li>
+  <li>Default loan duration is <code>14</code> days; pickup hold window for a returned reserved book is <code>3</code> days.</li>
+  <li>A member can hold at most <strong>one</strong> active reservation per ISBN and may reserve only when <strong>zero</strong> copies of that ISBN are currently <code>AVAILABLE</code>.</li>
+  <li>Returning a book records the calculated fine on <code>LoanRecord</code> (external payment gateway flow is modeled separately in <a href="#/chapter/lld-cases/parking-lot">Parking Lot</a> / <a href="#/chapter/case-studies/payment-gateway">Payment Gateway</a>).</li>
+</ul>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>In Scope</th><th>Out of Scope</th></tr></thead>
+    <tbody>
+      <tr><td>Book vs BookItem separation, racks &amp; barcode tracking</td><td>Multi-branch inter-library truck transfers</td></tr>
+      <tr><td>Lending limits, FIFO reservations &amp; hold expiry</td><td>Digital DRM lending &amp; e-reader license servers</td></tr>
+      <tr><td>Inverted keyword search index &amp; tiered fine strategy</td><td>Fuzzy typo-tolerant ranking (Elasticsearch/Lucene)</td></tr>
+      <tr><td>Deterministic Java 17 service &amp; notifications port</td><td>Barcode scanner hardware &amp; SMTP delivery</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="c-clarification-questions"><span class="level-tag level-1">C · Clarify</span> Clarification Questions</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Question</th><th>Why It Matters</th><th>Our Design Decision</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>Can the library hold multiple physical copies of the same title?</td>
+        <td>Drives splitting <code>Book</code> (metadata) from <code>BookItem</code> (barcoded physical instance).</td>
+        <td>Yes — 1 <code>Book</code> maps to 1..* <code>BookItem</code> copies, each with its own barcode, format, rack &amp; status.</td>
+      </tr>
+      <tr>
+        <td>Do users reserve a specific physical copy or any copy of a book title?</td>
+        <td>Determines whether the reservation queue keys on <code>barcode</code> or <code>ISBN</code>.</td>
+        <td>Key FIFO queues on <code>ISBN</code> — the next returned copy of that title satisfies the earliest waiter.</td>
+      </tr>
+      <tr>
+        <td>What happens when a reserved book isn't picked up?</td>
+        <td>Without hold expiry, one absent member blocks the entire queue forever.</td>
+        <td>Hold expires after 3 days via <code>expireStaleHolds(today)</code>, promoting the next waiting member or freeing the copy.</td>
+      </tr>
+      <tr>
+        <td>Are overdue fines flat or escalating for severely late returns?</td>
+        <td>Determines whether fine math is a constant or a pluggable Strategy.</td>
+        <td>Pluggable <code>FineCalculationStrategy</code> with <code>TieredFineStrategy</code> (₹10/day days 1–5, ₹20/day after).</td>
+      </tr>
+      <tr>
+        <td>What search fields must the catalog support?</td>
+        <td>Dictates inverted index structures inside <code>CatalogSearchService</code>.</td>
+        <td>Title keywords, author keywords, normalized subject, and exact ISBN.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="d-entity-identification"><span class="level-tag level-2">D · Model</span> Entity Identification</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Entity / Type</th><th>Kind</th><th>Why It Exists &amp; Responsibilities</th></tr></thead>
+    <tbody>
+      <tr><td><code>Book</code></td><td>Record</td><td>Immutable catalog metadata (ISBN, title, author, subject, publishedDate). Shared across copies.</td></tr>
+      <tr><td><code>Rack</code></td><td>Record</td><td>Physical shelf coordinates (rack number + aisle location string) for finding copies on the floor.</td></tr>
+      <tr><td><code>BookItem</code></td><td>Entity</td><td>Physical barcoded copy of a <code>Book</code> with format, rack, and mutable <code>BookItemStatus</code>.</td></tr>
+      <tr><td><code>Member</code></td><td>Entity</td><td>Borrower account owning ID, max lending limit, <code>AccountStatus</code>, and active loan barcodes set.</td></tr>
+      <tr><td><code>LoanRecord</code></td><td>Entity</td><td>Tracks a single checkout session: loanId, barcode, ISBN, member, issue/due/return dates &amp; fine paid.</td></tr>
+      <tr><td><code>Reservation</code></td><td>Entity</td><td>Represents a member's FIFO wait-list entry for an ISBN, pickup barcode, and hold expiry date.</td></tr>
+      <tr><td><code>FineCalculationStrategy</code></td><td>Interface</td><td>Decouples overdue penalty rules from return orchestration (<code>TieredFineStrategy</code>, <code>FlatDailyFineStrategy</code>).</td></tr>
+      <tr><td><code>CatalogSearchService</code></td><td>Service</td><td>Maintains inverted maps for fast lookup by title token, author token, subject, and ISBN.</td></tr>
+      <tr><td><code>LibraryNotifier</code></td><td>Interface</td><td>Decouples reservation pickup alerts from console/email/SMS delivery mechanisms.</td></tr>
+      <tr><td><code>LibraryService</code></td><td>Service</td><td>Facade enforcing invariants across checkout, return, reservation, expiry, and member limits.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="e-class-design"><span class="level-tag level-2">E · Design</span> Class Design &amp; Reasoning</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Class</th><th>Key Attributes</th><th>Key Methods</th><th>Design Reasoning</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><code>BookItem</code></td>
+        <td><code>barcode</code>, <code>isbn</code>, <code>format</code>, <code>rack</code>, <code>status</code></td>
+        <td><code>transitionTo(BookItemStatus)</code>, <code>isAvailable()</code>, <code>getStatus()</code></td>
+        <td>Stores ISBN reference instead of duplicating title/author/subject on every copy — zero update anomalies.</td>
+      </tr>
+      <tr>
+        <td><code>Member</code></td>
+        <td><code>memberId</code>, <code>name</code>, <code>email</code>, <code>maxBooksAllowed</code>, <code>status</code>, <code>activeLoanBarcodes: Set&lt;String&gt;</code></td>
+        <td><code>canBorrow()</code>, <code>addLoan(barcode)</code>, <code>removeLoan(barcode)</code>, <code>freeze()</code></td>
+        <td>Encapsulates its own borrowing cap invariant; returns unmodifiable set view to prevent external tampering.</td>
+      </tr>
+      <tr>
+        <td><code>LoanRecord</code></td>
+        <td><code>loanId</code>, <code>barcode</code>, <code>isbn</code>, <code>memberId</code>, <code>issuedDate</code>, <code>dueDate</code>, <code>returnedDate</code>, <code>finePaid</code></td>
+        <td><code>overdueDays(LocalDate)</code>, <code>markReturned(LocalDate, BigDecimal)</code></td>
+        <td>One-shot return transition prevents double-return or double-fine bugs cleanly.</td>
+      </tr>
+      <tr>
+        <td><code>CatalogSearchService</code></td>
+        <td><code>booksByIsbn</code>, <code>titleIndex</code>, <code>authorIndex</code>, <code>subjectIndex</code></td>
+        <td><code>index(Book)</code>, <code>searchByTitle(q)</code>, <code>searchByAuthor(q)</code>, <code>searchBySubject(s)</code>, <code>findByIsbn(isbn)</code></td>
+        <td>Separate read-side index keeps catalog discovery out of loan/reservation code (SRP!).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="f-uml-class-diagram"><span class="level-tag level-3">F · Interactive Lab</span> Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Library Management System — Interactive UML Class Diagram",
+      "subtitle": "Click any box to explore Book vs BookItem, FIFO Reservation queues, Search Index & Fine Strategy",
+      "classes": [
+        {
+          "id": "fine",
+          "name": "FineCalculationStrategy",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ calculateFine(overdueDays: long): BigDecimal"],
+          "responsibility": "Calculates overdue monetary penalty cleanly outside LibraryService.",
+          "notes": "Implemented by TieredFineStrategy and FlatDailyFineStrategy."
+        },
+        {
+          "id": "notifier",
+          "name": "LibraryNotifier",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+ notifyReservationReady(member, book, barcode, holdUntil)"],
+          "responsibility": "Port for alerting waiting members when a returned copy is held for them.",
+          "notes": "Swap ConsoleLibraryNotifier for Email/SMS adapter without touching domain logic."
+        },
+        {
+          "id": "libsvc",
+          "name": "LibraryService",
+          "layer": "service",
+          "attributes": ["- itemsByBarcode: Map", "- copiesByIsbn: Map", "- membersById: Map", "- activeLoansByBarcode: Map", "- reservationQueues: Map<String, Deque<Reservation>>"],
+          "methods": ["+ checkoutBook(memberId, barcode, date): LoanRecord", "+ returnBook(barcode, date): LoanRecord", "+ reserveBook(memberId, isbn, date): Reservation", "+ expireStaleHolds(today): int"],
+          "responsibility": "Central transactional coordinator enforcing lending limits, FIFO holds & overdue billing.",
+          "notes": "Synchronized methods keep in-memory state transitions atomic."
+        },
+        {
+          "id": "search",
+          "name": "CatalogSearchService",
+          "layer": "service",
+          "attributes": ["- booksByIsbn: Map", "- titleIndex: Map<String, Set<String>>", "- authorIndex: Map", "- subjectIndex: Map"],
+          "methods": ["+ index(book)", "+ searchByTitle(query): List<Book>", "+ searchByAuthor(query): List<Book>", "+ searchBySubject(subject): List<Book>"],
+          "responsibility": "Inverted token index serving O(1)-per-token catalog queries.",
+          "notes": "Decouples read-side discovery from write-side lending rules."
+        },
+        {
+          "id": "tiered",
+          "name": "TieredFineStrategy",
+          "layer": "service",
+          "attributes": ["- firstTierDays: long", "- firstTierRate: BigDecimal", "- lateTierRate: BigDecimal"],
+          "methods": ["+ calculateFine(overdueDays): BigDecimal"],
+          "responsibility": "Charges Rs 10/day for days 1-5 and Rs 20/day for every day after.",
+          "notes": "Pure function returning BigDecimal scale 2."
+        },
+        {
+          "id": "book",
+          "name": "Book",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+ isbn: String", "+ title: String", "+ author: String", "+ subject: String", "+ publishedDate: LocalDate"],
+          "methods": ["+ Book(...)"],
+          "responsibility": "Immutable logical title metadata shared across all physical copies.",
+          "notes": "Eliminates duplicating title/author strings on every copy."
+        },
+        {
+          "id": "item",
+          "name": "BookItem",
+          "layer": "entity",
+          "attributes": ["- barcode: String", "- isbn: String", "- format: BookFormat", "- rack: Rack", "- status: BookItemStatus"],
+          "methods": ["+ getBarcode(): String", "+ getStatus(): BookItemStatus", "+ setStatus(BookItemStatus)"],
+          "responsibility": "Represents one physical barcoded copy sitting on a Rack.",
+          "notes": "Multiple BookItem objects reference one Book via ISBN."
+        },
+        {
+          "id": "member",
+          "name": "Member",
+          "layer": "entity",
+          "attributes": ["- memberId: String", "- name: String", "- email: String", "- maxBooksAllowed: int", "- status: AccountStatus", "- activeLoanBarcodes: Set<String>"],
+          "methods": ["+ canBorrow(): boolean", "+ addLoan(barcode)", "+ removeLoan(barcode)"],
+          "responsibility": "Tracks borrower standing and active checked-out copy barcodes.",
+          "notes": "Enforces lending cap without exposing mutable internal Set."
+        },
+        {
+          "id": "loan",
+          "name": "LoanRecord",
+          "layer": "entity",
+          "attributes": ["- loanId: String", "- barcode: String", "- memberId: String", "- issuedDate: LocalDate", "- dueDate: LocalDate", "- returnedDate: LocalDate", "- finePaid: BigDecimal"],
+          "methods": ["+ overdueDays(date): long", "+ markReturned(date, fine)"],
+          "responsibility": "Audit record of one checkout-to-return lifecycle.",
+          "notes": "Immutable dates/IDs plus one-shot return settlement."
+        },
+        {
+          "id": "reservation",
+          "name": "Reservation",
+          "layer": "entity",
+          "attributes": ["- reservationId: String", "- isbn: String", "- memberId: String", "- createdAt: LocalDate", "- status: ReservationStatus", "- holdUntil: LocalDate", "- allocatedBarcode: String"],
+          "methods": ["+ markReady(barcode, holdUntil)", "+ markFulfilled()", "+ markExpired()"],
+          "responsibility": "FIFO wait-list entry promoted automatically when a copy returns.",
+          "notes": "Stores pickup barcode and deadline for stale-hold cleanup."
+        },
+        {
+          "id": "enums",
+          "name": "BookItemStatus / ReservationStatus",
+          "stereotype": "enum",
+          "layer": "enum",
+          "attributes": ["AVAILABLE, RESERVED, LOANED, LOST", "WAITING, READY_FOR_PICKUP, FULFILLED, CANCELLED, EXPIRED"],
+          "methods": [],
+          "responsibility": "Type-safe lifecycle states for physical copies and reservations.",
+          "notes": "Prevents invalid string statuses across services."
+        }
+      ],
+      "relations": [
+        { "from": "tiered", "to": "fine", "type": "implements", "label": "implements" },
+        { "from": "libsvc", "to": "fine", "type": "aggregation", "label": "computes via" },
+        { "from": "libsvc", "to": "notifier", "type": "aggregation", "label": "alerts via" },
+        { "from": "libsvc", "to": "search", "type": "composition", "label": "delegates search" },
+        { "from": "libsvc", "to": "item", "type": "aggregation", "label": "manages", "mult": "0..*" },
+        { "from": "libsvc", "to": "member", "type": "aggregation", "label": "tracks", "mult": "0..*" },
+        { "from": "libsvc", "to": "loan", "type": "composition", "label": "issues", "mult": "0..*" },
+        { "from": "libsvc", "to": "reservation", "type": "composition", "label": "queues", "mult": "0..*" },
+        { "from": "item", "to": "book", "type": "association", "label": "copy of (ISBN)", "mult": "1" },
+        { "from": "search", "to": "book", "type": "association", "label": "indexes", "mult": "0..*" },
+        { "from": "item", "to": "enums", "type": "association", "label": "status" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="g-sequence-diagram"><span class="level-tag level-3">G · Flow</span> Sequence Diagram — Return With Fine &amp; FIFO Reservation Handoff</h2>
+
+<div class="lab-canvas" style="margin:18px 0;">
+  <svg viewBox="0 0 840 315" role="img" aria-label="Library Return and Reservation Handoff Sequence Diagram" style="width:100%; height:auto;">
+    <defs>
+      <marker id="lib-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#22d3ee" stroke-width="1.8"></path>
+      </marker>
+      <marker id="lib-ret" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke="#10b981" stroke-width="1.6"></path>
+      </marker>
+    </defs>
+
+    <g font-family="var(--font-sans)" font-size="11" font-weight="700" text-anchor="middle">
+      <rect x="26" y="14" width="102" height="32" rx="7" fill="var(--bg-surface-2)" stroke="var(--border-strong)"></rect>
+      <text x="77" y="34" fill="var(--text-primary)">Member M1</text>
+      <line x1="77" y1="46" x2="77" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="176" y="14" width="124" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#8b5cf6" stroke-width="1.6"></rect>
+      <text x="238" y="34" fill="var(--text-primary)">LibraryService</text>
+      <line x1="238" y1="46" x2="238" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="348" y="14" width="120" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#f59e0b" stroke-width="1.4"></rect>
+      <text x="408" y="34" fill="var(--text-primary)">FineStrategy</text>
+      <line x1="408" y1="46" x2="408" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="514" y="14" width="132" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#22d3ee" stroke-width="1.4"></rect>
+      <text x="580" y="34" fill="var(--text-primary)">BookItem / Queue</text>
+      <line x1="580" y1="46" x2="580" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+
+      <rect x="692" y="14" width="122" height="32" rx="7" fill="var(--bg-surface-2)" stroke="#10b981" stroke-width="1.4"></rect>
+      <text x="753" y="34" fill="var(--text-primary)">LibraryNotifier</text>
+      <line x1="753" y1="46" x2="753" y2="298" stroke="var(--border-strong)" stroke-dasharray="4 4"></line>
+    </g>
+
+    <g font-family="var(--font-mono)" font-size="9.4">
+      <line x1="77" y1="80" x2="234" y2="80" stroke="#22d3ee" stroke-width="1.8" marker-end="url(#lib-arr)"></line>
+      <text x="155" y="74" text-anchor="middle" fill="#22d3ee">1. returnBook("BC-101", Jan 23)</text>
+
+      <line x1="238" y1="114" x2="404" y2="114" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#lib-arr)"></line>
+      <text x="321" y="108" text-anchor="middle" fill="var(--text-secondary)">2. calculateFine(8 days)</text>
+
+      <line x1="408" y1="138" x2="242" y2="138" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#lib-ret)"></line>
+      <text x="321" y="132" text-anchor="middle" fill="#10b981">3. INR 110.00</text>
+
+      <line x1="238" y1="172" x2="576" y2="172" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#lib-arr)"></line>
+      <text x="407" y="166" text-anchor="middle" fill="var(--text-secondary)">4. peek queue → RES-1 (Kabir) waiting</text>
+
+      <line x1="238" y1="204" x2="576" y2="204" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#lib-arr)"></line>
+      <text x="407" y="198" text-anchor="middle" fill="var(--text-secondary)">5. item=RESERVED, RES-1=READY_FOR_PICKUP</text>
+
+      <line x1="238" y1="238" x2="749" y2="238" stroke="#22d3ee" stroke-width="1.6" marker-end="url(#lib-arr)"></line>
+      <text x="494" y="232" text-anchor="middle" fill="var(--text-secondary)">6. notifyReservationReady(Kabir, BC-101, Jan 26)</text>
+
+      <line x1="238" y1="274" x2="81" y2="274" stroke="#10b981" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#lib-ret)"></line>
+      <text x="155" y="268" text-anchor="middle" fill="#10b981">7. LoanRecord(fine=110.00)</text>
+    </g>
+  </svg>
+</div>
+
+<ol>
+  <li><code>LibraryService</code> retrieves the active <code>LoanRecord</code> for <code>BC-101</code>, verifies it is not already closed, and computes <code>overdueDays = 8</code>.</li>
+  <li><code>TieredFineStrategy</code> returns <code>5 × 10 + 3 × 20 = ₹110.00</code>, which is recorded on the loan and removed from <code>M1</code>'s active barcode set.</li>
+  <li>Crucially, before marking <code>BC-101</code> as <code>AVAILABLE</code>, the service peeks the ISBN's FIFO queue, finds <code>RES-1</code> (Kabir) in <code>WAITING</code>, transitions the copy directly to <code>RESERVED</code>, sets <code>holdUntil = Jan 26</code>, and dispatches a pickup alert via <code>LibraryNotifier</code>.</li>
+</ol>
+
+<h2 id="h-state-management"><span class="level-tag level-3">H · States</span> State Management — Physical Copy &amp; Reservation Lifecycles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Current <code>BookItemStatus</code></th><th>Action</th><th>Condition / Guard</th><th>Next State</th></tr></thead>
+    <tbody>
+      <tr><td><code>AVAILABLE</code></td><td><code>checkoutBook()</code></td><td>Member <code>ACTIVE</code> &amp; below limit</td><td><code>LOANED</code></td></tr>
+      <tr><td><code>LOANED</code></td><td><code>returnBook()</code></td><td>No waiting reservation in queue</td><td><code>AVAILABLE</code></td></tr>
+      <tr><td><code>LOANED</code></td><td><code>returnBook()</code></td><td>Head reservation is <code>WAITING</code></td><td><code>RESERVED</code></td></tr>
+      <tr><td><code>RESERVED</code></td><td><code>checkoutBook(M3)</code></td><td><code>M3</code> matches <code>READY_FOR_PICKUP</code> head &amp; not expired</td><td><code>LOANED</code></td></tr>
+      <tr><td><code>RESERVED</code></td><td><code>checkoutBook(M2)</code></td><td>Different member tries walk-in checkout</td><td><code>RESERVED</code> (Throws <code>BookUnavailableException</code>)</td></tr>
+      <tr><td><code>RESERVED</code></td><td><code>expireStaleHolds()</code></td><td><code>today.isAfter(holdUntil)</code>, next waiter exists</td><td><code>RESERVED</code> (Assigned to next waiter)</td></tr>
+      <tr><td><code>RESERVED</code></td><td><code>expireStaleHolds()</code></td><td><code>today.isAfter(holdUntil)</code>, queue empty</td><td><code>AVAILABLE</code></td></tr>
+      <tr><td><code>LOST</code></td><td><code>checkoutBook()</code></td><td>Always blocked</td><td><code>LOST</code> (Throws <code>BookUnavailableException</code>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="i-java-implementation"><span class="level-tag level-4">I · Code</span> Complete Java 17 Implementation</h2>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="lib-model">1. Model &amp; Exceptions</button>
+    <button type="button" class="tab-btn" data-tab="lib-strategy">2. Strategy, Notifier &amp; Search</button>
+    <button type="button" class="tab-btn" data-tab="lib-service">3. LibraryService</button>
+    <button type="button" class="tab-btn" data-tab="lib-demo">4. Demo &amp; Output</button>
+  </div>
+
+  <div class="tab-panel active" data-panel="lib-model">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>com.sda.library.model &amp; exception</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.library.model;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.temporal.ChronoUnit;
+import java.util.Collections;
+import java.util.HashSet;
+import java.util.Objects;
+import java.util.Set;
+
+public enum BookFormat { HARDCOVER, PAPERBACK, EBOOK }
+public enum BookItemStatus { AVAILABLE, RESERVED, LOANED, LOST }
+public enum AccountStatus { ACTIVE, FROZEN }
+public enum ReservationStatus { WAITING, READY_FOR_PICKUP, FULFILLED, CANCELLED, EXPIRED }
+
+public record Rack(int rackNumber, String locationId) {}
+
+public record Book(
+        String isbn,
+        String title,
+        String author,
+        String subject,
+        LocalDate publishedDate
+) {
+    public Book {
+        Objects.requireNonNull(isbn);
+        Objects.requireNonNull(title);
+        Objects.requireNonNull(author);
+        Objects.requireNonNull(subject);
+        Objects.requireNonNull(publishedDate);
+    }
+}
+
+public class BookItem {
+    private final String barcode;
+    private final String isbn;
+    private final BookFormat format;
+    private final Rack rack;
+    private BookItemStatus status;
+
+    public BookItem(String barcode, String isbn, BookFormat format, Rack rack) {
+        this.barcode = Objects.requireNonNull(barcode);
+        this.isbn = Objects.requireNonNull(isbn);
+        this.format = Objects.requireNonNull(format);
+        this.rack = Objects.requireNonNull(rack);
+        this.status = BookItemStatus.AVAILABLE;
+    }
+
+    public String getBarcode() { return barcode; }
+    public String getIsbn() { return isbn; }
+    public BookFormat getFormat() { return format; }
+    public Rack getRack() { return rack; }
+    public BookItemStatus getStatus() { return status; }
+    public void setStatus(BookItemStatus status) { this.status = Objects.requireNonNull(status); }
+}
+
+public class Member {
+    private final String memberId;
+    private final String name;
+    private final String email;
+    private final int maxBooksAllowed;
+    private AccountStatus status = AccountStatus.ACTIVE;
+    private final Set&lt;String&gt; activeLoanBarcodes = new HashSet&lt;&gt;();
+
+    public Member(String memberId, String name, String email, int maxBooksAllowed) {
+        this.memberId = Objects.requireNonNull(memberId);
+        this.name = Objects.requireNonNull(name);
+        this.email = Objects.requireNonNull(email);
+        if (maxBooksAllowed &lt;= 0) {
+            throw new IllegalArgumentException("maxBooksAllowed must be positive");
+        }
+        this.maxBooksAllowed = maxBooksAllowed;
+    }
+
+    public boolean canBorrow() {
+        return status == AccountStatus.ACTIVE &amp;&amp; activeLoanBarcodes.size() &lt; maxBooksAllowed;
+    }
+
+    public void addLoan(String barcode) { activeLoanBarcodes.add(barcode); }
+    public void removeLoan(String barcode) { activeLoanBarcodes.remove(barcode); }
+    public void freeze() { this.status = AccountStatus.FROZEN; }
+
+    public String getMemberId() { return memberId; }
+    public String getName() { return name; }
+    public String getEmail() { return email; }
+    public int getMaxBooksAllowed() { return maxBooksAllowed; }
+    public AccountStatus getStatus() { return status; }
+    public Set&lt;String&gt; getActiveLoanBarcodes() {
+        return Collections.unmodifiableSet(activeLoanBarcodes);
+    }
+}
+
+public class LoanRecord {
+    private final String loanId;
+    private final String barcode;
+    private final String isbn;
+    private final String memberId;
+    private final LocalDate issuedDate;
+    private final LocalDate dueDate;
+    private LocalDate returnedDate;
+    private BigDecimal finePaid = BigDecimal.ZERO;
+
+    public LoanRecord(String loanId, String barcode, String isbn, String memberId,
+                      LocalDate issuedDate, LocalDate dueDate) {
+        this.loanId = loanId;
+        this.barcode = barcode;
+        this.isbn = isbn;
+        this.memberId = memberId;
+        this.issuedDate = issuedDate;
+        this.dueDate = dueDate;
+    }
+
+    public long overdueDays(LocalDate referenceDate) {
+        long days = ChronoUnit.DAYS.between(dueDate, referenceDate);
+        return Math.max(0L, days);
+    }
+
+    public void markReturned(LocalDate returnDate, BigDecimal fine) {
+        if (this.returnedDate != null) {
+            throw new IllegalStateException("Loan already returned: " + loanId);
+        }
+        this.returnedDate = Objects.requireNonNull(returnDate);
+        this.finePaid = Objects.requireNonNull(fine);
+    }
+
+    public String getLoanId() { return loanId; }
+    public String getBarcode() { return barcode; }
+    public String getIsbn() { return isbn; }
+    public String getMemberId() { return memberId; }
+    public LocalDate getIssuedDate() { return issuedDate; }
+    public LocalDate getDueDate() { return dueDate; }
+    public LocalDate getReturnedDate() { return returnedDate; }
+    public BigDecimal getFinePaid() { return finePaid; }
+}
+
+public class Reservation {
+    private final String reservationId;
+    private final String isbn;
+    private final String memberId;
+    private final LocalDate createdAt;
+    private ReservationStatus status = ReservationStatus.WAITING;
+    private LocalDate holdUntil;
+    private String allocatedBarcode;
+
+    public Reservation(String reservationId, String isbn, String memberId, LocalDate createdAt) {
+        this.reservationId = reservationId;
+        this.isbn = isbn;
+        this.memberId = memberId;
+        this.createdAt = createdAt;
+    }
+
+    public void markReady(String barcode, LocalDate holdUntil) {
+        this.allocatedBarcode = Objects.requireNonNull(barcode);
+        this.holdUntil = Objects.requireNonNull(holdUntil);
+        this.status = ReservationStatus.READY_FOR_PICKUP;
+    }
+
+    public void markFulfilled() { this.status = ReservationStatus.FULFILLED; }
+    public void markExpired() { this.status = ReservationStatus.EXPIRED; }
+    public void markCancelled() { this.status = ReservationStatus.CANCELLED; }
+
+    public String getReservationId() { return reservationId; }
+    public String getIsbn() { return isbn; }
+    public String getMemberId() { return memberId; }
+    public LocalDate getCreatedAt() { return createdAt; }
+    public ReservationStatus getStatus() { return status; }
+    public LocalDate getHoldUntil() { return holdUntil; }
+    public String getAllocatedBarcode() { return allocatedBarcode; }
+}
+
+// --- package com.sda.library.exception ---
+public class BookUnavailableException extends RuntimeException {
+    public BookUnavailableException(String msg) { super(msg); }
+}
+
+public class BorrowLimitExceededException extends RuntimeException {
+    public BorrowLimitExceededException(String msg) { super(msg); }
+}
+
+public class InvalidLoanOperationException extends RuntimeException {
+    public InvalidLoanOperationException(String msg) { super(msg); }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="lib-strategy">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>strategy/* &amp; service/CatalogSearchService.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.library.strategy;
+
+import com.sda.library.model.Book;
+import com.sda.library.model.Member;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.time.LocalDate;
+
+public interface FineCalculationStrategy {
+    BigDecimal calculateFine(long overdueDays);
+}
+
+public class TieredFineStrategy implements FineCalculationStrategy {
+    private final long firstTierDays;
+    private final BigDecimal firstTierRate;
+    private final BigDecimal lateTierRate;
+
+    public TieredFineStrategy(long firstTierDays, BigDecimal firstTierRate, BigDecimal lateTierRate) {
+        this.firstTierDays = firstTierDays;
+        this.firstTierRate = firstTierRate;
+        this.lateTierRate = lateTierRate;
+    }
+
+    @Override
+    public BigDecimal calculateFine(long overdueDays) {
+        if (overdueDays &lt;= 0) {
+            return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
+        long tier1 = Math.min(overdueDays, firstTierDays);
+        long tier2 = Math.max(0L, overdueDays - firstTierDays);
+        return firstTierRate.multiply(BigDecimal.valueOf(tier1))
+                .add(lateTierRate.multiply(BigDecimal.valueOf(tier2)))
+                .setScale(2, RoundingMode.HALF_UP);
+    }
+}
+
+public class FlatDailyFineStrategy implements FineCalculationStrategy {
+    private final BigDecimal dailyRate;
+
+    public FlatDailyFineStrategy(BigDecimal dailyRate) {
+        this.dailyRate = dailyRate;
+    }
+
+    @Override
+    public BigDecimal calculateFine(long overdueDays) {
+        if (overdueDays &lt;= 0) {
+            return BigDecimal.ZERO.setScale(2, RoundingMode.HALF_UP);
+        }
+        return dailyRate.multiply(BigDecimal.valueOf(overdueDays))
+                .setScale(2, RoundingMode.HALF_UP);
+    }
+}
+
+public interface LibraryNotifier {
+    void notifyReservationReady(Member member, Book book, String barcode, LocalDate holdUntil);
+}
+
+public class ConsoleLibraryNotifier implements LibraryNotifier {
+    @Override
+    public void notifyReservationReady(Member member, Book book, String barcode, LocalDate holdUntil) {
+        System.out.println("[NOTIFY] " + member.getName() + " &lt;" + member.getEmail()
+                + "&gt;: '" + book.title() + "' (" + barcode + ") held until " + holdUntil);
+    }
+}
+
+// --- package com.sda.library.service ---
+package com.sda.library.service;
+
+import com.sda.library.model.Book;
+
+import java.util.HashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+public class CatalogSearchService {
+    private final Map&lt;String, Book&gt; booksByIsbn = new HashMap&lt;&gt;();
+    private final Map&lt;String, Set&lt;String&gt;&gt; titleIndex = new HashMap&lt;&gt;();
+    private final Map&lt;String, Set&lt;String&gt;&gt; authorIndex = new HashMap&lt;&gt;();
+    private final Map&lt;String, Set&lt;String&gt;&gt; subjectIndex = new HashMap&lt;&gt;();
+
+    public void index(Book book) {
+        booksByIsbn.put(book.isbn(), book);
+        addTokens(titleIndex, book.title(), book.isbn());
+        addTokens(authorIndex, book.author(), book.isbn());
+        subjectIndex.computeIfAbsent(norm(book.subject()), k -&gt; new LinkedHashSet&lt;&gt;())
+                .add(book.isbn());
+    }
+
+    public Optional&lt;Book&gt; findByIsbn(String isbn) {
+        return Optional.ofNullable(booksByIsbn.get(isbn));
+    }
+
+    public List&lt;Book&gt; searchByTitle(String keyword) {
+        return resolve(titleIndex.get(norm(keyword)));
+    }
+
+    public List&lt;Book&gt; searchByAuthor(String keyword) {
+        return resolve(authorIndex.get(norm(keyword)));
+    }
+
+    public List&lt;Book&gt; searchBySubject(String subject) {
+        return resolve(subjectIndex.get(norm(subject)));
+    }
+
+    private void addTokens(Map&lt;String, Set&lt;String&gt;&gt; idx, String text, String isbn) {
+        for (String token : norm(text).split("[^a-z0-9]+")) {
+            if (!token.isBlank()) {
+                idx.computeIfAbsent(token, k -&gt; new LinkedHashSet&lt;&gt;()).add(isbn);
+            }
+        }
+    }
+
+    private List&lt;Book&gt; resolve(Set&lt;String&gt; isbns) {
+        if (isbns == null || isbns.isEmpty()) return List.of();
+        return isbns.stream().map(booksByIsbn::get).toList();
+    }
+
+    private String norm(String s) {
+        return s.trim().toLowerCase(Locale.ROOT);
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="lib-service">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>service/LibraryService.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.library.service;
+
+import com.sda.library.exception.BookUnavailableException;
+import com.sda.library.exception.BorrowLimitExceededException;
+import com.sda.library.exception.InvalidLoanOperationException;
+import com.sda.library.model.*;
+import com.sda.library.strategy.FineCalculationStrategy;
+import com.sda.library.strategy.LibraryNotifier;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.util.*;
+
+public class LibraryService {
+    private static final int LOAN_PERIOD_DAYS = 14;
+    private static final int RESERVATION_HOLD_DAYS = 3;
+
+    private final CatalogSearchService searchService = new CatalogSearchService();
+    private final Map&lt;String, BookItem&gt; itemsByBarcode = new HashMap&lt;&gt;();
+    private final Map&lt;String, List&lt;BookItem&gt;&gt; copiesByIsbn = new HashMap&lt;&gt;();
+    private final Map&lt;String, Member&gt; membersById = new HashMap&lt;&gt;();
+    private final Map&lt;String, LoanRecord&gt; activeLoansByBarcode = new HashMap&lt;&gt;();
+    private final List&lt;LoanRecord&gt; loanHistory = new ArrayList&lt;&gt;();
+    private final Map&lt;String, Deque&lt;Reservation&gt;&gt; reservationQueues = new HashMap&lt;&gt;();
+
+    private final FineCalculationStrategy fineStrategy;
+    private final LibraryNotifier notifier;
+    private long loanSeq = 1;
+    private long resSeq = 1;
+
+    public LibraryService(FineCalculationStrategy fineStrategy, LibraryNotifier notifier) {
+        this.fineStrategy = Objects.requireNonNull(fineStrategy);
+        this.notifier = Objects.requireNonNull(notifier);
+    }
+
+    public synchronized void addBook(Book book) {
+        searchService.index(book);
+        copiesByIsbn.computeIfAbsent(book.isbn(), k -&gt; new ArrayList&lt;&gt;());
+        reservationQueues.computeIfAbsent(book.isbn(), k -&gt; new ArrayDeque&lt;&gt;());
+    }
+
+    public synchronized void addBookItem(BookItem item) {
+        if (searchService.findByIsbn(item.getIsbn()).isEmpty()) {
+            throw new IllegalArgumentException("Unknown ISBN: " + item.getIsbn());
+        }
+        itemsByBarcode.put(item.getBarcode(), item);
+        copiesByIsbn.get(item.getIsbn()).add(item);
+    }
+
+    public synchronized void registerMember(Member member) {
+        membersById.put(member.getMemberId(), member);
+    }
+
+    public CatalogSearchService getSearchService() {
+        return searchService;
+    }
+
+    public synchronized LoanRecord checkoutBook(String memberId, String barcode, LocalDate checkoutDate) {
+        Member member = requireMember(memberId);
+        BookItem item = requireItem(barcode);
+
+        if (member.getStatus() != AccountStatus.ACTIVE) {
+            throw new InvalidLoanOperationException("Member account frozen: " + memberId);
+        }
+        if (!member.canBorrow()) {
+            throw new BorrowLimitExceededException(
+                    "Member " + memberId + " reached borrow limit (" + member.getMaxBooksAllowed() + ")");
+        }
+
+        Deque&lt;Reservation&gt; queue = reservationQueues.get(item.getIsbn());
+        if (item.getStatus() == BookItemStatus.RESERVED) {
+            Reservation head = queue.peek();
+            if (head == null || head.getStatus() != ReservationStatus.READY_FOR_PICKUP
+                    || !memberId.equals(head.getMemberId())
+                    || !barcode.equals(head.getAllocatedBarcode())) {
+                throw new BookUnavailableException("Copy " + barcode + " is reserved for another member");
+            }
+            head.markFulfilled();
+            queue.poll();
+        } else if (item.getStatus() != BookItemStatus.AVAILABLE) {
+            throw new BookUnavailableException("Copy " + barcode + " is " + item.getStatus());
+        }
+
+        item.setStatus(BookItemStatus.LOANED);
+        String loanId = "LOAN-" + loanSeq++;
+        LoanRecord loan = new LoanRecord(
+                loanId, barcode, item.getIsbn(), memberId,
+                checkoutDate, checkoutDate.plusDays(LOAN_PERIOD_DAYS)
+        );
+        activeLoansByBarcode.put(barcode, loan);
+        loanHistory.add(loan);
+        member.addLoan(barcode);
+        return loan;
+    }
+
+    public synchronized Reservation reserveBook(String memberId, String isbn, LocalDate date) {
+        requireMember(memberId);
+        if (searchService.findByIsbn(isbn).isEmpty()) {
+            throw new IllegalArgumentException("Unknown ISBN: " + isbn);
+        }
+        boolean anyAvailable = copiesByIsbn.get(isbn).stream()
+                .anyMatch(c -&gt; c.getStatus() == BookItemStatus.AVAILABLE);
+        if (anyAvailable) {
+            throw new InvalidLoanOperationException(
+                    "Copies are available for " + isbn + "; borrow directly instead of reserving");
+        }
+        Deque&lt;Reservation&gt; queue = reservationQueues.get(isbn);
+        boolean alreadyQueued = queue.stream()
+                .anyMatch(r -&gt; r.getMemberId().equals(memberId)
+                        &amp;&amp; (r.getStatus() == ReservationStatus.WAITING
+                            || r.getStatus() == ReservationStatus.READY_FOR_PICKUP));
+        if (alreadyQueued) {
+            throw new InvalidLoanOperationException("Member already has an active reservation for " + isbn);
+        }
+        Reservation reservation = new Reservation("RES-" + resSeq++, isbn, memberId, date);
+        queue.offer(reservation);
+        return reservation;
+    }
+
+    public synchronized LoanRecord returnBook(String barcode, LocalDate returnDate) {
+        LoanRecord loan = activeLoansByBarcode.remove(barcode);
+        if (loan == null) {
+            throw new InvalidLoanOperationException("No active loan for barcode: " + barcode);
+        }
+        long overdueDays = loan.overdueDays(returnDate);
+        BigDecimal fine = fineStrategy.calculateFine(overdueDays);
+        loan.markReturned(returnDate, fine);
+        membersById.get(loan.getMemberId()).removeLoan(barcode);
+
+        BookItem item = itemsByBarcode.get(barcode);
+        assignToNextWaiterOrFree(item, returnDate);
+        return loan;
+    }
+
+    public synchronized int expireStaleHolds(LocalDate today) {
+        int expired = 0;
+        for (Map.Entry&lt;String, Deque&lt;Reservation&gt;&gt; entry : reservationQueues.entrySet()) {
+            Deque&lt;Reservation&gt; queue = entry.getValue();
+            Reservation head = queue.peek();
+            if (head != null &amp;&amp; head.getStatus() == ReservationStatus.READY_FOR_PICKUP
+                    &amp;&amp; today.isAfter(head.getHoldUntil())) {
+                head.markExpired();
+                queue.poll();
+                expired++;
+                BookItem item = itemsByBarcode.get(head.getAllocatedBarcode());
+                if (item != null &amp;&amp; item.getStatus() == BookItemStatus.RESERVED) {
+                    assignToNextWaiterOrFree(item, today);
+                }
+            }
+        }
+        return expired;
+    }
+
+    private void assignToNextWaiterOrFree(BookItem item, LocalDate date) {
+        Deque&lt;Reservation&gt; queue = reservationQueues.get(item.getIsbn());
+        while (!queue.isEmpty() &amp;&amp; queue.peek().getStatus() != ReservationStatus.WAITING) {
+            queue.poll();
+        }
+        Reservation next = queue.peek();
+        if (next != null) {
+            LocalDate holdUntil = date.plusDays(RESERVATION_HOLD_DAYS);
+            next.markReady(item.getBarcode(), holdUntil);
+            item.setStatus(BookItemStatus.RESERVED);
+            Member waiter = membersById.get(next.getMemberId());
+            Book book = searchService.findByIsbn(item.getIsbn()).orElseThrow();
+            notifier.notifyReservationReady(waiter, book, item.getBarcode(), holdUntil);
+        } else {
+            item.setStatus(BookItemStatus.AVAILABLE);
+        }
+    }
+
+    private Member requireMember(String memberId) {
+        Member m = membersById.get(memberId);
+        if (m == null) throw new IllegalArgumentException("Unknown member: " + memberId);
+        return m;
+    }
+
+    private BookItem requireItem(String barcode) {
+        BookItem item = itemsByBarcode.get(barcode);
+        if (item == null) throw new IllegalArgumentException("Unknown barcode: " + barcode);
+        return item;
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="tab-panel" data-panel="lib-demo">
+    <div class="code-block" data-lang="java">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">java</span><span>LibraryDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code class="language-java">package com.sda.library;
+
+import com.sda.library.exception.BookUnavailableException;
+import com.sda.library.exception.BorrowLimitExceededException;
+import com.sda.library.model.*;
+import com.sda.library.service.LibraryService;
+import com.sda.library.strategy.ConsoleLibraryNotifier;
+import com.sda.library.strategy.TieredFineStrategy;
+
+import java.math.BigDecimal;
+import java.time.LocalDate;
+
+public class LibraryDemo {
+    public static void main(String[] args) {
+        LibraryService library = new LibraryService(
+                new TieredFineStrategy(5, new BigDecimal("10"), new BigDecimal("20")),
+                new ConsoleLibraryNotifier()
+        );
+
+        Book ddia = new Book("ISBN-1", "Designing Data-Intensive Applications",
+                "Martin Kleppmann", "Distributed Systems", LocalDate.of(2017, 3, 16));
+        Book effJava = new Book("ISBN-2", "Effective Java",
+                "Joshua Bloch", "Java", LocalDate.of(2018, 1, 6));
+        library.addBook(ddia);
+        library.addBook(effJava);
+
+        library.addBookItem(new BookItem("BC-101", "ISBN-1", BookFormat.HARDCOVER, new Rack(1, "A-1")));
+        library.addBookItem(new BookItem("BC-102", "ISBN-1", BookFormat.PAPERBACK, new Rack(1, "A-2")));
+        library.addBookItem(new BookItem("BC-201", "ISBN-2", BookFormat.HARDCOVER, new Rack(2, "B-1")));
+
+        library.registerMember(new Member("M1", "Aarav", "aarav@example.com", 2));
+        library.registerMember(new Member("M2", "Meera", "meera@example.com", 5));
+        library.registerMember(new Member("M3", "Kabir", "kabir@example.com", 5));
+
+        System.out.println("Search title 'java': "
+                + library.getSearchService().searchByTitle("java").stream().map(Book::title).toList());
+        System.out.println("Search subject 'Distributed Systems': "
+                + library.getSearchService().searchBySubject("Distributed Systems").stream().map(Book::isbn).toList());
+
+        LoanRecord l1 = library.checkoutBook("M1", "BC-101", LocalDate.of(2026, 1, 1));
+        LoanRecord l2 = library.checkoutBook("M1", "BC-201", LocalDate.of(2026, 1, 1));
+        System.out.println(l1.getLoanId() + " issued BC-101 to M1, due " + l1.getDueDate());
+        System.out.println(l2.getLoanId() + " issued BC-201 to M1, due " + l2.getDueDate());
+
+        try {
+            library.checkoutBook("M1", "BC-102", LocalDate.of(2026, 1, 2));
+        } catch (BorrowLimitExceededException e) {
+            System.out.println("Limit guard: " + e.getMessage());
+        }
+
+        LoanRecord l3 = library.checkoutBook("M2", "BC-102", LocalDate.of(2026, 1, 2));
+        System.out.println(l3.getLoanId() + " issued BC-102 to M2, due " + l3.getDueDate());
+
+        Reservation r1 = library.reserveBook("M3", "ISBN-1", LocalDate.of(2026, 1, 5));
+        System.out.println(r1.getReservationId() + " created for M3 (" + r1.getStatus() + ")");
+
+        // Return BC-101 on Jan 23 (8 days overdue: 5*10 + 3*20 = 110.00)
+        LoanRecord returned = library.returnBook("BC-101", LocalDate.of(2026, 1, 23));
+        System.out.println("Returned " + returned.getBarcode() + " | fine INR " + returned.getFinePaid()
+                + " | " + r1.getReservationId() + "=" + r1.getStatus());
+
+        try {
+            library.checkoutBook("M2", "BC-101", LocalDate.of(2026, 1, 24));
+        } catch (BookUnavailableException e) {
+            System.out.println("Hold guard: " + e.getMessage());
+        }
+
+        LoanRecord l4 = library.checkoutBook("M3", "BC-101", LocalDate.of(2026, 1, 24));
+        System.out.println(l4.getLoanId() + " fulfilled " + r1.getReservationId() + " (" + r1.getStatus()
+                + ") for M3, due " + l4.getDueDate());
+    }
+}</code></pre>
+    </div>
+
+    <div class="code-block" data-lang="text">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">output</span><span>Exact Expected Console Output</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+      <pre><code>Search title 'java': [Effective Java]
+Search subject 'Distributed Systems': [ISBN-1]
+LOAN-1 issued BC-101 to M1, due 2026-01-15
+LOAN-2 issued BC-201 to M1, due 2026-01-15
+Limit guard: Member M1 reached borrow limit (2)
+LOAN-3 issued BC-102 to M2, due 2026-01-16
+RES-1 created for M3 (WAITING)
+[NOTIFY] Kabir &lt;kabir@example.com&gt;: 'Designing Data-Intensive Applications' (BC-101) held until 2026-01-26
+Returned BC-101 | fine INR 110.00 | RES-1=READY_FOR_PICKUP
+Hold guard: Copy BC-101 is reserved for another member
+LOAN-4 fulfilled RES-1 (FULFILLED) for M3, due 2026-02-07</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="j-execution-walkthrough"><span class="level-tag level-4">J · Trace</span> Execution Walkthrough</h2>
+
+<ol>
+  <li><strong>Catalog Normalization:</strong> Indexing <code>"Effective Java"</code> inserts tokens <code>"effective"</code> and <code>"java"</code> into <code>titleIndex</code>. Querying <code>searchByTitle("java")</code> resolves straight to <code>ISBN-2</code> in <code>O(1)</code> hash lookup.</li>
+  <li><strong>Lending Cap Enforcement:</strong> <code>M1</code>'s <code>activeLoanBarcodes</code> holds <code>{"BC-101", "BC-201"}</code>. Calling <code>checkoutBook("M1", "BC-102")</code> stops at <code>member.canBorrow()</code> before touching copy status.</li>
+  <li><strong>Return → Reservation Promotion:</strong> <code>BC-101</code> is due <code>2026-01-15</code> and returned <code>2026-01-23</code> (<code>8</code> days late). Tiered math computes <code>5 × 10 + 3 × 20 = ₹110.00</code>. Because <code>RES-1</code> sits at the head of <code>ISBN-1</code>'s <code>ArrayDeque</code>, <code>assignToNextWaiterOrFree()</code> bypasses <code>AVAILABLE</code> and transitions <code>BC-101</code> directly to <code>RESERVED</code> until <code>2026-01-26</code>.</li>
+  <li><strong>Walk-In Rejection &amp; Pickup Fulfillment:</strong> <code>M2</code> is rejected from checking out <code>BC-101</code> because <code>head.getMemberId()</code> is <code>M3</code>. When <code>M3</code> checks out on <code>2026-01-24</code>, <code>RES-1</code> flips to <code>FULFILLED</code>, pops off the queue, and <code>LOAN-4</code> runs through <code>2026-02-07</code>.</li>
+</ol>
+
+<h2 id="k-solid-principles"><span class="level-tag level-4">K · Principles</span> SOLID Principles Applied</h2>
+
+<ul>
+  <li><strong><a href="#/chapter/solid/srp">SRP</a>:</strong> Search indexing (<code>CatalogSearchService</code>), fine formulas (<code>FineCalculationStrategy</code>), alerts (<code>LibraryNotifier</code>), copy state (<code>BookItem</code>), and lending orchestration (<code>LibraryService</code>) evolve independently.</li>
+  <li><strong><a href="#/chapter/solid/ocp">OCP</a>:</strong> Introducing a <code>StudentGracePeriodFineStrategy</code> (first 3 days free) requires zero changes to <code>LibraryService.returnBook()</code>.</li>
+  <li><strong><a href="#/chapter/solid/lsp">LSP</a>:</strong> Both <code>TieredFineStrategy</code> and <code>FlatDailyFineStrategy</code> treat zero/negative overdue days identically (returning <code>0.00</code>).</li>
+  <li><strong><a href="#/chapter/solid/isp">ISP</a> &amp; <a href="#/chapter/solid/dip">DIP</a>:</strong> <code>LibraryNotifier</code> and <code>FineCalculationStrategy</code> are lean single-method contracts injected into <code>LibraryService</code>.</li>
+</ul>
+
+<h2 id="l-design-patterns"><span class="level-tag level-4">L · Patterns</span> Design Patterns Used (and Avoided)</h2>
+
+<ul>
+  <li><strong>Strategy Pattern:</strong> Cleanly abstracts overdue fine calculations so policies vary per branch or membership tier (student vs faculty).</li>
+  <li><strong>Observer / Port Injection:</strong> <code>LibraryNotifier</code> decouples reservation-ready events from SMTP, SMS, or push channels.</li>
+  <li><strong>No Unnecessary Factory / Abstract Class:</strong> Hardcover/Paperback/Ebook share identical core metadata, so a <code>BookFormat</code> enum avoids meaningless subclasses like <code>PaperbackBook extends Book</code>.</li>
+</ul>
+
+<h2 id="m-extensibility"><span class="level-tag level-5">M · Evolve</span> Extensibility</h2>
+
+<ul>
+  <li><strong>Multi-Word Phrase Search:</strong> Intersect token sets from <code>titleIndex</code> for each word in a query (<code>"data intensive"</code>) before resolving ISBNs — zero schema change to <code>Book</code>.</li>
+  <li><strong>Book Renewals:</strong> Add <code>renewLoan(barcode, today)</code> verifying the loan isn't overdue AND the ISBN reservation queue is empty before extending <code>dueDate</code> by 14 days.</li>
+  <li><strong>Auto-Freeze Delinquent Accounts:</strong> Inject a rule flagging <code>member.freeze()</code> whenever unpaid cumulative fines exceed ₹500.</li>
+  <li><strong>Multiple Branches:</strong> Add <code>branchId</code> on <code>BookItem</code> and key availability checks by <code>(branchId, isbn)</code>.</li>
+</ul>
+
+<h2 id="n-testing-edge-cases"><span class="level-tag level-5">N · Verify</span> Testing Matrix &amp; Edge Cases</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead><tr><th>Scenario</th><th>Input / Setup</th><th>Expected Outcome</th><th>Guard</th></tr></thead>
+    <tbody>
+      <tr><td>Return on time</td><td>Return on or before <code>dueDate</code></td><td>Fine is <code>0.00</code>; copy freed or assigned to waiter</td><td><code>Math.max(0L, days)</code></td></tr>
+      <tr><td>Borrow limit exceeded</td><td>Member with 2/2 loans borrows 3rd</td><td>Throws <code>BorrowLimitExceededException</code></td><td><code>member.canBorrow()</code></td></tr>
+      <tr><td>Reserve available book</td><td>Call <code>reserveBook</code> while copy is <code>AVAILABLE</code></td><td>Throws <code>InvalidLoanOperationException</code></td><td><code>anyAvailable</code> check</td></tr>
+      <tr><td>Duplicate reservation</td><td>Member reserves same ISBN twice</td><td>Throws <code>InvalidLoanOperationException</code></td><td><code>alreadyQueued</code> scan</td></tr>
+      <tr><td>Walk-in steals held copy</td><td><code>M2</code> borrows <code>BC-101</code> held for <code>M3</code></td><td>Throws <code>BookUnavailableException</code></td><td>Queue head check</td></tr>
+      <tr><td>Stale hold expiry</td><td>Run <code>expireStaleHolds(Jan 27)</code> after Jan 26 deadline</td><td><code>RES-1 → EXPIRED</code>; promotes next waiter or marks <code>AVAILABLE</code></td><td><code>today.isAfter(holdUntil)</code></td></tr>
+      <tr><td>Double return</td><td>Call <code>returnBook("BC-101")</code> twice</td><td>Second call throws <code>InvalidLoanOperationException</code></td><td><code>activeLoansByBarcode.remove()</code></td></tr>
+      <tr><td>Frozen account checkout</td><td><code>member.freeze()</code> then checkout</td><td>Throws <code>InvalidLoanOperationException</code></td><td><code>AccountStatus.ACTIVE</code> check</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="o-interview-discussion"><span class="level-tag level-5">O · Interview</span> Interview Discussion &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why separate Book and BookItem instead of adding a quantity int field on Book?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A bare <code>quantity</code> integer cannot tell you <em>which</em> physical copy sits on Rack A-2 vs Rack B-1, which specific copy is damaged/lost, which format (Hardcover vs Paperback) a member borrowed, or which copy barcode is being held for Kabir. Separating <strong>catalog metadata</strong> (<code>Book</code>) from <strong>inventory instances</strong> (<code>BookItem</code>) eliminates update anomalies and matches real library &amp; e-commerce SKU/warehouse modeling.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Notice a subtle gap in expireStaleHolds() — what if a member reserves ISBN-1, gets promoted on BC-101, and holds vanish when nobody calls expireStaleHolds()?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Great systems catch! In production, pair a periodic scheduler (e.g., Spring <code>@Scheduled</code> cron or delayed message queue task) with <strong>lazy expiry inside <code>checkoutBook()</code></strong>: check if <code>today.isAfter(head.getHoldUntil())</code> right before rejecting a walk-in or honoring the stale reservation. Combining background sweeps with lazy validation guarantees correctness even if the scheduler lags.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How would you scale CatalogSearchService beyond memory for 20 million books?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Put an interface in front of <code>CatalogSearchService</code> and swap in <strong>Elasticsearch / OpenSearch</strong> (or PostgreSQL full-text <code>tsvector</code> GIN index) updated asynchronously via CDC / Kafka events when new books arrive. Keep the source of truth for loans, borrowing limits, and FIFO reservations in a strongly consistent relational DB using transactions and unique constraints.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What concurrency bug could happen in checkoutBook() if synchronized were removed?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Two classic check-then-act races: (1) two kiosks could both see <code>BC-101</code> as <code>AVAILABLE</code> and issue two active loans for the same physical copy; (2) a member at 4/5 books could simultaneously check out 2 books across two self-service kiosks, bypassing the 5-book cap! In SQL, guard copy checkout with <code>UPDATE book_item SET status='LOANED' WHERE barcode=? AND status='AVAILABLE'</code> and row-lock the member record.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="case-library-management">
+  <script type="application/json">
+    {
+      "title": "Library Management System Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What is the primary reason to model Book and BookItem as two distinct classes?",
+          "options": [
+            "Java limits classes to at most 5 fields.",
+            "To separate shared catalog metadata (ISBN/title/author) from individual barcoded physical copies with independent rack, format, and loan status.",
+            "To avoid writing constructors for Book.",
+            "So searches scan copies twice as fast."
+          ],
+          "answer": 1,
+          "explanation": "One logical Book title often has multiple physical copies across racks, formats, and statuses (AVAILABLE, LOANED, RESERVED, LOST)."
+        },
+        {
+          "type": "True / False",
+          "question": "When a loaned copy is returned and a member is WAITING in that ISBN's FIFO reservation queue, returnBook() should mark the copy AVAILABLE first and send an email hoping they arrive first.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Marking it AVAILABLE exposes a race window where a walk-in member steals the book. Transition it directly from LOANED to RESERVED for the FIFO queue head."
+        },
+        {
+          "type": "Scenario",
+          "question": "Under TieredFineStrategy (5 days at Rs 10/day, then Rs 20/day), what is the fine for a book returned 8 days past dueDate?",
+          "options": ["Rs 80.00", "Rs 110.00", "Rs 160.00", "Rs 100.00"],
+          "answer": 1,
+          "explanation": "First 5 days = 5 × 10 = Rs 50.00. Remaining 3 days = 3 × 20 = Rs 60.00. Total = Rs 110.00."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "How does CatalogSearchService achieve fast keyword lookup without scanning all books on every query?",
+          "options": [
+            "By sorting a LinkedList on each search call.",
+            "By maintaining normalized inverted index maps (titleIndex, authorIndex, subjectIndex) mapping tokens to ISBN sets.",
+            "By concatenating all titles into one String.",
+            "By creating a separate subclass per genre."
+          ],
+          "answer": 1,
+          "explanation": "An inverted token index converts keyword queries into O(1) hash-map lookups returning only matching ISBNs."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="p-final-summary"><span class="level-tag level-1">P · Recap</span> Final Summary &amp; Next Case Study</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Architecture Recap:</strong> Separating <code>Book</code> (metadata) from <code>BookItem</code> (barcoded physical copy) keeps the catalog normalized; <code>CatalogSearchService</code> accelerates discovery; FIFO <code>ArrayDeque&lt;Reservation&gt;</code> guarantees fairness across returns and hold expirations; <code>FineCalculationStrategy</code> isolates billing policies cleanly.</li>
+    <li><strong>Key Takeaway:</strong> Always separate <em>title/SKU metadata</em> from <em>tracked physical units</em>, and never transition a returned reserved item through an unprotected <code>AVAILABLE</code> state.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/lld/entities-responsibilities">Entities &amp; Responsibilities</a> · <a href="#/chapter/solid/srp">Single Responsibility</a> · <a href="#/chapter/design-patterns/strategy">Strategy Pattern</a> · <a href="#/chapter/uml/class-diagrams">UML Class Diagrams</a></li>
+    <li><strong>Next Beginner Case Study:</strong> <a href="#/chapter/lld-cases/vending-machine">Vending Machine →</a></li>
+  </ul>
+</div>

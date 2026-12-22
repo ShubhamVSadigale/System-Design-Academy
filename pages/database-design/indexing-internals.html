@@ -1,0 +1,322 @@
+<!-- Phase 5 Database Design: Indexing Internals & EXPLAIN Mastery -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#x26A1; Indexing Internals — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why B+Tree Beats B-Tree:</strong> In InnoDB, B+Tree stores <em>all row data (or PK pointers) in leaf nodes</em> linked as a doubly-linked list. Internal nodes hold only keys + page pointers &rarr; huge fan-out (~1,200 keys/page) &rarr; <strong>3–4 disk reads for 100M+ rows</strong> and lightning-fast range scans.</li>
+      <li><strong>Clustered vs Secondary Index:</strong> Each InnoDB table has <strong>one clustered index</strong> (the PK, whose leaves hold full rows). Secondary index leaves store <code>(indexed_col, primary_key)</code> — so non-covering reads do a <strong>double lookup</strong> (secondary B+Tree &rarr; clustered B+Tree).</li>
+      <li><strong>Leftmost-Prefix Rule:</strong> Composite index <code>(a, b, c)</code> serves <code>a</code>, <code>(a, b)</code>, and <code>(a, b, c)</code> — NOT <code>b</code> or <code>c</code> alone. A range predicate (<code>&gt;</code>, <code>BETWEEN</code>) stops index key matching for later columns.</li>
+      <li><strong>Covering Index &amp; ICP:</strong> If every column in <code>SELECT/WHERE</code> lives inside the index, MySQL shows <code>Using index</code> and skips table lookups entirely. <strong>Index Condition Pushdown (ICP)</strong> evaluates extra <code>WHERE</code> filters on indexed columns inside InnoDB before fetching base rows.</li>
+      <li><strong>Trade-offs:</strong> Indexes accelerate reads from <code>O(N)</code> to <code>O(log N)</code>, but every extra index slows <code>INSERT/UPDATE/DELETE</code>, consumes RAM/disk, and risks page splits &amp; fragmentation.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#x1F3AF; Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain <strong>B-Tree vs B+Tree</strong> internals, <strong>clustered vs secondary indexes</strong>, and why InnoDB prefers compact sequential primary keys.</li>
+    <li>Choose the right index type: <strong>Hash, Composite, Covering, Unique, Full-Text, and Prefix indexes</strong>.</li>
+    <li>Apply <strong>cardinality, selectivity, leftmost-prefix rule, and Index Condition Pushdown (ICP)</strong> to diagnose real query bottlenecks.</li>
+    <li>Read <strong>MySQL 8+ <code>EXPLAIN</code> and <code>EXPLAIN ANALYZE</code></strong> before/after outputs and avoid fragmentation, over-indexing, and write amplification.</li>
+  </ul>
+</div>
+
+<h2 id="intro"><span class="level-tag level-1">Level 1 – Beginner</span> Why Indexes Turn Minutes Into Milliseconds</h2>
+
+<p>Without an index, finding <code>WHERE email = 'asha@example.com'</code> in a 50-million-row table forces the database to execute a <strong>Full Table Scan</strong> — reading millions of 16 KB InnoDB pages off disk into memory, one by one. An <strong>index</strong> is an auxiliary sorted data structure that lets the storage engine jump directly to matching rows in <strong>3–4 page lookups</strong>.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#x1F4D6; Real-World Analogy — The Back-of-Book Index</div>
+  <p>Imagine hunting for every mention of <em>"B+Tree"</em> inside a 1,200-page database textbook. Reading cover-to-cover is a <strong>Full Table Scan</strong>. Flipping to the alphabetically sorted index at the back, finding <em>"B+Tree &rarr; pp. 184, 189, 412"</em>, and jumping straight there is an <strong>Index Seek + Bookmark Lookup</strong>. Just like a textbook, adding too many giant indexes makes the book heavier and harder to reprint when chapters change.</p>
+</div>
+
+<h2 id="btree-vs-bplustree"><span class="level-tag level-2">Level 2 – Technical</span> B-Tree vs B+Tree Internals (Interactive)</h2>
+
+<p>Most relational databases (MySQL InnoDB, PostgreSQL, Oracle, SQL Server) implement default indexes as <strong>B+Trees</strong> — balanced multi-way search trees optimized for fixed-size disk pages (16 KB in InnoDB, 8 KB in PostgreSQL).</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Feature</th>
+        <th>Classic B-Tree</th>
+        <th>B+Tree (InnoDB Default)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Where row data lives</strong></td>
+        <td>Stored in <em>both</em> internal nodes and leaf nodes.</td>
+        <td>Stored <strong>exclusively in leaf nodes</strong>; internal nodes hold only routing keys + child pointers.</td>
+      </tr>
+      <tr>
+        <td><strong>Branching factor (fan-out)</strong></td>
+        <td>Lower — payload bytes reduce keys per 16 KB page.</td>
+        <td><strong>Much higher</strong> — hundreds to thousands of keys per 16 KB page &rarr; shorter tree height (3–4 levels for 100M rows).</td>
+      </tr>
+      <tr>
+        <td><strong>Range scans (<code>BETWEEN</code>, <code>&gt;</code>)</strong></td>
+        <td>Requires expensive tree traversal back up and down.</td>
+        <td><strong>Doubly-linked leaf pages</strong> let InnoDB scan sequentially left-to-right with zero parent backtracking.</td>
+      </tr>
+      <tr>
+        <td><strong>Query latency predictability</strong></td>
+        <td>Variable (lucky root hit vs leaf hit).</td>
+        <td>Uniformly predictable — every lookup traverses root &rarr; leaf (exact same depth).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div data-widget="anim-db-btree"></div>
+
+<h2 id="clustered-vs-secondary">Clustered Index vs Secondary Index</h2>
+
+<p>In MySQL InnoDB, understanding the physical difference between clustered and secondary indexes unlocks half of production query tuning:</p>
+
+<ul>
+  <li><strong>Clustered Index (One per table):</strong> The table <em>is</em> the B+Tree, ordered by the <code>PRIMARY KEY</code>. Leaf pages store the <strong>entire row payload</strong>. Reading by PK is a single B+Tree traversal with zero extra lookup. (If you omit a PK, InnoDB picks the first non-null <code>UNIQUE</code> index, or silently generates a hidden 6-byte <code>DB_ROW_ID</code>.)</li>
+  <li><strong>Secondary Index (Non-clustered, many per table):</strong> Leaf pages store only <code>(secondary_key_columns, primary_key_value)</code> — <em>not</em> a direct disk offset. When a query needs columns outside the secondary index, InnoDB performs a <strong>bookmark lookup</strong> (second B+Tree traversal on the clustered index using that PK).</li>
+  <li><strong>Why PK Size Matters:</strong> Because every secondary index embeds the <em>entire PK</em> in every leaf entry, using a 36-byte random <code>VARCHAR(36)</code> UUID string as PK bloats <em>every</em> secondary index and causes random page splits! Prefer sequential <code>BIGINT AUTO_INCREMENT</code> or time-ordered binary <code>UUIDv7</code> (<code>BINARY(16)</code>).</li>
+</ul>
+
+<h2 id="index-types">Complete Guide to Database Index Types</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Index Type</th>
+        <th>How It Works</th>
+        <th>Best Use Cases</th>
+        <th>Limitations</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Composite (Multi-column)</strong></td>
+        <td>Single B+Tree sorted lexicographically by <code>(col1, col2, col3)</code>.</td>
+        <td>Queries filtering on multiple columns together or <code>WHERE a = ? ORDER BY b</code>.</td>
+        <td>Must obey the leftmost-prefix rule.</td>
+      </tr>
+      <tr>
+        <td><strong>Covering Index</strong></td>
+        <td>A secondary index containing <em>all</em> columns needed by <code>SELECT</code>, <code>WHERE</code>, and <code>ORDER BY</code>.</td>
+        <td>Eliminates clustered-index bookmark lookups (<code>Extra: Using index</code>).</td>
+        <td>Wider leaf entries cost extra RAM/disk and write maintenance.</td>
+      </tr>
+      <tr>
+        <td><strong>Unique Index</strong></td>
+        <td>B+Tree enforcing that no two rows share the same key value (allows multiple <code>NULL</code>s in SQL).</td>
+        <td><code>email</code>, <code>sku</code>, <code>idempotency_key</code>.</td>
+        <td>Slightly extra uniqueness check on every insert/update.</td>
+      </tr>
+      <tr>
+        <td><strong>Hash Index</strong></td>
+        <td>Buckets keys via a hash function for <code>O(1)</code> equality lookup.</td>
+        <td>Exact <code>=</code> matches (PostgreSQL <code>USING HASH</code>, MySQL Memory engine, InnoDB Adaptive Hash Index).</td>
+        <td>Cannot serve ranges (<code>&lt;, &gt;, BETWEEN</code>), <code>LIKE</code> prefixes, or <code>ORDER BY</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Full-Text Index</strong></td>
+        <td>Inverted index mapping tokenized words/stems &rarr; document IDs.</td>
+        <td>Natural-language search (<code>MATCH ... AGAINST</code>), blog posts, product descriptions.</td>
+        <td>Slower writes; for complex relevance/faceting, prefer Elasticsearch/OpenSearch.</td>
+      </tr>
+      <tr>
+        <td><strong>Prefix Index</strong></td>
+        <td>Indexes only the first <em>N</em> characters of a long string (<code>INDEX (url(64))</code>).</td>
+        <td>Saving memory on wide <code>VARCHAR(500)</code>/<code>TEXT</code> columns with high prefix selectivity.</td>
+        <td>Cannot satisfy covering index scans or <code>ORDER BY</code> on the full column.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="composite-leftmost"><span class="level-tag level-3">Level 3 – Deep Dive</span> Composite Indexes &amp; The Leftmost-Prefix Rule</h2>
+
+<p>Think of a composite index <code>INDEX idx_orders_cust_status_date (customer_id, status, created_at)</code> like a phone book sorted first by <strong>Last Name</strong>, then <strong>First Name</strong>, then <strong>Middle Initial</strong>. You can rapidly look up everyone named "Smith", or "Smith, John", or "Smith, John A." — but you <em>cannot</em> jump directly to everyone whose First Name is "John".</p>
+
+<div data-widget="anim-db-composite-idx"></div>
+
+<h3>Equality-First, Range-Last (The ESR Rule)</h3>
+<p>When designing a composite index for a query, order columns as: <strong>(1) Equality predicates (<code>=</code>, <code>IN</code>)</strong> &rarr; <strong>(2) Sort columns (<code>ORDER BY</code>)</strong> &rarr; <strong>(3) Range predicates (<code>&gt;, &lt;, BETWEEN</code>)</strong>. Once the B+Tree hits a range column, subsequent columns are no longer globally ordered within the scanned slice.</p>
+
+<h2 id="selectivity-scans">Cardinality, Selectivity, Scan Types &amp; ICP</h2>
+
+<ul>
+  <li><strong>Cardinality:</strong> The number of distinct values in a column. High cardinality (<code>user_id</code>, <code>email</code>) &rArr; great index candidate. Low cardinality (<code>is_active</code> boolean with only 2 values) &rArr; rarely useful alone in a B+Tree because scanning 50% of the table via random bookmark lookups is slower than one sequential table scan.</li>
+  <li><strong>Selectivity:</strong> <code>COUNT(DISTINCT col) / COUNT(*)</code>, ranging from near <code>0.0</code> (poor) to <code>1.0</code> (unique). The optimizer prefers an index when selectivity is high enough to filter out most rows (typically returning &lt; 10–20% of the table).</li>
+  <li><strong>Index Seek vs Index Scan vs Full Table Scan:</strong>
+    <ul>
+      <li><strong>Index Seek (<code>ref</code> / <code>range</code> / <code>const</code>):</strong> Jumps straight down the B+Tree to the target key(s). Fastest.</li>
+      <li><strong>Full Index Scan (<code>type: index</code>):</strong> Reads every leaf page of the index sequentially (smaller than the table, used when a covering index exists without a selective <code>WHERE</code>).</li>
+      <li><strong>Full Table Scan (<code>type: ALL</code>):</strong> Reads every clustered data page from start to finish. Acceptable for tiny tables (&lt; 1,000 rows) or batch analytics reading &gt; 30% of rows; disastrous for OLTP endpoints.</li>
+    </ul>
+  </li>
+  <li><strong>Index Condition Pushdown (ICP):</strong> In MySQL 8+, if a query uses <code>idx (a, b)</code> with <code>WHERE a = 10 AND b LIKE '%pro'</code>, ICP pushes the <code>b LIKE '%pro'</code> check down into the InnoDB storage engine so non-matching entries are filtered <em>before</em> issuing expensive clustered-index bookmark lookups. Visible in <code>EXPLAIN</code> as <code>Extra: Using index condition</code>.</li>
+</ul>
+
+<h2 id="explain-mastery"><span class="level-tag level-4">Level 4 – Production</span> MySQL 8+ <code>EXPLAIN</code> &amp; <code>EXPLAIN ANALYZE</code> Before/After</h2>
+
+<p>Suppose we have 5,000,000 rows in <code>orders</code> and run:</p>
+<pre><code class="language-sql">SELECT order_id, total_cents, created_at
+FROM orders
+WHERE customer_id = 42019
+  AND status = 'PAID'
+ORDER BY created_at DESC
+LIMIT 20;</code></pre>
+
+<p><strong>BEFORE (No Composite Index — Slow Full Scan + Filesort):</strong></p>
+<pre><code class="language-text">mysql&gt; EXPLAIN ANALYZE SELECT order_id, total_cents, created_at
+       FROM orders WHERE customer_id = 42019 AND status = 'PAID'
+       ORDER BY created_at DESC LIMIT 20;
+
++----+--------+------+------+---------------+------+---------+------+---------+-----------------------------+
+| id | table  | type | key  | possible_keys | rows | filtered| Extra                               |
++----+--------+------+------+---------------+------+---------+-------------------------------------+
+|  1 | orders | ALL  | NULL | NULL          | 4.9M |   1.00  | Using where; Using filesort         |
++----+--------+------+------+---------------+------+---------+-------------------------------------+
+
+-&gt; Limit: 20 row(s)  (cost=512840 rows=20) (actual time=1842.6..1842.7 rows=20 loops=1)
+    -&gt; Sort: orders.created_at DESC, limit input to 20 row(s) per chunk
+        -&gt; Filter: ((orders.status = 'PAID') and (orders.customer_id = 42019))
+            -&gt; Table scan on orders  (actual time=0.08..1830.4 rows=5000000 loops=1)</code></pre>
+
+<p><strong>Fix: Add a Covering Composite Index Following ESR Order:</strong></p>
+<pre><code class="language-sql">CREATE INDEX idx_orders_cust_status_created_cover
+  ON orders (customer_id, status, created_at DESC, total_cents);
+-- Note: InnoDB appends PK (order_id) automatically to every secondary index!</code></pre>
+
+<p><strong>AFTER (Covering Index Seek — Zero Filesort, Zero Bookmark Lookups):</strong></p>
+<pre><code class="language-text">+----+--------+------+-----------------------------------+------+---------+---------------------------------+
+| id | table  | type | key                               | rows | filtered| Extra                           |
++----+--------+------+-----------------------------------+------+---------+---------------------------------+
+|  1 | orders | ref  | idx_orders_cust_status_created_co |  142 | 100.00  | Using where; Using index        |
++----+--------+------+-----------------------------------+------+---------+---------------------------------+
+
+-&gt; Limit: 20 row(s)  (cost=18.4 rows=20) (actual time=0.11..0.14 rows=20 loops=1)
+    -&gt; Covering index lookup on orders using idx_orders_cust_status_created_cover
+       (customer_id=42019, status='PAID')  (actual time=0.10..0.12 rows=20 loops=1)</code></pre>
+
+<p>Latency plunged from <strong>1,842.7 ms &rarr; 0.14 ms (13,000&times; faster!)</strong> because InnoDB read exactly 20 leaf entries in pre-sorted order and never touched a single base table page.</p>
+
+<h2 id="tradeoffs-fragmentation">Fragmentation, Over-Indexing &amp; Write/Storage Trade-offs</h2>
+
+<div class="callout callout-warn">
+  <div class="callout-title">&#x26A0;&#xFE0F; The Hidden Tax of Over-Indexing</div>
+  <p>Every secondary index is a separate B+Tree that must stay synchronized on <em>every write</em>. A table with 12 indexes turns one <code>INSERT</code> into 13 B+Tree modifications, multiplies redo/WAL volume, shrinks InnoDB buffer pool hit rates, and causes <strong>page splits</strong> when random keys (like UUIDv4) arrive out of order. Periodically inspect unused indexes via <code>sys.schema_unused_indexes</code> and drop redundant prefixes (if <code>(a, b, c)</code> exists, a standalone index on <code>(a)</code> is almost always redundant).</p>
+</div>
+
+<ul>
+  <li><strong>Index Fragmentation:</strong> Heavy random <code>INSERT</code>/<code>DELETE</code>/<code>UPDATE</code> workloads leave pages half-empty (internal fragmentation) and physically out of sequence (external fragmentation). Rebuild online when bloat exceeds ~30% using <code>ALTER TABLE orders ENGINE=InnoDB</code> (or <code>OPTIMIZE TABLE</code>).</li>
+  <li><strong>Write Amplification Rule of Thumb:</strong> In write-heavy OLTP tables (telemetry, ledgers, event logs), keep indexes lean (typically 2–4 targeted indexes). In read-heavy reporting replicas, add wider covering indexes separately without hurting primary write throughput.</li>
+</ul>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is a B+Tree preferred over a classic B-Tree and Hash Index in relational databases?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Compared to a classic <strong>B-Tree</strong>, a B+Tree packs only keys and pointers into internal nodes (no row data), giving much higher branching factor and a shorter tree height (3–4 page reads for 100M rows). Doubly-linked leaves make range scans super fast. Compared to a <strong>Hash Index</strong>, a B+Tree supports ranges (<code>&gt;, &lt;, BETWEEN</code>), prefix matches (<code>LIKE 'abc%'</code>), and <code>ORDER BY</code> — none of which hash buckets can do.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why do random UUIDv4 primary keys hurt InnoDB write performance?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because InnoDB's clustered index stores rows physically sorted by PK. Sequential keys (<code>BIGINT AUTO_INCREMENT</code> or time-ordered <code>UUIDv7</code>) append cleanly to the rightmost leaf page. Random <code>UUIDv4</code> inserts land in random middle pages, triggering frequent <strong>page splits</strong>, buffer pool thrashing, 30–50% wasted space, and bloated secondary index leaves (since every secondary index embeds the full PK).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Given composite index (a, b, c), which queries use it effectively and which break the leftmost-prefix rule?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Uses index fully:</strong> <code>WHERE a = 1</code>, <code>WHERE a = 1 AND b = 2</code>, <code>WHERE a = 1 AND b = 2 AND c = 3</code>. <strong>Partial use:</strong> <code>WHERE a = 1 AND c = 3</code> (uses only <code>a</code> for key lookup; <code>c</code> may be filtered via ICP), or <code>WHERE a = 1 AND b &gt; 5 AND c = 3</code> (stops key matching after range on <code>b</code>). <strong>Breaks prefix:</strong> <code>WHERE b = 2</code> or <code>WHERE c = 3</code> alone cannot seek the tree efficiently.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What does "Extra: Using index" vs "Extra: Using index condition" mean in MySQL EXPLAIN?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong><code>Using index</code></strong> means a <strong>covering index</strong> satisfied the entire query without touching the clustered table at all (fastest possible read). <strong><code>Using index condition</code></strong> means <strong>Index Condition Pushdown (ICP)</strong> is active: MySQL cannot cover the query completely, so it evaluates remaining <code>WHERE</code> predicates on indexed columns inside InnoDB before fetching base rows — cutting unnecessary bookmark lookups.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="db-indexing-internals">
+  <script type="application/json">
+    {
+      "title": "Indexing Internals Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In MySQL InnoDB, what is stored inside the leaf nodes of a secondary (non-clustered) index?",
+          "options": [
+            "The complete table row payload.",
+            "Only a direct OS file byte offset.",
+            "The indexed secondary column value(s) plus the table's Primary Key value.",
+            "A hash bucket linked list of full JSON rows."
+          ],
+          "answer": 2,
+          "explanation": "InnoDB secondary index leaves store (indexed_cols, primary_key). Non-covering queries follow that PK into the clustered index for the rest of the row."
+        },
+        {
+          "type": "True / False",
+          "question": "A Hash index can efficiently accelerate queries containing 'WHERE created_at BETWEEN ...' and 'ORDER BY created_at DESC'.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Hash indexes destroy ordering and only support exact equality (=) lookups. Use a B+Tree index for ranges and sorting."
+        },
+        {
+          "type": "Scenario",
+          "question": "You add composite index (tenant_id, status, created_at). Which WHERE clause violates the leftmost-prefix rule for an index seek?",
+          "options": [
+            "WHERE tenant_id = 7",
+            "WHERE tenant_id = 7 AND status = 'OPEN'",
+            "WHERE status = 'OPEN' AND created_at > '2026-01-01'",
+            "WHERE tenant_id = 7 AND status = 'OPEN' AND created_at > '2026-01-01'"
+          ],
+          "answer": 2,
+          "explanation": "Omitting the leading column (tenant_id) breaks the leftmost-prefix rule because the B+Tree is ordered primarily by tenant_id."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Your EXPLAIN output shows 'type: ref', 'Extra: Using index', and actual time 0.14 ms on a 5M-row table. What happened?",
+          "options": [
+            "MySQL performed a full table scan.",
+            "A covering index satisfied the query directly from index leaf pages without table bookmark lookups.",
+            "MySQL failed to use any index and fell back to disk sort.",
+            "The query triggered a hash join across partitions."
+          ],
+          "answer": 1,
+          "explanation": "'Extra: Using index' confirms a covering index scan, which skips clustered table lookups entirely for minimal I/O and sub-millisecond latency."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+<div class="card">
+  <ul>
+    <li><strong>B+Tree mechanics:</strong> High fan-out internal nodes + linked leaf pages deliver predictable 3–4 read lookups and fast sequential range scans.</li>
+    <li><strong>Master composite &amp; covering indexes:</strong> Order columns using <strong>ESR (Equality &rarr; Sort &rarr; Range)</strong> and include projected columns only on hot queries.</li>
+    <li><strong>Always verify with <code>EXPLAIN ANALYZE</code>:</strong> Trust measured row counts and execution time, and prune unused indexes to protect write speed.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/database-design/normalization">Normalization</a> · <a href="#/chapter/database-design/er-modeling">ER Modeling</a> · <a href="#/chapter/database-design/query-optimization">Query Optimization</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/database-design/query-optimization">Query Optimization &amp; Execution Plans &rarr;</a></li>
+  </ul>
+</div>

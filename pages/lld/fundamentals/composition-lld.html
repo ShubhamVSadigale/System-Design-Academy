@@ -1,0 +1,422 @@
+<!-- Phase 3 LLD Fundamentals Chapter 12: Composition in LLD -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Composition in LLD — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Rule:</strong> Strong <strong>OWNS-A</strong> whole-part relationship with <strong>exclusive lifecycle ownership</strong> — deleting the whole destroys every owned part.</li>
+      <li><strong>UML Notation:</strong> Filled diamond (<code>◆──</code>) touching the <strong>whole</strong> (the Aggregate Root).</li>
+      <li><strong>DDD Power Move:</strong> Treat the whole as an <strong>Aggregate Root</strong>: all mutations to owned parts flow <em>exclusively</em> through methods on the whole so invariants (totals, max counts, state locks) can never be bypassed.</li>
+      <li><strong>Never Leak Mutable Parts:</strong> Exposing a mutable <code>OrderLineItem</code> reference lets callers call <code>line.setQuantity(0)</code> directly, leaving cached totals and status checks corrupted! Return immutable snapshot <code>record</code>s.</li>
+      <li><strong>Persistence Hint:</strong> <code>NOT NULL</code> foreign key + <code>ON DELETE CASCADE</code> / JPA <code>orphanRemoval = true</code> (or embedded JSON/value objects inside the aggregate row).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Identify strong <strong>exclusive ownership boundaries</strong> using the destruction &amp; exclusivity test in LLD interviews.</li>
+    <li>Design a leak-proof Java 17 <strong>Aggregate Root</strong> that creates, validates, recalculates, and cascades deletion of its owned parts.</li>
+    <li>Differentiate runtime lifecycle Composition (<code>Order ◆── OrderLineItem</code>) from SQL <code>orphanRemoval</code> and immutable value-object embedding.</li>
+    <li>Spot and eliminate the #1 silent composition bug: <strong>leaking mutable child references</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Composition as the Guardian of Domain Invariants</h2>
+
+<div class="deep-dive-only">
+  <p>Building on <a href="#/chapter/oop/composition">OOP Composition</a>, in system modeling composition serves a far bigger purpose than "object A has a field of type B." Composition defines your system's <strong>consistency and ownership boundary</strong> — the exact wall separating data that must stay mathematically consistent inside one transaction from independent entities elsewhere.</p>
+
+  <p>Think of an e-commerce <code>Order</code> and its <code>OrderLineItem</code> entries. A line item ("2 × USB-C Cable at ₹499") has zero business meaning detached from its parent <code>Order</code>. No customer searches for an orphan line item, no other order shares it, and if the draft order is purged, its line items must disappear with it inside the same atomic operation.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🏨 Real-World Analogy — A Hotel Building &amp; Its Rooms</div>
+    <p>You can move furniture (<em>Aggregation</em>) from Room 201 to Room 304, or demolish a wing and still sell the chairs. The <strong>Hotel Rooms</strong> themselves are structurally fused into the <strong>Hotel Building</strong> (<em>Composition</em>). You cannot demolish the building and keep Room 201 floating in mid-air, and Room 201 cannot simultaneously belong to the Marriott across the street.</p>
+  </div>
+</div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> Aggregate Roots, Reference Leaking &amp; Cascade Semantics</h2>
+
+<div class="deep-dive-only">
+  <h3>1. Three Rules of a Proper Composition Boundary</h3>
+  <ul>
+    <li><strong>Rule 1 — Creation Inside the Whole:</strong> Callers pass raw inputs (<code>sku</code>, <code>quantity</code>, <code>unitPriceCents</code>) to <code>order.addLine(...)</code>; the <code>Order</code> instantiates and owns the private <code>LineItem</code> entity. Callers never construct an orphan item and hand it around.</li>
+    <li><strong>Rule 2 — Single Mutation Gate (Aggregate Root):</strong> Nobody calls <code>lineItem.setQuantity(5)</code> externally. Why? Because <code>Order</code> must enforce cross-line invariants like <em>"no changes after status == CONFIRMED"</em>, <em>"max 50 line items per order"</em>, and <em>"subtotal always equals sum of line totals"</em>.</li>
+    <li><strong>Rule 3 — Atomic Cascade Disposal:</strong> When <code>Order</code> is cancelled/deleted (or in SQL, <code>DELETE FROM orders</code>), owned rows drop via <code>ON DELETE CASCADE</code> / JPA <code>orphanRemoval = true</code>.</li>
+  </ul>
+
+  <h3>2. Entity Composition vs Value-Object Composition</h3>
+  <p>In Java 17 LLD designs, you will meet two flavors of composition:</p>
+  <ul>
+    <li><strong>Owned Child Entities (Mutable inside Root):</strong> <code>Order ◆── OrderLineItem</code>, <code>ParkingFloor ◆── ParkingSpot</code> (see <a href="#/chapter/lld-cases/parking-lot">Parking Lot</a>), <code>ChessBoard ◆── Cell[8][8]</code>. Child items have identity inside the root and evolve under the root's lock/rules.</li>
+    <li><strong>Embedded Value Objects (Immutable <code>record</code>s):</strong> <code>Order ◆── ShippingAddress</code>, <code>Money(long cents, String currency)</code>. Replacing an address swaps an entire immutable record atomically — zero risk of partial mutation or shared aliasing bugs!</li>
+  </ul>
+
+  <h3>3. When &amp; Why Composition Is Used</h3>
+  <p>Always choose composition when two classes share <strong>all-or-nothing transactional invariants</strong>, when one class cannot meaningfully exist alone in your database, or when designing pluggable runtime collaborators (see <a href="#/chapter/lld/composition-vs-inheritance-lld">Composition vs Inheritance in LLD</a>).</p>
+</div>
+
+<h2 id="diagram-composition">UML Aggregate Boundary Diagram</h2>
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 780 265" role="img" aria-label="Composition UML diagram showing Order Aggregate Root exclusively owning OrderLineItem and ShippingAddress inside a transactional boundary">
+    <defs>
+      <marker id="comp-lld-filled" viewBox="0 0 18 12" refX="1" refY="6" markerWidth="14" markerHeight="10" orient="auto">
+        <path d="M 1 6 L 9 1 L 17 6 L 9 11 z" fill="var(--accent-emerald)" stroke="var(--accent-emerald)" stroke-width="1.2"/>
+      </marker>
+      <marker id="comp-lld-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="comp-lld-block" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-rose)"/>
+      </marker>
+    </defs>
+
+    <!-- External caller -->
+    <g transform="translate(20,90)">
+      <rect width="150" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+      <text x="75" y="29" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">CheckoutService</text>
+      <text x="75" y="48" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">External Caller</text>
+    </g>
+
+    <!-- Aggregate Boundary dashed rectangle -->
+    <rect x="218" y="18" width="540" height="232" rx="14" fill="rgba(16,185,129,0.04)" stroke="var(--accent-emerald)" stroke-width="1.8" stroke-dasharray="7 5"/>
+    <text x="488" y="39" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="10.5" font-weight="700">AGGREGATE &amp; TRANSACTION BOUNDARY (Order Root)</text>
+
+    <!-- Order (Root) -->
+    <g transform="translate(242,70)">
+      <rect width="232" height="126" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2.2"/>
+      <line x1="0" y1="36" x2="232" y2="36" stroke="var(--border-default)"/>
+      <text x="116" y="15" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">«Aggregate Root»</text>
+      <text x="116" y="29" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="13" font-weight="700">Order</text>
+      <text x="12" y="55" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">- status: OrderStatus</text>
+      <text x="12" y="71" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">- items: List&lt;LineItem&gt; (private)</text>
+      <text x="12" y="89" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.5">+ addItem(sku, qty, unitCents)</text>
+      <text x="12" y="105" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.5">+ confirm(): OrderReceipt</text>
+      <text x="12" y="120" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.5">+ lineSnapshots(): List&lt;Record&gt;</text>
+    </g>
+
+    <!-- OrderLineItem (Owned) -->
+    <g transform="translate(546,56)">
+      <rect width="192" height="86" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.6"/>
+      <line x1="0" y1="32" x2="192" y2="32" stroke="var(--border-default)"/>
+      <text x="96" y="14" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">«package-private entity»</text>
+      <text x="96" y="26" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">OrderLineItem</text>
+      <text x="12" y="50" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">- sku, qty, unitCents</text>
+      <text x="12" y="68" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">+ lineTotalCents(): long</text>
+    </g>
+
+    <!-- ShippingAddress (Owned Value Object) -->
+    <g transform="translate(546,162)">
+      <rect width="192" height="68" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+      <line x1="0" y1="30" x2="192" y2="30" stroke="var(--border-default)"/>
+      <text x="96" y="13" text-anchor="middle" fill="var(--accent-purple)" font-family="var(--font-mono)" font-size="9">«value object record»</text>
+      <text x="96" y="25" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">ShippingAddress</text>
+      <text x="12" y="50" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">street, city, postalCode</text>
+    </g>
+
+    <!-- Allowed call: CheckoutService -> Order -->
+    <line x1="170" y1="126" x2="240" y2="126" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#comp-lld-arrow)"/>
+    <text x="204" y="117" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9">only gate</text>
+
+    <!-- Forbidden direct call to OrderLineItem -->
+    <path d="M 95 90 Q 320 6 544 74" fill="none" stroke="var(--accent-rose)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#comp-lld-block)"/>
+    <text x="348" y="60" text-anchor="middle" fill="var(--accent-rose)" font-family="var(--font-mono)" font-size="9.5">✕ Blocked: no direct mutation</text>
+
+    <!-- Filled diamond composition edges -->
+    <line x1="474" y1="106" x2="544" y2="99" stroke="var(--accent-emerald)" stroke-width="2" marker-start="url(#comp-lld-filled)"/>
+    <text x="510" y="92" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">1..*</text>
+    <text x="509" y="118" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">cascade</text>
+
+    <line x1="474" y1="162" x2="544" y2="196" stroke="var(--accent-emerald)" stroke-width="2" marker-start="url(#comp-lld-filled)"/>
+    <text x="512" y="169" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">1</text>
+  </svg>
+</div>
+
+<h2 id="level-3-practical"><span class="level-tag level-3">Level 3 – Practical</span> Leak-Proof Java 17 Order Aggregate</h2>
+
+<div class="deep-dive-only">
+  <p>Making <code>OrderLineItem</code> a <code>private static final</code> nested class (or package-private) guarantees external callers physically <em>cannot</em> hold or mutate a live child entity. All reads receive immutable <code>LineSnapshot</code> records.</p>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>OrderCompositionDemo.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.util.*;
+
+enum OrderStatus { DRAFT, CONFIRMED, CANCELLED }
+
+record ShippingAddress(String street, String city, String postalCode) {
+    ShippingAddress {
+        Objects.requireNonNull(street, "street required");
+        Objects.requireNonNull(city, "city required");
+        Objects.requireNonNull(postalCode, "postalCode required");
+    }
+}
+
+record LineSnapshot(String sku, int quantity, long unitPriceCents, long lineTotalCents) {}
+
+final class Order {
+    private static final int MAX_LINES = 50;
+
+    // Owned part: unreachable outside Order — zero risk of leaked mutation!
+    private static final class OrderLineItem {
+        private final String sku;
+        private int quantity;
+        private final long unitPriceCents;
+
+        OrderLineItem(String sku, int quantity, long unitPriceCents) {
+            if (quantity &lt;= 0) throw new IllegalArgumentException("qty must be &gt; 0");
+            if (unitPriceCents &lt; 0) throw new IllegalArgumentException("price &lt; 0");
+            this.sku = Objects.requireNonNull(sku);
+            this.quantity = quantity;
+            this.unitPriceCents = unitPriceCents;
+        }
+
+        void addQuantity(int delta) { this.quantity += delta; }
+        long lineTotalCents() { return quantity * unitPriceCents; }
+        LineSnapshot snapshot() {
+            return new LineSnapshot(sku, quantity, unitPriceCents, lineTotalCents());
+        }
+    }
+
+    private final String orderId;
+    private final Map&lt;String, OrderLineItem&gt; lines = new LinkedHashMap&lt;&gt;();
+    private ShippingAddress shippingAddress;
+    private OrderStatus status = OrderStatus.DRAFT;
+
+    Order(String orderId, ShippingAddress shippingAddress) {
+        this.orderId = Objects.requireNonNull(orderId);
+        this.shippingAddress = Objects.requireNonNull(shippingAddress);
+    }
+
+    public void addItem(String sku, int quantity, long unitPriceCents) {
+        requireEditable();
+        OrderLineItem existing = lines.get(sku);
+        if (existing != null) {
+            existing.addQuantity(quantity);
+            return;
+        }
+        if (lines.size() &gt;= MAX_LINES) {
+            throw new IllegalStateException("Order cannot exceed " + MAX_LINES + " lines");
+        }
+        lines.put(sku, new OrderLineItem(sku, quantity, unitPriceCents));
+    }
+
+    public void updateShippingAddress(ShippingAddress newAddress) {
+        requireEditable();
+        this.shippingAddress = Objects.requireNonNull(newAddress);
+    }
+
+    public long totalCents() {
+        return lines.values().stream().mapToLong(OrderLineItem::lineTotalCents).sum();
+    }
+
+    public void confirm() {
+        requireEditable();
+        if (lines.isEmpty()) throw new IllegalStateException("Cannot confirm empty order");
+        this.status = OrderStatus.CONFIRMED;
+    }
+
+    // Cascade deletion / disposal drops all owned line items atomically.
+    public void cancelAndPurgeDraft() {
+        if (this.status != OrderStatus.DRAFT) {
+            throw new IllegalStateException("Only draft orders can be purged");
+        }
+        lines.clear();
+        this.status = OrderStatus.CANCELLED;
+    }
+
+    public List&lt;LineSnapshot&gt; lineSnapshots() {
+        return lines.values().stream().map(OrderLineItem::snapshot).toList();
+    }
+
+    public OrderStatus status() { return status; }
+    public String orderId() { return orderId; }
+    public ShippingAddress shippingAddress() { return shippingAddress; }
+
+    private void requireEditable() {
+        if (status != OrderStatus.DRAFT) {
+            throw new IllegalStateException("Order " + orderId + " is locked in " + status);
+        }
+    }
+}
+
+public class OrderCompositionDemo {
+    public static void main(String[] args) {
+        var order = new Order("ORD-101", new ShippingAddress("42 MG Road", "Bengaluru", "560001"));
+        order.addItem("USB-C", 2, 49900);
+        order.addItem("HUB-7", 1, 189900);
+        order.confirm();
+
+        System.out.println("Status: " + order.status() + ", Total (paise): " + order.totalCents());
+        System.out.println("Snapshots: " + order.lineSnapshots());
+    }
+}</code></pre>
+</div>
+
+<div class="code-block" data-lang="text">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Expected Console Output</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>Status: CONFIRMED, Total (paise): 289700
+Snapshots: [LineSnapshot[sku=USB-C, quantity=2, unitPriceCents=49900, lineTotalCents=99800], LineSnapshot[sku=HUB-7, quantity=1, unitPriceCents=189900, lineTotalCents=189900]]</code></pre>
+</div>
+
+<h2 id="level-4-tradeoffs"><span class="level-tag level-4">Level 4 – Trade-offs</span> Ownership Design Matrix</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Characteristic</th>
+        <th>Strict Composition (Owned Entity)</th>
+        <th>Value-Object Composition (<code>record</code>)</th>
+        <th>Leaky Composition (Anti-Pattern)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>External Reference Held?</strong></td>
+        <td>No — private inside Aggregate Root</td>
+        <td>Safe to share (deeply immutable)</td>
+        <td>Yes — mutable child returned by getter</td>
+      </tr>
+      <tr>
+        <td><strong>Invariant Enforcement</strong></td>
+        <td>Guaranteed (single mutation gate)</td>
+        <td>Guaranteed at construction</td>
+        <td>Easily bypassed (<code>item.setQty(-5)</code>)</td>
+      </tr>
+      <tr>
+        <td><strong>Deletion Behavior</strong></td>
+        <td><code>ON DELETE CASCADE</code> / <code>orphanRemoval</code></td>
+        <td>Deleted inline with parent row</td>
+        <td>Orphan rows or inconsistent totals</td>
+      </tr>
+      <tr>
+        <td><strong>Thread Safety</strong></td>
+        <td>Lock cleanly on Aggregate Root</td>
+        <td>Naturally lock-free</td>
+        <td>Racy unsynchronized external writes</td>
+      </tr>
+      <tr>
+        <td><strong>Typical LLD Example</strong></td>
+        <td><code>Order</code> ◆── <code>OrderLineItem</code></td>
+        <td><code>Order</code> ◆── <code>ShippingAddress</code></td>
+        <td><code>getLines()</code> returning raw <code>ArrayList</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes with Composition in LLD</div>
+  <ul>
+    <li><strong>Passing pre-built owned parts into a constructor &amp; keeping a caller handle:</strong> If caller code does <code>List&lt;Spot&gt; spots = ...; new Floor(spots); spots.clear();</code>, the floor's state just vanished externally! Always copy defensively or construct owned parts inside the whole.</li>
+    <li><strong>Using giant Aggregate Roots that swallow unrelated lifecycles:</strong> Making <code>Theatre ◆── Booking ◆── User</code> forces locking an entire cinema just to update one user's email! Keep composition tight around true transactional invariants.</li>
+    <li><strong>Forgetting concurrency ownership:</strong> Putting <code>synchronized</code> on individual <code>OrderLineItem</code> methods does <em>not</em> protect cross-line totals like <code>MAX_LINES</code>; synchronize at the <code>Order</code> root (or database row version <code>@Version</code>).</li>
+  </ul>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Answers</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. In a Parking Lot LLD, is ParkingLot → ParkingFloor → ParkingSpot Composition or Aggregation?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Composition!</strong> Physical floors belong exclusively to one lot, and physical spots belong exclusively to one floor. Removing a floor removes its spots. Meanwhile, a <code>Vehicle</code> parked in a spot is a temporary <em>Association</em> — vehicles drive away and certainly aren't destroyed when a lot closes! See <a href="#/chapter/lld-cases/parking-lot">Parking Lot Case Study</a>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does Java's GC relate to Composition when discussing "part destruction"?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Java has no C++ destructor, so "destruction" holds <strong>only if no outside code retains a reference</strong> to the owned child object. When the root exclusively holds the only reference (like the private <code>OrderLineItem</code> class above), dropping the <code>Order</code> guarantees every line item immediately becomes eligible for Garbage Collection.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why prefer LineSnapshot records over returning Collections.unmodifiableList(lines)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>Collections.unmodifiableList()</code> only stops callers from adding or removing elements — if the elements themselves are mutable objects, callers can still mutate fields on each item! Returning immutable Java 17 <code>record</code> snapshots seals both the collection <em>and</em> every element inside it.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="lld-composition-lld">
+  <script type="application/json">
+    {
+      "title": "Composition in LLD Mastery Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In an e-commerce Order aggregate, why should OrderLineItem mutations go only through methods on Order?",
+          "options": [
+            "Java syntax forbids calling methods on nested classes",
+            "To guarantee cross-line invariants like order lock status, max line count, and accurate totals cannot be bypassed",
+            "Because nested classes cannot store primitive int fields",
+            "To avoid writing constructors on Order"
+          ],
+          "answer": 1,
+          "explanation": "Routing all mutations through the Aggregate Root preserves transactional invariants, lock checks, and consistent derived totals."
+        },
+        {
+          "type": "True / False",
+          "question": "Wrapping a List<MutableItem> with Collections.unmodifiableList() guarantees callers cannot mutate individual items inside that list.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Unmodifiable lists prevent structural add/remove, NOT calling setters on the mutable elements inside. Return immutable snapshot records instead."
+        },
+        {
+          "type": "Scenario",
+          "question": "You are designing a Chess Game LLD. Which pair is the strongest example of Composition?",
+          "options": [
+            "Game to external Player accounts",
+            "ChessBoard to its 64 Square cells",
+            "MoveHistory to Clock utility",
+            "Leaderboard to Tournament players"
+          ],
+          "answer": 1,
+          "explanation": "The 64 Square cells have no meaning outside their owning ChessBoard and cannot be shared by two boards simultaneously."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which SQL schema constraint best expresses Composition between orders and order_line_items?",
+          "options": [
+            "Nullable order_id with no foreign key",
+            "Separate many-to-many join table without cascade",
+            "NOT NULL order_id foreign key with ON DELETE CASCADE (plus orphanRemoval=true in JPA)",
+            "Storing order_id as an unindexed CSV string inside users"
+          ],
+          "answer": 2,
+          "explanation": "A non-null parent FK with ON DELETE CASCADE guarantees line items cannot exist orphaned and are removed atomically with their parent Order."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Composition (◆──)</strong> models exclusive lifecycle ownership and defines clean DDD <strong>Aggregate Root</strong> boundaries.</li>
+    <li>Construct owned parts inside the whole, funnel every mutation through the root, and expose immutable Java 17 <code>record</code> snapshots to callers.</li>
+    <li>Keep aggregates focused — never fuse unrelated lifecycles (like <code>User</code> inside <code>Booking</code>) just to add a filled diamond.</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/composition">OOP Composition</a> · <a href="#/chapter/lld/aggregation-lld">Aggregation in LLD</a> · <a href="#/chapter/lld/encapsulation-abstraction-lld">Encapsulation &amp; Abstraction in LLD</a> · <a href="#/chapter/lld-cases/online-shopping">Online Shopping Case Study</a> · <a href="#/chapter/lld-cases/parking-lot">Parking Lot Case Study</a></li>
+    <li><strong>Next Lesson →</strong> <a href="#/chapter/lld/inheritance-lld">Inheritance in LLD</a></li>
+  </ul>
+</div>

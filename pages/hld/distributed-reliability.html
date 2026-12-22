@@ -1,0 +1,246 @@
+<!-- Phase 6 HLD Chapter: Distributed Communication & Reliability -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Distributed Reliability — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Assume the Network Fails:</strong> Packets drop, reorder, duplicate, or hang indefinitely. Every remote call needs explicit <strong>timeouts</strong> (connect + read/deadline).</li>
+      <li><strong>Safe Retries:</strong> Retry only <strong>idempotent</strong> operations on transient errors using <strong>exponential backoff + random jitter</strong> and a retry budget (prevent retry storms!).</li>
+      <li><strong>Circuit Breaker:</strong> <code>CLOSED</code> (normal) → failure threshold tripped → <code>OPEN</code> (fail fast!) → cooldown expires → <code>HALF-OPEN</code> (probe recovery).</li>
+      <li><strong>Bulkheads:</strong> Isolate thread pools / connection pools / queues per downstream dependency so one slow partner cannot drain the whole pod.</li>
+      <li><strong>Traffic Defense:</strong> <em>Rate Limiting</em> (protect fairness/quotas) · <em>Throttling</em> (smooth/delay bursts) · <em>Load Shedding</em> (drop low-priority traffic early when overloaded).</li>
+      <li><strong>End-to-End Correctness &amp; Visibility:</strong> Idempotency keys + deduplication tables · shallow/deep health checks · graceful degradation fallbacks · distributed tracing + correlation IDs.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — All 16 Reliability Building Blocks</div>
+  <p>By the end of this chapter, you will be able to design resilient distributed services using:</p>
+  <ul>
+    <li><strong>Network failure awareness, timeouts, retries, exponential backoff, and jitter</strong> (preventing retry storms).</li>
+    <li><strong>Circuit breakers and bulkheads</strong> to isolate faults and prevent cascading outages.</li>
+    <li><strong>Rate limiting, throttling, load shedding, health checks, and graceful degradation</strong>.</li>
+    <li><strong>Idempotency, deduplication, distributed tracing, and correlation IDs</strong> for safe retries and rapid debugging.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-failures"><span class="level-tag level-1">Level 1 – Beginner</span> 1–2. Network Failures &amp; Timeouts</h2>
+
+<div class="deep-dive-only">
+  <p>In a single process, a method call either succeeds or throws an exception. Over a network, a third terrifying outcome exists: <strong>indeterminate timeout</strong>. Did the server crash before receiving your payment request, or did it charge the card and drop the response packet on the way back?</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Calling a Busy Restaurant</div>
+    <p>If a restaurant stops answering the phone, hanging up after 10 seconds (<strong>timeout</strong>) lets you try somewhere else instead of holding the line all evening. Calling back every second without pausing (<strong>no backoff</strong>) jams their phone line even worse (<strong>retry storm</strong>). Putting up a sign saying "Phone orders paused for 5 minutes" (<strong>circuit breaker</strong>) protects the kitchen so it can recover.</p>
+  </div>
+
+  <ul>
+    <li><strong>1. Network Failures:</strong> Partial outages, DNS blips, TCP resets, asymmetric partitions, gray failures (slow but still returning 200 after 15s).</li>
+    <li><strong>2. Explicit Timeouts (Connect, Read &amp; Deadline Propagation):</strong> Never leave HTTP/DB clients with infinite default timeouts! Propagate remaining request <em>deadline budgets</em> downstream so Service C doesn't waste CPU working on a request that the client already abandoned.</li>
+  </ul>
+</div>
+
+<h2 id="level-2-retries"><span class="level-tag level-2">Level 2 – Technical</span> 3–5. Retries, Exponential Backoff &amp; Jitter</h2>
+
+<div class="deep-dive-only">
+  <p>Blind immediate retries amplify outages: if 1,000 clients retry a failing service 3× simultaneously, load jumps to <strong>4×</strong> (a <em>retry storm</em>). Space retries apart exponentially (e.g., 100 ms → 200 ms → 400 ms → 800 ms, capped), and add <strong>random jitter</strong> so synchronized clients don't hit the recovering service in lockstep waves.</p>
+  <p>Watch the difference between fixed retries, exponential backoff, and jitter below:</p>
+</div>
+
+<div data-widget="anim-hld-retry-backoff"></div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">Retry Multiplier Rule</div>
+  <p>If Layer A retries 3×, Layer B retries 3×, and Layer C retries 3×, a single user click generates <code>3 × 3 × 3 = 27</code> calls to the database! Retry at <strong>one clear layer</strong>, cap attempts tightly, and enforce a <strong>retry budget</strong> (e.g., stop retrying if retries exceed 10–20% of normal traffic).</p>
+</div>
+
+<h2 id="level-3-isolation"><span class="level-tag level-3">Level 3 – Fault Isolation</span> 6–7. Circuit Breakers &amp; Bulkheads</h2>
+
+<div class="deep-dive-only">
+  <p><strong>6. Circuit Breaker:</strong> Wraps outbound calls and tracks error/slow-call rates in a rolling window. When failures cross a threshold (say 50% over 20 calls), it trips from <code>CLOSED</code> to <code>OPEN</code> — failing calls immediately in microseconds so threads aren't wasted waiting on timeouts. After a cooldown period, it enters <code>HALF-OPEN</code> and sends a few probe requests; if they succeed, it closes again.</p>
+</div>
+
+<div data-widget="anim-hld-circuit-breaker"></div>
+
+<div class="deep-dive-only">
+  <p><strong>7. Bulkhead Pattern:</strong> Named after watertight ship compartments — if one hull section floods, sealed bulkheads keep the ship afloat. In software, give each downstream dependency (Payments, Recommendations, Search) its own bounded thread pool, semaphore, or HTTP connection pool. If Recommendations hangs, only its 10 threads fill up; Checkout keeps running smoothly.</p>
+</div>
+
+<div data-widget="anim-hld-bulkhead"></div>
+
+<h2 id="level-4-traffic-defense"><span class="level-tag level-4">Level 4 – Traffic Defense</span> 8–12. Rate Limiting, Throttling, Load Shedding, Health Checks &amp; Graceful Degradation</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Mechanism</th>
+        <th>Action Taken</th>
+        <th>Primary Goal</th>
+        <th>Example</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>8. Rate Limiting</strong></td>
+        <td>Hard reject excess calls (<code>HTTP 429</code> + <code>Retry-After</code>)</td>
+        <td>Protect quotas, prevent abuse &amp; noisy neighbors</td>
+        <td>100 req/min per API key (deep dive next chapter)</td>
+      </tr>
+      <tr>
+        <td><strong>9. Throttling</strong></td>
+        <td>Smooth or temporarily delay requests to match capacity</td>
+        <td>Absorb micro-bursts without dropping valid work</td>
+        <td>Leaky-bucket smoothing or queue pacing</td>
+      </tr>
+      <tr>
+        <td><strong>10. Load Shedding</strong></td>
+        <td>Proactively drop low-priority traffic when CPU/queue saturates</td>
+        <td>Keep critical flows alive (<code>HTTP 503</code> fast fail)</td>
+        <td>Drop analytics/recommendations, keep <code>POST /checkout</code></td>
+      </tr>
+      <tr>
+        <td><strong>11. Health Checks</strong></td>
+        <td><code>/liveness</code> (is process deadlocked?) vs <code>/readiness</code> (can serve traffic?)</td>
+        <td>Auto-restart broken pods &amp; remove unready ones from LB</td>
+        <td>Don't fail readiness on a flaky shared DB blip!</td>
+      </tr>
+      <tr>
+        <td><strong>12. Graceful Degradation</strong></td>
+        <td>Return cached, default, or reduced functionality on failure</td>
+        <td>Deliver partial value instead of total 500 error page</td>
+        <td>Show "Top Sellers" cached list when ML recommender is down</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Interactive Cascading Failure Simulator</h3>
+  <p>Toggle protections on and off below to see how timeouts, retries, circuit breakers, and bulkheads change a downstream outage from a total collapse into a contained blip.</p>
+</div>
+
+<div data-widget="anim-hld-failure-sim"></div>
+
+<h2 id="level-5-correctness"><span class="level-tag level-5">Level 5 – Correctness &amp; Observability</span> 13–16. Idempotency, Deduplication, Tracing &amp; Correlation IDs</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0;">13. Idempotency</h4>
+    <p style="font-size:0.88rem;">Executing the same request 1 time or 10 times produces the exact same state. For non-idempotent <code>POST</code> APIs (payments, orders), require a client-generated <code>Idempotency-Key</code> UUID header.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">14. Deduplication</h4>
+    <p style="font-size:0.88rem;">Store processed <code>Idempotency-Key</code> / <code>event_id</code> values with a unique DB constraint (or atomic Redis <code>SET NX</code> + DB txn). On duplicate retry, return the <em>original</em> saved response immediately.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">15. Distributed Tracing</h4>
+    <p style="font-size:0.88rem;">OpenTelemetry spans record timing, status, and retries across every microservice hop — making retry loops, slow DB queries, and circuit-open spikes instantly visible.</p>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0;">16. Correlation IDs</h4>
+    <p style="font-size:0.88rem;">Assign a unique <code>X-Correlation-ID</code> at the API Gateway, attach it to MDC logging context in Spring Boot, and forward it on every outbound HTTP call and Kafka header for instant cross-service grepping.</p>
+  </div>
+</div>
+
+<pre><code class="language-java">// Production Spring Boot Resilience4j pattern: timeout + circuit breaker + retry + fallback
+@CircuitBreaker(name = "inventoryService", fallbackMethod = "fallbackStock")
+@Retry(name = "inventoryService")
+public StockResponse checkStock(String sku) {
+    return inventoryClient.getStock(sku);
+}
+
+private StockResponse fallbackStock(String sku, Throwable ex) {
+    log.warn("Inventory degraded for sku={}, cause={}", sku, ex.getMessage());
+    return StockResponse.unknown(sku); // Graceful degradation
+}</code></pre>
+
+<h2 id="interview-qa">Interview Q&amp;A (Deep Scenarios)</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why do we add random jitter on top of exponential backoff?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Without jitter, 10,000 clients that failed at <code>t=0</code> all sleep exactly 1s, then 2s, then 4s — hitting the recovering server in synchronized thundering-herd spikes. Jitter spreads retry attempts smoothly across the window, dramatically lowering peak load and recovery time.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Explain the difference between Load Shedding and Rate Limiting.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Rate Limiting</strong> enforces per-client/per-tenant quotas (e.g., 100 req/min per API key) to guarantee fairness and prevent abuse, returning <code>429</code>. <strong>Load Shedding</strong> protects the server itself based on real-time health (queue depth, CPU, latency), dropping low-priority requests (<code>503</code>) so critical requests like checkout stay fast.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you make POST /payments completely safe for client retries?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Require an <strong><code>Idempotency-Key</code></strong> generated by the client before the first attempt. Persist it with a <code>UNIQUE</code> constraint alongside the payment record inside the same DB transaction. If a retry arrives after a network timeout, detect the existing key and return the original stored result without charging twice.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the difference between a Circuit Breaker and a Bulkhead?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A <strong>Circuit Breaker</strong> stops sending traffic to a failing dependency <em>over time</em> (OPEN/HALF-OPEN/CLOSED) so it can recover and callers fail fast. A <strong>Bulkhead</strong> partitions local concurrency resources (thread/connection pools) <em>spatially</em> so a slow dependency can never exhaust threads belonging to unrelated healthy features.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-distributed-reliability">
+  <script type="application/json">
+    {
+      "title": "Distributed Reliability Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In a Circuit Breaker, which state allows a small number of probe requests through to test if a failed dependency has recovered?",
+          "options": ["CLOSED", "OPEN", "HALF-OPEN", "THROTTLED"],
+          "answer": 2,
+          "explanation": "After the OPEN cooldown expires, the breaker enters HALF-OPEN to let a limited set of probe calls through; success closes the breaker, while failure re-opens it."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your Recommendation service hangs for 10 seconds per call, and soon your entire e-commerce pod stops answering Checkout requests too. Which pattern directly prevents this?",
+          "options": ["Removing timeouts", "Bulkhead isolation (separate thread/connection pools)", "Disabling correlation IDs", "Retrying 10 times with zero delay"],
+          "answer": 1,
+          "explanation": "Bulkheads isolate concurrency pools per dependency so a saturated Recommendations pool can never starve Checkout threads."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why should exponential backoff always include random jitter?",
+          "options": ["To encrypt retry headers", "To prevent thousands of clients from retrying in synchronized thundering-herd waves", "To bypass circuit breakers", "To guarantee exactly-once delivery"],
+          "answer": 1,
+          "explanation": "Random jitter desynchronizes clients so retry traffic distributes smoothly over time rather than hammering a recovering service simultaneously."
+        },
+        {
+          "type": "True / False",
+          "question": "It is safe to automatically retry a non-idempotent POST /charge call on a read timeout even without an Idempotency-Key.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! A read timeout means the request may already have succeeded on the server. Blind retries cause duplicate charges unless guarded by an Idempotency-Key."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/hld/microservices-intro" class="btn btn-outline">← Previous: Microservices Architecture</a>
+  <a href="#/chapter/hld/rate-limiting-architecture" class="btn btn-primary">Next: Rate Limiting Architecture →</a>
+</div>

@@ -1,0 +1,94 @@
+<!-- Phase 6 HLD Chapter: Architecture Playground -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ HLD Architecture Playground — Quick Design Method</h2>
+    <ul>
+      <li><strong>Never over-engineer Day 1:</strong> Start with the simplest working architecture, find the first real bottleneck, then add <em>one</em> component with a clear justification.</li>
+      <li><strong>The Universal Escalation Ladder:</strong> Single Server → Load Balancer + Stateless App → Redis Cache + Read Replicas → CDN + Object Storage → Async Queue / Kafka → Sharding &amp; Multi-Region HA.</li>
+      <li><strong>Always Check Failure Modes:</strong> Ask "What happens if Redis dies? What if the DB lags? What if traffic spikes 10×? What if a client retries twice?"</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — Practice Thinking Like a Principal Architect</div>
+  <p>In this interactive workshop, you will assemble real production architectures using the builder below, then walk through <strong>4 progressively harder design exercises</strong> — learning <em>why</em> each building block earns its place (and the exact cost/complexity trade-off it introduces).</p>
+</div>
+
+<h2 id="playground"><span class="level-tag level-2">Interactive Lab</span> HLD Architecture Builder</h2>
+
+<p>Add, remove, and inspect system components below to simulate how traffic flows from users through gateways, caches, databases, queues, and storage layers.</p>
+
+<!-- Interactive HLD Architecture Builder Widget -->
+<div data-widget="hld-arch-builder"></div>
+
+<h2 id="guided-exercises"><span class="level-tag level-3">Guided Practice</span> 4 Progressive Architecture Exercises</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Exercise 1: MVP Blog Platform</h3>
+    <p><strong>Goal:</strong> 1,000 DAU, 10 req/sec peak, tiny team, ship in 1 week with minimal ops cost.</p>
+    <ul>
+      <li><strong>Components:</strong> Client → Reverse Proxy / TLS → <strong>1–2 Stateless App Servers</strong> → <strong>PostgreSQL</strong> (posts, users, comments) + <strong>Object Storage (S3) + CDN</strong> for cover images.</li>
+      <li><strong>Why NOT Kafka/Microservices?</strong> Zero benefit at 10 RPS! A single well-indexed PostgreSQL node easily handles 5,000+ reads/sec with zero distributed-transaction headaches.</li>
+      <li><strong>First Upgrade Trigger:</strong> Add automated daily DB backups + managed multi-AZ standby before chasing scale.</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0;">Exercise 2: Read-Heavy E-Commerce Catalog</h3>
+    <p><strong>Goal:</strong> 100K RPS browsing, 95% reads / 5% writes, rich keyword search + filters, fast global images.</p>
+    <ul>
+      <li><strong>Components:</strong> CDN (product photos) → API Gateway + <strong>Rate Limiter</strong> → Load Balancer → Stateless Catalog Pods → <strong>Redis Cache-Aside</strong> (hot product pages) + <strong>Elasticsearch/OpenSearch</strong> (search &amp; facets) + <strong>Primary DB + Read Replicas</strong>.</li>
+      <li><strong>Key Win:</strong> 85–90% of reads terminate at CDN or Redis before ever touching PostgreSQL.</li>
+      <li><strong>Watch Out:</strong> Guard against cache stampedes (single-flight lock or TTL jitter) and sync DB → Search asynchronously via CDC.</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0;">Exercise 3: Event-Driven Order Processing</h3>
+    <p><strong>Goal:</strong> Burst flash sales (20K orders/min), zero lost orders, flaky third-party email/SMS/shipping APIs.</p>
+    <ul>
+      <li><strong>Components:</strong> API Gateway (Idempotency Key + Token Bucket RL) → Order Service → <strong>PostgreSQL (Order + Outbox Table in 1 TX)</strong> → Debezium CDC → <strong>Kafka / Message Queue</strong> → Independent Consumers (Inventory, Payment, Notification, Analytics) + <strong>Dead-Letter Queue (DLQ)</strong>.</li>
+      <li><strong>Key Win:</strong> Slow downstream email or invoice PDF generation never blocks checkout latency! Kafka absorbs flash-sale bursts while consumers drain at safe speed.</li>
+      <li><strong>Watch Out:</strong> Every consumer <em>must</em> be idempotent because queues guarantee at-least-once delivery.</li>
+    </ul>
+  </div>
+
+  <div class="card">
+    <h3 style="margin-top:0;">Exercise 4: Fault-Tolerant Global API</h3>
+    <p><strong>Goal:</strong> 99.99% SLA (&lt;52 min downtime/year), users in US/EU/APAC, survive an entire region outage.</p>
+    <ul>
+      <li><strong>Components:</strong> <strong>Global DNS / Anycast + WAF/DDoS</strong> → Regional Edge LBs (Active-Active in US-East, EU-West, AP-South) → Regional Stateless Compute + Regional Redis → <strong>Multi-Region Replicated DB</strong> (read replicas locally, clear write-leader or regional data residency) + <strong>Cross-Region Object Storage Replication (CRR)</strong> + Circuit Breakers + Full Observability (Metrics, Logs, Traces).</li>
+      <li><strong>Key Win:</strong> Low latency (&lt;50 ms to local edge) and automatic failover if one cloud region goes completely dark.</li>
+      <li><strong>Watch Out:</strong> Multi-region active-active writes introduce conflict resolution &amp; cross-ocean latency — default to active-passive writes with fast failover unless legally or globally required.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="review-checklist"><span class="level-tag level-4">Architect Checklist</span> 10-Point Design Review Checklist</h2>
+
+<div class="card">
+  <ol>
+    <li><strong>Requirements &amp; Scale:</strong> Did I separate functional vs non-functional goals (QPS, p99 latency, availability, read:write ratio, storage/year)?</li>
+    <li><strong>No Single Point of Failure (SPOF):</strong> Are LBs, app servers, caches, databases, and queues redundant across Availability Zones?</li>
+    <li><strong>Stateless Compute:</strong> Can any app pod crash or autoscale without losing user sessions or in-flight state?</li>
+    <li><strong>Hotspot Protection:</strong> What happens if a celebrity user or flash-sale SKU drives 100× normal traffic to one key/shard?</li>
+    <li><strong>Data Consistency &amp; Idempotency:</strong> Are retries safe (<code>Idempotency-Key</code>)? Are dual writes prevented via Outbox/CDC?</li>
+    <li><strong>Backpressure &amp; Protection:</strong> Are rate limiters, timeouts, retries (with jitter!), circuit breakers, and DLQs in place?</li>
+    <li><strong>Async Decoupling:</strong> Are heavy/slow jobs (video transcoding, emails, PDF generation, search indexing) pushed off the synchronous request path?</li>
+    <li><strong>Security &amp; Privacy:</strong> TLS everywhere, private DB subnets, least-privilege IAM, private S3 buckets with presigned URLs, audit logs?</li>
+    <li><strong>Cost Awareness:</strong> Am I caching only hot data, tiering cold files to Glacier, and avoiding unnecessary cross-AZ/egress traffic?</li>
+    <li><strong>Observability:</strong> Do I have RED metrics (Rate, Errors, Duration), distributed trace IDs, structured logs, and actionable SLO alerts?</li>
+  </ol>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li>Every component solves a specific bottleneck — <strong>earn complexity with evidence</strong>, never buzzwords.</li>
+    <li>Practice evolving an MVP step by step until it passes the 10-point checklist above.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/hld/hld-interview-100">100+ HLD System Design Interview Questions →</a></li>
+  </ul>
+</div>

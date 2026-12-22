@@ -1,0 +1,377 @@
+<!-- Phase 6 HLD Chapter: Rate Limiting Architecture -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Rate Limiting Architecture — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Rate Limit:</strong> Stop DoS/credential stuffing, prevent noisy neighbors, control cloud/LLM costs, and protect fragile downstream databases from cascading failure.</li>
+      <li><strong>Scope Dimensions:</strong> Per-user ID (fairness), per-IP (unauthenticated abuse — mind corporate NAT), per-API/endpoint (expensive writes/search), global (cluster capacity ceiling), and tiered plan limits.</li>
+      <li><strong>5 Core Algorithms:</strong> <em>Fixed Window</em> (O(1) RAM, 2× boundary burst bug) · <em>Sliding Window Log</em> (exact, O(N) RAM — sorted timestamps) · <em>Sliding Window Counter</em> (O(1) RAM, weighted previous+current estimate — industry sweet spot) · <em>Token Bucket</em> (allows controlled bursts, steady refill) · <em>Leaky Bucket</em> (strictly smooth output rate, FIFO queue).</li>
+      <li><strong>Distributed Enforcement:</strong> Single-node in-memory breaks behind N pods. Use <strong>Redis + Lua script</strong> (atomic check-and-increment in one round-trip, zero race conditions) or Redis Cluster with hash tags <code>{userId}</code>.</li>
+      <li><strong>HTTP Contract:</strong> Return <code>429 Too Many Requests</code> with <code>Retry-After</code>, <code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code>, and <code>X-RateLimit-Reset</code> (plus RFC draft <code>RateLimit-*</code>).</li>
+      <li><strong>Fail-Open vs Fail-Closed:</strong> Fail-open for non-critical reads (keep site up if Redis dies); fail-closed for login/OTP/payment/expensive AI endpoints.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Design multi-dimensional rate limits: <strong>per-user, per-IP, per-API route, global, and tiered quotas</strong>.</li>
+    <li>Compare all <strong>5 classic algorithms</strong> (Fixed Window, Sliding Log, Sliding Counter, Token Bucket, Leaky Bucket) on memory, accuracy, burst tolerance, and concurrency.</li>
+    <li>Implement atomic distributed rate limiting using <strong>Redis + Lua scripting</strong> and avoid read-modify-write race conditions.</li>
+    <li>Emit standard HTTP <code>429</code> responses with <code>X-RateLimit-*</code> and <code>Retry-After</code> headers in a production <strong>Spring Boot</strong> filter/interceptor.</li>
+    <li>Handle real-world edge cases: corporate NAT IPs, hot keys, Redis outages (fail-open vs fail-closed), multi-region clock skew, and local+global hybrid limiters.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Why Rate Limiting Exists &amp; Where It Lives</h2>
+
+<div class="deep-dive-only">
+  <p><strong>Simple Definition:</strong> A <strong>Rate Limiter</strong> controls the maximum number of requests a client can send to a service within a given time window. Once a client crosses its quota, excess requests are rejected (usually with HTTP <code>429 Too Many Requests</code>), queued, or degraded before they ever reach your core application servers or database.</p>
+
+  <p>Even with autoscaling and load balancing, unlimited traffic can destroy a production system in seconds. Autoscaling takes 1–3 minutes to spin up new containers, whereas a runaway retry loop or scraper can jump traffic 50× in 200 milliseconds. Rate limiting is your system's <strong>shock absorber and fairness guard</strong>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🎢 Real-World Analogy — The Theme Park Turnstile</div>
+    <p>A popular roller coaster only holds 24 riders every 2 minutes. Without a turnstile, 5,000 guests would rush the platform and cause a dangerous crush. The turnstile enforces a steady pace, separates VIP FastPass holders from general admission (<strong>tiered limits</strong>), stops one guest from sneaking back on 10 times in a row (<strong>per-user limit</strong>), and caps total park entry on holiday weekends (<strong>global limit</strong>).</p>
+  </div>
+
+  <h3>Four Core Reasons You Rate Limit</h3>
+  <div class="grid-2">
+    <div class="card">
+      <h4 style="margin-top:0;">1. Availability &amp; Overload Protection</h4>
+      <p style="font-size:0.88rem;">Stops traffic spikes, misbehaving mobile app retry loops, and bot crawlers from saturating CPU, threads, or database connection pools.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">2. Security &amp; Abuse Prevention</h4>
+      <p style="font-size:0.88rem;">Slows down brute-force password guessing, credential stuffing, OTP SMS pumping (cost attack), and coupon enumeration.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">3. Fairness &amp; Multi-Tenancy</h4>
+      <p style="font-size:0.88rem;">Prevents one "noisy neighbor" tenant from starving every other customer sharing the same API cluster.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">4. Cost Control &amp; Monetization</h4>
+      <p style="font-size:0.88rem;">Caps usage of expensive third-party APIs (Stripe, Twilio, LLM tokens, Maps) and enforces SaaS pricing tiers (Free vs Pro vs Enterprise).</p>
+    </div>
+  </div>
+
+  <h3>The 4 Scope Dimensions of Rate Limiting</h3>
+  <ul>
+    <li><strong>Per-User Limit:</strong> Keyed on authenticated <code>userId</code> or API key (e.g., <code>1,000 req/min</code>). Fairest option for logged-in traffic.</li>
+    <li><strong>Per-IP Limit:</strong> Keyed on client IP address. Essential for unauthenticated endpoints (<code>/login</code>, <code>/signup</code>, public search). <em>Watch out for corporate NATs and university Wi-Fi</em> where thousands of legitimate users share one outbound IP!</li>
+    <li><strong>Per-API / Endpoint Limit:</strong> Different routes have wildly different costs. <code>GET /health</code> or <code>GET /products/{id}</code> can allow 500 req/sec, while <code>POST /reports/export</code> or <code>POST /auth/otp</code> should allow only 3–5 req/min.</li>
+    <li><strong>Global Limit:</strong> A hard ceiling across the entire cluster (e.g., <code>50,000 req/sec</code> total) regardless of how many distinct users or IPs are calling. Protects shared databases when a distributed botnet uses 100,000 different IPs.</li>
+  </ul>
+
+  <h3>Where to Place the Rate Limiter</h3>
+  <p>In production, teams usually layer rate limiting at <strong>two levels</strong>:</p>
+  <ol>
+    <li><strong>Edge / CDN / WAF (Cloudflare, AWS WAF):</strong> Drops DDoS and abusive IPs at the network perimeter before traffic even enters your VPC.</li>
+    <li><strong>API Gateway (Envoy, Kong, Nginx, Spring Cloud Gateway):</strong> Enforces per-API-key, per-user, and per-route quotas centrally so individual microservices stay simple.</li>
+    <li><strong>Application Middleware:</strong> Enforces business-aware limits (e.g., "max 5 checkout attempts per orderId" or "max 10 LLM prompts per free org/day").</li>
+  </ol>
+</div>
+
+<!-- Interactive Rate Limiter Simulator -->
+<div data-widget="hld-rate-limiter-sim"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> The 5 Rate Limiting Algorithms Compared</h2>
+
+<div class="deep-dive-only">
+  <p>Every interview eventually asks you to pick and defend a rate limiting algorithm. Use the interactive simulator above to observe how each algorithm handles steady traffic vs sudden bursts, then memorize the exact trade-offs below.</p>
+
+  <h3>1. Fixed Window Counter</h3>
+  <p>Divide time into fixed buckets (e.g., 12:00:00–12:00:59, 12:01:00–12:01:59). Each request increments a single counter key like <code>rl:{userId}:{minute}</code> with a 60s TTL. If counter &gt; limit, reject.</p>
+  <ul>
+    <li><strong>Pros:</strong> Dead simple, tiny memory (<code>O(1)</code> per user), blazing fast atomic <code>INCR</code>.</li>
+    <li><strong>Cons (Boundary Burst Problem):</strong> If the limit is 100 req/min, a client can fire 100 requests at <code>12:00:59</code> and another 100 at <code>12:01:00</code> — pushing <strong>200 requests (2× the limit)</strong> through in 2 seconds!</li>
+  </ul>
+
+  <h3>2. Sliding Window Log</h3>
+  <p>Keep a sorted set of exact timestamps (in Redis <code>ZSET</code>) for every request made by the user. On each new request at time <code>t</code>: remove entries older than <code>t - window</code> (<code>ZREMRANGEBYSCORE</code>), check cardinality (<code>ZCARD</code>), and if under the limit, add <code>t</code> (<code>ZADD</code>).</p>
+  <ul>
+    <li><strong>Pros:</strong> 100% mathematically exact. Eliminates boundary bursts completely.</li>
+    <li><strong>Cons:</strong> High memory usage — <code>O(limit)</code> per user! If you allow 10,000 req/min for 1 million users, storing every timestamp wastes gigabytes of RAM (even for rejected requests if you log them).</li>
+  </ul>
+
+  <h3>3. Sliding Window Counter (Production Sweet Spot)</h3>
+  <p>Hybrid of Fixed Window and Sliding Log used by Cloudflare and Stripe-scale gateways. Track only <strong>two integers</strong>: the counter for the <em>previous</em> fixed window and the counter for the <em>current</em> window. Estimate the rolling count by weighting the overlap:</p>
+  <p><code>estimated = prev_count * ((window - elapsed) / window) + curr_count</code></p>
+  <p>Example: Limit = 100/min. Previous minute had 80 requests; 15 seconds into the current minute (25% elapsed, 75% overlap with previous minute), there are 30 requests. Estimate = <code>80 * 0.75 + 30 = 90 &lt;= 100</code> → Allow!</p>
+  <ul>
+    <li><strong>Pros:</strong> <code>O(1)</code> memory (just 2 numbers per user), smooths out boundary spikes dramatically (Cloudflare reported &lt;0.003% error vs exact log at massive scale).</li>
+    <li><strong>Cons:</strong> Assumes requests in the previous window were evenly distributed — slight approximation.</li>
+  </ul>
+
+  <h3>4. Token Bucket</h3>
+  <p>Each user has a bucket holding up to <code>capacity</code> tokens (e.g., 20). Tokens refill continuously at a steady <code>refillRate</code> (e.g., 5 tokens/sec). Each request consumes 1 token (or <em>N</em> tokens for expensive endpoints like bulk exports or LLM tokens). If the bucket has enough tokens, allow and decrement; otherwise return <code>429</code>.</p>
+  <ul>
+    <li><strong>Pros:</strong> Naturally supports <strong>controlled bursts</strong> (great for real user UX — loading a page fires 10 parallel API calls at once) while enforcing a strict long-term average rate. Only <code>O(1)</code> memory (<code>tokens</code>, <code>lastRefillTs</code>).</li>
+    <li><strong>Cons:</strong> Two parameters (capacity + refill rate) to tune carefully per endpoint.</li>
+  </ul>
+
+  <h3>5. Leaky Bucket (Queue / Metering)</h3>
+  <p>Think of a bucket with a small hole at the bottom. Incoming requests pour into a FIFO queue of fixed size; the system processes requests out the bottom at a <strong>constant, unwavering rate</strong>. If the queue overflows, new requests are dropped.</p>
+  <ul>
+    <li><strong>Pros:</strong> Guarantees perfectly smooth egress traffic to fragile downstream systems (banks, payment rails, legacy mainframes).</li>
+    <li><strong>Cons:</strong> Does <em>not</em> let short bursts finish quickly — requests sit waiting in the queue, increasing p99 latency.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Algorithm</th>
+        <th>Memory / Key</th>
+        <th>Burst Handling</th>
+        <th>Accuracy</th>
+        <th>Best Production Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Fixed Window</strong></td>
+        <td><code>O(1)</code></td>
+        <td>Up to 2× at boundary</td>
+        <td>Low–Medium</td>
+        <td>Simple daily/monthly quotas, low-risk endpoints</td>
+      </tr>
+      <tr>
+        <td><strong>Sliding Window Log</strong></td>
+        <td><code>O(limit)</code></td>
+        <td>None (strict)</td>
+        <td>Exact</td>
+        <td>Strict security limits (OTP, login: 5/min)</td>
+      </tr>
+      <tr>
+        <td><strong>Sliding Window Counter</strong></td>
+        <td><code>O(1)</code></td>
+        <td>Smoothly damped</td>
+        <td>~99.9% approx</td>
+        <td>High-scale API gateways (Cloudflare style)</td>
+      </tr>
+      <tr>
+        <td><strong>Token Bucket</strong></td>
+        <td><code>O(1)</code></td>
+        <td>Controlled up to <code>capacity</code></td>
+        <td>Exact (lazy refill)</td>
+        <td>Public APIs, SaaS tiers, variable-cost LLM calls</td>
+      </tr>
+      <tr>
+        <td><strong>Leaky Bucket</strong></td>
+        <td><code>O(queueSize)</code></td>
+        <td>Flattens bursts</td>
+        <td>Exact outflow</td>
+        <td>Traffic shaping to fragile downstream partners</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="level-3-distributed"><span class="level-tag level-3">Level 3 – Distributed</span> Redis Lua Atomic Rate Limiting &amp; HTTP Headers</h2>
+
+<div class="deep-dive-only">
+  <h3>Why Naive Distributed Rate Limiting Breaks (Race Condition)</h3>
+  <p>With 20 stateless Spring Boot pods behind a load balancer, in-memory counters let each user hit <code>20 × limit</code>. Moving the counter to Redis fixes sharing — <strong>until concurrency strikes</strong>:</p>
+  <p>If Pod A and Pod B both execute <code>GET tokens</code> → both see <code>1</code> → both allow the request → both execute <code>SET tokens 0</code>, you just allowed <strong>2 requests when only 1 token remained</strong>. Under flash-sale bursts, read-modify-write races leak 10× your intended limit.</p>
+
+  <p><strong>The Fix — Redis Lua Script:</strong> Redis executes Lua scripts <em>single-threaded and atomically</em> inside the server process. Reading, refilling, checking, decrementing, and setting TTL all happen in <strong>one network round-trip</strong> with zero race conditions.</p>
+
+  <pre><code>-- token_bucket.lua (atomic Redis Token Bucket)
+-- KEYS[1] = rate limit key, e.g. "rl:tb:{user:42}"
+-- ARGV[1] = capacity, ARGV[2] = refill_rate_per_sec, ARGV[3] = now_ms, ARGV[4] = cost
+local capacity    = tonumber(ARGV[1])
+local refill_rate = tonumber(ARGV[2])
+local now_ms      = tonumber(ARGV[3])
+local cost        = tonumber(ARGV[4])
+
+local data = redis.call("HMGET", KEYS[1], "tokens", "ts")
+local tokens = tonumber(data[1])
+local last_ts = tonumber(data[2])
+
+if tokens == nil then
+  tokens = capacity
+  last_ts = now_ms
+else
+  local elapsed_sec = math.max(0, (now_ms - last_ts) / 1000.0)
+  tokens = math.min(capacity, tokens + (elapsed_sec * refill_rate))
+  last_ts = now_ms
+end
+
+local allowed = 0
+local retry_after_ms = 0
+if tokens &gt;= cost then
+  tokens = tokens - cost
+  allowed = 1
+else
+  retry_after_ms = math.ceil(((cost - tokens) / refill_rate) * 1000)
+end
+
+redis.call("HMSET", KEYS[1], "tokens", tokens, "ts", last_ts)
+local ttl_sec = math.ceil((capacity / refill_rate) * 2)
+redis.call("EXPIRE", KEYS[1], ttl_sec)
+
+return { allowed, math.floor(tokens), retry_after_ms }</code></pre>
+
+  <div class="callout callout-warn">
+    <div class="callout-title">⚠️ Distributed Gotchas — Clock Skew &amp; Hot Keys</div>
+    <p><strong>1. Clock Skew:</strong> Passing app-server <code>System.currentTimeMillis()</code> can drift by hundreds of milliseconds between pods. For ultra-strict windows, call <code>redis.call("TIME")</code> inside the Lua script so every node shares Redis's clock.<br>
+    <strong>2. Redis Hot Keys &amp; Latency:</strong> At 200K RPS, hitting central Redis on every single request adds 1–2 ms and can bottleneck one Redis shard. Combine a <strong>local in-memory token bucket</strong> (syncing/batching every 100 ms to Redis) or use Envoy global rate-limit service with local fail-fast caps.</p>
+  </div>
+
+  <h3>Standard HTTP Rate Limit Response Headers</h3>
+  <p>Good APIs never reject clients silently. Return HTTP <code>429 Too Many Requests</code> with clear headers so SDKs can back off gracefully instead of hammering your servers:</p>
+  <pre><code>HTTP/1.1 429 Too Many Requests
+Content-Type: application/json
+X-RateLimit-Limit: 100
+X-RateLimit-Remaining: 0
+X-RateLimit-Reset: 1734900060
+Retry-After: 12
+
+{ "error": "rate_limit_exceeded", "message": "Retry after 12 seconds." }</code></pre>
+  <ul>
+    <li><code>X-RateLimit-Limit</code>: Total requests permitted in the window.</li>
+    <li><code>X-RateLimit-Remaining</code>: Remaining quota in the current window (lets smart clients throttle proactively!).</li>
+    <li><code>X-RateLimit-Reset</code>: Unix epoch second when the quota refills or resets.</li>
+    <li><code>Retry-After</code>: Seconds (or HTTP date) the client should wait before retrying.</li>
+  </ul>
+
+  <h3>Production Spring Boot Filter Example (Redis + Lua)</h3>
+  <pre><code>@Component
+public class RateLimitFilter extends OncePerRequestFilter {
+  private final StringRedisTemplate redis;
+  private final DefaultRedisScript&lt;List&gt; tokenBucketScript;
+
+  public RateLimitFilter(StringRedisTemplate redis, DefaultRedisScript&lt;List&gt; script) {
+    this.redis = redis;
+    this.tokenBucketScript = script;
+  }
+
+  @Override
+  protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res,
+      FilterChain chain) throws ServletException, IOException {
+    String clientKey = req.getHeader("X-User-Id") != null
+        ? "user:" + req.getHeader("X-User-Id")
+        : "ip:" + req.getRemoteAddr();
+    String redisKey = "rl:tb:{" + clientKey + "}:" + req.getRequestURI();
+
+    try {
+      List&lt;Long&gt; result = redis.execute(
+          tokenBucketScript,
+          List.of(redisKey),
+          "20", "5", String.valueOf(System.currentTimeMillis()), "1"
+      );
+      boolean allowed = result != null &amp;&amp; result.get(0) == 1L;
+      long remaining = result != null ? result.get(1) : 0L;
+      long retryAfterMs = result != null ? result.get(2) : 1000L;
+
+      res.setHeader("X-RateLimit-Limit", "20");
+      res.setHeader("X-RateLimit-Remaining", String.valueOf(remaining));
+
+      if (!allowed) {
+        long retrySec = Math.max(1L, (retryAfterMs + 999) / 1000);
+        res.setHeader("Retry-After", String.valueOf(retrySec));
+        res.setStatus(HttpStatus.TOO_MANY_REQUESTS.value());
+        res.setContentType("application/json");
+        res.getWriter().write("{\"error\":\"rate_limit_exceeded\"}");
+        return;
+      }
+    } catch (Exception ex) {
+      // Fail-open for general read APIs; switch to fail-closed for OTP/auth/payment!
+      logger.warn("Rate limiter unavailable, failing open for {}", redisKey, ex);
+    }
+    chain.doFilter(req, res);
+  }
+}</code></pre>
+</div>
+
+<h2 id="level-4-architect"><span class="level-tag level-4">Level 4 – Architect</span> Concurrency, Resilience &amp; Trade-Offs</h2>
+
+<div class="deep-dive-only">
+  <div class="grid-2">
+    <div class="card">
+      <h4 style="margin-top:0;">Fail-Open vs Fail-Closed</h4>
+      <p style="font-size:0.88rem;">If Redis crashes: <strong>Fail-Open</strong> lets traffic pass (choose for product browsing, public feeds — never break revenue over a guard outage). <strong>Fail-Closed</strong> blocks traffic with <code>503</code> (choose for OTP SMS, login, LLM billing, payment transfers where abuse costs real money).</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">Multi-Region Synchronization</h4>
+      <p style="font-size:0.88rem;">Never make synchronous cross-region Redis calls on every API request (+80–150 ms latency!). Instead, give each region its own Redis cluster with a <em>regional quota</em> or synchronize counters asynchronously using eventual-consistency CRDT gossip every 1–2 seconds.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">Soft Limits, Throttling &amp; Priority Shedding</h4>
+      <p style="font-size:0.88rem;">Rejecting everything abruptly hurts UX. Use <strong>tiered load shedding</strong>: when global CPU hits 80%, rate-limit analytics and recommendations first while keeping checkout and payments at 100% capacity.</p>
+    </div>
+    <div class="card">
+      <h4 style="margin-top:0;">Observability &amp; Shadow Mode</h4>
+      <p style="font-size:0.88rem;">Always roll out new limits in <strong>shadow (log-only) mode</strong> first to inspect false positives (e.g., corporate NAT IPs or partner webhooks). Alert on sudden spikes in <code>http_429_total</code> broken down by route and tenant tier.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="hld-rate-limiting">
+  <script type="application/json">
+    {
+      "title": "Rate Limiting Architecture Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A service uses a Fixed Window rate limiter set to 100 req/min. What is the maximum number of requests a malicious client can push through in a 2-second span?",
+          "options": [
+            "100 requests",
+            "150 requests",
+            "200 requests",
+            "Unlimited requests"
+          ],
+          "answer": 2,
+          "explanation": "The client sends 100 requests at the last second of Window 1 (e.g., 12:00:59) and 100 more at the first second of Window 2 (12:01:00), achieving a 2x boundary burst."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which algorithm gives O(1) memory per user while allowing short, controlled bursts AND enforcing a steady long-term average rate?",
+          "options": [
+            "Sliding Window Log",
+            "Token Bucket",
+            "Global Mutex Queue",
+            "IP Hash Routing"
+          ],
+          "answer": 1,
+          "explanation": "Token Bucket stores only (tokens, lastRefillTimestamp) per key — O(1) memory — allows bursts up to bucket capacity, and refills at a steady average rate."
+        },
+        {
+          "type": "Scenario",
+          "question": "Why should distributed Token Bucket updates in Redis run inside a Lua script instead of separate GET and SET calls from Spring Boot?",
+          "options": [
+            "Lua automatically compresses JSON payloads.",
+            "Lua runs atomically on Redis's single thread in one round-trip, eliminating read-modify-write race conditions across pods.",
+            "GET and SET are deprecated in Redis 7.",
+            "Lua encrypts client IP addresses automatically."
+          ],
+          "answer": 1,
+          "explanation": "Separate GET/SET calls allow concurrent pods to read the same stale token count and over-admit requests. A Lua script executes atomically in Redis."
+        },
+        {
+          "type": "True / False",
+          "question": "If the rate-limiter Redis cluster goes down, you should ALWAYS fail-closed for every endpoint in your e-commerce app.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Fail-open is usually better for non-critical reads/browsing so Redis outages don't cause total downtime; reserve fail-closed for abuse/cost-sensitive endpoints like OTP, login, and payments."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+<div class="card">
+  <ul>
+    <li>Always define rate limits across <strong>scope (user, IP, API, global)</strong>, <strong>algorithm</strong>, <strong>storage atomicity (Redis Lua)</strong>, and <strong>failure policy (fail-open vs fail-closed)</strong>.</li>
+    <li>Default to <strong>Token Bucket</strong> for APIs allowing natural bursts, <strong>Sliding Window Counter</strong> for memory-efficient gateways, and <strong>Leaky Bucket</strong> for strict downstream shaping.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/hld/file-object-storage">File &amp; Object Storage Architecture →</a></li>
+  </ul>
+</div>

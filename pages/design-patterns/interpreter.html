@@ -1,0 +1,547 @@
+<!-- Phase 4 Design Patterns: Interpreter -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Interpreter — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Intent (GoF):</strong> Given a simple language, define a representation for its grammar along with an interpreter (AST) that evaluates sentences in that language.</li>
+      <li><strong>Core Building Blocks:</strong> <strong>Context</strong> (input variables/facts), <strong>AbstractExpression</strong> (<code>interpret(ctx)</code>), <strong>TerminalExpression</strong> (leaf literals/predicates), and <strong>NonTerminalExpression</strong> (combinators like <code>AND</code>, <code>OR</code>, <code>NOT</code>).</li>
+      <li><strong>Sweet Spot:</strong> Tiny, stable rule engines — feature-flag conditions, promotion eligibility rules, simple boolean filters.</li>
+      <li><strong>When to STOP &amp; Use a Real Parser:</strong> Complex grammars, operator precedence, rich error messages with line/column numbers, loops, or high throughput — reach for <strong>ANTLR</strong>, <strong>SpEL</strong>, <strong>CEL (Common Expression Language)</strong>, or <strong>Janino/bytecode compilation</strong> instead!</li>
+      <li><strong>Classic GoF Warning:</strong> One class per grammar rule scales poorly once a grammar has more than ~10–15 rules.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Model a simple grammar as an Abstract Syntax Tree (AST) of <strong>Terminal</strong> and <strong>Non-Terminal</strong> expressions.</li>
+    <li>Implement a clean, composable Java 17 rule evaluator using sealed interfaces and records.</li>
+    <li>Identify the exact boundary where hand-rolled Interpreter hits a wall and a real parser/compiler (ANTLR, SpEL, CEL) is the right engineering choice.</li>
+    <li>Relate Interpreter cleanly to <strong>Composite</strong> and <strong>Visitor</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="intro">1. Introduction — Evaluating Small Domain Rules as Objects</h2>
+
+<div class="deep-dive-only">
+  <p>Many enterprise systems need lightweight configurable rules that non-engineers or product configs can combine: <em>"Apply free shipping if <code>(tier == VIP OR orderTotal &gt;= 100) AND NOT isHazmat</code>"</em>. Hard-coding every boolean combination in Java creates an explosion of <code>if/else</code> branches, yet embedding arbitrary Java code at runtime is a security nightmare.</p>
+
+  <p>The <strong>Interpreter Pattern</strong> represents a tiny domain-specific language (DSL) as a tree of expression objects—an Abstract Syntax Tree (AST). Each grammar rule becomes a class implementing <code>interpret(context)</code>. Leaf nodes (<strong>terminal expressions</strong>) read facts from the context; branch nodes (<strong>non-terminal expressions</strong>) recursively combine child expressions with operators like <code>AND</code>, <code>OR</code>, and <code>NOT</code>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🎵 Real-World Analogy — Reading Musical Notation</div>
+    <p>A sheet of music is a tiny, structured language. Individual notes (<code>C4</code>, <code>E4</code>, <code>G4</code>) are <em>terminal expressions</em>—each maps directly to a concrete pitch. Symbols like a <em>repeat bar</em>, <em>chord bracket</em>, or <em>crescendo</em> are <em>non-terminal expressions</em> that combine and modify the notes inside them. A musician interprets the sheet by reading those symbols in context and producing sound.</p>
+  </div>
+</div>
+
+<h2 id="problem-statement">2. Problem Statement</h2>
+
+<div class="deep-dive-only">
+  <p>Your e-commerce checkout team wants configurable promotion eligibility rules for dozens of marketing campaigns. Examples include:</p>
+  <ul>
+    <li><code>tier == "VIP" AND total &gt;= 50</code></li>
+    <li><code>(country == "US" OR country == "CA") AND NOT hazmat</code></li>
+  </ul>
+  <p>Without a structured rule representation, developers either write a new Java subclass per campaign combination (unmaintainable!) or evaluate raw strings with fragile <code>String.contains()</code> hacks that break as soon as parentheses appear.</p>
+</div>
+
+<h2 id="before-naive">3. Before — Hard-Coded String / Flag Soup</h2>
+
+<div class="deep-dive-only">
+  <p>Here is the brittle naive approach teams often regret two sprints later:</p>
+  <pre><code class="language-java">public class NaivePromoEvaluator {
+    public boolean isEligible(String ruleName, String tier, double total, String country, boolean hazmat) {
+        if ("VIP_FREE_SHIP".equals(ruleName)) {
+            return "VIP".equals(tier) &amp;&amp; total &gt;= 50.0;
+        } else if ("NORTH_AMERICA_SAFE".equals(ruleName)) {
+            return ("US".equals(country) || "CA".equals(country)) &amp;&amp; !hazmat;
+        } else if ("VIP_OR_BIG_CART".equals(ruleName)) {
+            return ("VIP".equals(tier) || total &gt;= 100.0) &amp;&amp; !hazmat;
+        }
+        return false; // Every new campaign forces a code deploy!
+    }
+}</code></pre>
+  <p>Every new marketing combination requires changing Java code, running CI, and redeploying checkout—even though the underlying vocabulary (<code>tier</code>, <code>total</code>, <code>country</code>, <code>AND</code>, <code>OR</code>, <code>NOT</code>) never changed.</p>
+</div>
+
+<h2 id="understanding-pattern">4. Understanding the Pattern — Grammar &amp; AST</h2>
+
+<div class="deep-dive-only">
+  <p>First, write down the tiny grammar explicitly in BNF-like form:</p>
+  <pre><code class="language-text">expr     ::= orExpr
+orExpr   ::= andExpr ( "OR" andExpr )*
+andExpr  ::= notExpr ( "AND" notExpr )*
+notExpr  ::= "NOT" notExpr | primary
+primary  ::= "tier == VALUE" | "country == VALUE" | "total &gt;= NUMBER" | "isHazmat"</code></pre>
+  <p>Every node in the AST implements a single sealed interface <code>Expression</code> with <code>boolean interpret(OrderContext ctx)</code>. Evaluating the root node recursively evaluates its children against the order context and returns <code>true</code> or <code>false</code>. Notice how we can also add a <code>describe()</code> method (or Java 17 pattern-matching switch) to render the rule back into readable text for audit logs.</p>
+</div>
+
+<h2 id="participants">5. Participants &amp; Roles</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Role</th>
+        <th>Class in Our Example</th>
+        <th>Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>AbstractExpression</strong></td>
+        <td><code>Expression</code> (sealed interface)</td>
+        <td>Declares <code>interpret(OrderContext)</code> shared by every node in the grammar tree.</td>
+      </tr>
+      <tr>
+        <td><strong>TerminalExpression</strong></td>
+        <td><code>TierEquals</code>, <code>CountryEquals</code>, <code>MinTotal</code>, <code>IsHazmat</code></td>
+        <td>Leaf rules that inspect concrete fields of <code>OrderContext</code> directly.</td>
+      </tr>
+      <tr>
+        <td><strong>NonTerminalExpression</strong></td>
+        <td><code>AndExpr</code>, <code>OrExpr</code>, <code>NotExpr</code></td>
+        <td>Composite boolean combinators holding one or two child <code>Expression</code> nodes.</td>
+      </tr>
+      <tr>
+        <td><strong>Context</strong></td>
+        <td><code>OrderContext</code></td>
+        <td>Immutable Java 17 <code>record</code> holding the facts being evaluated.</td>
+      </tr>
+      <tr>
+        <td><strong>Client</strong></td>
+        <td><code>InterpreterDemo</code></td>
+        <td>Assembles the AST (manually or via a small builder/parser) and evaluates it against orders.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-diagram">6. Interactive UML Class Diagram</h2>
+
+<div data-widget="uml-class-inspector">
+  <script type="application/json">
+    {
+      "title": "Interpreter Pattern — Promotion Rule Evaluator AST",
+      "subtitle": "Click any expression node to inspect its role in the grammar",
+      "classes": [
+        {
+          "id": "expr",
+          "name": "Expression",
+          "stereotype": "interface",
+          "layer": "interface",
+          "attributes": [],
+          "methods": ["+interpret(ctx: OrderContext): boolean"],
+          "responsibility": "Sealed root contract implemented by all terminal and non-terminal grammar nodes."
+        },
+        {
+          "id": "and",
+          "name": "AndExpr",
+          "stereotype": "record",
+          "layer": "service",
+          "attributes": ["+left: Expression", "+right: Expression"],
+          "methods": ["+interpret(ctx: OrderContext): boolean"],
+          "responsibility": "Non-terminal node returning left && right with short-circuit evaluation."
+        },
+        {
+          "id": "or",
+          "name": "OrExpr",
+          "stereotype": "record",
+          "layer": "service",
+          "attributes": ["+left: Expression", "+right: Expression"],
+          "methods": ["+interpret(ctx: OrderContext): boolean"],
+          "responsibility": "Non-terminal node returning left || right with short-circuit evaluation."
+        },
+        {
+          "id": "not",
+          "name": "NotExpr",
+          "stereotype": "record",
+          "layer": "service",
+          "attributes": ["+inner: Expression"],
+          "methods": ["+interpret(ctx: OrderContext): boolean"],
+          "responsibility": "Non-terminal unary node negating its child expression."
+        },
+        {
+          "id": "tier",
+          "name": "TierEquals",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+expected: String"],
+          "methods": ["+interpret(ctx: OrderContext): boolean"],
+          "responsibility": "Terminal leaf checking customer loyalty tier."
+        },
+        {
+          "id": "total",
+          "name": "MinTotal",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+threshold: double"],
+          "methods": ["+interpret(ctx: OrderContext): boolean"],
+          "responsibility": "Terminal leaf checking whether cart total meets threshold."
+        },
+        {
+          "id": "ctx",
+          "name": "OrderContext",
+          "stereotype": "record",
+          "layer": "entity",
+          "attributes": ["+tier: String", "+country: String", "+total: double", "+hazmat: boolean"],
+          "methods": [],
+          "responsibility": "Immutable fact context passed down during recursive AST evaluation."
+        }
+      ],
+      "relations": [
+        { "from": "and", "to": "expr", "type": "implements" },
+        { "from": "or", "to": "expr", "type": "implements" },
+        { "from": "not", "to": "expr", "type": "implements" },
+        { "from": "tier", "to": "expr", "type": "implements" },
+        { "from": "total", "to": "expr", "type": "implements" },
+        { "from": "and", "to": "expr", "type": "aggregation", "label": "children" },
+        { "from": "or", "to": "expr", "type": "aggregation", "label": "children" },
+        { "from": "not", "to": "expr", "type": "aggregation", "label": "inner" },
+        { "from": "expr", "to": "ctx", "type": "dependency", "label": "evaluates" }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="execution-flow">7. Execution Flow — Recursive AST Evaluation</h2>
+
+<div class="deep-dive-only">
+  <p>Consider the rule <code>(tier == "VIP" OR total &gt;= 100) AND NOT hazmat</code>. It forms a binary tree with <code>AndExpr</code> at the root:</p>
+  <pre><code class="language-text">            AndExpr
+           /       \
+       OrExpr     NotExpr
+      /     \        |
+TierEquals  MinTotal IsHazmat
+  ("VIP")    (100)</code></pre>
+  <ol>
+    <li><code>AndExpr.interpret(ctx)</code> calls <code>left.interpret(ctx)</code> (<code>OrExpr</code>).</li>
+    <li><code>OrExpr</code> checks <code>TierEquals("VIP")</code>. Because Java's <code>||</code> short-circuits, if the shopper is already VIP, <code>MinTotal(100)</code> is skipped!</li>
+    <li>If the left side is <code>true</code>, <code>AndExpr</code> evaluates <code>NotExpr(IsHazmat)</code>. If the order contains hazardous materials, it returns <code>false</code>.</li>
+  </ol>
+</div>
+
+<h2 id="implementation">8. Complete Java 17 Implementation</h2>
+
+<pre><code class="language-java">import java.util.Objects;
+
+public class InterpreterDemo {
+
+    // Context holding the facts evaluated by the rule tree
+    record OrderContext(String tier, String country, double total, boolean hazmat) {}
+
+    // Sealed AbstractExpression enables exhaustive pattern matching later
+    sealed interface Expression
+        permits TierEquals, CountryEquals, MinTotal, IsHazmat, AndExpr, OrExpr, NotExpr {
+        boolean interpret(OrderContext ctx);
+    }
+
+    // --- Terminal Expressions (Leaves) ---
+    record TierEquals(String expected) implements Expression {
+        TierEquals { Objects.requireNonNull(expected); }
+        @Override public boolean interpret(OrderContext ctx) {
+            return expected.equalsIgnoreCase(ctx.tier());
+        }
+    }
+
+    record CountryEquals(String expected) implements Expression {
+        CountryEquals { Objects.requireNonNull(expected); }
+        @Override public boolean interpret(OrderContext ctx) {
+            return expected.equalsIgnoreCase(ctx.country());
+        }
+    }
+
+    record MinTotal(double threshold) implements Expression {
+        @Override public boolean interpret(OrderContext ctx) {
+            return ctx.total() &gt;= threshold;
+        }
+    }
+
+    record IsHazmat() implements Expression {
+        @Override public boolean interpret(OrderContext ctx) {
+            return ctx.hazmat();
+        }
+    }
+
+    // --- Non-Terminal Expressions (Combinators) ---
+    record AndExpr(Expression left, Expression right) implements Expression {
+        @Override public boolean interpret(OrderContext ctx) {
+            return left.interpret(ctx) &amp;&amp; right.interpret(ctx);
+        }
+    }
+
+    record OrExpr(Expression left, Expression right) implements Expression {
+        @Override public boolean interpret(OrderContext ctx) {
+            return left.interpret(ctx) || right.interpret(ctx);
+        }
+    }
+
+    record NotExpr(Expression inner) implements Expression {
+        @Override public boolean interpret(OrderContext ctx) {
+            return !inner.interpret(ctx);
+        }
+    }
+
+    // Human-readable renderer (keeps formatting out of core interpret logic)
+    static String describe(Expression expr) {
+        if (expr instanceof TierEquals t) return "tier == \"" + t.expected() + "\"";
+        if (expr instanceof CountryEquals c) return "country == \"" + c.expected() + "\"";
+        if (expr instanceof MinTotal m) return "total &gt;= " + m.threshold();
+        if (expr instanceof IsHazmat) return "hazmat";
+        if (expr instanceof NotExpr n) return "NOT (" + describe(n.inner()) + ")";
+        if (expr instanceof AndExpr a) return "(" + describe(a.left()) + " AND " + describe(a.right()) + ")";
+        if (expr instanceof OrExpr o) return "(" + describe(o.left()) + " OR " + describe(o.right()) + ")";
+        throw new IllegalStateException("Unexpected expression: " + expr);
+    }
+
+    public static void main(String[] args) {
+        // Rule: (tier == "VIP" OR total &gt;= 100) AND NOT hazmat
+        Expression freeShippingRule = new AndExpr(
+            new OrExpr(new TierEquals("VIP"), new MinTotal(100.0)),
+            new NotExpr(new IsHazmat())
+        );
+
+        System.out.println("Rule: " + describe(freeShippingRule));
+
+        OrderContext[] orders = {
+            new OrderContext("VIP", "US", 25.0, false),
+            new OrderContext("STD", "US", 140.0, false),
+            new OrderContext("VIP", "US", 200.0, true),
+            new OrderContext("STD", "CA", 40.0, false)
+        };
+
+        for (OrderContext order : orders) {
+            boolean ok = freeShippingRule.interpret(order);
+            System.out.println("  " + order + " -&gt; eligible=" + ok);
+        }
+    }
+}</code></pre>
+
+<h3>Expected Output</h3>
+<pre><code class="language-text">Rule: ((tier == "VIP" OR total &gt;= 100.0) AND NOT (hazmat))
+  OrderContext[tier=VIP, country=US, total=25.0, hazmat=false] -&gt; eligible=true
+  OrderContext[tier=STD, country=US, total=140.0, hazmat=false] -&gt; eligible=true
+  OrderContext[tier=VIP, country=US, total=200.0, hazmat=true] -&gt; eligible=false
+  OrderContext[tier=STD, country=US, total=40.0, hazmat=false] -&gt; eligible=false</code></pre>
+
+<h2 id="walkthrough">9. Code Walkthrough</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Java 17 <code>sealed interface</code> + <code>record</code>:</strong> Makes every AST node immutable, value-comparable, and thread-safe so one compiled rule tree can be shared across thousands of checkout threads simultaneously.</li>
+    <li><strong>Notice what is <em>missing</em>:</strong> We intentionally did <em>not</em> write a hand-rolled string lexer/tokenizer here. Note the critical distinction: the GoF Interpreter pattern defines the <em>AST and evaluation</em>—parsing raw user text into that AST is a separate concern!</li>
+    <li><strong>Adding operations cleanly:</strong> Helper functions like <code>describe(Expression)</code> inspect the tree externally rather than bloating every record with formatting, validation, and SQL-export methods.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Critical Engineering Reality Check: When a Real Parser/Compiler Beats Interpreter</div>
+  <p>Of all 23 GoF patterns, <strong>Interpreter is the most frequently over-engineered</strong>. Stop and use a mature parser/expression engine instead of hand-rolling Interpreter whenever:</p>
+  <ul>
+    <li>Your grammar exceeds <strong>~10–15 rules</strong> or needs arithmetic precedence, function calls, arrays, or loops.</li>
+    <li>Users type free-form rule text and need <strong>accurate syntax error messages</strong> with line/column numbers.</li>
+    <li>You evaluate rules millions of times per second and need <strong>bytecode compilation / JIT</strong> rather than virtual recursion overhead.</li>
+  </ul>
+  <p><strong>Production Java alternatives:</strong> <strong>ANTLR 4</strong> (custom DSLs with generated lexers/parsers), <strong>Spring Expression Language (SpEL)</strong> (already built into Spring Boot), <strong>CEL (Common Expression Language)</strong> (safe, non-Turing-complete rule evaluation used by Google Cloud &amp; Kubernetes), or <strong>JEXL / Drools</strong> for complex business rule sets.</p>
+</div>
+
+<h2 id="after-vs-before">10. After vs Before Comparison</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Before (Hard-Coded <code>if/else</code>)</th>
+        <th>After (Interpreter AST)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>New rule combination</strong></td>
+        <td>Add a new Java branch and redeploy</td>
+        <td>Compose existing terminal/non-terminal nodes dynamically</td>
+      </tr>
+      <tr>
+        <td><strong>Auditability</strong></td>
+        <td>Buried inside compiled code</td>
+        <td>Can be rendered directly via <code>describe(expr)</code></td>
+      </tr>
+      <tr>
+        <td><strong>Testability</strong></td>
+        <td>Must invoke giant evaluator method</td>
+        <td>Test each leaf and combinator independently</td>
+      </tr>
+      <tr>
+        <td><strong>Scalability for complex DSLs</strong></td>
+        <td>Poor</td>
+        <td>Also poor — switch to ANTLR, SpEL, or CEL!</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="solid">11. SOLID Principles Alignment</h2>
+
+<ul>
+  <li><strong>Single Responsibility (SRP):</strong> Each grammar rule lives in its own focused record.</li>
+  <li><strong>Open/Closed (OCP):</strong> Adding a new leaf condition (e.g., <code>CouponCodeEquals</code>) requires adding a record without editing <code>AndExpr</code>, <code>OrExpr</code>, or <code>NotExpr</code>.</li>
+</ul>
+
+<h2 id="real-world">12. Real-World Applications</h2>
+
+<ul>
+  <li><strong>Java <code>java.util.regex.Pattern</code>:</strong> Compiles regular expression grammar into an internal node structure evaluated against input strings.</li>
+  <li><strong>Spring Expression Language (SpEL):</strong> Uses an AST of expression nodes to evaluate <code>@Value("#{...}")</code> and <code>@PreAuthorize(...)</code> annotations.</li>
+  <li><strong><code>javax.sql</code> / JPA Criteria API:</strong> Models SQL predicates (<code>cb.and(...)</code>, <code>cb.or(...)</code>, <code>cb.greaterThan(...)</code>) as composable expression trees.</li>
+  <li><strong>Feature Flag &amp; Policy Engines:</strong> Simple boolean targeting rules (region, plan tier, percentage rollout).</li>
+</ul>
+
+<h2 id="pros-cons">13. Pros &amp; Cons</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-emerald);">✓ Pros</h3>
+    <ul>
+      <li>Clean, direct mapping from a small BNF grammar to Java types.</li>
+      <li>Composable, immutable ASTs are thread-safe and easy to unit-test.</li>
+      <li>Great foundation for simple boolean eligibility/filter engines.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0; color:var(--accent-amber);">✗ Cons</h3>
+    <ul>
+      <li>Class explosion for large grammars (10–15+ rules).</li>
+      <li>Poor fit for complex syntax error reporting or operator precedence.</li>
+      <li>Recursive AST walking is slower than compiled bytecode.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="when-to-use">14. When to Use vs. When to Avoid</h2>
+
+<ul>
+  <li><strong>Use Interpreter when:</strong> the grammar is tiny, stable, mostly boolean/predicate-based, and rules are assembled from trusted configuration or fluent builders.</li>
+  <li><strong>Avoid Interpreter when:</strong> users author arbitrary scripts, grammar evolves frequently, or high throughput/rich diagnostics matter — reach for <strong>ANTLR</strong>, <strong>CEL</strong>, or <strong>SpEL</strong>.</li>
+</ul>
+
+<h2 id="related-patterns">15. Related Patterns</h2>
+
+<ul>
+  <li><a href="#/chapter/design-patterns/composite">Composite</a>: An Interpreter AST is structurally a specialized Composite tree with domain evaluation semantics.</li>
+  <li><a href="#/chapter/design-patterns/visitor">Visitor</a>: Useful when you want to add many operations (evaluate, type-check, optimize, serialize to SQL) over the AST without editing every node class.</li>
+  <li><a href="#/chapter/design-patterns/flyweight">Flyweight</a>: Shares repeated terminal symbols (like common string literals) to shrink AST memory usage.</li>
+</ul>
+
+<h2 id="interview-qa">16. Interview Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is Interpreter rarely recommended for full-featured query languages or scripting DSLs?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because each grammar rule maps to a class, large grammars suffer severe class explosion, tricky precedence bugs, poor syntax error reporting, and slower recursive execution. Production systems use parser generators like <strong>ANTLR 4</strong> or safe sandboxed evaluators like <strong>CEL</strong> and <strong>SpEL</strong>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does Interpreter relate to Composite?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Structurally, they are nearly identical: Terminal expressions are <em>Leaves</em>, and Non-Terminal expressions are <em>Composites</em> containing child expressions. The difference is <strong>intent</strong>: Composite models part-whole hierarchies, whereas Interpreter explicitly represents and evaluates sentences of a formal grammar.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How can you evaluate untrusted user rules safely without remote code execution (RCE)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A constrained Interpreter AST (or CEL) only allows explicitly whitelisted terminal predicates and boolean combinators — no reflection, no arbitrary method calls, no loops, and no filesystem/network access. By contrast, raw SpEL evaluation on untrusted input can lead to RCE unless restricted with <code>SimpleEvaluationContext</code>.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">17. Knowledge Check Quiz</h2>
+
+<div data-quiz-id="dp-interpreter">
+  <script type="application/json">
+    {
+      "title": "Interpreter Pattern Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In the Interpreter pattern, what is the role of a Non-Terminal Expression such as AndExpr or OrExpr?",
+          "options": [
+            "It stores the raw input variables for the entire program.",
+            "It combines one or more child Expression nodes recursively according to a grammar rule.",
+            "It replaces the need for a Context object.",
+            "It compiles Java source code into .class bytecode."
+          ],
+          "answer": 1,
+          "explanation": "Non-terminal expressions represent composite grammar rules that delegate evaluation to child expressions and combine their results."
+        },
+        {
+          "type": "True / False",
+          "question": "The Interpreter pattern is usually the best choice for building a full SQL parser with 80+ grammar rules and detailed line/column error messages.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Large grammars become unmaintainable with hand-rolled Interpreter classes; use a real parser generator such as ANTLR 4."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your Spring Boot service needs to safely evaluate simple boolean promotion rules written by non-engineers without allowing arbitrary Java method execution. Which option is safest?",
+          "options": [
+            "Pass the string directly to a full StandardEvaluationContext in SpEL.",
+            "Use a strictly whitelisted Interpreter AST or a non-Turing-complete engine like CEL.",
+            "Compile the user string with javax.tools.JavaCompiler at runtime.",
+            "Use Runtime.getRuntime().exec()."
+          ],
+          "answer": 1,
+          "explanation": "Whitelisted AST nodes or CEL prevent reflection and arbitrary code execution, eliminating RCE risk."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which GoF pattern pairs best with Interpreter when you need to add multiple operations (evaluate, describe, optimize, convert to SQL) without modifying every expression record?",
+          "options": [
+            "Singleton",
+            "Visitor",
+            "Prototype",
+            "Bridge"
+          ],
+          "answer": 1,
+          "explanation": "Visitor cleanly separates new tree-traversal operations from the AST node classes themselves."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="practice-exercise">18. Practice Exercise</h2>
+
+<div class="card">
+  <p>Extend the rule evaluator above with a <strong>safe nesting-depth guard</strong> and a new terminal predicate:</p>
+  <ol>
+    <li>Add <code>record InCountries(Set&lt;String&gt; allowed) implements Expression</code> to the <code>sealed interface Expression</code> permits list.</li>
+    <li>Write a helper <code>int depth(Expression expr)</code> and reject any rule tree deeper than <code>10</code> levels to protect against stack overflow from overly nested configs.</li>
+    <li>Express the rule <code>country IN {US, CA, UK} AND total &gt;= 75</code> and verify it against sample orders.</li>
+  </ol>
+</div>
+
+<h2 id="summary">19. Key Takeaways &amp; Next Lesson</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>Interpreter</strong> maps a small grammar into an immutable AST of Terminal (leaf) and Non-Terminal (combinator) expressions.</li>
+    <li>Know its limits: once a grammar grows past ~10–15 rules or needs great syntax errors and speed, switch to <strong>ANTLR</strong>, <strong>CEL</strong>, or <strong>SpEL</strong>.</li>
+    <li>Pair with <strong>Visitor</strong> when adding multiple AST passes (render, validate, optimize, translate to SQL).</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/design-patterns/composite">Composite</a> · <a href="#/chapter/design-patterns/visitor">Visitor</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/design-patterns/iterator">Behavioral: Iterator →</a></li>
+  </ul>
+</div>

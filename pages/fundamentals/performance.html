@@ -1,0 +1,280 @@
+<!-- Fundamentals Chapter 11: Performance -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Performance — Quick Revision Sheet</h2>
+    <ul>
+      <li><strong>Holistic Meaning:</strong> How efficiently a system turns hardware resources (CPU, RAM, disk I/O, network) into completed work—measured jointly by <strong>latency</strong> (how fast one request finishes) and <strong>throughput</strong> (how many finish per second).</li>
+      <li><strong>Golden Rule:</strong> <em>Measure before optimizing!</em> Profile real bottlenecks (USE/RED methods); never guess.</li>
+      <li><strong>USE Method (Resources):</strong> <em>Utilization</em>, <em>Saturation</em>, <em>Errors</em> — for CPU, memory, disk, NIC.</li>
+      <li><strong>RED Method (Services):</strong> <em>Rate</em> (RPS), <em>Errors</em>, <em>Duration</em> (latency percentiles) — for APIs.</li>
+      <li><strong>Order-of-Magnitude Numbers:</strong> L1 cache (~1 ns) → RAM (~100 ns) → NVMe SSD (~100 µs) → Intra-AZ network (~0.5 ms) → Cross-region (~50–150 ms).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Define system performance rigorously across latency, throughput, and resource efficiency.</li>
+    <li>Use latency orders of magnitude ("numbers every engineer should know") to spot slow designs instantly.</li>
+    <li>Apply the <strong>RED</strong> and <strong>USE</strong> frameworks to diagnose real CPU, memory, disk, and network bottlenecks.</li>
+    <li>Target the dominant bottleneck first instead of wasting sprints on micro-optimizations.</li>
+  </ul>
+</div>
+
+<h2 id="introduction"><span class="level-tag level-1">Level 1 – Beginner</span> Introduction: Speed Matters More Than People Think</h2>
+<div class="deep-dive-only">
+  <p>A slow website doesn't just feel annoying—it directly bleeds revenue, battery life, and cloud budget. Studies from major e-commerce and search platforms repeatedly show that even a few hundred extra milliseconds measurably reduce conversions and engagement. Worse, inefficient code wastes CPU cycles and forces companies to buy twice as many cloud servers as necessary.</p>
+  <p><strong>Performance</strong> describes how quickly and efficiently a system executes work for a given set of resources. It acts as the umbrella uniting two distinct metrics you'll master in the next two chapters: <strong>latency</strong> (time per request) and <strong>throughput</strong> (requests completed per second).</p>
+
+  <h2 id="beginner-explanation">Beginner Explanation</h2>
+  <p>Think of performance like asking two questions about a delivery service: <em>"How fast does my hot pizza reach my door?"</em> (latency) and <em>"How many pizzas can the branch deliver every hour?"</em> (throughput)—plus <em>"How much gas and kitchen staff did it take?"</em> (resource efficiency).</p>
+  <p>Every request consumes four finite hardware resources: <strong>CPU</strong> (math, JSON parsing, encryption), <strong>Memory (RAM)</strong> (objects, caches, OS page cache), <strong>Disk I/O</strong> (database reads/writes, logs), and <strong>Network</strong> (bandwidth and round-trip distance). Whichever one hits its ceiling first becomes your <strong>bottleneck</strong>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🛍️ Real-World Analogy — Online Shopping Warehouse Checkout</div>
+    <p>Suppose customers wait 8 minutes to check out at a physical store. Buying a faster barcode scanner (CPU optimization) saves 0.5 seconds if cashiers are actually spending 7 minutes walking to the back room for price tags (unindexed disk I/O / remote network call). Smart store managers time each step with a stopwatch first, put popular items near the register (caching), and eliminate wasted walking trips (batching).</p>
+  </div>
+</div>
+
+<h2 id="technical-explanation"><span class="level-tag level-2">Level 2 – Technical</span> Diagnosing Bottlenecks With RED, USE &amp; Latency Physics</h2>
+<div class="deep-dive-only">
+  <p>Stop guessing why an endpoint feels sluggish! Two industry-standard frameworks tell you exactly where to look:</p>
+  <ul>
+    <li><strong>RED Method (User-Facing Services):</strong> Watch <em>Rate</em> (requests/sec), <em>Errors</em> (failed fraction), and <em>Duration</em> (P50/P95/P99 latency histogram). RED detects <em>that</em> users hurt.</li>
+    <li><strong>USE Method (Hardware Resources):</strong> For every CPU, RAM, disk, and NIC, check <em>Utilization</em> (% busy), <em>Saturation</em> (queue depth waiting!), and <em>Errors</em> (dropped packets, OOM kills, disk retries). USE pinpoints <em>which</em> resource broke.</li>
+  </ul>
+  <p><strong>Internal Physics — Why Network &amp; Disk Dominate:</strong> Accessing RAM takes ~100 nanoseconds. Reading sequentially from NVMe takes tens of microseconds. Making a single cross-AZ database round-trip takes ~0.5–1 millisecond—roughly <strong>10,000× slower than RAM</strong>! Making 50 sequential queries in a loop (the infamous <em>N+1 query bug</em>) turns a 5 ms page into a 50+ ms drag—or 500+ ms under load.</p>
+
+  <h2 id="internal-working">Internal Working: The 5-Step Performance Investigation Loop</h2>
+  <ol>
+    <li><strong>Establish Baseline &amp; Target:</strong> Record exact P50/P95/P99 latency, RPS, CPU/mem, and payload size under realistic load.</li>
+    <li><strong>Decompose End-to-End Time:</strong> Use distributed tracing spans (e.g., OpenTelemetry) to separate DNS/TLS, gateway queue, app CPU, DB queries, and external API calls.</li>
+    <li><strong>Profile the Dominant Span:</strong> Run flame graphs (CPU/allocations) for hot code or <code>EXPLAIN ANALYZE</code> for slow SQL plans.</li>
+    <li><strong>Apply One Targeted Fix:</strong> Add a covering index, batch N+1 calls, cache immutable lookups, stream large payloads, or trim unnecessary JSON fields.</li>
+    <li><strong>Re-Measure Under Load:</strong> Verify improvement and confirm the bottleneck didn't simply shift somewhere worse (e.g., fixing app CPU now saturating DB writes).</li>
+  </ol>
+</div>
+
+<h2 id="architecture-diagram">Visual Reference: Hardware Latency Scale &amp; Request Span Breakdown</h2>
+<div class="interactive-lab">
+  <div class="lab-body">
+    <div class="lab-canvas">
+      <svg viewBox="0 0 820 270" width="100%" role="img" aria-label="Horizontal bar chart comparing hardware and network latency orders of magnitude from L1 cache nanoseconds to cross-region milliseconds" style="max-width:820px; height:auto; display:block; margin:0 auto; font-family:system-ui,-apple-system,sans-serif;">
+        <rect x="12" y="12" width="796" height="246" rx="14" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+        <text x="32" y="38" fill="var(--text-muted)" font-size="12" font-weight="600">APPROXIMATE LATENCY ORDERS OF MAGNITUDE (LOGARITHMIC SCALE — NOT LINEAR!)</text>
+
+        <!-- Rows -->
+        <text x="200" y="76" text-anchor="end" fill="var(--text-primary)" font-size="12" font-weight="600">L1 CPU Cache Ref</text>
+        <rect x="216" y="61" width="22" height="22" rx="4" fill="var(--accent-emerald)"/>
+        <text x="248" y="76" fill="var(--text-muted)" font-size="11.5">~1 ns (Instant)</text>
+
+        <text x="200" y="109" text-anchor="end" fill="var(--text-primary)" font-size="12" font-weight="600">Main Memory (RAM)</text>
+        <rect x="216" y="94" width="110" height="22" rx="4" fill="var(--accent-emerald)"/>
+        <text x="336" y="109" fill="var(--text-muted)" font-size="11.5">~100 ns (100× L1)</text>
+
+        <text x="200" y="142" text-anchor="end" fill="var(--text-primary)" font-size="12" font-weight="600">NVMe SSD Random Read</text>
+        <rect x="216" y="127" width="235" height="22" rx="4" fill="var(--accent-cyan)"/>
+        <text x="461" y="142" fill="var(--text-muted)" font-size="11.5">~100 µs (1,000× RAM)</text>
+
+        <text x="200" y="175" text-anchor="end" fill="var(--text-primary)" font-size="12" font-weight="600">Intra-AZ Network RTT</text>
+        <rect x="216" y="160" width="335" height="22" rx="4" fill="var(--accent-amber)"/>
+        <text x="561" y="175" fill="var(--text-muted)" font-size="11.5">~0.5–1 ms (10,000× RAM)</text>
+
+        <text x="200" y="208" text-anchor="end" fill="var(--text-primary)" font-size="12" font-weight="600">Cross-Region RTT (US→EU)</text>
+        <rect x="216" y="193" width="490" height="22" rx="4" fill="var(--accent-rose)"/>
+        <text x="716" y="208" fill="var(--text-muted)" font-size="11.5">~80–150 ms</text>
+
+        <text x="410" y="242" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="600">Design Lesson: Eliminating ONE redundant cross-region round-trip beats optimizing 10,000 lines of CPU math!</text>
+      </svg>
+    </div>
+  </div>
+</div>
+
+<h2 id="real-world-examples"><span class="level-tag level-3">Level 3 – Practical</span> Fixing the N+1 Query Performance Killer in Java / JPA</h2>
+<div class="deep-dive-only">
+  <p>The single most common Spring Boot performance bug is lazy-loading child rows inside a loop—sending 1 query for 50 orders plus 50 extra round-trips for line items. Fetch them in one batch query or join fetch:</p>
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java</span><span>OrderReadRepository.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>public interface OrderReadRepository extends JpaRepository&lt;Order, Long&gt; {
+
+    // BAD (implicit N+1): calling order.getItems() in a loop fires 51 DB round-trips!
+    // GOOD: fetch orders AND items together in ONE SQL query (watch pagination caveats!)
+    @Query("""
+        SELECT DISTINCT o FROM Order o
+          LEFT JOIN FETCH o.items
+         WHERE o.userId = :userId
+         ORDER BY o.createdAt DESC
+        """)
+    List&lt;Order&gt; findRecentWithItems(@Param("userId") Long userId);
+}</code></pre>
+  </div>
+  <p><strong>Pagination tip:</strong> Combining <code>JOIN FETCH</code> on a collection with SQL <code>LIMIT</code> makes Hibernate load rows into memory to paginate! Instead, fetch the page of Order IDs first, then run a second batched <code>WHERE o.id IN (:ids)</code> query—2 total round-trips instead of N+1.</p>
+</div>
+
+<h2 id="trade-offs">Comparisons: Common Performance Bottlenecks &amp; Fixes</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Bottleneck</th>
+        <th>Typical Symptom</th>
+        <th>Primary Fix</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>CPU-Bound</strong></td>
+        <td>100% CPU, low disk/NIC wait, slow crypto/JSON</td>
+        <td>Profile flame graph, cache serialized output, upgrade cores or async pool</td>
+      </tr>
+      <tr>
+        <td><strong>Memory / GC-Bound</strong></td>
+        <td>Periodic multi-second latency freezes (STW GC)</td>
+        <td>Fix unbounded caches/leaks, stream payloads instead of loading whole lists</td>
+      </tr>
+      <tr>
+        <td><strong>Disk I/O-Bound</strong></td>
+        <td>High <code>iowait</code>, slow full-table DB scans</td>
+        <td>Add composite/covering indexes, cache hot rows, NVMe SSD, archive cold rows</td>
+      </tr>
+      <tr>
+        <td><strong>Network-Bound</strong></td>
+        <td>Low CPU yet slow API (chatty RPCs/large payloads)</td>
+        <td>Batch calls, keep-alive/HTTP2, gzip/Brotli, CDN edge, colocate compute &amp; DB</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common Mistakes</div>
+  <ul>
+    <li><strong>Premature optimization:</strong> Writing unreadable bit-twiddling code for a cold admin path executed twice a day while ignoring hot database queries.</li>
+    <li><strong>Benchmarking unrealistic data:</strong> Load-testing an empty 50-row staging database hides the full-table scan that explodes on 50 million production rows.</li>
+    <li><strong>Ignoring connection reuse:</strong> Opening a fresh TLS + TCP connection for every outbound HTTP request adds tens of milliseconds of handshake overhead per call.</li>
+  </ul>
+</div>
+
+<h2 id="pros-cons">Trade-Offs of Aggressive Performance Tuning</h2>
+<div class="compare-grid">
+  <div class="compare-card good">
+    <div class="compare-label">✓ Benefits</div>
+    <ul>
+      <li>Higher conversion rates and snappier perceived UX.</li>
+      <li>Dramatically lower cloud bills (fewer pods &amp; smaller DBs).</li>
+      <li>Bigger safety margin against sudden traffic bursts.</li>
+    </ul>
+  </div>
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Costs / Risks</div>
+    <ul>
+      <li>Aggressive caching introduces stale-data &amp; invalidation bugs.</li>
+      <li>Denormalization speeds reads at the expense of complex, slower writes.</li>
+      <li>Extreme low-level tricks reduce code clarity and maintainability.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Detailed Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. An endpoint suddenly slows from 40 ms to 2 seconds, yet server CPU is only 15%. Where do you look first?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Low CPU during high latency screams <strong>I/O wait, lock contention, or queueing</strong>! Check distributed traces to see which downstream call (DB lock, external API timeout, DNS stall, exhausted HikariCP/Tomcat pool) threads are sleeping on, plus check GC pause logs and disk <code>iowait</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Explain the difference between RED metrics and USE metrics.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>RED</strong> (Rate, Errors, Duration) measures <em>request-driven services</em> from the user's perspective—great for alerting and SLOs. <strong>USE</strong> (Utilization, Saturation, Errors) measures <em>infrastructure resources</em> (CPU, RAM, disk, NIC, connection pools)—great for finding root-cause bottlenecks once RED alerts fire.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is colocation of app servers and databases in the same AZ/region so impactful?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If one request runs 6 sequential queries, a 0.5 ms intra-AZ hop adds 3 ms total. Move the app to another region with 70 ms RTT and those 6 queries alone add <strong>420 ms</strong>—purely waiting on the speed of light! Keep chatty compute close to its primary data, and push static/read-mostly edges globally via CDN or read replicas.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why do synthetic load tests often miss production GC pauses or tail spikes?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Short tests run against tiny tables, uniform fake keys (100% cache hit!), and closed-loop load generators that wait for responses (<em>coordinated omission</em>). Production traffic sends uneven Zipfian hot keys, giant payloads, open-loop arrival bursts, and long-lived JVM heaps that accumulate fragmentation over hours.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+<div data-quiz-id="fundamentals-performance">
+  <script type="application/json">
+    {
+      "title": "Performance — Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Roughly how much slower is a single intra-AZ network round-trip (~0.5–1 ms) compared to a main-memory RAM lookup (~100 ns)?",
+          "options": ["~10× slower", "~100× slower", "~5,000–10,000× slower", "About the same speed"],
+          "answer": 2,
+          "explanation": "1 ms equals 1,000,000 ns, making a single datacenter network round-trip roughly 10,000× slower than reading a byte in RAM."
+        },
+        {
+          "type": "True / False",
+          "question": "If an API's P99 latency suddenly shoots up while CPU sits at 12%, adding more CPU cores to the app container will usually fix the issue.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Low CPU alongside high latency indicates threads are blocked waiting on I/O, downstream APIs, DB locks, or exhausted connection pools—not starved for CPU."
+        },
+        {
+          "type": "Scenario",
+          "question": "A Spring Boot endpoint loads 50 orders and loops over order.getItems(), triggering 51 separate SQL queries per HTTP call. Which change delivers the largest immediate gain?",
+          "options": [
+            "Rename the Java loop variable.",
+            "Replace lazy per-row loading with a batched IN-clause or JOIN FETCH query (1–2 round-trips).",
+            "Turn off TLS encryption.",
+            "Add a second load balancer."
+          ],
+          "answer": 1,
+          "explanation": "Collapsing 51 network round-trips down to 1–2 cuts latency and database query overhead dramatically."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which monitoring combination best diagnoses both user impact AND hardware bottleneck location?",
+          "options": [
+            "Measure only average response time once per day.",
+            "Combine RED metrics (Rate, Errors, Duration percentiles) on APIs with USE metrics (Utilization, Saturation, Errors) on resources.",
+            "Check disk free space only.",
+            "Disable metrics to lower CPU usage."
+          ],
+          "answer": 1,
+          "explanation": "RED flags user-facing pain immediately, while USE isolates the specific saturated hardware or pool causing it."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Summary &amp; Key Takeaways</h2>
+<div class="card">
+  <ul>
+    <li>Performance measures how efficiently hardware turns into speed (latency) and capacity (throughput).</li>
+    <li>Always profile before optimizing; eliminate redundant network/DB round-trips first, and monitor with both RED and USE.</li>
+  </ul>
+  <p style="margin-bottom:0;"><strong>Related Concepts:</strong> <a href="#/chapter/fundamentals/latency">Latency</a> · <a href="#/chapter/fundamentals/throughput">Throughput</a> · <a href="#/chapter/fundamentals/scalability">Scalability</a></p>
+</div>
+<p class="deep-dive-only"><strong>Next Lesson →</strong> Zoom into <a href="#/chapter/fundamentals/latency">Latency</a> to understand tail latency (P95/P99/P99.9), why averages lie, and how fan-out amplifies slow outliers.</p>

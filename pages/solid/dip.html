@@ -1,0 +1,436 @@
+<!-- Phase 2 SOLID Chapter 5: Dependency Inversion Principle (DIP) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ DIP — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Definition (Robert C. Martin):</strong> (1) High-level modules should <em>not</em> depend on low-level modules — <strong>both should depend on abstractions</strong>. (2) Abstractions should not depend on details; details should depend on abstractions.</li>
+      <li><strong>Why "Inversion"?</strong> In naive code, source-code dependency points downward (<code>Service → MySQL/Stripe</code>) in the same direction as runtime call flow. DIP puts an <strong>interface owned by the domain</strong> in between, flipping the low-level class's dependency arrow <em>upward/inward</em> toward the interface!</li>
+      <li><strong>DIP vs DI vs IoC:</strong> <em>DIP</em> is the design <strong>principle</strong> · <em>DI (Dependency Injection)</em> is the <strong>technique</strong> (passing dependencies via constructor) · <em>IoC Container</em> (Spring) is the <strong>framework</strong> automating DI wiring at runtime.</li>
+      <li><strong>Spring Best Practice:</strong> Always prefer <strong>constructor injection</strong> (<code>private final</code> fields, immutable, fail-fast, Spring Boot tests work with plain <code>new</code> — no Mockito magic needed!). Avoid field <code>@Autowired</code>.</li>
+      <li><strong>Big Payoff:</strong> Swap MySQL → Postgres, SMTP → SES, or production → in-memory JUnit fake with <strong>zero changes</strong> to business logic!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain why DIP literally "inverts" source-code dependency arrows opposite to runtime execution flow.</li>
+    <li>Distinguish <strong>Dependency Inversion (DIP)</strong>, <strong>Dependency Injection (DI)</strong>, and <strong>Inversion of Control (IoC)</strong> accurately.</li>
+    <li>Refactor a hard-wired <code>new StripeClient()</code> / <code>new MySqlRepository()</code> service into a clean, testable domain orchestrator.</li>
+    <li>Apply constructor injection in Spring Boot and write instant unit tests using plain Java fakes without booting a database.</li>
+  </ul>
+</div>
+
+<h2 id="level-1-beginner"><span class="level-tag level-1">Level 1 – Beginner</span> Stop Hard-Wiring Concrete Tools Inside Business Logic</h2>
+
+<div class="deep-dive-only">
+  <p>Think about writing a <code>PaymentProcessor</code> that executes <code>this.repo = new MySqlPaymentRepository();</code> and <code>this.notifier = new SmtpEmailNotifier();</code> right inside its constructor. It works great on your laptop — until two things happen: (1) Next quarter, Finance moves storage to PostgreSQL and emails to AWS SES, forcing you to hack open core payment code. (2) You try to write a unit test, and simply instantiating <code>new PaymentProcessor()</code> crashes because there is no MySQL server or SMTP host running in CI!</p>
+
+  <p><strong>Simple Definition:</strong> The <strong>Dependency Inversion Principle (DIP)</strong> says your important business rules (<em>high-level policy</em>) should never depend directly on specific databases, SDKs, or email libraries (<em>low-level details</em>). Instead, <strong>both sides should depend on a clean interface</strong> owned by your business layer.</p>
+
+  <h3>Why DIP Was Introduced &amp; What Problem It Solves</h3>
+  <p>Business rules change rarely and carry the highest value; infrastructure tools (SDK versions, databases, cloud vendors) change frequently and break constantly. Without DIP, volatile low-level details dictate changes to stable core logic (<a href="#/chapter/oop/coupling">tight coupling</a>). DIP places a protective abstraction boundary around your core domain so you can upgrade, swap, or mock any external tool safely.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">🔌 Real-World Analogy — Lamp &amp; Standardized Socket (Not Soldered Into the Wall)</div>
+    <p>Imagine soldering your desk lamp's copper wires directly inside your bedroom wall. Switching lamps means hiring an electrician, cutting drywall, and risking a shock — and you can never test the lamp in another room!</p>
+    <p>Instead, the wall exposes a standard <strong>interface</strong> (the socket). Neither the power grid nor the lamp depends directly on the other's internal brand — <em>both</em> conform to the plug standard. Swap a halogen lamp for an LED or test it on a portable battery pack in one second. That is DIP.</p>
+  </div>
+</div>
+
+<div data-widget="anim-dip"></div>
+
+<h2 id="level-2-technical"><span class="level-tag level-2">Level 2 – Technical</span> DIP vs DI vs IoC (Stop Mixing Them Up!)</h2>
+
+<div class="deep-dive-only">
+  <p>Interviewers <em>love</em> asking candidates to untangle these three closely related acronyms. Think of them as three distinct layers — <strong>why</strong>, <strong>how</strong>, and <strong>who automates it</strong>:</p>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Term</th>
+          <th>Category</th>
+          <th>What It Means</th>
+          <th>Java / Spring Example</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>DIP</strong> (Dependency Inversion)</td>
+          <td>Architectural <em>Principle</em></td>
+          <td>High-level policy and low-level details both depend on abstractions owned by the high-level domain.</td>
+          <td><code>PaymentProcessor</code> and <code>MySqlPaymentRepository</code> both depend on <code>interface PaymentRepository</code>.</td>
+        </tr>
+        <tr>
+          <td><strong>DI</strong> (Dependency Injection)</td>
+          <td>Coding <em>Technique</em></td>
+          <td>Supplying dependencies from the outside rather than calling <code>new</code> inside the class.</td>
+          <td><code>public PaymentProcessor(PaymentRepository repo)</code> (constructor injection).</td>
+        </tr>
+        <tr>
+          <td><strong>IoC</strong> (Inversion of Control)</td>
+          <td>Framework <em>Container</em></td>
+          <td>Handing object creation and lifecycle wiring over to an external framework instead of manual <code>main()</code> assembly.</td>
+          <td>Spring's <code>ApplicationContext</code> scanning <code>@Service</code>/<code>@Repository</code> and calling constructors.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Why Is It Called Dependency <em>Inversion</em>?</h3>
+  <p>Look at <strong>runtime control flow</strong>: <code>PaymentProcessor</code> <em>calls</em> <code>MySqlPaymentRepository.save()</code>. In a naive design, the Java <code>import</code> statement (compile-time source dependency) points in that exact same direction: <code>PaymentProcessor → MySqlPaymentRepository</code>.</p>
+  <p>When you place <code>interface PaymentRepository</code> in the domain package and make <code>MySqlPaymentRepository implements PaymentRepository</code>, runtime calls still go out from Processor to MySQL — <strong>yet the source-code dependency from MySQL now points INWARD toward the domain interface!</strong> It is literally inverted relative to control flow. That is the heart of Clean Architecture, Hexagonal Architecture (Ports &amp; Adapters), and Onion Architecture.</p>
+</div>
+
+<h2 id="before-after-refactoring"><span class="level-tag level-3">Level 3 – Refactoring</span> Before &amp; After in Java</h2>
+
+<div class="compare-grid">
+  <div class="compare-card bad">
+    <div class="compare-label">✕ Before — Hard-Wired Concrete Dependencies</div>
+    <p style="font-size:0.84rem; color:var(--text-muted); margin-top:0;">Impossible to swap DB/email or unit test without real MySQL + SMTP servers.</p>
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>TightPaymentProcessor.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>public class TightPaymentProcessor {
+    // High-level policy directly instantiates low-level details!
+    private final MySqlPaymentRepository repo = new MySqlPaymentRepository();
+    private final SmtpEmailNotifier mailer = new SmtpEmailNotifier();
+    private final StripeSdkClient stripe = new StripeSdkClient("sk_live_...");
+
+    public String pay(String email, double amount) {
+        String txnId = stripe.chargeCard(amount);
+        repo.insertIntoMysql(txnId, email, amount);
+        mailer.sendViaSmtp(email, "Receipt: " + txnId);
+        return txnId;
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <div class="compare-card good">
+    <div class="compare-label">✓ After — Inverted via Domain Interfaces + DI</div>
+    <p style="font-size:0.84rem; color:var(--text-muted); margin-top:0;">Core policy knows zero SQL, zero SMTP, zero Stripe SDK details!</p>
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>CleanPaymentProcessor.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>// Domain-owned abstractions (Ports)
+public interface PaymentRepository {
+    void save(String txnId, String email, double amount);
+}
+
+public interface ReceiptNotifier {
+    void notifyReceipt(String email, String txnId, double amount);
+}
+
+public interface PaymentGateway {
+    String charge(double amount);
+}
+
+// High-level policy depends ONLY on abstractions
+public class CleanPaymentProcessor {
+    private final PaymentGateway gateway;
+    private final PaymentRepository repository;
+    private final ReceiptNotifier notifier;
+
+    public CleanPaymentProcessor(PaymentGateway gateway,
+                                 PaymentRepository repository,
+                                 ReceiptNotifier notifier) {
+        this.gateway = gateway;
+        this.repository = repository;
+        this.notifier = notifier;
+    }
+
+    public String pay(String email, double amount) {
+        String txnId = gateway.charge(amount);
+        repository.save(txnId, email, amount);
+        notifier.notifyReceipt(email, txnId, amount);
+        return txnId;
+    }
+}
+
+// Low-level adapters depend INWARD on domain interfaces
+public class PostgresPaymentRepository implements PaymentRepository {
+    public void save(String txnId, String email, double amount) {
+        System.out.println("Postgres INSERT: " + txnId);
+    }
+}
+
+// Instant unit test — zero DB, zero SMTP, zero network!
+// var processor = new CleanPaymentProcessor(
+//     amt -&gt; "TEST-TXN-1",
+//     (id, mail, amt) -&gt; saved.add(id),
+//     (mail, id, amt) -&gt; sent.add(mail)
+// );</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="uml-diagram">UML Class Diagram — Dependency Inversion</h2>
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 780 265" role="img" aria-label="DIP UML diagram comparing downward concrete coupling with inverted inward dependency on domain interfaces">
+    <defs>
+      <marker id="dip-use" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="dip-impl" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="9" markerHeight="9" orient="auto">
+        <path d="M 1 1 L 11 6 L 1 11 z" fill="var(--bg-canvas)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      </marker>
+    </defs>
+    <!-- Domain boundary box -->
+    <rect x="18" y="18" width="490" height="226" rx="12" fill="rgba(139,92,246,0.06)" stroke="var(--accent-purple)" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="34" y="38" fill="var(--accent-purple)" font-family="var(--font-mono)" font-size="10" font-weight="700">CORE DOMAIN LAYER (STABLE POLICY)</text>
+
+    <!-- Infra boundary box -->
+    <rect x="536" y="18" width="226" height="226" rx="12" fill="rgba(16,185,129,0.05)" stroke="var(--accent-emerald)" stroke-width="1.5" stroke-dasharray="6 4"/>
+    <text x="550" y="38" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="10" font-weight="700">ADAPTERS / INFRA (VOLATILE)</text>
+
+    <!-- PaymentProcessor -->
+    <g transform="translate(38,94)">
+      <rect width="194" height="74" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="2"/>
+      <text x="97" y="30" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12.5" font-weight="700">PaymentProcessor</text>
+      <text x="97" y="50" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">zero infra imports!</text>
+    </g>
+    <!-- Domain interfaces -->
+    <g transform="translate(294,54)">
+      <rect width="194" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.7"/>
+      <text x="97" y="18" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8.5">«interface»</text>
+      <text x="97" y="36" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">PaymentGateway</text>
+    </g>
+    <g transform="translate(294,114)">
+      <rect width="194" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.7"/>
+      <text x="97" y="18" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8.5">«interface»</text>
+      <text x="97" y="36" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">PaymentRepository</text>
+    </g>
+    <g transform="translate(294,174)">
+      <rect width="194" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.7"/>
+      <text x="97" y="18" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8.5">«interface»</text>
+      <text x="97" y="36" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">ReceiptNotifier</text>
+    </g>
+    <!-- Adapters pointing INWARD -->
+    <g transform="translate(556,54)">
+      <rect width="186" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <text x="93" y="30" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11" font-weight="700">Stripe / Razorpay</text>
+    </g>
+    <g transform="translate(556,114)">
+      <rect width="186" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <text x="93" y="30" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11" font-weight="700">Postgres / InMemory</text>
+    </g>
+    <g transform="translate(556,174)">
+      <rect width="186" height="50" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+      <text x="93" y="30" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11" font-weight="700">SES / ConsoleNotifier</text>
+    </g>
+
+    <!-- Processor -> Interfaces -->
+    <line x1="232" y1="115" x2="292" y2="79" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#dip-use)"/>
+    <line x1="232" y1="131" x2="292" y2="139" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#dip-use)"/>
+    <line x1="232" y1="147" x2="292" y2="199" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#dip-use)"/>
+
+    <!-- Adapters -> Interfaces (INVERTED inward!) -->
+    <line x1="556" y1="79" x2="490" y2="79" stroke="var(--accent-emerald)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#dip-impl)"/>
+    <line x1="556" y1="139" x2="490" y2="139" stroke="var(--accent-emerald)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#dip-impl)"/>
+    <line x1="556" y1="199" x2="490" y2="199" stroke="var(--accent-emerald)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#dip-impl)"/>
+    <text x="522" y="236" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="9">← Dependency Arrow Points INWARD</text>
+  </svg>
+</div>
+
+<h2 id="spring-boot-application"><span class="level-tag level-4">Level 4 – Spring Boot</span> Constructor Injection &amp; Profiles in Spring Boot</h2>
+
+<div class="deep-dive-only">
+  <p>Spring Boot makes DIP effortless — use <code>@Profile</code> (or <code>@ConditionalOnProperty</code>) to swap low-level adapters across local dev, tests, and production without touching a single line of business policy. Notice also why <strong>constructor injection</strong> wins over field <code>@Autowired</code>:</p>
+  <ul>
+    <li>Fields are <code>private final</code> — guaranteed non-null and immutable after construction.</li>
+    <li>Hidden God-class smell surfaces immediately (8 constructor params scream "split me for SRP!").</li>
+    <li>Unit tests run in ~2 ms with plain <code>new PaymentProcessor(...)</code> — zero Spring context boot required!</li>
+  </ul>
+</div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>Spring Boot Profile-Swapped Adapters</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>@Repository
+@Profile("prod")
+public class PostgresPaymentRepository implements PaymentRepository {
+    private final JdbcTemplate jdbc;
+    public PostgresPaymentRepository(JdbcTemplate jdbc) { this.jdbc = jdbc; }
+
+    @Override
+    public void save(String txnId, String email, double amount) {
+        jdbc.update("INSERT INTO payments(txn_id, email, amount) VALUES (?, ?, ?)",
+                txnId, email, amount);
+    }
+}
+
+@Repository
+@Profile("!prod")
+public class InMemoryPaymentRepository implements PaymentRepository {
+    private final Map&lt;String, Double&gt; store = new ConcurrentHashMap&lt;&gt;();
+
+    @Override
+    public void save(String txnId, String email, double amount) {
+        store.put(txnId, amount);
+    }
+}
+
+// Single-constructor @Service needs NO @Autowired annotation in Spring 4.3+!
+@Service
+public class PaymentService {
+    private final PaymentRepository repository;
+    private final ReceiptNotifier notifier;
+
+    public PaymentService(PaymentRepository repository, ReceiptNotifier notifier) {
+        this.repository = repository;
+        this.notifier = notifier;
+    }
+
+    public void recordAndNotify(String txnId, String email, double amount) {
+        repository.save(txnId, email, amount);
+        notifier.notifyReceipt(email, txnId, amount);
+    }
+}</code></pre>
+</div>
+
+<h2 id="advantages-limitations">Advantages, Limitations &amp; Common Mistakes</h2>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">✓ Key Advantages</h4>
+    <ul style="font-size:0.88rem;">
+      <li><strong>Effortless testing:</strong> Swap external HTTP/DB/SMTP with fast in-memory fakes or lambdas.</li>
+      <li><strong>Clean vendor swaps:</strong> Replace Stripe with Adyen or MySQL with Postgres inside the adapter package alone.</li>
+      <li><strong>Architectural resilience:</strong> Volatile infrastructure stays quarantined on the outer ring.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-amber);">⚠ Limitations (Avoid Cargo-Cult Interfaces!)</h4>
+    <ul style="font-size:0.88rem;">
+      <li><strong>Useless 1:1 <code>FooService</code> + <code>FooServiceImpl</code>:</strong> If a class performs pure in-memory math or internal orchestration with zero I/O or swap axis, adding a mirror interface just doubles navigation clicks.</li>
+      <li><strong>Abstract at boundaries:</strong> Apply DIP vigorously at <strong>I/O &amp; external boundaries</strong> (DB, payment gateway, HTTP, queue, clock, filesystem) — not around <code>StringUtils</code> or immutable domain records!</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">⚠️ Common DIP Mistakes</div>
+  <ul>
+    <li><strong>Leaking low-level types into the interface:</strong> Writing <code>PaymentRepository.save(ResultSet rs)</code> or returning JPA/Stripe SDK classes defeats DIP — keep interfaces framed in <em>domain types</em> (<code>PaymentResult</code>, <code>Money</code>).</li>
+    <li><strong>Field injection (<code>@Autowired private Repo repo;</code>):</strong> Hides dependencies, breaks immutability, and forces reflection hacks in unit tests.</li>
+    <li><strong>Service Locator anti-pattern:</strong> Injecting <code>ApplicationContext</code> and calling <code>ctx.getBean(...)</code> manually hides dependencies instead of declaring them clearly in the constructor.</li>
+  </ul>
+</div>
+
+<h2 id="interview-questions"><span class="level-tag level-5">Level 5 – Interview</span> Interview Questions &amp; Answers</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. What is the difference between DIP, Dependency Injection (DI), and Inversion of Control (IoC)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>DIP</strong> is the design <em>principle</em> saying high- and low-level modules should both depend on abstractions. <strong>DI</strong> is the <em>technique</em> of passing those dependencies into an object from the outside (usually via constructor). <strong>IoC</strong> is the broader <em>pattern/container</em> (like Spring) that takes ownership of creating and wiring those object graphs automatically.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why do senior Java engineers prefer constructor injection over @Autowired field injection?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Constructor injection allows <code>private final</code> immutable fields, guarantees a bean is never constructed in a partially initialized state, exposes circular dependencies immediately at startup, flags SRP violations when constructors grow bloated, and allows trivial plain-Java unit tests without Spring reflection.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Who should "own" the interface in DIP — the high-level package or the low-level adapter package?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The <strong>high-level domain module</strong> owns the interface (and frames its signatures purely in domain objects). If the database package owned <code>PaymentRepository</code> and dictated JPA annotations/exceptions on it, the dependency wouldn't really be inverted — the domain would still dance to the database's tune.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Is creating an interface for every single @Service (FooService + FooServiceImpl) good DIP?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Usually <strong>no</strong>. Unless a service sits at a real architectural boundary, has multiple implementations (or expects them), or is a shared module contract, a redundant <code>Impl</code> pair just adds boilerplate and breaks "Go to Definition" navigation. Prioritize DIP for volatile I/O boundaries: DBs, gateways, queues, email, clocks, and caches.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="solid-dip">
+  <script type="application/json">
+    {
+      "title": "Dependency Inversion Principle (DIP) Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In DIP, which way does the source-code dependency arrow point between a concrete PostgresPaymentRepository and the domain PaymentRepository interface?",
+          "options": [
+            "From PaymentRepository outward to PostgresPaymentRepository.",
+            "From PostgresPaymentRepository inward toward the domain PaymentRepository interface.",
+            "Directly from PaymentProcessor to java.sql.Connection.",
+            "Neither class references the interface."
+          ],
+          "answer": 1,
+          "explanation": "The low-level adapter implements the domain-owned abstraction, inverting the compile-time dependency arrow inward opposite to runtime calls."
+        },
+        {
+          "type": "True / False",
+          "question": "Dependency Injection (DI) and Dependency Inversion Principle (DIP) are exact synonyms.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! You can inject a concrete MySqlRepository via a constructor (DI) and STILL violate DIP if no abstraction separates high-level policy from the concrete class."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your PaymentService unit test fails in CI because no real SMTP email server is reachable. What is the cleanest DIP fix?",
+          "options": [
+            "Install Postfix SMTP inside every CI container.",
+            "Wrap SmtpMailer in try/catch and swallow exceptions.",
+            "Depend on a ReceiptNotifier interface injected via constructor, and pass a fake/stub notifier in unit tests.",
+            "Disable the unit test in Maven."
+          ],
+          "answer": 2,
+          "explanation": "Inverting the notifier dependency behind a domain interface lets tests pass a trivial in-memory fake, running reliably in milliseconds."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Which signature leaks a low-level detail and breaks DIP even though it uses an interface?",
+          "options": [
+            "Optional&lt;PaymentResult&gt; findById(String txnId);",
+            "void save(PaymentResult result);",
+            "void save(com.stripe.model.Charge stripeCharge, java.sql.Connection conn);",
+            "void sendReceipt(PaymentRequest req, PaymentResult res);"
+          ],
+          "answer": 2,
+          "explanation": "Exposing vendor SDK types (Stripe Charge) and JDBC Connection directly on the interface couples every domain caller to low-level infrastructure."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Related Chapters</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>High-level policy and low-level details</strong> should both depend on domain-owned abstractions — never each other directly.</li>
+    <li>Prefer <strong>constructor injection</strong> with <code>private final</code> fields; save interfaces for real volatile boundaries (DB, network, queue, email, clock).</li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/oop/dependency">Dependency</a> · <a href="#/chapter/oop/coupling">Coupling</a> · <a href="#/chapter/solid/solid-together">How All 5 SOLID Principles Work Together</a> · <a href="#/chapter/solid/payment-processing-project">Payment Processing Mini-Project</a></li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/solid/solid-together">How All 5 SOLID Principles Work Together →</a></li>
+  </ul>
+</div>

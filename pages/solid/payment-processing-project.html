@@ -1,0 +1,1517 @@
+<!-- Phase 2 Flagship Mini-Project: Java Payment Processing System -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Payment Processing Mini-Project — Architecture Snapshot</h2>
+    <ul>
+      <li><strong>Goal:</strong> One clean, compilable Java 17/21 system uniting <strong>OOP</strong> (encapsulation, abstraction, selective inheritance, polymorphism, interfaces, composition), <strong>all 5 SOLID principles</strong>, and the <strong>Strategy Pattern</strong>.</li>
+      <li><strong>Domain Models:</strong> <code>PaymentType</code>, <code>PaymentStatus</code>, <code>Money</code> (<code>BigDecimal</code> value object), <code>PaymentRequest</code>, <code>PaymentResult</code>, <code>RefundResult</code>.</li>
+      <li><strong>7 Lean Interfaces (ISP + DIP):</strong> <code>Chargeable</code>, <code>Refundable</code>, <code>RecurringBillable</code>, <code>PaymentValidator</code>, <code>FraudChecker</code>, <code>PaymentRepository</code>, <code>ReceiptNotifier</code>.</li>
+      <li><strong>Strategies (OCP + LSP):</strong> <code>AbstractPaymentStrategy</code> base helper → <code>UpiPaymentStrategy</code> (Charge + Refund + AutoPay), <code>CardPaymentStrategy</code> (Charge + Refund + AutoPay), <code>WalletPaymentStrategy</code> (Charge + Refund), <code>CryptoPaymentStrategy</code> (Charge <em>only</em> — honest irreversible rail!).</li>
+      <li><strong>Core Orchestrator:</strong> <code>PaymentProcessor</code> validates → checks fraud velocity → routes via <code>EnumMap</code> → saves result → sends receipt on success → handles refunds safely without <code>instanceof</code>!</li>
+      <li><strong>Production Next Steps:</strong> Idempotency keys, transactional outbox, Spring Boot auto-wiring, Resilience4j circuit breakers, double-entry ledger accounting, PCI tokenization.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Build &amp; Master</div>
+  <p>In this capstone mini-project for Phases 1–2, you will design, trace, run, and test a realistic <strong>Java Payment Processing System</strong> from requirements to production roadmap:</p>
+  <ul>
+    <li>Translate ambiguous product goals into crisp <strong>Functional &amp; Non-Functional Requirements</strong>.</li>
+    <li>Map every single class and interface to its exact <strong>OOP pillar</strong> and <strong>SOLID principle</strong>.</li>
+    <li>Read a full-system <strong>UML Class Diagram</strong> and navigate cleanly organized Java 17/21 source files.</li>
+    <li>Verify behavior via <strong>exact execution trace</strong>, <strong>deterministic console output</strong>, and <strong>DIP-powered unit tests</strong> using zero external mocks.</li>
+    <li>Bridge Low-Level Design cleanly into High-Level production concerns (idempotency, outbox, ledgering, circuit breakers).</li>
+  </ul>
+</div>
+
+<h2 id="requirements"><span class="level-tag level-1">Step 1 – Requirements</span> Functional &amp; Non-Functional Requirements</h2>
+
+<div class="deep-dive-only">
+  <p>Every great Low-Level Design interview and real architecture document starts by locking down what the system <em>must do</em> (<a href="#/chapter/fundamentals/functional-requirements">functional</a>) and the <em>engineering constraints</em> shaping how it's built (<a href="#/chapter/fundamentals/non-functional-requirements">non-functional</a>).</p>
+</div>
+
+<div class="grid-2">
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-emerald);">Functional Requirements (FR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li>Accept payments across <strong>4 rails</strong>: <code>UPI</code>, <code>CARD</code>, <code>WALLET</code>, and <code>CRYPTO</code>.</li>
+      <li>Support exact currency-aware money math (no floating-point rounding bugs) for <code>INR</code> and <code>USD</code>.</li>
+      <li>Validate request shape, email format, non-empty instrument reference, and positive per-currency limits before calling any rail.</li>
+      <li>Screen requests for <strong>velocity &amp; high-value fraud</strong>; decline suspicious attempts without crashing or issuing receipts.</li>
+      <li>Support <strong>full/partial refunds</strong> <em>only</em> on eligible rails (<code>UPI</code>, <code>CARD</code>, <code>WALLET</code>) and return an honest rejected outcome for irreversible <code>CRYPTO</code> payments.</li>
+      <li>Support <strong>recurring auto-pay mandates</strong> <em>only</em> on mandate-capable rails (<code>CARD</code>, <code>UPI</code>).</li>
+      <li>Persist every processed transaction result and emit payment/refund receipts on success.</li>
+      <li>Track stored-value balance inside <code>WALLET</code>; decline when balance is insufficient and credit back on refund.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h4 style="margin-top:0; color:var(--accent-cyan);">Non-Functional Requirements (NFR)</h4>
+    <ol style="font-size:0.88rem; margin-bottom:0;">
+      <li><strong>Extensibility (OCP):</strong> Adding a 5th payment rail (e.g., <code>BNPL</code>) must require <strong>0 edits</strong> to <code>PaymentProcessor</code>.</li>
+      <li><strong>Reliability &amp; Contract Safety (LSP):</strong> Zero <code>UnsupportedOperationException</code> stubs and zero <code>instanceof</code> checks in orchestration logic.</li>
+      <li><strong>Precision &amp; Immutability:</strong> All monetary values use <code>BigDecimal</code> (scale 2, <code>HALF_UP</code>) wrapped in immutable domain records/classes.</li>
+      <li><strong>Testability (DIP + ISP):</strong> Every core workflow test runs locally in milliseconds with plain Java fakes — zero database or SMTP required.</li>
+      <li><strong>Security Hygiene:</strong> Mask card references to the last 4 digits in logs/messages (never print full card numbers).</li>
+      <li><strong>Thread Safety:</strong> In-memory repository, velocity counters, and transaction ID sequences use thread-safe primitives (<code>ConcurrentHashMap</code>, <code>AtomicLong</code>).</li>
+      <li><strong>Zero External Dependencies:</strong> Pure Java 17/21 standard library — compiles and runs immediately with <code>javac</code> and <code>java</code>.</li>
+    </ol>
+  </div>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏦 Architectural Mental Model — The Airport Immigration &amp; Terminal Hub</div>
+  <p>Think of <code>PaymentProcessor</code> as an airport operations hub. Every traveler passes through security checks (<code>PaymentValidator</code> and <code>FraudChecker</code>), then routes to the right gate via a live departure board (<code>EnumMap</code> strategy registry — zero hallway walls torn down when a new airline arrives!). Gate logs go to flight records (<code>PaymentRepository</code>), and boarding confirmations print at the desk (<code>ReceiptNotifier</code>). Each airline gate enforces its own rules honestly: Card &amp; UPI sell round-trip refundable tickets with auto-renewal; Crypto is strictly one-way boarding.</p>
+</div>
+
+<h2 id="class-identification"><span class="level-tag level-2">Step 2 – Design</span> Class &amp; Interface Identification Table</h2>
+
+<p class="deep-dive-only">Notice how every single class has a sharp owner, cohesive API, and clear mapping back to OOP fundamentals and SOLID principles — zero filler classes and zero God objects:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Type Name</th>
+        <th>Kind</th>
+        <th>Core Responsibility</th>
+        <th>SOLID &amp; OOP Alignment</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>PaymentType</code></td>
+        <td>Enum</td>
+        <td>Identifies supported payment rails (<code>UPI</code>, <code>CARD</code>, <code>WALLET</code>, <code>CRYPTO</code>).</td>
+        <td>Type-safe keys for Strategy <code>EnumMap</code> (eliminates magic strings).</td>
+      </tr>
+      <tr>
+        <td><code>PaymentStatus</code></td>
+        <td>Enum</td>
+        <td>Models transaction lifecycle outcomes (<code>SUCCEEDED</code>, <code>FAILED</code>, <code>DECLINED</code>, <code>REFUNDED</code>).</td>
+        <td>Clear domain vocabulary; avoids ambiguous boolean flags.</td>
+      </tr>
+      <tr>
+        <td><code>Money</code></td>
+        <td>Final Value Class</td>
+        <td>Immutable currency + scaled <code>BigDecimal</code> math (<code>add</code>, <code>subtract</code>, <code>isGreaterThan</code>).</td>
+        <td><strong>OOP Encapsulation</strong> — enforces non-null, scale-2 invariants and currency safety.</td>
+      </tr>
+      <tr>
+        <td><code>PaymentRequest</code></td>
+        <td>Record</td>
+        <td>Immutable payment command DTO carrying ID, customer, rail, amount, ref, description.</td>
+        <td><strong>Encapsulation</strong> — compact constructor validates invariants at creation.</td>
+      </tr>
+      <tr>
+        <td><code>PaymentResult</code></td>
+        <td>Record</td>
+        <td>Immutable outcome of a charge attempt with factory helpers (<code>succeeded</code>, <code>declined</code>, <code>failed</code>).</td>
+        <td><strong>SRP + Abstraction</strong> — uniform return contract across all rails.</td>
+      </tr>
+      <tr>
+        <td><code>RefundResult</code></td>
+        <td>Record</td>
+        <td>Immutable outcome of a refund attempt (<code>refunded</code>, <code>rejected</code>).</td>
+        <td>Honest failure modeling instead of throwing exceptions on unsupported rails.</td>
+      </tr>
+      <tr>
+        <td><code>Chargeable</code></td>
+        <td>Interface</td>
+        <td>Capability to accept a payment charge for one <code>PaymentType</code>.</td>
+        <td><strong>ISP + OCP + Strategy</strong> — minimal universal contract for all rails.</td>
+      </tr>
+      <tr>
+        <td><code>Refundable</code></td>
+        <td>Interface</td>
+        <td>Capability to refund an earlier succeeded transaction.</td>
+        <td><strong>ISP + LSP</strong> — excluded by irreversible rails like <code>Crypto</code>.</td>
+      </tr>
+      <tr>
+        <td><code>RecurringBillable</code></td>
+        <td>Interface</td>
+        <td>Capability to register an auto-pay mandate up to a ceiling amount.</td>
+        <td><strong>ISP</strong> — implemented only by <code>Card</code> and <code>UPI</code>.</td>
+      </tr>
+      <tr>
+        <td><code>PaymentValidator</code></td>
+        <td>Interface</td>
+        <td>Role contract for request format and business-limit validation.</td>
+        <td><strong>SRP + DIP</strong> — Risk rules evolve independently of orchestration.</td>
+      </tr>
+      <tr>
+        <td><code>FraudChecker</code></td>
+        <td>Interface</td>
+        <td>Role contract for flagging suspicious payment attempts.</td>
+        <td><strong>SRP + DIP</strong> — Swap rule-based checker for ML risk API later.</td>
+      </tr>
+      <tr>
+        <td><code>PaymentRepository</code></td>
+        <td>Interface</td>
+        <td>Domain-owned persistence port (<code>save</code>, <code>findByTransactionId</code>, <code>findAll</code>).</td>
+        <td><strong>DIP + SRP</strong> — Shields domain from SQL/NoSQL mechanics.</td>
+      </tr>
+      <tr>
+        <td><code>ReceiptNotifier</code></td>
+        <td>Interface</td>
+        <td>Role contract for sending payment &amp; refund confirmations.</td>
+        <td><strong>DIP + SRP</strong> — Comms/Marketing evolves independently.</td>
+      </tr>
+      <tr>
+        <td><code>AbstractPaymentStrategy</code></td>
+        <td>Abstract Class</td>
+        <td>Shared Template Method flow: positive-amount guard, deterministic ID generator, exception barrier.</td>
+        <td><strong>OOP Inheritance + Abstraction</strong> — shares common mechanics without forcing refund/auto-pay!</td>
+      </tr>
+      <tr>
+        <td><code>UpiPaymentStrategy</code></td>
+        <td>Class</td>
+        <td>Validates VPA handle (<code>@</code>), charges, refunds, and creates UPI AutoPay mandates.</td>
+        <td><strong>OCP + Polymorphism + LSP</strong> — honors all 3 role interfaces honestly.</td>
+      </tr>
+      <tr>
+        <td><code>CardPaymentStrategy</code></td>
+        <td>Class</td>
+        <td>Masks card number to last 4 digits, charges, refunds, and creates card mandates.</td>
+        <td><strong>OCP + Encapsulation + Security Hygiene</strong> — zero raw PAN leakage.</td>
+      </tr>
+      <tr>
+        <td><code>WalletPaymentStrategy</code></td>
+        <td>Class</td>
+        <td>Manages stored customer balances; declines overdrafts and credits back refunds.</td>
+        <td><strong>ISP + LSP</strong> — implements <code>Chargeable</code> + <code>Refundable</code> only (no AutoPay).</td>
+      </tr>
+      <tr>
+        <td><code>CryptoPaymentStrategy</code></td>
+        <td>Class</td>
+        <td>Validates <code>0x</code> wallet address and executes irreversible on-chain charge.</td>
+        <td><strong>ISP + LSP</strong> — implements <code>Chargeable</code> only; zero fake throwing methods!</td>
+      </tr>
+      <tr>
+        <td><code>BasicPaymentValidator</code></td>
+        <td>Class</td>
+        <td>Enforces email shape, non-blank description, positive amount, and currency ceilings.</td>
+        <td><strong>SRP</strong> — owns input validation only.</td>
+      </tr>
+      <tr>
+        <td><code>VelocityFraudChecker</code></td>
+        <td>Class</td>
+        <td>Flags transactions exceeding max amount or per-customer velocity cap.</td>
+        <td><strong>SRP + DIP</strong> — thread-safe in-memory fraud policy.</td>
+      </tr>
+      <tr>
+        <td><code>InMemoryPaymentRepository</code></td>
+        <td>Class</td>
+        <td>Thread-safe map + deterministic insertion order list storing payment records.</td>
+        <td><strong>DIP</strong> — dev/demo adapter swappable for Postgres/JPA.</td>
+      </tr>
+      <tr>
+        <td><code>ConsoleReceiptNotifier</code></td>
+        <td>Class</td>
+        <td>Prints clean formatted receipt messages to stdout.</td>
+        <td><strong>DIP</strong> — dev/demo adapter swappable for AWS SES/Kafka.</td>
+      </tr>
+      <tr>
+        <td><code>PaymentProcessor</code></td>
+        <td>Orchestrator</td>
+        <td>Coordinates validate → fraud → charge → persist → notify, plus safe refunds &amp; auto-pay.</td>
+        <td><strong>Composition + DIP + OCP + SRP</strong> — depends strictly on interfaces!</td>
+      </tr>
+      <tr>
+        <td><code>PaymentAppDemo</code></td>
+        <td>Main Entry</td>
+        <td>Composition root wiring concrete implementations &amp; exercising 7 realistic scenarios.</td>
+        <td>Explicit manual DI (mirrors what Spring Boot IoC automates!).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="uml-architecture"><span class="level-tag level-2">Step 3 – UML</span> Full System Class Diagram (Inline SVG)</h2>
+
+<div class="lab-canvas" style="margin:20px 0;">
+  <svg viewBox="0 0 880 510" role="img" aria-label="Complete UML Class Diagram for the Java Payment Processing System">
+    <defs>
+      <marker id="pp-dep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="pp-impl" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="8.5" markerHeight="8.5" orient="auto">
+        <path d="M 1 1 L 11 6 L 1 11 z" fill="var(--bg-canvas)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+      </marker>
+      <marker id="pp-ext" viewBox="0 0 12 12" refX="11" refY="6" markerWidth="8.5" markerHeight="8.5" orient="auto">
+        <path d="M 1 1 L 11 6 L 1 11 z" fill="var(--bg-canvas)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+      </marker>
+    </defs>
+
+    <!-- Band labels -->
+    <text x="16" y="18" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5" font-weight="700">DOMAIN MODELS</text>
+    <text x="290" y="18" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5" font-weight="700">CORE ORCHESTRATOR</text>
+    <text x="615" y="18" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5" font-weight="700">INFRASTRUCTURE PORTS (DIP)</text>
+
+    <!-- Domain Models (Left Top) -->
+    <g transform="translate(16,30)">
+      <rect width="196" height="104" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+      <text x="98" y="18" text-anchor="middle" fill="var(--accent-purple)" font-family="var(--font-mono)" font-size="8.5">Value Objects &amp; Records</text>
+      <text x="12" y="37" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">Money (BigDecimal, curr)</text>
+      <text x="12" y="53" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">PaymentRequest</text>
+      <text x="12" y="69" fill="var(--text-primary)" font-family="var(--font-mono)" font-size="10">PaymentResult / RefundResult</text>
+      <text x="12" y="85" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">PaymentType | PaymentStatus</text>
+    </g>
+
+    <!-- PaymentProcessor (Center Top) -->
+    <g transform="translate(278,30)">
+      <rect width="276" height="114" rx="8" fill="rgba(139,92,246,0.12)" stroke="var(--accent-purple)" stroke-width="2.2"/>
+      <line x1="0" y1="28" x2="276" y2="28" stroke="var(--accent-purple)" stroke-opacity="0.5"/>
+      <text x="138" y="19" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="13" font-weight="800">PaymentProcessor</text>
+      <text x="12" y="46" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">- chargeMap, refundMap, recurringMap</text>
+      <text x="12" y="61" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5">- validator, fraudChecker, repo, notifier</text>
+      <text x="12" y="80" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.8">+ processPayment(req): PaymentResult</text>
+      <text x="12" y="94" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.8">+ refundPayment(txnId, amt): RefundResult</text>
+      <text x="12" y="108" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="9.8">+ enableAutoPay(...): String</text>
+    </g>
+
+    <!-- Infra Ports (Right Top) -->
+    <g transform="translate(614,28)">
+      <rect width="248" height="36" rx="6" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+      <text x="12" y="15" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8">«interface» PaymentValidator</text>
+      <text x="12" y="29" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">impl: BasicPaymentValidator</text>
+    </g>
+    <g transform="translate(614,72)">
+      <rect width="248" height="36" rx="6" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+      <text x="12" y="15" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8">«interface» FraudChecker</text>
+      <text x="12" y="29" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">impl: VelocityFraudChecker</text>
+    </g>
+    <g transform="translate(614,116)">
+      <rect width="248" height="36" rx="6" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+      <text x="12" y="15" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8">«interface» PaymentRepository</text>
+      <text x="12" y="29" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">impl: InMemoryPaymentRepository</text>
+    </g>
+    <g transform="translate(614,160)">
+      <rect width="248" height="36" rx="6" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+      <text x="12" y="15" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8">«interface» ReceiptNotifier</text>
+      <text x="12" y="29" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">impl: ConsoleReceiptNotifier</text>
+    </g>
+
+    <!-- Role Interfaces (Middle Row) -->
+    <text x="16" y="218" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9.5" font-weight="700">ROLE INTERFACES (ISP + LSP)</text>
+
+    <g transform="translate(16,228)">
+      <rect width="190" height="58" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+      <text x="95" y="16" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8.5">«interface»</text>
+      <text x="95" y="31" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">Chargeable</text>
+      <text x="95" y="48" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">+ charge(req): PaymentResult</text>
+    </g>
+    <g transform="translate(260,228)">
+      <rect width="196" height="58" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+      <text x="98" y="16" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8.5">«interface»</text>
+      <text x="98" y="31" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">Refundable</text>
+      <text x="98" y="48" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">+ refund(id, amt): RefundResult</text>
+    </g>
+    <g transform="translate(508,228)">
+      <rect width="204" height="58" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+      <text x="102" y="16" text-anchor="middle" fill="var(--accent-cyan)" font-family="var(--font-mono)" font-size="8.5">«interface»</text>
+      <text x="102" y="31" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">RecurringBillable</text>
+      <text x="102" y="48" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">+ setupAutoPay(...): String</text>
+    </g>
+
+    <!-- Abstract Base Class -->
+    <g transform="translate(16,322)">
+      <rect width="234" height="60" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.8"/>
+      <text x="117" y="16" text-anchor="middle" fill="var(--accent-amber)" font-family="var(--font-mono)" font-size="8.5">«abstract»</text>
+      <text x="117" y="31" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="12" font-weight="700">AbstractPaymentStrategy</text>
+      <text x="117" y="48" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">nextTxnId() · # doCharge(req)</text>
+    </g>
+
+    <!-- Concrete Strategies (Bottom Row) -->
+    <g transform="translate(16,426)">
+      <rect width="196" height="64" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+      <text x="98" y="23" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">UpiPaymentStrategy</text>
+      <text x="98" y="40" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="8.8">Charge · Refund · AutoPay</text>
+      <text x="98" y="54" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">checks VPA '@'</text>
+    </g>
+    <g transform="translate(230,426)">
+      <rect width="196" height="64" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+      <text x="98" y="23" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">CardPaymentStrategy</text>
+      <text x="98" y="40" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="8.8">Charge · Refund · AutoPay</text>
+      <text x="98" y="54" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">masks last 4 digits</text>
+    </g>
+    <g transform="translate(444,426)">
+      <rect width="204" height="64" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+      <text x="102" y="23" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">WalletPaymentStrategy</text>
+      <text x="102" y="40" text-anchor="middle" fill="var(--accent-emerald)" font-family="var(--font-mono)" font-size="8.8">Charge · Refund only</text>
+      <text x="102" y="54" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">tracks user balances</text>
+    </g>
+    <g transform="translate(666,426)">
+      <rect width="196" height="64" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+      <text x="98" y="23" text-anchor="middle" fill="var(--text-primary)" font-family="var(--font-sans)" font-size="11.5" font-weight="700">CryptoPaymentStrategy</text>
+      <text x="98" y="40" text-anchor="middle" fill="var(--accent-amber)" font-family="var(--font-mono)" font-size="8.8">Charge ONLY (no refund!)</text>
+      <text x="98" y="54" text-anchor="middle" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="8.5">validates 0x address</text>
+    </g>
+
+    <!-- Arrows -->
+    <!-- Processor -> Domain / Ports -->
+    <line x1="278" y1="82" x2="214" y2="82" stroke="var(--accent-purple)" stroke-width="1.4" stroke-dasharray="4 3"/>
+    <line x1="554" y1="54" x2="612" y2="46" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#pp-dep)"/>
+    <line x1="554" y1="74" x2="612" y2="90" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#pp-dep)"/>
+    <line x1="554" y1="96" x2="612" y2="134" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#pp-dep)"/>
+    <line x1="554" y1="118" x2="612" y2="176" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#pp-dep)"/>
+
+    <!-- Processor -> Role Interfaces -->
+    <line x1="330" y1="144" x2="140" y2="226" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#pp-dep)"/>
+    <line x1="410" y1="144" x2="365" y2="226" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#pp-dep)"/>
+    <line x1="490" y1="144" x2="590" y2="226" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#pp-dep)"/>
+
+    <!-- Abstract -> Chargeable -->
+    <line x1="111" y1="322" x2="111" y2="288" stroke="var(--accent-emerald)" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#pp-impl)"/>
+
+    <!-- Strategies extend AbstractPaymentStrategy -->
+    <line x1="90" y1="426" x2="90" y2="384" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#pp-ext)"/>
+    <line x1="290" y1="426" x2="175" y2="384" stroke="var(--accent-amber)" stroke-width="1.4" marker-end="url(#pp-ext)"/>
+    <line x1="510" y1="426" x2="215" y2="384" stroke="var(--accent-amber)" stroke-width="1.3" marker-end="url(#pp-ext)"/>
+    <line x1="720" y1="426" x2="248" y2="384" stroke="var(--accent-amber)" stroke-width="1.3" marker-end="url(#pp-ext)"/>
+
+    <!-- Selective Refundable / RecurringBillable realizations -->
+    <line x1="165" y1="426" x2="310" y2="288" stroke="var(--accent-emerald)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#pp-impl)"/>
+    <line x1="355" y1="426" x2="355" y2="288" stroke="var(--accent-emerald)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#pp-impl)"/>
+    <line x1="546" y1="426" x2="405" y2="288" stroke="var(--accent-emerald)" stroke-width="1.2" stroke-dasharray="4 4" marker-end="url(#pp-impl)"/>
+    <line x1="190" y1="426" x2="555" y2="288" stroke="var(--accent-emerald)" stroke-width="1.1" stroke-dasharray="3 4" marker-end="url(#pp-impl)"/>
+    <line x1="385" y1="426" x2="595" y2="288" stroke="var(--accent-emerald)" stroke-width="1.1" stroke-dasharray="3 4" marker-end="url(#pp-impl)"/>
+
+    <!-- Legend -->
+    <text x="16" y="505" fill="var(--text-muted)" font-family="var(--font-mono)" font-size="9">Legend: ──▶ uses/depends (cyan) · ─ ─▷ implements (green) · ──▷ extends (amber)</text>
+  </svg>
+</div>
+
+<h2 id="directory-structure"><span class="level-tag level-3">Step 4 – Layout</span> Project Directory Tree</h2>
+
+<div class="code-block" data-lang="bash">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Layout</span><span>Maven / Standard Java 17+ Structure</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>payment-processing-system/
+├── src/main/java/com/sda/payments/
+│   ├── model/
+│   │   ├── PaymentType.java
+│   │   ├── PaymentStatus.java
+│   │   ├── Money.java
+│   │   ├── PaymentRequest.java
+│   │   ├── PaymentResult.java
+│   │   └── RefundResult.java
+│   ├── contract/
+│   │   ├── Chargeable.java
+│   │   ├── Refundable.java
+│   │   ├── RecurringBillable.java
+│   │   ├── PaymentValidator.java
+│   │   ├── FraudChecker.java
+│   │   ├── PaymentRepository.java
+│   │   └── ReceiptNotifier.java
+│   ├── strategy/
+│   │   ├── AbstractPaymentStrategy.java
+│   │   ├── UpiPaymentStrategy.java
+│   │   ├── CardPaymentStrategy.java
+│   │   ├── WalletPaymentStrategy.java
+│   │   └── CryptoPaymentStrategy.java
+│   ├── infra/
+│   │   ├── BasicPaymentValidator.java
+│   │   ├── VelocityFraudChecker.java
+│   │   ├── InMemoryPaymentRepository.java
+│   │   └── ConsoleReceiptNotifier.java
+│   ├── service/
+│   │   └── PaymentProcessor.java
+│   └── PaymentAppDemo.java
+└── src/test/java/com/sda/payments/
+    └── PaymentProcessorTest.java</code></pre>
+</div>
+
+<h2 id="complete-source-code"><span class="level-tag level-3">Step 5 – Code</span> Complete Java 17/21 Source Code</h2>
+
+<p class="deep-dive-only">Switch across the 6 tabs below to inspect every single class — zero omitted ellipses, zero pseudo-code. All files compile cleanly together with Java 17 or Java 21 (<code>javac -d out src/main/java/com/sda/payments/**/*.java</code>).</p>
+
+<div class="tabs">
+  <div class="tab-bar">
+    <button type="button" class="tab-btn active" data-tab="pp-models">1. Domain Models</button>
+    <button type="button" class="tab-btn" data-tab="pp-interfaces">2. Role Interfaces</button>
+    <button type="button" class="tab-btn" data-tab="pp-strategies">3. Payment Strategies</button>
+    <button type="button" class="tab-btn" data-tab="pp-infra">4. Validator, Fraud, Repo &amp; Notifier</button>
+    <button type="button" class="tab-btn" data-tab="pp-processor">5. PaymentProcessor</button>
+    <button type="button" class="tab-btn" data-tab="pp-demo">6. PaymentAppDemo.main()</button>
+  </div>
+
+  <!-- TAB 1: Domain Models -->
+  <div class="tab-panel active" data-panel="pp-models">
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>com/sda/payments/model/*.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>// === PaymentType.java ===
+package com.sda.payments.model;
+
+public enum PaymentType {
+    UPI,
+    CARD,
+    WALLET,
+    CRYPTO
+}
+
+// === PaymentStatus.java ===
+package com.sda.payments.model;
+
+public enum PaymentStatus {
+    SUCCEEDED,
+    FAILED,
+    DECLINED,
+    REFUNDED
+}
+
+// === Money.java ===
+package com.sda.payments.model;
+
+import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.util.Objects;
+
+public final class Money {
+    private final BigDecimal amount;
+    private final String currency;
+
+    private Money(BigDecimal amount, String currency) {
+        Objects.requireNonNull(amount, "amount must not be null");
+        Objects.requireNonNull(currency, "currency must not be null");
+        if (currency.isBlank()) {
+            throw new IllegalArgumentException("currency must not be blank");
+        }
+        this.amount = amount.setScale(2, RoundingMode.HALF_UP);
+        this.currency = currency.trim().toUpperCase();
+    }
+
+    public static Money of(BigDecimal amount, String currency) {
+        return new Money(amount, currency);
+    }
+
+    public static Money of(String amount, String currency) {
+        return new Money(new BigDecimal(amount), currency);
+    }
+
+    public BigDecimal amount() { return amount; }
+    public String currency() { return currency; }
+
+    public boolean isPositive() { return amount.compareTo(BigDecimal.ZERO) &gt; 0; }
+    public boolean isNegative() { return amount.compareTo(BigDecimal.ZERO) &lt; 0; }
+
+    public boolean isGreaterThan(Money other) {
+        requireSameCurrency(other);
+        return this.amount.compareTo(other.amount) &gt; 0;
+    }
+
+    public boolean isAtLeast(Money other) {
+        requireSameCurrency(other);
+        return this.amount.compareTo(other.amount) &gt;= 0;
+    }
+
+    public Money add(Money other) {
+        requireSameCurrency(other);
+        return new Money(this.amount.add(other.amount), this.currency);
+    }
+
+    public Money subtract(Money other) {
+        requireSameCurrency(other);
+        return new Money(this.amount.subtract(other.amount), this.currency);
+    }
+
+    private void requireSameCurrency(Money other) {
+        Objects.requireNonNull(other, "other money must not be null");
+        if (!this.currency.equals(other.currency)) {
+            throw new IllegalArgumentException(
+                    "Currency mismatch: " + this.currency + " vs " + other.currency);
+        }
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) return true;
+        if (!(o instanceof Money other)) return false;
+        return this.amount.compareTo(other.amount) == 0
+                &amp;&amp; this.currency.equals(other.currency);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(amount.stripTrailingZeros(), currency);
+    }
+
+    @Override
+    public String toString() {
+        return currency + " " + amount.toPlainString();
+    }
+}
+
+// === PaymentRequest.java ===
+package com.sda.payments.model;
+
+import java.util.Objects;
+
+public record PaymentRequest(
+        String requestId,
+        String customerId,
+        String customerEmail,
+        PaymentType paymentType,
+        Money amount,
+        String instrumentRef,
+        String description
+) {
+    public PaymentRequest {
+        if (requestId == null || requestId.isBlank()) {
+            throw new IllegalArgumentException("requestId is required");
+        }
+        if (customerId == null || customerId.isBlank()) {
+            throw new IllegalArgumentException("customerId is required");
+        }
+        Objects.requireNonNull(paymentType, "paymentType is required");
+        Objects.requireNonNull(amount, "amount is required");
+        if (instrumentRef == null || instrumentRef.isBlank()) {
+            throw new IllegalArgumentException("instrumentRef is required");
+        }
+    }
+}
+
+// === PaymentResult.java ===
+package com.sda.payments.model;
+
+import java.time.Instant;
+
+public record PaymentResult(
+        String transactionId,
+        String requestId,
+        String customerId,
+        PaymentType paymentType,
+        Money amount,
+        PaymentStatus status,
+        String message,
+        Instant processedAt
+) {
+    public static PaymentResult succeeded(String txnId, PaymentRequest req, String msg) {
+        return new PaymentResult(txnId, req.requestId(), req.customerId(),
+                req.paymentType(), req.amount(), PaymentStatus.SUCCEEDED, msg, Instant.now());
+    }
+
+    public static PaymentResult declined(String txnId, PaymentRequest req, String msg) {
+        return new PaymentResult(txnId, req.requestId(), req.customerId(),
+                req.paymentType(), req.amount(), PaymentStatus.DECLINED, msg, Instant.now());
+    }
+
+    public static PaymentResult failed(String txnId, PaymentRequest req, String msg) {
+        return new PaymentResult(txnId, req.requestId(), req.customerId(),
+                req.paymentType(), req.amount(), PaymentStatus.FAILED, msg, Instant.now());
+    }
+
+    public PaymentResult withStatus(PaymentStatus newStatus, String newMessage) {
+        return new PaymentResult(transactionId, requestId, customerId,
+                paymentType, amount, newStatus, newMessage, processedAt);
+    }
+}
+
+// === RefundResult.java ===
+package com.sda.payments.model;
+
+import java.time.Instant;
+
+public record RefundResult(
+        String refundId,
+        String originalTransactionId,
+        Money amount,
+        PaymentStatus status,
+        String message,
+        Instant processedAt
+) {
+    public static RefundResult refunded(String refundId, String originalTxnId,
+                                        Money amount, String msg) {
+        return new RefundResult(refundId, originalTxnId, amount,
+                PaymentStatus.REFUNDED, msg, Instant.now());
+    }
+
+    public static RefundResult rejected(String originalTxnId, Money amount, String msg) {
+        return new RefundResult("NONE", originalTxnId, amount,
+                PaymentStatus.FAILED, msg, Instant.now());
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <!-- TAB 2: Role Interfaces -->
+  <div class="tab-panel" data-panel="pp-interfaces">
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>com/sda/payments/contract/*.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>// === Chargeable.java ===
+package com.sda.payments.contract;
+
+import com.sda.payments.model.PaymentRequest;
+import com.sda.payments.model.PaymentResult;
+import com.sda.payments.model.PaymentType;
+
+public interface Chargeable {
+    PaymentType supportedType();
+    PaymentResult charge(PaymentRequest request);
+}
+
+// === Refundable.java ===
+package com.sda.payments.contract;
+
+import com.sda.payments.model.Money;
+import com.sda.payments.model.PaymentType;
+import com.sda.payments.model.RefundResult;
+
+public interface Refundable {
+    PaymentType supportedType();
+    RefundResult refund(String originalTransactionId, Money amount);
+}
+
+// === RecurringBillable.java ===
+package com.sda.payments.contract;
+
+import com.sda.payments.model.Money;
+import com.sda.payments.model.PaymentType;
+
+public interface RecurringBillable {
+    PaymentType supportedType();
+    String setupAutoPay(String customerId, Money maxLimit, String instrumentRef);
+}
+
+// === PaymentValidator.java ===
+package com.sda.payments.contract;
+
+import com.sda.payments.model.PaymentRequest;
+
+public interface PaymentValidator {
+    void validate(PaymentRequest request);
+}
+
+// === FraudChecker.java ===
+package com.sda.payments.contract;
+
+import com.sda.payments.model.PaymentRequest;
+
+public interface FraudChecker {
+    boolean isSuspicious(PaymentRequest request);
+}
+
+// === PaymentRepository.java ===
+package com.sda.payments.contract;
+
+import com.sda.payments.model.PaymentResult;
+import java.util.List;
+import java.util.Optional;
+
+public interface PaymentRepository {
+    void save(PaymentResult result);
+    Optional&lt;PaymentResult&gt; findByTransactionId(String transactionId);
+    List&lt;PaymentResult&gt; findAll();
+}
+
+// === ReceiptNotifier.java ===
+package com.sda.payments.contract;
+
+import com.sda.payments.model.PaymentRequest;
+import com.sda.payments.model.PaymentResult;
+import com.sda.payments.model.RefundResult;
+
+public interface ReceiptNotifier {
+    void sendPaymentReceipt(PaymentRequest request, PaymentResult result);
+    void sendRefundReceipt(String originalTransactionId, RefundResult result);
+}</code></pre>
+    </div>
+  </div>
+
+  <!-- TAB 3: Strategies -->
+  <div class="tab-panel" data-panel="pp-strategies">
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>com/sda/payments/strategy/*.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>// === AbstractPaymentStrategy.java ===
+package com.sda.payments.strategy;
+
+import com.sda.payments.contract.Chargeable;
+import com.sda.payments.model.PaymentRequest;
+import com.sda.payments.model.PaymentResult;
+import com.sda.payments.model.PaymentType;
+import java.util.concurrent.atomic.AtomicLong;
+
+public abstract class AbstractPaymentStrategy implements Chargeable {
+    private final PaymentType supportedType;
+    private final String idPrefix;
+    private final AtomicLong txnSequence = new AtomicLong(1000);
+    private final AtomicLong refundSequence = new AtomicLong(0);
+
+    protected AbstractPaymentStrategy(PaymentType supportedType, String idPrefix) {
+        this.supportedType = supportedType;
+        this.idPrefix = idPrefix;
+    }
+
+    @Override
+    public final PaymentType supportedType() {
+        return supportedType;
+    }
+
+    @Override
+    public final PaymentResult charge(PaymentRequest request) {
+        if (!request.amount().isPositive()) {
+            return PaymentResult.failed("NONE", request, "Charge amount must be positive");
+        }
+        try {
+            return doCharge(request);
+        } catch (RuntimeException ex) {
+            return PaymentResult.failed("NONE", request,
+                    supportedType + " gateway error: " + ex.getMessage());
+        }
+    }
+
+    protected String nextTransactionId() {
+        return idPrefix + "-" + txnSequence.incrementAndGet();
+    }
+
+    protected String nextRefundId() {
+        return idPrefix + "-REF-" + refundSequence.incrementAndGet();
+    }
+
+    protected abstract PaymentResult doCharge(PaymentRequest request);
+}
+
+// === UpiPaymentStrategy.java ===
+package com.sda.payments.strategy;
+
+import com.sda.payments.contract.RecurringBillable;
+import com.sda.payments.contract.Refundable;
+import com.sda.payments.model.*;
+
+public class UpiPaymentStrategy extends AbstractPaymentStrategy
+        implements Refundable, RecurringBillable {
+
+    public UpiPaymentStrategy() {
+        super(PaymentType.UPI, "UPI");
+    }
+
+    @Override
+    protected PaymentResult doCharge(PaymentRequest request) {
+        if (!request.instrumentRef().contains("@")) {
+            return PaymentResult.declined(nextTransactionId(), request,
+                    "Invalid UPI VPA handle: " + request.instrumentRef());
+        }
+        return PaymentResult.succeeded(nextTransactionId(), request,
+                "Settled via NPCI UPI handle " + request.instrumentRef());
+    }
+
+    @Override
+    public RefundResult refund(String originalTransactionId, Money amount) {
+        return RefundResult.refunded(nextRefundId(), originalTransactionId, amount,
+                "Instant UPI reversal initiated");
+    }
+
+    @Override
+    public String setupAutoPay(String customerId, Money maxLimit, String instrumentRef) {
+        if (!instrumentRef.contains("@")) {
+            throw new IllegalArgumentException("Valid VPA required for UPI AutoPay");
+        }
+        return "UPI-MANDATE-" + customerId + " (cap " + maxLimit + ")";
+    }
+}
+
+// === CardPaymentStrategy.java ===
+package com.sda.payments.strategy;
+
+import com.sda.payments.contract.RecurringBillable;
+import com.sda.payments.contract.Refundable;
+import com.sda.payments.model.*;
+
+public class CardPaymentStrategy extends AbstractPaymentStrategy
+        implements Refundable, RecurringBillable {
+
+    public CardPaymentStrategy() {
+        super(PaymentType.CARD, "CARD");
+    }
+
+    @Override
+    protected PaymentResult doCharge(PaymentRequest request) {
+        String digits = request.instrumentRef().replaceAll("\\D", "");
+        if (digits.length() &lt; 4) {
+            return PaymentResult.declined(nextTransactionId(), request,
+                    "Invalid card token/reference");
+        }
+        String masked = "****-" + digits.substring(digits.length() - 4);
+        return PaymentResult.succeeded(nextTransactionId(), request,
+                "Authorized card " + masked + " via 3DS");
+    }
+
+    @Override
+    public RefundResult refund(String originalTransactionId, Money amount) {
+        return RefundResult.refunded(nextRefundId(), originalTransactionId, amount,
+                "Card refund queued (T+3 business days)");
+    }
+
+    @Override
+    public String setupAutoPay(String customerId, Money maxLimit, String instrumentRef) {
+        String digits = instrumentRef.replaceAll("\\D", "");
+        String masked = "****-" + digits.substring(Math.max(0, digits.length() - 4));
+        return "CARD-MANDATE-" + customerId + " on " + masked + " (cap " + maxLimit + ")";
+    }
+}
+
+// === WalletPaymentStrategy.java ===
+package com.sda.payments.strategy;
+
+import com.sda.payments.contract.Refundable;
+import com.sda.payments.model.*;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class WalletPaymentStrategy extends AbstractPaymentStrategy implements Refundable {
+    private final Map&lt;String, Money&gt; balances = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, String&gt; txnToCustomer = new ConcurrentHashMap&lt;&gt;();
+
+    public WalletPaymentStrategy() {
+        super(PaymentType.WALLET, "WALLET");
+    }
+
+    public void creditBalance(String customerId, Money amount) {
+        balances.merge(customerId, amount, Money::add);
+    }
+
+    public Money balanceOf(String customerId, String currency) {
+        return balances.getOrDefault(customerId, Money.of("0.00", currency));
+    }
+
+    @Override
+    protected PaymentResult doCharge(PaymentRequest request) {
+        Money current = balanceOf(request.customerId(), request.amount().currency());
+        if (!current.isAtLeast(request.amount())) {
+            return PaymentResult.declined(nextTransactionId(), request,
+                    "Insufficient wallet balance: " + current);
+        }
+        String txnId = nextTransactionId();
+        balances.put(request.customerId(), current.subtract(request.amount()));
+        txnToCustomer.put(txnId, request.customerId());
+        return PaymentResult.succeeded(txnId, request,
+                "Debited wallet; remaining balance " + balances.get(request.customerId()));
+    }
+
+    @Override
+    public RefundResult refund(String originalTransactionId, Money amount) {
+        String customerId = txnToCustomer.get(originalTransactionId);
+        if (customerId != null) {
+            creditBalance(customerId, amount);
+        }
+        return RefundResult.refunded(nextRefundId(), originalTransactionId, amount,
+                "Credited back to customer wallet");
+    }
+}
+
+// === CryptoPaymentStrategy.java ===
+package com.sda.payments.strategy;
+
+import com.sda.payments.model.*;
+
+// Intentionally implements ONLY Chargeable (via AbstractPaymentStrategy):
+// On-chain transfers are irreversible and do NOT support refunds or auto-pay!
+public class CryptoPaymentStrategy extends AbstractPaymentStrategy {
+
+    public CryptoPaymentStrategy() {
+        super(PaymentType.CRYPTO, "CRYPTO");
+    }
+
+    @Override
+    protected PaymentResult doCharge(PaymentRequest request) {
+        String addr = request.instrumentRef();
+        if (!addr.startsWith("0x") || addr.length() &lt; 10) {
+            return PaymentResult.declined(nextTransactionId(), request,
+                    "Invalid on-chain wallet address");
+        }
+        String shortAddr = addr.substring(0, 6) + "..." + addr.substring(addr.length() - 4);
+        return PaymentResult.succeeded(nextTransactionId(), request,
+                "Broadcast on-chain settlement from " + shortAddr);
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <!-- TAB 4: Infra Implementations -->
+  <div class="tab-panel" data-panel="pp-infra">
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>com/sda/payments/infra/*.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>// === BasicPaymentValidator.java ===
+package com.sda.payments.infra;
+
+import com.sda.payments.contract.PaymentValidator;
+import com.sda.payments.model.Money;
+import com.sda.payments.model.PaymentRequest;
+
+public class BasicPaymentValidator implements PaymentValidator {
+    private static final Money MAX_INR = Money.of("500000.00", "INR");
+    private static final Money MAX_USD = Money.of("10000.00", "USD");
+
+    @Override
+    public void validate(PaymentRequest request) {
+        if (!request.amount().isPositive()) {
+            throw new IllegalArgumentException("Amount must be greater than zero");
+        }
+        if (request.customerEmail() == null
+                || !request.customerEmail().contains("@")
+                || !request.customerEmail().contains(".")) {
+            throw new IllegalArgumentException("Invalid customer email: " + request.customerEmail());
+        }
+        if (request.description() == null || request.description().isBlank()) {
+            throw new IllegalArgumentException("Payment description is required");
+        }
+        String curr = request.amount().currency();
+        if ("INR".equals(curr) &amp;&amp; request.amount().isGreaterThan(MAX_INR)) {
+            throw new IllegalArgumentException("INR amount exceeds limit of " + MAX_INR);
+        }
+        if ("USD".equals(curr) &amp;&amp; request.amount().isGreaterThan(MAX_USD)) {
+            throw new IllegalArgumentException("USD amount exceeds limit of " + MAX_USD);
+        }
+    }
+}
+
+// === VelocityFraudChecker.java ===
+package com.sda.payments.infra;
+
+import com.sda.payments.contract.FraudChecker;
+import com.sda.payments.model.Money;
+import com.sda.payments.model.PaymentRequest;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class VelocityFraudChecker implements FraudChecker {
+    private final Money maxSingleTxnInr;
+    private final int maxAttemptsPerCustomer;
+    private final Map&lt;String, AtomicInteger&gt; customerAttempts = new ConcurrentHashMap&lt;&gt;();
+
+    public VelocityFraudChecker(Money maxSingleTxnInr, int maxAttemptsPerCustomer) {
+        this.maxSingleTxnInr = maxSingleTxnInr;
+        this.maxAttemptsPerCustomer = maxAttemptsPerCustomer;
+    }
+
+    @Override
+    public boolean isSuspicious(PaymentRequest request) {
+        if ("INR".equals(request.amount().currency())
+                &amp;&amp; request.amount().isGreaterThan(maxSingleTxnInr)) {
+            return true;
+        }
+        int count = customerAttempts
+                .computeIfAbsent(request.customerId(), k -&gt; new AtomicInteger(0))
+                .incrementAndGet();
+        return count &gt; maxAttemptsPerCustomer;
+    }
+}
+
+// === InMemoryPaymentRepository.java ===
+package com.sda.payments.infra;
+
+import com.sda.payments.contract.PaymentRepository;
+import com.sda.payments.model.PaymentResult;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class InMemoryPaymentRepository implements PaymentRepository {
+    private final Map&lt;String, PaymentResult&gt; store = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;String&gt; order = Collections.synchronizedList(new ArrayList&lt;&gt;());
+
+    @Override
+    public void save(PaymentResult result) {
+        String id = result.transactionId();
+        if (store.put(id, result) == null) {
+            order.add(id);
+        }
+    }
+
+    @Override
+    public Optional&lt;PaymentResult&gt; findByTransactionId(String transactionId) {
+        return Optional.ofNullable(store.get(transactionId));
+    }
+
+    @Override
+    public List&lt;PaymentResult&gt; findAll() {
+        List&lt;PaymentResult&gt; snapshot = new ArrayList&lt;&gt;();
+        synchronized (order) {
+            for (String id : order) {
+                snapshot.add(store.get(id));
+            }
+        }
+        return Collections.unmodifiableList(snapshot);
+    }
+}
+
+// === ConsoleReceiptNotifier.java ===
+package com.sda.payments.infra;
+
+import com.sda.payments.contract.ReceiptNotifier;
+import com.sda.payments.model.PaymentRequest;
+import com.sda.payments.model.PaymentResult;
+import com.sda.payments.model.RefundResult;
+
+public class ConsoleReceiptNotifier implements ReceiptNotifier {
+    @Override
+    public void sendPaymentReceipt(PaymentRequest request, PaymentResult result) {
+        System.out.println("  [RECEIPT -&gt; " + request.customerEmail() + "] "
+                + result.transactionId() + " | " + result.amount()
+                + " | " + request.description());
+    }
+
+    @Override
+    public void sendRefundReceipt(String originalTransactionId, RefundResult result) {
+        System.out.println("  [REFUND RECEIPT] " + result.refundId()
+                + " for " + originalTransactionId + " | " + result.amount()
+                + " | " + result.message());
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <!-- TAB 5: PaymentProcessor -->
+  <div class="tab-panel" data-panel="pp-processor">
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>com/sda/payments/service/PaymentProcessor.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>package com.sda.payments.service;
+
+import com.sda.payments.contract.*;
+import com.sda.payments.model.*;
+import java.util.*;
+import java.util.concurrent.atomic.AtomicLong;
+
+public class PaymentProcessor {
+    private final Map&lt;PaymentType, Chargeable&gt; chargeStrategies;
+    private final Map&lt;PaymentType, Refundable&gt; refundStrategies;
+    private final Map&lt;PaymentType, RecurringBillable&gt; recurringStrategies;
+    private final PaymentValidator validator;
+    private final FraudChecker fraudChecker;
+    private final PaymentRepository repository;
+    private final ReceiptNotifier notifier;
+    private final AtomicLong declineSeq = new AtomicLong(0);
+
+    public PaymentProcessor(List&lt;Chargeable&gt; chargeables,
+                            List&lt;Refundable&gt; refundables,
+                            List&lt;RecurringBillable&gt; recurrings,
+                            PaymentValidator validator,
+                            FraudChecker fraudChecker,
+                            PaymentRepository repository,
+                            ReceiptNotifier notifier) {
+        this.chargeStrategies = indexByType(chargeables, Chargeable::supportedType, "Chargeable");
+        this.refundStrategies = indexByType(refundables, Refundable::supportedType, "Refundable");
+        this.recurringStrategies = indexByType(recurrings, RecurringBillable::supportedType, "RecurringBillable");
+        this.validator = Objects.requireNonNull(validator);
+        this.fraudChecker = Objects.requireNonNull(fraudChecker);
+        this.repository = Objects.requireNonNull(repository);
+        this.notifier = Objects.requireNonNull(notifier);
+    }
+
+    public PaymentResult processPayment(PaymentRequest request) {
+        // 1. Validate format &amp; limits (throws IllegalArgumentException if malformed)
+        validator.validate(request);
+
+        // 2. Screen for velocity / high-value fraud
+        if (fraudChecker.isSuspicious(request)) {
+            PaymentResult declined = PaymentResult.declined(
+                    "DECLINED-" + declineSeq.incrementAndGet(),
+                    request,
+                    "Flagged by fraud velocity check");
+            repository.save(declined);
+            return declined;
+        }
+
+        // 3. Resolve payment strategy polymorphically (zero if/else!)
+        Chargeable strategy = chargeStrategies.get(request.paymentType());
+        if (strategy == null) {
+            PaymentResult unsupported = PaymentResult.failed(
+                    "UNSUPPORTED", request, "No strategy for " + request.paymentType());
+            repository.save(unsupported);
+            return unsupported;
+        }
+
+        // 4. Execute charge &amp; persist result
+        PaymentResult result = strategy.charge(request);
+        repository.save(result);
+
+        // 5. Notify receipt only on SUCCEEDED
+        if (result.status() == PaymentStatus.SUCCEEDED) {
+            notifier.sendPaymentReceipt(request, result);
+        }
+        return result;
+    }
+
+    public RefundResult refundPayment(String originalTransactionId, Money refundAmount) {
+        Optional&lt;PaymentResult&gt; maybeTxn = repository.findByTransactionId(originalTransactionId);
+        if (maybeTxn.isEmpty()) {
+            return RefundResult.rejected(originalTransactionId, refundAmount,
+                    "Transaction not found");
+        }
+        PaymentResult original = maybeTxn.get();
+        if (original.status() != PaymentStatus.SUCCEEDED) {
+            return RefundResult.rejected(originalTransactionId, refundAmount,
+                    "Only SUCCEEDED payments can be refunded (status=" + original.status() + ")");
+        }
+        if (!original.amount().currency().equals(refundAmount.currency())
+                || refundAmount.isGreaterThan(original.amount())) {
+            return RefundResult.rejected(originalTransactionId, refundAmount,
+                    "Refund amount exceeds original " + original.amount());
+        }
+
+        // Lookup strictly inside Refundable registry — zero instanceof checks!
+        Refundable refundStrategy = refundStrategies.get(original.paymentType());
+        if (refundStrategy == null) {
+            return RefundResult.rejected(originalTransactionId, refundAmount,
+                    "Refunds are not supported for " + original.paymentType());
+        }
+
+        RefundResult refund = refundStrategy.refund(originalTransactionId, refundAmount);
+        if (refund.status() == PaymentStatus.REFUNDED) {
+            repository.save(original.withStatus(PaymentStatus.REFUNDED,
+                    "Refunded via " + refund.refundId()));
+            notifier.sendRefundReceipt(originalTransactionId, refund);
+        }
+        return refund;
+    }
+
+    public String enableAutoPay(PaymentType type, String customerId,
+                                Money maxLimit, String instrumentRef) {
+        RecurringBillable recurring = recurringStrategies.get(type);
+        if (recurring == null) {
+            throw new IllegalStateException("Recurring billing not supported for " + type);
+        }
+        return recurring.setupAutoPay(customerId, maxLimit, instrumentRef);
+    }
+
+    private &lt;T&gt; Map&lt;PaymentType, T&gt; indexByType(List&lt;T&gt; items,
+                                                 java.util.function.Function&lt;T, PaymentType&gt; keyFn,
+                                                 String roleName) {
+        Map&lt;PaymentType, T&gt; map = new EnumMap&lt;&gt;(PaymentType.class);
+        for (T item : items) {
+            PaymentType key = keyFn.apply(item);
+            if (map.put(key, item) != null) {
+                throw new IllegalStateException(
+                        "Duplicate " + roleName + " registered for " + key);
+            }
+        }
+        return Collections.unmodifiableMap(map);
+    }
+}</code></pre>
+    </div>
+  </div>
+
+  <!-- TAB 6: PaymentAppDemo -->
+  <div class="tab-panel" data-panel="pp-demo">
+    <div class="code-block" data-lang="java" style="margin:0;">
+      <div class="code-header">
+        <div class="code-meta"><span class="code-lang">Java</span><span>com/sda/payments/PaymentAppDemo.java</span></div>
+        <button type="button" class="copy-code-btn">Copy</button>
+      </div>
+<pre><code>package com.sda.payments;
+
+import com.sda.payments.contract.PaymentRepository;
+import com.sda.payments.infra.*;
+import com.sda.payments.model.*;
+import com.sda.payments.service.PaymentProcessor;
+import com.sda.payments.strategy.*;
+import java.util.List;
+
+public class PaymentAppDemo {
+    public static void main(String[] args) {
+        // Composition root: wire strategies &amp; adapters explicitly (Spring automates this!)
+        UpiPaymentStrategy upi = new UpiPaymentStrategy();
+        CardPaymentStrategy card = new CardPaymentStrategy();
+        WalletPaymentStrategy wallet = new WalletPaymentStrategy();
+        CryptoPaymentStrategy crypto = new CryptoPaymentStrategy();
+
+        wallet.creditBalance("CUST-A", Money.of("1000.00", "INR"));
+
+        PaymentRepository repo = new InMemoryPaymentRepository();
+        PaymentProcessor processor = new PaymentProcessor(
+                List.of(upi, card, wallet, crypto),   // Chargeable
+                List.of(upi, card, wallet),           // Refundable (no Crypto!)
+                List.of(upi, card),                   // RecurringBillable (Card &amp; UPI only!)
+                new BasicPaymentValidator(),
+                new VelocityFraudChecker(Money.of("100000.00", "INR"), 3),
+                repo,
+                new ConsoleReceiptNotifier()
+        );
+
+        System.out.println("=== Payment Processing System Demo ===");
+
+        // 1. UPI success
+        PaymentResult r1 = processor.processPayment(new PaymentRequest(
+                "REQ-1", "CUST-A", "asha@example.com", PaymentType.UPI,
+                Money.of("1499.00", "INR"), "asha@okaxis", "Annual Pro Plan"));
+        System.out.println("1) " + r1.transactionId() + " | " + r1.status() + " | " + r1.message());
+
+        // 2. Card success (PAN masked safely)
+        PaymentResult r2 = processor.processPayment(new PaymentRequest(
+                "REQ-2", "CUST-A", "asha@example.com", PaymentType.CARD,
+                Money.of("2499.00", "INR"), "4111-1111-1111-4242", "System Design Book"));
+        System.out.println("2) " + r2.transactionId() + " | " + r2.status() + " | " + r2.message());
+
+        // 3. Wallet success (balance drops 1000 -&gt; 400)
+        PaymentResult r3 = processor.processPayment(new PaymentRequest(
+                "REQ-3", "CUST-A", "asha@example.com", PaymentType.WALLET,
+                Money.of("600.00", "INR"), "WALLET-CUST-A", "Cloud Lab Credits"));
+        System.out.println("3) " + r3.transactionId() + " | " + r3.status() + " | " + r3.message());
+
+        // 4. Fraud velocity triggered (4th attempt for CUST-A!)
+        PaymentResult r4 = processor.processPayment(new PaymentRequest(
+                "REQ-4", "CUST-A", "asha@example.com", PaymentType.UPI,
+                Money.of("199.00", "INR"), "asha@okaxis", "Extra Attempt"));
+        System.out.println("4) " + r4.transactionId() + " | " + r4.status() + " | " + r4.message());
+
+        // 5. Crypto charge succeeds (different customer)
+        PaymentResult r5 = processor.processPayment(new PaymentRequest(
+                "REQ-5", "CUST-B", "dev@example.com", PaymentType.CRYPTO,
+                Money.of("250.00", "USD"), "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", "Team License"));
+        System.out.println("5) " + r5.transactionId() + " | " + r5.status() + " | " + r5.message());
+
+        // 6. Refund on Card (SUPPORTED) vs Crypto (LSP-safe REJECTED)
+        RefundResult refCard = processor.refundPayment(r2.transactionId(), Money.of("2499.00", "INR"));
+        System.out.println("6a) Refund " + r2.transactionId() + " -&gt; " + refCard.status() + " | " + refCard.message());
+
+        RefundResult refCrypto = processor.refundPayment(r5.transactionId(), Money.of("250.00", "USD"));
+        System.out.println("6b) Refund " + r5.transactionId() + " -&gt; " + refCrypto.status() + " | " + refCrypto.message());
+
+        // 7. Recurring AutoPay on Card (OK) vs Wallet (unsupported capability)
+        String mandate = processor.enableAutoPay(
+                PaymentType.CARD, "CUST-A", Money.of("5000.00", "INR"), "4111-1111-1111-4242");
+        System.out.println("7a) Mandate: " + mandate);
+        try {
+            processor.enableAutoPay(PaymentType.WALLET, "CUST-A", Money.of("500.00", "INR"), "WALLET-CUST-A");
+        } catch (IllegalStateException ex) {
+            System.out.println("7b) Blocked cleanly: " + ex.getMessage());
+        }
+
+        System.out.println("Total persisted records: " + repo.findAll().size());
+    }
+}</code></pre>
+    </div>
+  </div>
+</div>
+
+<h2 id="class-walkthrough"><span class="level-tag level-3">Step 6 – Walkthrough</span> Design Highlights of Every Layer</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Immutable Domain Models (<code>Money</code>, <code>PaymentRequest</code>, <code>PaymentResult</code>, <code>RefundResult</code>):</strong> Using <code>BigDecimal</code> with explicit rounding avoids floating-point bugs like <code>19.99 + 0.01 = 20.000000000000004</code>. Java <code>record</code> compact constructors reject malformed state at the door so downstream code never writes repetitive null checks.</li>
+    <li><strong>Lean Role Interfaces (<code>Chargeable</code>, <code>Refundable</code>, <code>RecurringBillable</code>, <code>PaymentValidator</code>, <code>FraudChecker</code>, <code>PaymentRepository</code>, <code>ReceiptNotifier</code>):</strong> Zero fat contracts. Each collaborator exposes only the methods its caller actually uses.</li>
+    <li><strong>Selective Inheritance (<code>AbstractPaymentStrategy</code>):</strong> Rather than forcing <code>Refundable</code> or <code>RecurringBillable</code> onto a base class, <code>AbstractPaymentStrategy</code> shares <em>only</em> universal mechanics (positive-amount check, ID sequences, exception-to-FAILED barrier). Concrete strategies then opt into extra interfaces honestly.</li>
+    <li><strong>Strategy Implementations (<code>Upi</code>, <code>Card</code>, <code>Wallet</code>, <code>Crypto</code>):</strong> Notice <code>CardPaymentStrategy</code> masks PAN digits immediately (PCI hygiene), <code>WalletPaymentStrategy</code> guards balances safely, and <code>CryptoPaymentStrategy</code> omits <code>Refundable</code> and <code>RecurringBillable</code> cleanly with zero fake throwing stubs.</li>
+    <li><strong>Infrastructure Adapters (<code>BasicPaymentValidator</code>, <code>VelocityFraudChecker</code>, <code>InMemoryPaymentRepository</code>, <code>ConsoleReceiptNotifier</code>):</strong> Each maps to one distinct actor — Risk/Validation, Fraud Ops, Persistence/DBA, and Customer Comms. Swapping any one adapter leaves the domain untouched.</li>
+    <li><strong>Orchestrator (<code>PaymentProcessor</code>):</strong> Notice <strong>zero <code>if (type == ...)</code> chains</strong>, <strong>zero <code>instanceof</code> checks</strong>, and <strong>zero <code>new</code> calls</strong> to concrete classes. Startup indexing uses <code>EnumMap</code> and fails fast if two strategies accidentally register the same <code>PaymentType</code>.</li>
+  </ul>
+</div>
+
+<h2 id="execution-trace"><span class="level-tag level-3">Step 7 – Trace</span> Step-by-Step Execution Flow &amp; Exact Output</h2>
+
+<div class="deep-dive-only">
+  <ol>
+    <li><strong>Composition Root (<code>PaymentAppDemo.main</code>):</strong> Instantiates the 4 strategies, credits <code>CUST-A</code> wallet with <code>INR 1000.00</code>, and injects separate typed lists into <code>PaymentProcessor</code> (<code>4 Chargeable</code>, <code>3 Refundable</code>, <code>2 RecurringBillable</code>).</li>
+    <li><strong>REQ-1 (UPI):</strong> Passes validation → fraud count = 1 (≤ 3) → <code>chargeStrategies.get(UPI)</code> runs <code>UpiPaymentStrategy</code> → saves <code>UPI-1001</code> → emits receipt.</li>
+    <li><strong>REQ-2 (CARD):</strong> Passes validation → fraud count = 2 → masks card to <code>****-4242</code> → saves <code>CARD-1001</code> → emits receipt.</li>
+    <li><strong>REQ-3 (WALLET):</strong> Passes validation → fraud count = 3 → deducts <code>INR 600.00</code> from <code>1000.00</code> (leaving <code>INR 400.00</code>) → saves <code>WALLET-1001</code> → emits receipt.</li>
+    <li><strong>REQ-4 (UPI — Velocity Hit):</strong> Passes validation → fraud count = <strong>4 (&gt; 3!)</strong> → short-circuits immediately with <code>DECLINED-1</code>, saves audit record, and skips charging &amp; receipt email.</li>
+    <li><strong>REQ-5 (CRYPTO — CUST-B):</strong> Passes validation → fraud count for <code>CUST-B</code> = 1 → validates <code>0x</code> prefix → saves <code>CRYPTO-1001</code> → emits receipt.</li>
+    <li><strong>Refunds (6a &amp; 6b):</strong> <code>CARD-1001</code> exists inside <code>refundStrategies</code> → refunded via <code>CARD-REF-1</code>, repo record updated to <code>REFUNDED</code>, refund receipt sent. <code>CRYPTO-1001</code> is absent from <code>refundStrategies</code> → returns clean <code>FAILED</code> outcome without any exception!</li>
+    <li><strong>AutoPay (7a &amp; 7b):</strong> <code>CARD</code> exists in <code>recurringStrategies</code> → returns mandate ID. <code>WALLET</code> is absent → throws clear <code>IllegalStateException</code> caught cleanly by caller.</li>
+  </ol>
+</div>
+
+<div class="code-block" data-lang="bash">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Output</span><span>Exact Console Output of PaymentAppDemo</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>=== Payment Processing System Demo ===
+  [RECEIPT -&gt; asha@example.com] UPI-1001 | INR 1499.00 | Annual Pro Plan
+1) UPI-1001 | SUCCEEDED | Settled via NPCI UPI handle asha@okaxis
+  [RECEIPT -&gt; asha@example.com] CARD-1001 | INR 2499.00 | System Design Book
+2) CARD-1001 | SUCCEEDED | Authorized card ****-4242 via 3DS
+  [RECEIPT -&gt; asha@example.com] WALLET-1001 | INR 600.00 | Cloud Lab Credits
+3) WALLET-1001 | SUCCEEDED | Debited wallet; remaining balance INR 400.00
+4) DECLINED-1 | DECLINED | Flagged by fraud velocity check
+  [RECEIPT -&gt; dev@example.com] CRYPTO-1001 | USD 250.00 | Team License
+5) CRYPTO-1001 | SUCCEEDED | Broadcast on-chain settlement from 0x71C7...976F
+  [REFUND RECEIPT] CARD-REF-1 for CARD-1001 | INR 2499.00 | Card refund queued (T+3 business days)
+6a) Refund CARD-1001 -&gt; REFUNDED | Card refund queued (T+3 business days)
+6b) Refund CRYPTO-1001 -&gt; FAILED | Refunds are not supported for CRYPTO
+7a) Mandate: CARD-MANDATE-CUST-A on ****-4242 (cap INR 5000.00)
+7b) Blocked cleanly: Recurring billing not supported for WALLET
+Total persisted records: 5</code></pre>
+</div>
+
+<h2 id="unit-testing"><span class="level-tag level-4">Step 8 – Testing</span> JUnit 5 Unit Tests Proving DIP &amp; Testability</h2>
+
+<p class="deep-dive-only">Because <code>PaymentProcessor</code> depends exclusively on tiny domain interfaces via constructor injection, you don't even need Mockito or Spring Boot to test every critical edge case — plain Java lambdas and fakes execute in under 10 milliseconds!</p>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java</span><span>src/test/java/com/sda/payments/PaymentProcessorTest.java</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>package com.sda.payments;
+
+import com.sda.payments.contract.Chargeable;
+import com.sda.payments.infra.BasicPaymentValidator;
+import com.sda.payments.infra.InMemoryPaymentRepository;
+import com.sda.payments.model.*;
+import com.sda.payments.service.PaymentProcessor;
+import com.sda.payments.strategy.CryptoPaymentStrategy;
+import java.util.ArrayList;
+import java.util.List;
+
+// Plain-Java assert style so it runs standalone; swap assert for JUnit 5 @Test + Assertions.* in Maven/Gradle.
+class PaymentProcessorTest {
+
+    // Test 1: Fraud check blocks charge AND suppresses receipt email!
+    void fraudFlaggedPaymentIsDeclinedWithoutReceiptOrCharge() {
+        List&lt;String&gt; charged = new ArrayList&lt;&gt;();
+        List&lt;String&gt; receipts = new ArrayList&lt;&gt;();
+        InMemoryPaymentRepository repo = new InMemoryPaymentRepository();
+
+        Chargeable fakeUpi = new Chargeable() {
+            public PaymentType supportedType() { return PaymentType.UPI; }
+            public PaymentResult charge(PaymentRequest req) {
+                charged.add(req.requestId());
+                return PaymentResult.succeeded("FAKE-1", req, "ok");
+            }
+        };
+
+        PaymentProcessor processor = new PaymentProcessor(
+                List.of(fakeUpi),
+                List.of(),
+                List.of(),
+                new BasicPaymentValidator(),
+                req -&gt; true, // DIP win: 1-line lambda fraud stub!
+                repo,
+                new CapturingNotifier(receipts)
+        );
+
+        PaymentResult res = processor.processPayment(new PaymentRequest(
+                "REQ-FRAUD", "C1", "user@example.com", PaymentType.UPI,
+                Money.of("500.00", "INR"), "user@okaxis", "Suspicious order"));
+
+        assert res.status() == PaymentStatus.DECLINED;
+        assert charged.isEmpty();   // gateway was NEVER invoked!
+        assert receipts.isEmpty();  // receipt was NEVER emailed!
+        assert repo.findAll().size() == 1; // audit row WAS persisted!
+    }
+
+    // Test 2: Refunding Crypto returns honest FAILED result without throwing
+    void cryptoRefundReturnsRejectedSafely() {
+        InMemoryPaymentRepository repo = new InMemoryPaymentRepository();
+        PaymentProcessor processor = new PaymentProcessor(
+                List.of(new CryptoPaymentStrategy()),
+                List.of(),
+                List.of(),
+                new BasicPaymentValidator(),
+                req -&gt; false,
+                repo,
+                new CapturingNotifier(new ArrayList&lt;&gt;())
+        );
+
+        PaymentResult paid = processor.processPayment(new PaymentRequest(
+                "REQ-C1", "C2", "dev@example.com", PaymentType.CRYPTO,
+                Money.of("100.00", "USD"), "0x71C7656EC7ab88b098defB751B7401B5f6d8976F", "NFT"));
+        RefundResult ref = processor.refundPayment(paid.transactionId(), Money.of("100.00", "USD"));
+
+        assert ref.status() == PaymentStatus.FAILED;
+        assert ref.message().contains("CRYPTO");
+    }
+
+    private static final class CapturingNotifier implements com.sda.payments.contract.ReceiptNotifier {
+        private final List&lt;String&gt; log;
+        CapturingNotifier(List&lt;String&gt; log) { this.log = log; }
+        public void sendPaymentReceipt(PaymentRequest req, PaymentResult res) { log.add(res.transactionId()); }
+        public void sendRefundReceipt(String id, RefundResult res) { log.add(res.refundId()); }
+    }
+}</code></pre>
+</div>
+
+<div class="callout callout-tip">
+  <div class="callout-title">🧪 Additional Unit Test Scenarios Worth Adding</div>
+  <ul>
+    <li><strong>Duplicate Strategy Registration:</strong> Passing two <code>UpiPaymentStrategy</code> instances throws <code>IllegalStateException</code> at construction (fail-fast config safety).</li>
+    <li><strong>Wallet Insufficient Balance &amp; Refund Credit-Back:</strong> Verify charging <code>INR 1200</code> on a <code>1000</code> balance returns <code>DECLINED</code> and leaves balance intact; refunding a valid debit restores balance accurately.</li>
+    <li><strong>Partial Refund &amp; Double Refund Guard:</strong> Attempting to refund more than original amount, mismatching currency (<code>USD</code> vs <code>INR</code>), or refunding an already-<code>REFUNDED</code> record returns <code>FAILED</code> cleanly.</li>
+    <li><strong>Gateway Exception Containment:</strong> A strategy throwing <code>RuntimeException("Socket timeout")</code> is converted by <code>AbstractPaymentStrategy</code> into <code>PaymentStatus.FAILED</code> and persisted cleanly.</li>
+  </ul>
+</div>
+
+<h2 id="production-improvements"><span class="level-tag level-5">Step 9 – Scale Up</span> Moving From Mini-Project to Production Fintech</h2>
+
+<div class="deep-dive-only">
+  <p>Our mini-project nails clean LLD, OOP, and SOLID — now here is how a real payments platform like Stripe, Razorpay, or Adyen hardens it for millions of dollars per minute (bridging directly into Phases 4–6 High-Level Design!):</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Production Upgrade</th>
+        <th>Failure It Prevents</th>
+        <th>How It Integrates With This Design</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Idempotency Keys</strong></td>
+        <td>Double-charging a customer when mobile clients retry after a network timeout.</td>
+        <td>Check <code>Idempotency-Key</code> inside a unique DB index before calling <code>strategy.charge()</code>; return stored <code>PaymentResult</code> on replay (<a href="#/chapter/distributed-systems/idempotency-retries">deep dive</a>).</td>
+      </tr>
+      <tr>
+        <td><strong>Transactional Outbox Pattern</strong></td>
+        <td>Lost receipts/webhooks when DB commits successfully but Kafka/SMTP crashes right afterward.</td>
+        <td>Write <code>PaymentResult</code> and an <code>OUTBOX_EVENT</code> row inside one SQL transaction; a Debezium/poller publishes asynchronously to Kafka.</td>
+      </tr>
+      <tr>
+        <td><strong>Spring Boot Auto-Wiring</strong></td>
+        <td>Manual list assembly in <code>PaymentAppDemo.main()</code>.</td>
+        <td>Annotate strategies with <code>@Component</code> and let Spring inject <code>List&lt;Chargeable&gt;</code>, <code>List&lt;Refundable&gt;</code>, and <code>List&lt;RecurringBillable&gt;</code> straight into <code>PaymentProcessor</code>!</td>
+      </tr>
+      <tr>
+        <td><strong>Circuit Breakers &amp; Timeouts</strong></td>
+        <td>A slow card processor exhausting every Tomcat worker thread across unrelated UPI checkouts.</td>
+        <td>Decorate each strategy with Resilience4j <code>@CircuitBreaker</code>, strict connect/read timeouts, and bulkheads (<a href="#/chapter/distributed-systems/circuit-breaker-bulkhead">deep dive</a>).</td>
+      </tr>
+      <tr>
+        <td><strong>Double-Entry Ledger Accounting</strong></td>
+        <td>Silent balance drift when mutating a single <code>balance</code> column directly.</td>
+        <td>Replace mutable wallet balances with append-only debit/credit journal rows inside an ACID transaction with pessimistic/optimistic locking.</td>
+      </tr>
+      <tr>
+        <td><strong>Partial Refunds &amp; State Machine</strong></td>
+        <td>Our demo flips status to <code>REFUNDED</code> on first refund; real merchants refund ₹500 of a ₹2,000 order twice!</td>
+        <td>Track <code>capturedAmount</code>, <code>refundedAmount</code>, and explicit state transitions (<code>CREATED → AUTHORIZED → CAPTURED → PARTIALLY_REFUNDED → REFUNDED</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>PCI-DSS Tokenization &amp; Encryption</strong></td>
+        <td>Storing or logging raw card numbers inside app servers.</td>
+        <td>Exchange raw PANs at the client SDK/vault edge for opaque tokens before requests ever reach <code>PaymentProcessor</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="summary">Mini-Project Recap &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li><strong>You just architected a complete OOP + SOLID Java system:</strong> immutable <code>Money</code> &amp; records, 7 lean role interfaces, Template-style <code>AbstractPaymentStrategy</code>, 4 honest strategies, swappable infra adapters, zero-<code>if/else</code> <code>PaymentProcessor</code>, exact runnable trace, and instant unit tests.</li>
+    <li><strong>Try This Extension Exercise:</strong> Add a 5th payment rail — <code>BnplPaymentStrategy</code> (Buy Now Pay Later, supporting <code>Chargeable</code> and <code>Refundable</code>, without <code>RecurringBillable</code>). Count how many lines inside <code>PaymentProcessor</code> you need to edit: <strong>zero!</strong></li>
+    <li><strong>Related Chapters:</strong> <a href="#/chapter/solid/solid-together">How All 5 SOLID Principles Work Together</a> · <a href="#/chapter/oop/composition-vs-inheritance">Composition vs Inheritance</a> · <a href="#/chapter/design-patterns/strategy">Strategy Pattern</a> · <a href="#/chapter/case-studies/payment-gateway">HLD Case Study: Payment Gateway</a></li>
+  </ul>
+</div>

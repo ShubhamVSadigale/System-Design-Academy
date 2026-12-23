@@ -1,0 +1,381 @@
+<!-- Phase 8 Scalability & Microservices — Case Study: Payment Processing Platform (Reference Architecture) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Payment Processing Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Reference Framing:</strong> Production-grade educational reference architecture illustrating payment-orchestration, double-entry ledger, and PCI-isolation patterns—not any proprietary processor spec.</li>
+      <li><strong>Golden Rule #1 — Never Lose or Double-Charge Money:</strong> Mandatory <code>Idempotency-Key</code> on every write API, DB unique constraints, and <strong>immutable double-entry ledger</strong> (sum of debits + credits = 0).</li>
+      <li><strong>Core Bounded Contexts:</strong> <code>Payment API/Orchestrator</code>, <code>Token Vault (PCI-DSS)</code>, <code>Ledger Service</code>, <code>Risk &amp; Fraud</code>, <code>PSP Router (Failover)</code>, <code>Settlement &amp; Reconciliation</code>, <code>Webhook Dispatcher</code>.</li>
+      <li><strong>Outbox + Reconciliation:</strong> Use Transactional Outbox for internal events and scheduled 3-way reconciliation (Internal Ledger ↔ PSP Settlement File ↔ Bank Statement) to detect drift automatically.</li>
+      <li><strong>Unknown Timeout State:</strong> If a PSP call times out, <em>do not assume failure</em>—mark the payment <code>PENDING_UNKNOWN</code> and resolve asynchronously via status polling or webhook before retrying!</li>
+      <li><strong>Security Boundary:</strong> Isolate raw card PANs inside a minimal PCI-DSS Token Vault subnet; all other microservices handle opaque tokens only.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>This chapter provides a <strong>production-grade educational reference architecture</strong> for a high-trust payment processing platform. By the end, you will be able to:</p>
+  <ul>
+    <li>Design strictly <strong>idempotent payment APIs</strong> that safely handle client retries and ambiguous PSP timeouts.</li>
+    <li>Model an <strong>append-only double-entry ledger</strong> and enforce ACID invariants without relying on mutable balance columns.</li>
+    <li>Architect <strong>multi-PSP failover routing, PCI-DSS token vault isolation, and automated 3-way reconciliation</strong>.</li>
+    <li>Evaluate <strong>consistency, fraud latency budgets, observability, security, cost, and trade-offs</strong> in senior interviews.</li>
+  </ul>
+</div>
+
+<h2 id="business-requirements"><span class="level-tag level-1">Level 1 – Beginner</span> Business Context, FR &amp; NFR</h2>
+
+<div class="deep-dive-only">
+  <p>A payment platform bridges merchants, customers, card networks, and Payment Service Providers (PSPs) to move money safely, transparently, and auditably. Unlike social feeds where a dropped event is invisible, a single duplicate charge or silent rounding error erodes legal compliance and customer trust immediately.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — A Bank Vault &amp; Ink-Only Accountant</div>
+    <p>Imagine an accountant who is <strong>never allowed to use an eraser</strong>. If a \$50 transfer needs to be reversed, they write a brand-new offsetting entry rather than scrubbing the old line out of the ledger—that is an <strong>immutable double-entry ledger</strong>. Meanwhile, the card vault works like a coat-check counter: guests hand over their valuable card once, receive a meaningless plastic ticket (<code>tok_abc123</code>), and everyone else in the building works solely with that ticket.</p>
+  </div>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>Payment Flows:</strong> Support Authorize, Capture, Void, Direct Charge, and Full/Partial Refunds across cards and local rails.</li>
+    <li><strong>Double-Entry Accounting:</strong> Record every financial movement across merchant payable, platform fee, customer receivable, and reserve accounts with exact decimal precision (minor units / integer cents).</li>
+    <li><strong>Idempotency &amp; Webhooks:</strong> Deduplicate retried requests and deliver signed, retried webhook notifications to merchant endpoints.</li>
+    <li><strong>PSP Routing &amp; Reconciliation:</strong> Route traffic across primary/secondary PSPs based on cost and success rate; reconcile daily settlement reports against internal ledger records.</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR — Educational Scale Targets)</h3>
+  <ul>
+    <li><strong>Availability:</strong> 99.99% (&lt; 52 min downtime/year) for core authorization APIs via multi-AZ active-active compute and multi-PSP failover.</li>
+    <li><strong>Latency:</strong> Internal orchestration overhead &lt; 80 ms; end-to-end auth p95 &lt; 1.2 s (dominated by external PSP/issuer bank latency).</li>
+    <li><strong>Consistency &amp; Durability:</strong> <strong>Strong consistency (ACID Serializable / Read Committed + row locks)</strong> on payment state and ledger postings; RPO = 0 via synchronous replication within region.</li>
+    <li><strong>Throughput:</strong> ~5,000 TPS sustained peak (~10× burst during major retail events), 100% auditable retention for 7+ years.</li>
+  </ul>
+</div>
+
+<h2 id="service-boundaries-architecture"><span class="level-tag level-2">Level 2 – Technical</span> Service Boundaries &amp; Reference Architecture</h2>
+
+<svg viewBox="0 0 860 365" width="100%" style="max-width:860px;display:block;margin:20px auto;" role="img" aria-label="Payment processing platform microservices reference architecture">
+  <defs>
+    <marker id="pay-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary)"/>
+    </marker>
+  </defs>
+
+  <!-- PCI Boundary Box -->
+  <rect x="330" y="16" width="180" height="86" rx="10" fill="#ef4444" fill-opacity="0.08" stroke="#ef4444" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="420" y="34" text-anchor="middle" fill="#ef4444" font-size="10" font-weight="700">PCI-DSS ISOLATED ZONE</text>
+  <rect x="346" y="44" width="148" height="46" rx="8" fill="var(--bg-elevated)" stroke="#ef4444" stroke-width="1.6"/>
+  <text x="420" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Token Vault</text>
+  <text x="420" y="79" text-anchor="middle" fill="var(--text-secondary)" font-size="9">KMS Encrypted PAN → Token</text>
+
+  <!-- Merchant Client -->
+  <rect x="16" y="138" width="128" height="58" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="80" y="162" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Merchant API</text>
+  <text x="80" y="178" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Idempotency-Key</text>
+
+  <!-- Gateway -->
+  <rect x="180" y="122" width="112" height="90" rx="10" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="2"/>
+  <text x="236" y="156" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">API Gateway</text>
+  <text x="236" y="172" text-anchor="middle" fill="var(--text-secondary)" font-size="9">mTLS / HMAC Auth</text>
+  <text x="236" y="186" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Idem Key Check</text>
+
+  <!-- Orchestrator -->
+  <rect x="340" y="130" width="160" height="74" rx="10" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="2"/>
+  <text x="420" y="154" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Payment Orchestrator</text>
+  <text x="420" y="170" text-anchor="middle" fill="var(--text-secondary)" font-size="9">State Machine + Outbox</text>
+  <text x="420" y="186" text-anchor="middle" fill="var(--accent)" font-size="9">Postgres (Sync Repl)</text>
+
+  <!-- Risk / Fraud -->
+  <rect x="548" y="34" width="136" height="54" rx="8" fill="var(--bg-elevated)" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="616" y="56" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Risk &amp; Fraud</text>
+  <text x="616" y="72" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Rules + Velocity Redis</text>
+
+  <!-- PSP Router -->
+  <rect x="548" y="114" width="136" height="62" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="616" y="136" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">PSP Router</text>
+  <text x="616" y="152" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Circuit Breaker +</text>
+  <text x="616" y="165" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Smart Failover</text>
+
+  <!-- External PSPs -->
+  <rect x="720" y="96" width="124" height="38" rx="7" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="782" y="119" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">PSP A (Primary)</text>
+  <rect x="720" y="148" width="124" height="38" rx="7" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="782" y="171" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">PSP B (Fallback)</text>
+
+  <!-- Ledger -->
+  <rect x="548" y="198" width="136" height="58" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.8"/>
+  <text x="616" y="220" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Ledger Service</text>
+  <text x="616" y="236" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Append-Only Double Entry</text>
+
+  <!-- Reconciliation & Webhook -->
+  <rect x="180" y="280" width="220" height="56" rx="8" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="290" y="302" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Reconciliation Engine</text>
+  <text x="290" y="318" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Internal Ledger ↔ PSP ↔ Bank</text>
+
+  <rect x="440" y="280" width="244" height="56" rx="8" fill="var(--accent)" fill-opacity="0.12" stroke="var(--accent)" stroke-width="1.8"/>
+  <text x="562" y="302" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Kafka Events + Webhook Worker</text>
+  <text x="562" y="318" text-anchor="middle" fill="var(--text-secondary)" font-size="9">HMAC-signed retries + DLQ</text>
+
+  <!-- Arrows -->
+  <line x1="144" y1="167" x2="180" y2="167" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#pay-arr)"/>
+  <line x1="292" y1="167" x2="340" y2="167" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#pay-arr)"/>
+  <line x1="420" y1="130" x2="420" y2="90" stroke="#ef4444" stroke-width="1.5" marker-end="url(#pay-arr)"/>
+  <line x1="500" y1="148" x2="548" y2="68" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#pay-arr)"/>
+  <line x1="500" y1="162" x2="548" y2="146" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#pay-arr)"/>
+  <line x1="500" y1="184" x2="548" y2="226" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#pay-arr)"/>
+  <line x1="684" y1="132" x2="720" y2="116" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#pay-arr)"/>
+  <line x1="684" y1="158" x2="720" y2="167" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#pay-arr)"/>
+  <line x1="420" y1="204" x2="500" y2="280" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#pay-arr)"/>
+  <line x1="548" y1="242" x2="360" y2="280" stroke="var(--text-secondary)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#pay-arr)"/>
+  <text x="430" y="354" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Strict Rule: Never mutate posted ledger entries; reverse via compensating journal entries</text>
+</svg>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Microservice</th>
+        <th>Database Ownership</th>
+        <th>Consistency / Safety Guarantee</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Token Vault</strong></td>
+        <td>Dedicated encrypted PostgreSQL + HSM/KMS</td>
+        <td>PCI-DSS Level 1 scope isolated; envelope encryption per key rotation</td>
+      </tr>
+      <tr>
+        <td><strong>Payment Orchestrator</strong></td>
+        <td>PostgreSQL (<code>payments</code>, <code>idempotency_keys</code>, <code>outbox</code>)</td>
+        <td>Unique constraint on <code>(merchant_id, idempotency_key)</code> + state machine</td>
+      </tr>
+      <tr>
+        <td><strong>Ledger Service</strong></td>
+        <td>PostgreSQL (<code>journal_entries</code>, <code>ledger_lines</code>)</td>
+        <td>Append-only; DB trigger or tx check enforces <code>SUM(signed_amount) = 0</code></td>
+      </tr>
+      <tr>
+        <td><strong>Risk &amp; Fraud</strong></td>
+        <td>Redis (velocity counters) + Feature Store</td>
+        <td>Fail-open or step-up 3DS on timeout depending on merchant risk tier</td>
+      </tr>
+      <tr>
+        <td><strong>Reconciliation</strong></td>
+        <td>Object Storage (settlement CSVs) + Warehouse/PG</td>
+        <td>Daily automated 3-way match; alerts on discrepancy &gt; 0 cents</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="api-data-comm"><span class="level-tag level-2">Level 2 – Technical</span> API Design, Ledger &amp; Communication Strategy</h2>
+
+<div class="deep-dive-only">
+  <h3>Key API Contracts</h3>
+  <ul>
+    <li><code>POST /v1/payments</code> (requires <code>Idempotency-Key</code>): Accepts <code>amount_minor</code> (integer cents, never floating point!), <code>currency</code>, <code>payment_token</code>, and <code>capture_method</code>. Returns <code>SUCCEEDED</code>, <code>REQUIRES_ACTION</code> (3DS), <code>FAILED</code>, or <code>PENDING</code>.</li>
+    <li><code>POST /v1/payments/{id}/refunds</code>: Also idempotent; validates cumulative refunds never exceed captured amount via row-level lock (<code>SELECT ... FOR UPDATE</code>).</li>
+    <li><strong>Webhooks:</strong> Outgoing events include <code>X-Signature</code> (HMAC-SHA256 + timestamp) to prevent spoofing and replay attacks.</li>
+  </ul>
+
+  <h3>Communication, Caching &amp; Scaling</h3>
+  <ul>
+    <li><strong>Sync vs Async:</strong> Risk check, token detokenization (inside vault network), and PSP auth happen synchronously with strict timeouts. Ledger posting confirmation, merchant webhooks, analytics, and receipts flow asynchronously via Kafka + Outbox.</li>
+    <li><strong>Caching (Carefully Scoped):</strong> Cache merchant configs, PSP health scores, and fraud velocity windows in Redis. <em>Never</em> serve mutable payment status or ledger balances solely from a stale cache.</li>
+    <li><strong>Load Balancing &amp; Sharding:</strong> Shard hot ledger balances by <code>account_id</code> (or use hot-account sub-bucketing for platform fee accounts so 5,000 TPS never locks one single Postgres row!).</li>
+  </ul>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — DoubleEntryLedgerService.java (Zero-Sum Invariant)</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>@Service
+public class DoubleEntryLedgerService {
+    public record LedgerLine(String accountId, long amountMinor, String currency, String side) {}
+    public record PostJournalCommand(String idempotencyKey, String referenceId, List&lt;LedgerLine&gt; lines) {}
+
+    private final JournalRepository journalRepo;
+
+    public DoubleEntryLedgerService(JournalRepository journalRepo) {
+        this.journalRepo = journalRepo;
+    }
+
+    @Transactional(isolation = Isolation.READ_COMMITTED)
+    public UUID postJournal(PostJournalCommand cmd) {
+        // Idempotent replay protection
+        Optional&lt;JournalEntry&gt; existing = journalRepo.findByIdempotencyKey(cmd.idempotencyKey());
+        if (existing.isPresent()) {
+            return existing.get().getId();
+        }
+
+        // Invariant: for each currency, total debits must equal total credits
+        Map&lt;String, Long&gt; netByCurrency = new HashMap&lt;&gt;();
+        for (LedgerLine line : cmd.lines()) {
+            if (line.amountMinor() &lt;= 0) {
+                throw new IllegalArgumentException("Line amount must be positive minor units");
+            }
+            long signed = switch (line.side()) {
+                case "DEBIT" -&gt; line.amountMinor();
+                case "CREDIT" -&gt; -line.amountMinor();
+                default -&gt; throw new IllegalArgumentException("Invalid side: " + line.side());
+            };
+            netByCurrency.merge(line.currency(), signed, Math::addExact);
+        }
+
+        boolean balanced = netByCurrency.values().stream().allMatch(sum -&gt; sum == 0L);
+        if (!balanced) {
+            throw new IllegalStateException("Unbalanced journal entry: " + netByCurrency);
+        }
+
+        // Append-only insert (no UPDATE/DELETE permitted on ledger tables)
+        JournalEntry entry = JournalEntry.create(cmd.idempotencyKey(), cmd.referenceId(), cmd.lines());
+        return journalRepo.save(entry).getId();
+    }
+}</code></pre>
+</div>
+
+<h2 id="ops-security-cost"><span class="level-tag level-3">Level 3 – Advanced</span> Deployment, Security, Observability, Failures &amp; Cost</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Deployment:</strong> Immutable containers deployed via blue-green / progressive canary (1% → 10% → 50% → 100%) per PSP region, with automated rollback if auth success rate drops &gt; 0.5% over 2 minutes. Zero-downtime DB migrations with strict review gates.</li>
+    <li><strong>Security:</strong> Narrow PCI-DSS Cardholder Data Environment (CDE), mTLS with short-lived SPIFFE/X.509 certificates, HSM-backed KMS envelope encryption, immutable audit logs, and RBAC separating engineering deploy access from production financial data.</li>
+    <li><strong>Observability:</strong> Domain SLIs matter most: <em>authorization approval rate by PSP/issuer</em>, <em>stuck PENDING_UNKNOWN age</em>, <em>webhook delivery p99</em>, and <em>reconciliation break count</em> (target: 0). Never log raw PANs, CVVs, or full bearer tokens!</li>
+    <li><strong>Cost Considerations:</strong> External PSP interchange/network fees dwarf cloud infra costs. Smart routing (choosing lower-cost healthy rails for domestic cards), minimizing retries on hard declines (fraud/insufficient funds), and intelligent 3DS routing directly save millions annually.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Failure Scenario</th>
+        <th>Risk</th>
+        <th>Mitigation Strategy</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>PSP call times out (read timeout)</strong></td>
+        <td>Unknown if money moved</td>
+        <td>Persist <code>PENDING_UNKNOWN</code>; run async status query / await webhook with PSP idempotency key—never blind-retry!</td>
+      </tr>
+      <tr>
+        <td><strong>Primary PSP outage</strong></td>
+        <td>Revenue loss</td>
+        <td>Resilience4j circuit breaker trips on elevated 5xx/timeouts; PSP Router shifts eligible traffic to secondary PSP.</td>
+      </tr>
+      <tr>
+        <td><strong>Hot platform-fee account row lock</strong></td>
+        <td>Write throughput ceiling</td>
+        <td>Shard hot system accounts into N sub-accounts (e.g., <code>platform_fee_00..31</code>) and aggregate asynchronously.</td>
+      </tr>
+      <tr>
+        <td><strong>Merchant webhook endpoint down</strong></td>
+        <td>Missed order fulfillment</td>
+        <td>Exponential backoff retries up to 24 h + DLQ + manual replay API in merchant dashboard.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Key Architectural Trade-Offs</h3>
+  <ul>
+    <li><strong>Exactness vs Raw Speed:</strong> We accept a few extra milliseconds for synchronous DB commits and unique-index checks rather than risking eventual-consistency anomalies in money movement.</li>
+    <li><strong>Append-Only Ledger vs Mutable Balance:</strong> Append-only requires periodic snapshot/rollup rows to query balances quickly, but delivers ironclad auditability and trivial bug correction via reversing entries.</li>
+    <li><strong>Single-Region Write Primary vs Multi-Region Active-Active:</strong> Financial ledgers favor single-region strong consistency with synchronous AZ replication and fast disaster-recovery failover over conflict-prone active-active multi-master writes.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qas">Top Interview Follow-Ups &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why should a payment API reject floating-point amounts like 19.99?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Binary IEEE 754 floats cannot represent many base-10 decimals exactly (e.g., <code>0.1 + 0.2 = 0.30000000000000004</code>), causing rounding drift across millions of transactions and broken ledger zero-sum checks. Always use integer minor units (e.g., <code>1999</code> cents + explicit ISO-4217 currency code) or <code>BigDecimal</code> with explicit rounding rules.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you handle an ambiguous timeout when calling an external PSP?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A read timeout means you do <em>not</em> know whether the PSP charged the card or dropped the request. Mark the transaction <code>PENDING_UNKNOWN</code> (never <code>FAILED</code> immediately), keep the client's <code>Idempotency-Key</code> locked, and resolve the final state via either PSP idempotent retry (if supported), an async status-check poller, or the PSP webhook. Reconcile any leftovers daily.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. What is hot-account contention in a ledger database and how do you solve it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Every payment credits the same <code>platform_fee</code> account. Updating one balance row at 5,000 TPS serializes every transaction behind a single DB row lock. Solve it by (a) appending immutable journal lines instead of updating a balance row synchronously, or (b) sharding the hot account into N logical sub-accounts and summing them during periodic balance snapshots.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why do you still need 3-way reconciliation if you use ACID transactions and Outbox?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>ACID protects your internal database only. External PSPs and banks have their own systems where chargebacks, FX adjustments, partial settlements, silent fee changes, or software bugs can introduce discrepancies. Reconciliation compares your ledger, PSP settlement files, and bank statements to catch and alert on any mismatch quickly.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-case-payment-platform">
+  <script type="application/json">
+    {
+      "title": "Payment Processing Platform Architecture Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What is the core mathematical invariant of a double-entry ledger journal entry?",
+          "options": ["Every customer has at most two transactions per day", "Total debits equal total credits (net sum = 0) per currency", "Balance rows are updated with floats", "Refunds delete the original charge row"],
+          "answer": 1,
+          "explanation": "Balanced journal entries guarantee money is never magically created or destroyed inside the ledger."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your Payment Service gets a SocketTimeoutException calling PSP A. What is the safest immediate action?",
+          "options": ["Return HTTP 500 and tell the customer to pay again with a new key", "Immediately charge PSP B without checking PSP A", "Mark the attempt PENDING_UNKNOWN and reconcile via idempotent status query or webhook", "Delete the payment record"],
+          "answer": 2,
+          "explanation": "Retrying blindly on another PSP risks double-charging the customer if PSP A actually processed the request."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why is raw card PAN storage isolated inside a dedicated Token Vault microservice?",
+          "options": ["To make CSS rendering faster", "To minimize PCI-DSS compliance scope and blast radius across the rest of the system", "Because Kafka only accepts XML", "To avoid using HTTPS"],
+          "answer": 1,
+          "explanation": "Keeping PANs strictly inside one hardened subnet lets all other microservices operate safely on opaque tokens."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which metric is a high-signal domain SLI for a payment processing platform?",
+          "options": ["Number of Git commits per day", "Authorization success rate segmented by PSP and card network", "Average container image size", "Browser font load time"],
+          "answer": 1,
+          "explanation": "Drops in approval rate immediately reveal PSP outages, certificate expirations, or misconfigured fraud rules."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/case-food-delivery" class="btn btn-outline">← Previous: Case Study — Food Delivery Platform</a>
+  <a href="#/chapter/microservices/case-ride-booking" class="btn btn-primary">Next: Case Study — Ride Booking Platform →</a>
+</div>

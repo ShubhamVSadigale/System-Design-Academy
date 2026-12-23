@@ -1,0 +1,554 @@
+<!-- Phase 8 Microservices — Module 14: Observability & Production Operations -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Observability &amp; Production Ops — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Three Pillars + Correlation:</strong> <strong>Logs</strong> (discrete events, ELK/OpenSearch), <strong>Metrics</strong> (aggregatable time-series, Prometheus + Grafana), and <strong>Traces</strong> (request path across services, OpenTelemetry). Glue them together with <code>traceId</code> and <code>spanId</code> in MDC logs and trace exemplars.</li>
+      <li><strong>Monitoring vs. Observability:</strong> Monitoring tells you <em>when</em> a known threshold breaks ("latency &gt; 300 ms"). Observability lets you ask <em>new, unforeseen questions</em> from the outside without deploying new code.</li>
+      <li><strong>SLI / SLO / SLA / Error Budget:</strong> <strong>SLI</strong> = measured ratio (e.g., good requests / total requests). <strong>SLO</strong> = internal target (e.g., 99.9% over 30 days). <strong>SLA</strong> = external contract with financial penalty (looser than SLO, e.g., 99.5%). <strong>Error Budget</strong> = <code>100% − SLO</code> (0.1% = 43.2 min/month).</li>
+      <li><strong>Symptom-Based Alerting:</strong> Page engineers only on <strong>user-facing symptoms</strong> (SLO burn rate), never on noisy cause metrics like single-pod CPU spikes. Use multi-window burn-rate alerts to catch both fast outages and slow leaks.</li>
+      <li><strong>Liveness vs. Readiness Probes:</strong> Failed <strong>liveness</strong> restarts the container (only check internal deadlock, never external DBs!). Failed <strong>readiness</strong> removes the pod from the Kubernetes Service endpoints until dependencies recover.</li>
+      <li><strong>Operational Discipline:</strong> Production readiness reviews (ORRs), blameless RCAs with concrete action items, RED (Rate, Errors, Duration) for services, USE (Utilization, Saturation, Errors) for resources, and FinOps unit-cost tracking (cost per 1M requests).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By completing Module 14, you will be able to:</p>
+  <ul>
+    <li>Design a complete, vendor-neutral telemetry pipeline using <strong>OpenTelemetry</strong>, <strong>Prometheus</strong>, <strong>Grafana</strong>, and <strong>ELK / OpenSearch</strong>.</li>
+    <li>Correlate distributed logs, metrics, and traces end-to-end across Spring Boot microservices using <code>traceId</code>, <code>spanId</code>, and MDC enrichment.</li>
+    <li>Configure production-grade <strong>Spring Boot Actuator</strong> and <strong>Micrometer Prometheus</strong> endpoints with safe Kubernetes <strong>liveness</strong>, <strong>readiness</strong>, and <strong>startup</strong> probes.</li>
+    <li>Define mathematically rigorous <strong>SLIs</strong>, <strong>SLOs</strong>, <strong>SLAs</strong>, and <strong>error budgets</strong>, and convert them into low-noise multi-window burn-rate alerts.</li>
+    <li>Run disciplined <strong>production operations</strong>: incident management, blameless root cause analysis (RCA), safe production debugging, capacity monitoring, cost monitoring, and operational readiness reviews (ORRs).</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">✈️ Real-World Analogy — An Airliner's Cockpit &amp; Flight Data Recorder</div>
+  <p>Flying a modern commercial jet at 38,000 feet without instruments is impossible. <strong>Metrics</strong> are the cockpit dials (airspeed, altitude, fuel flow) sampled every second so pilots spot trends immediately. <strong>Logs</strong> are the flight deck transcript recording discrete events ("Landing gear deployed at 14:22:03"). <strong>Distributed traces</strong> are the flight path tracked from departure gate through every air traffic control sector. <strong>SLOs and error budgets</strong> are the airline's safety and on-time tolerance limits, and the <strong>black box + post-flight review</strong> is the blameless RCA that makes the entire fleet safer after every incident.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 1. PRODUCTION OPERATIONS & OBSERVABILITY FOUNDATIONS -->
+<!-- ====================================================================== -->
+<h2 id="prod-ops-foundations"><span class="level-tag level-1">Foundations</span> 1. Production Operations &amp; the Three Pillars</h2>
+
+<p><strong>Production operations (Prod Ops)</strong> is the discipline of keeping distributed software reliable, fast, secure, and cost-efficient after deployment. In a single-process monolith, a developer can inspect one log file and attach a debugger. In a microservices architecture with 40 services, Kafka topics, Redis clusters, and Kubernetes pods that come and go in seconds, <em>visibility becomes an architectural requirement</em>.</p>
+
+<p>A useful mental model separates <strong>monitoring</strong> from <strong>observability</strong>: monitoring answers <em>known unknowns</em> (dashboards and alerts for failure modes you predicted), while observability lets engineers diagnose <em>unknown unknowns</em> (novel interactions across services, tenants, or deployments) using high-cardinality, correlated telemetry.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pillar</th>
+        <th>What It Captures</th>
+        <th>Strengths</th>
+        <th>Primary Weaknesses &amp; Cost Driver</th>
+        <th>Typical Stack</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Centralized Logging</strong></td>
+        <td>Structured, immutable event records (JSON) with context fields</td>
+        <td>Rich detail for debugging exact exceptions, payloads, and audit trails</td>
+        <td>Expensive storage and indexing at high RPS; easy to drown in noise</td>
+        <td>Fluent Bit / Vector &rarr; OpenSearch or ELK</td>
+      </tr>
+      <tr>
+        <td><strong>Metrics &amp; Monitoring</strong></td>
+        <td>Compact numeric time-series (counters, gauges, histograms)</td>
+        <td>Ultra-cheap aggregation, fast dashboards, reliable alerting math</td>
+        <td>Cannot store unbounded high-cardinality IDs like <code>user_id</code> or <code>order_id</code></td>
+        <td>Micrometer &rarr; Prometheus &rarr; Grafana</td>
+      </tr>
+      <tr>
+        <td><strong>Distributed Tracing</strong></td>
+        <td>Parent-child spans representing one request's causal path</td>
+        <td>Pinpoints exactly which hop, SQL query, or retry added tail latency</td>
+        <td>High volume at scale; requires head- or tail-based sampling</td>
+        <td>OpenTelemetry &rarr; Jaeger / Tempo / Zipkin</td>
+      </tr>
+      <tr>
+        <td><strong>APM (Unified)</strong></td>
+        <td>Traces + runtime profiles + service maps + error tracking</td>
+        <td>Fast onboarding, flame graphs, automatic dependency graphs</td>
+        <td>Vendor licensing cost and potential lock-in without OTel abstraction</td>
+        <td>Datadog, Dynatrace, New Relic, Elastic APM</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Centralized Logging, Metrics, Tracing &amp; Correlation</h3>
+<ul>
+  <li><strong>Centralized Logging:</strong> Never SSH into pods to read local files—ephemeral containers vanish on restart or eviction. Ship structured JSON logs asynchronously from stdout via a lightweight DaemonSet agent (Fluent Bit / Filebeat / OTel Collector) into a centralized store. Avoid logging PII, tokens, or raw card numbers.</li>
+  <li><strong>Metrics &amp; Monitoring:</strong> Track both <strong>RED</strong> (<em>Rate, Errors, Duration</em>) for request-driven services and <strong>USE</strong> (<em>Utilization, Saturation, Errors</em>) for infrastructure resources (CPU, memory, disk I/O, DB connection pools, thread pools).</li>
+  <li><strong>Distributed Tracing:</strong> Every incoming request receives a globally unique <code>traceId</code> and each internal operation or RPC creates a <code>spanId</code> linked to its parent. Services propagate this context over HTTP/gRPC using the W3C <code>traceparent</code> header and across Kafka using record headers.</li>
+  <li><strong>Log Correlation:</strong> Automatically inject <code>traceId</code>, <code>spanId</code>, <code>service.name</code>, and <code>tenantId</code> into the logging Mapped Diagnostic Context (MDC). When an alert fires in Grafana, click a histogram exemplar to jump straight into the slow trace in Tempo/Jaeger, and pivot directly to every correlated JSON log line across all involved microservices in OpenSearch.</li>
+</ul>
+
+<!-- Interactive Telemetry Dashboard Widget -->
+<div class="widget-section">
+  <h3>Interactive Lab: Unified Observability &amp; SLO Dashboard</h3>
+  <p>Explore how metrics, traces, correlated logs, and error-budget burn interact during normal traffic vs. cascading latency spikes.</p>
+  <div data-widget="p8-obs-dashboard"></div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 2. OPENTELEMETRY, PROMETHEUS, GRAFANA & ELK/OPENSEARCH -->
+<!-- ====================================================================== -->
+<h2 id="telemetry-pipeline"><span class="level-tag level-2">Architecture</span> 2. OpenTelemetry, Prometheus, Grafana &amp; ELK / OpenSearch</h2>
+
+<p><strong>OpenTelemetry (OTel)</strong> is the CNCF industry standard for generating, collecting, and exporting logs, metrics, and traces using vendor-neutral SDKs and the OTLP wire protocol. By instrumenting Spring Boot services against OTel rather than proprietary vendor agents, you can swap backends (e.g., Jaeger to Tempo, or self-hosted OpenSearch to a SaaS APM) without rewriting application code.</p>
+
+<div class="diagram-container" style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 820 310" width="100%" style="max-width:820px; border-radius:10px; background:var(--bg-surface-2, #0f172a); border:1px solid var(--border-subtle, #334155);" role="img" aria-label="Unified OpenTelemetry, Prometheus, Grafana, Tempo, and OpenSearch observability pipeline">
+    <defs>
+      <marker id="obs-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan, #06b6d4)"/>
+      </marker>
+      <marker id="obs-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald, #10b981)"/>
+      </marker>
+      <marker id="obs-amb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber, #f59e0b)"/>
+      </marker>
+    </defs>
+
+    <!-- Services column -->
+    <rect x="28" y="38" width="160" height="58" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.8"/>
+    <text x="108" y="63" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">Order Service</text>
+    <text x="108" y="81" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">Spring Boot + OTel + MDC</text>
+
+    <rect x="28" y="122" width="160" height="58" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.8"/>
+    <text x="108" y="147" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">Payment Service</text>
+    <text x="108" y="165" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">Actuator /prometheus</text>
+
+    <rect x="28" y="206" width="160" height="58" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.8"/>
+    <text x="108" y="231" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">Kafka Consumers</text>
+    <text x="108" y="249" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">traceparent hdr propagation</text>
+
+    <!-- Collector -->
+    <rect x="255" y="96" width="158" height="110" rx="10" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-indigo, #6366f1)" stroke-width="2"/>
+    <text x="334" y="130" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">OTel Collector</text>
+    <text x="334" y="149" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">OTLP / Fluent Bit</text>
+    <text x="334" y="166" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="9">Batch · Redact PII</text>
+    <text x="334" y="182" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="9">Tail-Based Sampling</text>
+
+    <!-- Storage backends -->
+    <rect x="480" y="34" width="146" height="62" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-emerald, #10b981)" stroke-width="1.8"/>
+    <text x="553" y="61" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">Prometheus</text>
+    <text x="553" y="79" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">Metrics + Scrape TSDB</text>
+
+    <rect x="480" y="120" width="146" height="62" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.8"/>
+    <text x="553" y="147" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">Tempo / Jaeger</text>
+    <text x="553" y="165" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">Distributed Traces</text>
+
+    <rect x="480" y="206" width="146" height="62" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-amber, #f59e0b)" stroke-width="1.8"/>
+    <text x="553" y="233" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">ELK / OpenSearch</text>
+    <text x="553" y="251" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">Structured JSON Logs</text>
+
+    <!-- Visualization & Alerting -->
+    <rect x="676" y="72" width="116" height="72" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-emerald, #10b981)" stroke-width="1.8"/>
+    <text x="734" y="102" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">Grafana</text>
+    <text x="734" y="119" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="9">Dashboards &amp; SLOs</text>
+    <text x="734" y="133" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="9">Exemplar Pivot</text>
+
+    <rect x="676" y="176" width="116" height="66" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-rose, #f43f5e)" stroke-width="1.8"/>
+    <text x="734" y="204" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="700">Alertmanager</text>
+    <text x="734" y="221" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="9">PagerDuty / Slack</text>
+
+    <!-- Arrows -->
+    <line x1="188" y1="67" x2="255" y2="128" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.6" marker-end="url(#obs-cyan)"/>
+    <line x1="188" y1="151" x2="255" y2="151" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.6" marker-end="url(#obs-cyan)"/>
+    <line x1="188" y1="235" x2="255" y2="176" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.6" marker-end="url(#obs-cyan)"/>
+
+    <line x1="413" y1="122" x2="480" y2="65" stroke="var(--accent-emerald, #10b981)" stroke-width="1.8" marker-end="url(#obs-em)"/>
+    <line x1="413" y1="151" x2="480" y2="151" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.8" marker-end="url(#obs-cyan)"/>
+    <line x1="413" y1="180" x2="480" y2="237" stroke="var(--accent-amber, #f59e0b)" stroke-width="1.8" marker-end="url(#obs-amb)"/>
+
+    <line x1="626" y1="65" x2="676" y2="96" stroke="var(--accent-emerald, #10b981)" stroke-width="1.6" marker-end="url(#obs-em)"/>
+    <line x1="626" y1="151" x2="676" y2="118" stroke="var(--accent-cyan, #06b6d4)" stroke-width="1.6" marker-end="url(#obs-cyan)"/>
+    <line x1="626" y1="237" x2="676" y2="128" stroke="var(--accent-amber, #f59e0b)" stroke-width="1.4" stroke-dasharray="4,3" marker-end="url(#obs-amb)"/>
+    <line x1="626" y1="78" x2="676" y2="205" stroke="var(--accent-emerald, #10b981)" stroke-width="1.6" marker-end="url(#obs-em)"/>
+
+    <text x="410" y="294" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">All three signals share traceId / spanId &mdash; enabling 1-click correlation from Grafana alert &rarr; Trace &rarr; JSON Logs</text>
+  </svg>
+</div>
+
+<ul>
+  <li><strong>Prometheus:</strong> Pull-based time-series database (TSDB) that scrapes HTTP <code>/actuator/prometheus</code> endpoints at fixed intervals (e.g., 15 s). Use <strong>PromQL</strong> to compute error ratios, rates, and quantile latency via <code>histogram_quantile(0.99, ...)</code>. Watch out for <em>label cardinality explosions</em>: never put UUIDs, emails, or full dynamic URL paths into metric labels!</li>
+  <li><strong>Grafana:</strong> Unified visualization layer querying Prometheus, Tempo/Jaeger, and OpenSearch/Loki side by side. Standardize golden-signal dashboards across every team so on-call engineers immediately recognize layout patterns during an outage.</li>
+  <li><strong>ELK / OpenSearch:</strong> Inverted-index search stack (<em>Elasticsearch/OpenSearch</em> for indexing and tiered hot-warm-cold retention, <em>Logstash/Fluent Bit</em> for ingestion and parsing, <em>Kibana/OpenSearch Dashboards</em> for exploration). Apply Index Lifecycle Management (ILM) to roll hot SSD indices to cold object storage after 7 days and delete after 30–90 days to control costs.</li>
+  <li><strong>Sampling Strategy for Traces:</strong> At 20,000 RPS, storing 100% of traces is prohibitively expensive. Use <strong>head-based sampling</strong> (e.g., 1–5% of routine healthy traffic) or <strong>tail-based sampling</strong> in the OTel Collector (buffer traces briefly and retain 100% of HTTP 5xx errors and requests slower than p99, plus 1% of normal traffic).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 3. SPRING BOOT ACTUATOR, HEALTH ENDPOINTS & PROBES -->
+<!-- ====================================================================== -->
+<h2 id="actuator-health-probes"><span class="level-tag level-2">Spring Boot</span> 3. Health Endpoints, Actuator &amp; Kubernetes Probes</h2>
+
+<p><strong>Spring Boot Actuator</strong> exposes production operational endpoints out of the box, while <strong>Micrometer</strong> serves as the metrics facade (the "SLF4J of metrics") exporting directly to Prometheus and OpenTelemetry.</p>
+
+<p>A critical production mistake is wiring Kubernetes <strong>liveness</strong> and <strong>readiness</strong> probes to the same default <code>/actuator/health</code> endpoint that checks PostgreSQL, Redis, and Kafka. If PostgreSQL hiccups for 5 seconds, Kubernetes sees liveness fail and <em>restarts every healthy microservice pod simultaneously</em>—turning a minor database blip into a full thundering-herd restart storm.</p>
+
+<ul>
+  <li><strong>Startup Probe (<code>/actuator/health/liveness</code>):</strong> Gives slow-starting JVM / Spring Boot services extra time to warm up before liveness kicks in.</li>
+  <li><strong>Liveness Probe (<code>/actuator/health/liveness</code>):</strong> Checks <em>only internal process health</em> (is the JVM responsive and not deadlocked?). Never include downstream DBs or external APIs here.</li>
+  <li><strong>Readiness Probe (<code>/actuator/health/readiness</code>):</strong> Checks whether the pod can serve traffic right now (required DB/cache pools initialized, not in graceful shutdown draining). If it fails, Kubernetes removes the pod IP from Service load-balancing endpoints without restarting it.</li>
+</ul>
+
+<h3>Spring Boot 3 / Java 17: <code>application.yml</code> (Actuator + Micrometer + OTel)</h3>
+<pre class="code-block"><code class="language-yaml">spring:
+  application:
+    name: order-service
+  lifecycle:
+    timeout-per-shutdown-phase: 25s
+
+server:
+  shutdown: graceful
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus,metrics
+      base-path: /actuator
+  endpoint:
+    health:
+      show-details: when_authorized
+      probes:
+        enabled: true
+      group:
+        liveness:
+          include: livenessState,ping
+        readiness:
+          include: readinessState,db,redis
+  metrics:
+    tags:
+      application: ${spring.application.name}
+      env: ${DEPLOY_ENV:prod}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+      slo:
+        http.server.requests: 50ms,100ms,250ms,500ms,1s
+  tracing:
+    sampling:
+      probability: 0.10 # 10% head sampling; prefer OTel Collector tail sampling
+  otlp:
+    tracing:
+      endpoint: http://otel-collector.observability:4318/v1/traces
+
+logging:
+  pattern:
+    level: "%5p [${spring.application.name:},trace=%X{traceId:-},span=%X{spanId:-}]"</code></pre>
+
+<h3>Java 17: Custom Micrometer Business Metrics &amp; Safe Correlation Filter</h3>
+<pre class="code-block"><code class="language-java">package com.academy.orders.observability;
+
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+import org.springframework.stereotype.Component;
+
+@Component
+public class OrderTelemetry {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderTelemetry.class);
+    private final Counter ordersCreated;
+    private final Counter ordersFailed;
+    private final Timer checkoutTimer;
+
+    public OrderTelemetry(MeterRegistry registry) {
+        this.ordersCreated = Counter.builder("orders.created.total")
+                .description("Successfully created orders")
+                .tag("channel", "api")
+                .register(registry);
+        this.ordersFailed = Counter.builder("orders.failed.total")
+                .description("Failed order checkout attempts")
+                .register(registry);
+        this.checkoutTimer = Timer.builder("orders.checkout.duration")
+                .description("End-to-end checkout duration")
+                .publishPercentileHistogram()
+                .register(registry);
+    }
+
+    public &lt;T&gt; T recordCheckout(String tenantTier, String orderRef, java.util.function.Supplier&lt;T&gt; work) {
+        // High-cardinality orderRef belongs ONLY in structured logs / trace spans, NEVER in Prometheus labels.
+        try (var ignored = MDC.putCloseable("orderRef", orderRef)) {
+            return checkoutTimer.record(() -&gt; {
+                try {
+                    T result = work.get();
+                    ordersCreated.increment();
+                    log.info("Checkout succeeded tenantTier={}", tenantTier);
+                    return result;
+                } catch (RuntimeException ex) {
+                    ordersFailed.increment();
+                    log.error("Checkout failed tenantTier={} error={}", tenantTier, ex.getMessage());
+                    throw ex;
+                }
+            });
+        }
+    }
+}</code></pre>
+
+<h3>Exposure Security Note</h3>
+<p>Never expose <code>/actuator/env</code>, <code>/actuator/heapdump</code>, or <code>/actuator/beans</code> publicly through your API Gateway or Ingress. Restrict Actuator to an internal management port (e.g., <code>management.server.port: 9091</code>) accessible only inside the cluster network by Prometheus and kubelet probes. See <a href="#/chapter/microservices/microservices-security">Module 13: Microservices Security</a> and <a href="#/chapter/microservices/kubernetes-orchestration">Module 11: Kubernetes &amp; Orchestration</a> for NetworkPolicy hardening.</p>
+
+<!-- ====================================================================== -->
+<!-- 4. SLIs, SLOs, SLAs, ERROR BUDGETS & ALERTING -->
+<!-- ====================================================================== -->
+<h2 id="slis-slos-alerting"><span class="level-tag level-3">Reliability</span> 4. SLIs, SLOs, SLAs, Error Budgets &amp; Alerting</h2>
+
+<p>Unbounded reliability targets ("100% uptime") are financially and operationally impossible—every extra "nine" typically increases infrastructure and engineering cost by ~10&times;. SRE solves this by measuring user happiness mathematically and using an explicit <strong>error budget</strong> to balance feature velocity against stability.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Term</th>
+        <th>Definition</th>
+        <th>Concrete Checkout API Example</th>
+        <th>Owner / Consequence</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>SLI</strong> (Indicator)</td>
+        <td>Quantitative ratio of <em>good events</em> to <em>total valid events</em></td>
+        <td><code>(HTTP 2xx/3xx/4xx) / (Total reqs)</code> and <code>latency &lt; 300ms</code></td>
+        <td>Telemetry pipeline (Prometheus)</td>
+      </tr>
+      <tr>
+        <td><strong>SLO</strong> (Objective)</td>
+        <td>Internal reliability target for an SLI over a rolling window</td>
+        <td>99.9% availability and 99% p99 latency &lt; 300 ms over 30 days</td>
+        <td>Engineering + Product; governs release velocity</td>
+      </tr>
+      <tr>
+        <td><strong>SLA</strong> (Agreement)</td>
+        <td>Legal/commercial promise made to external customers</td>
+        <td>99.5% monthly availability with 10% credit if breached</td>
+        <td>Business/Legal; financial penalty if missed</td>
+      </tr>
+      <tr>
+        <td><strong>Error Budget</strong></td>
+        <td>Maximum allowable unreliability: <code>100% &minus; SLO</code></td>
+        <td>For 99.9% SLO over 30 days: <strong>0.1% = 43.2 min</strong> downtime</td>
+        <td>Shared between feature launches and reliability work</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Multi-Window Burn-Rate Alerting (Avoiding Alert Fatigue)</h3>
+<p>Traditional static alerts ("CPU &gt; 80% for 5 minutes") cause chronic <strong>alert fatigue</strong>, training on-call engineers to ignore pages. Instead, alert on <strong>error-budget burn rate</strong>: how fast you are consuming your monthly error budget.</p>
+<ul>
+  <li><strong>Fast Burn (Page immediately):</strong> Consuming 2% of the 30-day error budget in <strong>1 hour</strong> (burn rate 14.4&times;). Require both a 1-hour and a 5-minute window to breach so alerts clear quickly once mitigated.</li>
+  <li><strong>Slow Burn (Create ticket / Slack):</strong> Consuming 5% of the 30-day budget in <strong>6 hours</strong> (burn rate 6&times;) or 10% over <strong>3 days</strong>—catches subtle memory leaks or failing retries before they exhaust the budget.</li>
+</ul>
+
+<pre class="code-block"><code class="language-yaml"># Prometheus multi-window fast-burn alert (99.9% availability SLO => budget = 0.001)
+groups:
+  - name: order-service-slo
+    rules:
+      - alert: OrderServiceFastErrorBudgetBurn
+        expr: |
+          (
+            sum(rate(http_server_requests_seconds_count{application="order-service",status=~"5.."}[1h]))
+            /
+            sum(rate(http_server_requests_seconds_count{application="order-service"}[1h]))
+          ) &gt; (14.4 * 0.001)
+          and
+          (
+            sum(rate(http_server_requests_seconds_count{application="order-service",status=~"5.."}[5m]))
+            /
+            sum(rate(http_server_requests_seconds_count{application="order-service"}[5m]))
+          ) &gt; (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Order Service burning 30d error budget at 14.4x rate"
+          runbook: "https://wiki.internal/runbooks/order-service-5xx"</code></pre>
+
+<!-- ====================================================================== -->
+<!-- 5. INCIDENT MANAGEMENT, RCA, DEBUGGING, CAPACITY, COST & ORR -->
+<!-- ====================================================================== -->
+<h2 id="incident-ops-readiness"><span class="level-tag level-3">Operations</span> 5. Incident Management, RCA, Debugging, Capacity, Cost &amp; ORR</h2>
+
+<p>Great telemetry alone cannot save an outage without disciplined human workflows. High-performing engineering organizations operationalize the full lifecycle from alert to post-incident learning:</p>
+
+<ul>
+  <li><strong>Incident Management:</strong> Define clear severity levels (<strong>SEV-1</strong> full outage / revenue loss; <strong>SEV-2</strong> major degradation / workaround exists; <strong>SEV-3</strong> minor non-urgent issue). Assign explicit roles on every SEV-1/2 bridge: <strong>Incident Commander (IC)</strong> (coordinates, does not debug), <strong>Operations Lead</strong> (executes mitigations), and <strong>Communications Lead</strong> (updates status page and stakeholders on a fixed cadence, e.g., every 15 minutes).</li>
+  <li><strong>Mitigate First, Debug Second:</strong> Restore user service immediately using the fastest safe lever—roll back the last deploy, disable a feature flag, shed non-critical traffic, or scale horizontally—before diving into root-cause archaeology.</li>
+  <li><strong>Root Cause Analysis (RCA) &amp; Blameless Postmortems:</strong> Assume engineers acted reasonably with the information they had. Document: (1) timeline in UTC, (2) customer impact and error budget consumed, (3) root cause and contributing factors (why the system allowed the failure), (4) what went well / poorly in detection and response, and (5) prioritized, owner-assigned preventive action items (e.g., automated canary rollback, connection-pool alert, runbook update).</li>
+  <li><strong>Production Debugging:</strong> Reproduce bugs safely without harming live users via dynamic log-level toggles (Actuator <code>/loggers</code> temporarily), continuous low-overhead profiling (JFR / Pyroscope / Async-Profiler flame graphs), shadow traffic mirroring, and correlation IDs. Never run ad-hoc unindexed <code>SELECT *</code> queries against a hot primary production database.</li>
+  <li><strong>Capacity Monitoring:</strong> Track resource headroom (CPU, heap, DB IOPS, Kafka consumer lag, connection pool saturation) against projected seasonal peaks (e.g., Black Friday = 5&times; baseline). Pair automated load testing with growth curves so provisioning happens weeks before saturation hits.</li>
+  <li><strong>Cost Monitoring (FinOps):</strong> Treat cloud spend as a first-class engineering metric alongside latency and availability. Tag resources by <code>service</code>, <code>team</code>, and <code>env</code>; track <strong>unit economics</strong> such as <em>infrastructure cost per 1M requests</em>, <em>storage cost per GB of logs</em>, and <em>cost per active tenant</em>. Set anomaly alerts for runaway autoscalers, unattached EBS volumes, or cross-AZ NAT transfer spikes.</li>
+  <li><strong>Operational Readiness Review (ORR):</strong> Before any new microservice or major launch enters production, require a lightweight checklist sign-off verifying it is truly operable.</li>
+</ul>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Operational Readiness Category</th>
+        <th>Mandatory Pre-Launch Check</th>
+        <th>Failure Prevented</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Telemetry &amp; Correlation</strong></td>
+        <td>Structured JSON logs, OTel traces, RED metrics &amp; <code>traceId</code> in MDC</td>
+        <td>"Blind" outages with no clue which hop failed</td>
+      </tr>
+      <tr>
+        <td><strong>Health &amp; Lifecycle</strong></td>
+        <td>Separate liveness/readiness probes, graceful shutdown, resource limits</td>
+        <td>Cascading pod restart storms and dropped in-flight requests</td>
+      </tr>
+      <tr>
+        <td><strong>SLOs &amp; Alerting</strong></td>
+        <td>Defined SLOs, burn-rate alerts linked to tested runbooks</td>
+        <td>Alert fatigue or customers discovering outages first</td>
+      </tr>
+      <tr>
+        <td><strong>Capacity &amp; Resilience</strong></td>
+        <td>Load-tested peak headroom, timeouts, circuit breakers, rollback plan</td>
+        <td>Thread exhaustion and unrecoverable bad deployments</td>
+      </tr>
+      <tr>
+        <td><strong>Security &amp; Cost</strong></td>
+        <td>Secrets in vault, internal-only Actuator port, cost tags &amp; retention TTL</td>
+        <td>Exposed heap dumps and surprise 5-figure cloud bills</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 6. INTERVIEW DISCUSSION -->
+<!-- ====================================================================== -->
+<h2 id="interview-discussion"><span class="level-tag level-3">Interview Prep</span> 6. Interview Discussion</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-header">Why shouldn't you put userId or orderId into Prometheus metric labels?</button>
+    <div class="accordion-body">
+      <p>Prometheus creates a separate time series for every unique combination of metric name and label values. Adding unbounded, high-cardinality fields like <code>userId</code> or <code>orderId</code> creates millions of time series, quickly exhausting Prometheus memory and crashing scraping. Put high-cardinality IDs in <strong>structured logs</strong> or <strong>trace span attributes</strong>, and keep Prometheus labels strictly bounded (e.g., <code>http_method</code>, <code>status_class</code>, <code>endpoint_template</code>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-header">What happens if your Kubernetes liveness probe checks the PostgreSQL connection?</button>
+    <div class="accordion-body">
+      <p>During a brief database blip or failover, every microservice pod simultaneously fails its liveness check. Kubernetes then kills and restarts all of them at once, causing massive connection spikes on the recovering database and extending a 5-second blip into a 10-minute cascading outage. Check external dependencies only in <strong>readiness</strong> probes, and keep <strong>liveness</strong> strictly focused on internal process health.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-header">How do SLOs and error budgets help resolve tension between Product and SRE teams?</button>
+    <div class="accordion-body">
+      <p>Without an error budget, Product always pushes for faster launches while SRE always pushes for caution. With an agreed SLO (e.g., 99.9% = 43.2 min/month error budget), the decision becomes objective: while budget remains, ship features normally; once the budget is depleted, feature releases pause temporarily and engineering invests in reliability work (tests, canary gates, debt) until stability recovers.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-header">Head-based vs. tail-based trace sampling — which should you choose for production?</button>
+    <div class="accordion-body">
+      <p><strong>Head-based sampling</strong> decides whether to trace at the edge (e.g., keep 2% of requests)—it is cheap and simple, but drops 98% of rare failures and p99.9 outliers. <strong>Tail-based sampling</strong> runs in the OpenTelemetry Collector after spans finish, keeping 100% of errors and slow requests while sampling only 1% of healthy traffic. It requires slightly more collector memory and trace-ID routing affinity, so mature production systems often combine both.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-header">Why are postmortems strictly "blameless" in modern SRE culture?</button>
+    <div class="accordion-body">
+      <p>Blaming an individual encourages engineers to hide mistakes and omit embarrassing timeline details, leaving systemic flaws intact so the same outage repeats under a different person. Blameless RCAs treat human error as a symptom of a fragile system—asking <em>"How did our tooling, guardrails, or missing alerts allow this mistake to reach production?"</em></p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 7. KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check"><span class="level-tag level-3">Check</span> 7. Knowledge Check</h2>
+
+<div data-quiz-id="p8-observability-production-ops">
+  <script type="application/json">
+    {
+      "title": "Module 14: Observability & Production Operations",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which telemetry pillar is best suited for diagnosing which specific downstream microservice or SQL call caused a single p99 latency outlier?",
+          "options": [
+            "Prometheus gauge metrics",
+            "Distributed tracing (OpenTelemetry spans)",
+            "Kubernetes liveness probes",
+            "Monthly cloud billing reports"
+          ],
+          "answer": 1,
+          "explanation": "Distributed traces link every hop and operation along a single request's causal path via traceId and spanId, exposing exact latency bottlenecks."
+        },
+        {
+          "type": "MCQ",
+          "question": "A service has a 30-day availability SLO of 99.9%. Roughly how much total downtime is inside its monthly error budget?",
+          "options": [
+            "4.3 minutes",
+            "43.2 minutes",
+            "7.2 hours",
+            "24 hours"
+          ],
+          "answer": 1,
+          "explanation": "30 days = 43,200 minutes. An error budget of 0.1% (100% - 99.9%) equals 43.2 minutes of allowable downtime."
+        },
+        {
+          "type": "True / False",
+          "question": "You should always add external database and third-party API checks to your Kubernetes liveness probe.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Checking external dependencies in liveness causes Kubernetes to restart healthy pods during transient downstream blips, amplifying outages into restart storms."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your Prometheus server is running out of RAM right after a new release. You inspect metrics and find a new HTTP counter labeled with order_id and user_email. What is the root cause?",
+          "options": [
+            "Prometheus scrape interval is too slow.",
+            "High-cardinality metric labels exploded the number of active time series.",
+            "Grafana dashboards are refreshing too slowly.",
+            "Readiness probes are returning HTTP 200."
+          ],
+          "answer": 1,
+          "explanation": "Unbounded label values like order_id and user_email create millions of unique time series in Prometheus. Keep those fields in structured logs or traces instead."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the main advantage of multi-window SLO burn-rate alerting over static CPU > 80% alerts?",
+          "options": [
+            "It eliminates the need for dashboards or runbooks.",
+            "It pages on-call engineers only when user-facing reliability is genuinely degrading at a meaningful rate.",
+            "It automatically scales Kubernetes pods without an HPA.",
+            "It reduces OpenSearch disk usage by 90%."
+          ],
+          "answer": 1,
+          "explanation": "Burn-rate alerts focus directly on user-facing symptoms and error-budget consumption, dramatically reducing alert fatigue while catching both fast outages and slow leaks."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="card">
+  <ul>
+    <li><strong>Previous Module:</strong> <a href="#/chapter/microservices/microservices-security">&larr; Module 13: Microservices Security</a></li>
+    <li><strong>Next Module &rarr;</strong> <a href="#/chapter/microservices/advanced-scalability-patterns">Module 15: Advanced Patterns &amp; Service Mesh</a></li>
+    <li><strong>Related Practice:</strong> <a href="#/chapter/scalability/project-production-microservice">Project 5: Production-Ready Microservice</a> &middot; <a href="#/chapter/microservices/kubernetes-orchestration">Module 11: Kubernetes &amp; Orchestration</a></li>
+  </ul>
+</div>

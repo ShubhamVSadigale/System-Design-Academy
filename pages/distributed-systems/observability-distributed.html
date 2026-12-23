@@ -1,0 +1,547 @@
+<!-- Phase 7 Distributed Systems — Module 12: Distributed Observability, Tracing & SLOs -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Module 12: Observability, Tracing &amp; SLOs — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Monitoring vs Observability:</strong> Monitoring tells you <em>when</em> a known threshold breaks (dashboards/alerts for "known unknowns"). Observability lets you ask <em>why</em> an unexpected failure occurred by slicing rich high-context telemetry ("unknown unknowns").</li>
+      <li><strong>Three Pillars:</strong> <em>Metrics</em> (cheap aggregated numbers over time), <em>Logs</em> (structured JSON events with <code>traceId</code>/<code>spanId</code>), <em>Traces</em> (end-to-end causal request trees across services).</li>
+      <li><strong>Metric Types &amp; Methods:</strong> <em>Counter</em> (monotonic), <em>Gauge</em> (up/down), <em>Histogram</em> (aggregatable buckets for p95/p99 across fleet), <em>Summary</em> (pre-computed client quantiles). Use <strong>RED</strong> (Rate, Errors, Duration) for services and <strong>USE</strong> (Utilization, Saturation, Errors) for resources.</li>
+      <li><strong>Cardinality Trap:</strong> Never put unbounded IDs (<code>userId</code>, <code>orderId</code>, raw URL paths) in metric labels — put them in <em>logs and traces</em> instead.</li>
+      <li><strong>Distributed Tracing:</strong> W3C <code>traceparent: 00-&lt;traceId&gt;-&lt;parentSpanId&gt;-&lt;flags&gt;</code> header propagates context across HTTP, gRPC, and Kafka. OpenTelemetry (OTel) Collector standardizes ingestion and <em>head vs tail sampling</em>.</li>
+      <li><strong>SLI / SLO / SLA &amp; Error Budgets:</strong> <em>SLI</em> = measured ratio (e.g., good requests / total). <em>SLO</em> = internal target (e.g., 99.9% over 30 days → 43.2 min budget). <em>SLA</em> = contractual promise with penalties. Alert on <strong>multi-window burn rates</strong> (e.g., 14.4x over 1h &amp; 5m) to eliminate alert fatigue.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master (20 Topics)</div>
+  <p>After completing Module 12, you will be able to instrument, debug, and operate large-scale distributed microservices with confidence:</p>
+  <ul>
+    <li>Distinguish <strong>monitoring vs observability</strong> and correlate the <strong>Three Pillars (Logs, Metrics, Traces)</strong>.</li>
+    <li>Design <strong>structured JSON logs</strong> with correlation IDs and choose the right metric type (<strong>Counter, Gauge, Histogram, Summary</strong>) using <strong>RED &amp; USE</strong>.</li>
+    <li>Prevent <strong>cardinality explosion</strong> in Prometheus/TSDB backends.</li>
+    <li>Explain <strong>W3C <code>traceparent</code> propagation</strong>, <strong>OpenTelemetry Collector pipelines</strong>, and <strong>head-based vs tail-based sampling</strong>.</li>
+    <li>Define actionable <strong>SLIs, SLOs, SLAs, error budgets</strong>, and <strong>multi-window burn-rate alerts</strong> that kill alert fatigue.</li>
+    <li>Run a complete <strong>Spring Boot multi-service trace walkthrough</strong> (<code>OrderService &rarr; InventoryService &rarr; PaymentService</code>) using Micrometer Tracing, OpenTelemetry, and Logback MDC.</li>
+  </ul>
+</div>
+
+<h2 id="monitoring-vs-observability"><span class="level-tag level-1">Level 1 – Foundations</span> 1. Monitoring vs Observability &amp; The Three Pillars</h2>
+
+<div class="deep-dive-only">
+  <p>In a single monolith, a stack trace usually pinpoints the exact offending line. In a distributed architecture with 40 microservices, asynchronous Kafka queues, and multi-tier caches, an outage often emerges from unexpected interactions: a slow Redis shard triggers retries in <code>InventoryService</code>, which exhausts Tomcat threads in <code>OrderService</code>, causing checkout timeouts only for EU mobile users on app version <code>4.12</code>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Car Dashboard vs Flight Data Recorder</div>
+    <p><strong>Monitoring</strong> is your car's check-engine light and speedometer: it watches pre-known thresholds ("overheating", "low oil"). <strong>Observability</strong> is an aircraft's black-box flight recorder combined with diagnostic sensors: even when a brand-new failure mode occurs that nobody predicted in advance, engineers can reconstruct the exact causal timeline and isolate the root cause from recorded telemetry.</p>
+  </div>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Pillar</th>
+          <th>Data Shape</th>
+          <th>Strength</th>
+          <th>Weakness / Cost</th>
+          <th>Best Question Answered</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Metrics</strong></td>
+          <td>Time-series numeric samples + low-cardinality tags</td>
+          <td>Ultra-cheap storage, instant alerting &amp; dashboards</td>
+          <td>Loses per-request detail; explodes on high-cardinality tags</td>
+          <td><em>"Is checkout p99 latency rising right now?"</em></td>
+        </tr>
+        <tr>
+          <td><strong>Logs</strong></td>
+          <td>Discrete timestamped structured JSON records</td>
+          <td>Rich arbitrary payload (<code>orderId</code>, error codes, stack traces)</td>
+          <td>Expensive at TBs/day; hard to reconstruct cross-service causality alone</td>
+          <td><em>"Why did payment attempt #ord-882 fail?"</em></td>
+        </tr>
+        <tr>
+          <td><strong>Traces</strong></td>
+          <td>Directed acyclic graph (DAG) of timed spans sharing a <code>traceId</code></td>
+          <td>Pinpoints exact hop and fan-out bottleneck across microservices</td>
+          <td>High overhead without smart sampling</td>
+          <td><em>"Which downstream service caused this 2.4 s checkout?"</em></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Structured JSON Logging &amp; Correlation IDs</h3>
+  <p>Free-form text logs like <code>INFO Failed order 882 for user 17</code> break automated parsing and regex indexing. Emit single-line <strong>structured JSON</strong> with stable field names (<code>timestamp</code>, <code>level</code>, <code>service</code>, <code>traceId</code>, <code>spanId</code>, <code>event</code>, <code>orderId</code>, <code>durationMs</code>). Inject the W3C <code>traceId</code> and an optional business <code>correlationId</code> into the thread's <strong>MDC (Mapped Diagnostic Context)</strong> so a single query in Loki, OpenSearch, or Datadog retrieves every log line across every microservice that touched that request.</p>
+</div>
+
+<h2 id="metrics-cardinality"><span class="level-tag level-1">Level 1 – Metrics</span> 2. Metric Types, RED/USE Methods &amp; Cardinality Explosion</h2>
+
+<div class="deep-dive-only">
+  <p>Time-series databases (Prometheus, Mimir, VictoriaMetrics) expose four fundamental metric instruments:</p>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Metric Type</th>
+          <th>Behavior</th>
+          <th>Example</th>
+          <th>Aggregation Rule</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Counter</strong></td>
+          <td>Monotonically increasing (resets only on pod restart)</td>
+          <td><code>http_requests_total</code>, <code>orders_created_total</code></td>
+          <td>Query with <code>rate()</code> or <code>increase()</code></td>
+        </tr>
+        <tr>
+          <td><strong>Gauge</strong></td>
+          <td>Point-in-time value that moves up or down</td>
+          <td><code>hikari_active_connections</code>, <code>jvm_memory_used_bytes</code></td>
+          <td>Average, min, max, or sum across fleet</td>
+        </tr>
+        <tr>
+          <td><strong>Histogram</strong></td>
+          <td>Counts observations into configurable cumulative buckets + sum/count</td>
+          <td><code>http_server_request_duration_seconds</code></td>
+          <td><strong>Mergeable across pods</strong> via <code>histogram_quantile(0.99, sum(rate(...)) by (le))</code></td>
+        </tr>
+        <tr>
+          <td><strong>Summary</strong></td>
+          <td>Computes sliding-window quantiles on the client itself</td>
+          <td><code>rpc_latency_summary</code></td>
+          <td>Cannot be accurately averaged across multiple pods!</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <ul>
+    <li><strong>RED Method (for request-driven microservices):</strong> Track <strong>R</strong>ate (requests/sec), <strong>E</strong>rrors (failed requests/sec or ratio), and <strong>D</strong>uration (latency histogram: p50, p95, p99).</li>
+    <li><strong>USE Method (for infrastructure resources — CPU, RAM, disk, pools):</strong> Track <strong>U</strong>tilization (% busy), <strong>S</strong>aturation (queue depth / waiting tasks), and <strong>E</strong>rrors (hardware/connection error counts).</li>
+  </ul>
+
+  <div class="callout callout-warning">
+    <div class="callout-title">Beware Cardinality Explosion</div>
+    <p>Every unique combination of metric name + label values creates a separate time series in memory. If you add <code>label="userId"</code> for 5 million users and <code>label="path"</code> with raw IDs (<code>/orders/12345</code>), you spawn tens of millions of series and OOM-crash Prometheus. Always <strong>normalize URL routes</strong> (<code>/orders/{id}</code>), restrict labels to bounded enums (<code>service</code>, <code>method</code>, <code>statusClass</code>, <code>region</code>), and store high-cardinality IDs strictly in <strong>logs and trace span attributes</strong>.</p>
+  </div>
+</div>
+
+<h2 id="distributed-tracing-otel"><span class="level-tag level-2">Level 2 – Tracing</span> 3. Distributed Tracing, W3C <code>traceparent</code> &amp; OpenTelemetry Sampling</h2>
+
+<div class="deep-dive-only">
+  <p>A <strong>Trace</strong> represents one end-to-end transaction across distributed boundaries. Each unit of work inside a service (handling HTTP, querying Postgres, producing a Kafka message) is recorded as a <strong>Span</strong> with a <code>traceId</code>, unique <code>spanId</code>, <code>parentSpanId</code>, start/end timestamps, status, and key-value attributes.</p>
+
+  <h3>W3C Trace Context Standard</h3>
+  <p>Modern services propagate trace identity across HTTP headers (and Kafka record headers) using the standardized W3C <code>traceparent</code> format:</p>
+  <p><code>traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01</code></p>
+  <ul>
+    <li><code>00</code> — specification version (2 hex chars).</li>
+    <li><code>4bf92f35...4736</code> — 128-bit <strong>Trace ID</strong> shared by every service in the call tree.</li>
+    <li><code>00f067aa0ba902b7</code> — 64-bit <strong>Parent Span ID</strong> of the caller.</li>
+    <li><code>01</code> — <strong>Trace Flags</strong> (<code>01</code> = sampled, <code>00</code> = unsampled).</li>
+  </ul>
+
+  <h3>OpenTelemetry Architecture &amp; Sampling Strategies</h3>
+  <p><strong>OpenTelemetry (OTel)</strong> provides a vendor-neutral SDK, wire protocol (<strong>OTLP</strong> over gRPC/HTTP), and <strong>OTel Collector</strong> proxy (<code>Receivers &rarr; Processors &rarr; Exporters</code>). Exporting directly from every app pod to a vendor ties you to one backend and burns CPU; routing through an OTel Collector enables batching, PII scrubbing, retries, and intelligent sampling.</p>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Sampling Mode</th>
+          <th>Where Decision Happens</th>
+          <th>Pros</th>
+          <th>Cons</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Head-Based Sampling</strong></td>
+          <td>At the ingress gateway/first service before work executes (e.g., 1%–5% probabilistic)</td>
+          <td>Extremely low overhead; simple stateless deployment</td>
+          <td>Blind! Drops 99% of rare checkout errors and slow p99.9 outliers</td>
+        </tr>
+        <tr>
+          <td><strong>Tail-Based Sampling</strong></td>
+          <td>In a stateful OTel Collector tier <em>after</em> all spans of the trace finish arriving</td>
+          <td>Keeps <strong>100% of error traces</strong>, <strong>100% of slow traces (&gt;500 ms)</strong>, plus 1% baseline normal traffic</td>
+          <td>Requires buffering in RAM and routing all spans of the same <code>traceId</code> to the same collector node</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <svg viewBox="0 0 820 235" width="100%" role="img" aria-label="OpenTelemetry collector pipeline with head and tail sampling">
+    <rect x="0" y="0" width="820" height="235" rx="12" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1"/>
+    <text x="20" y="26" fill="var(--text-primary)" font-size="13" font-weight="700">OpenTelemetry (OTel) Telemetry Pipeline &amp; Tail-Based Sampling</text>
+
+    <!-- Services -->
+    <rect x="24" y="52" width="142" height="44" rx="7" fill="var(--accent-cyan)" fill-opacity="0.14" stroke="var(--accent-cyan)"/>
+    <text x="95" y="72" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">OrderService</text>
+    <text x="95" y="86" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Micrometer + OTel SDK</text>
+
+    <rect x="24" y="108" width="142" height="44" rx="7" fill="var(--accent-cyan)" fill-opacity="0.14" stroke="var(--accent-cyan)"/>
+    <text x="95" y="128" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">InventoryService</text>
+    <text x="95" y="142" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Propagates traceparent</text>
+
+    <rect x="24" y="164" width="142" height="44" rx="7" fill="var(--accent-cyan)" fill-opacity="0.14" stroke="var(--accent-cyan)"/>
+    <text x="95" y="184" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">PaymentService</text>
+    <text x="95" y="198" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">MDC JSON + OTLP</text>
+
+    <!-- Collector Agent / Gateway -->
+    <rect x="234" y="68" width="150" height="122" rx="8" fill="var(--accent-purple)" fill-opacity="0.12" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="309" y="92" text-anchor="middle" fill="var(--accent-purple)" font-size="11" font-weight="700">OTel Load-Balancer</text>
+    <text x="309" y="110" text-anchor="middle" fill="var(--text-primary)" font-size="9.5">Consistent hash by</text>
+    <text x="309" y="124" text-anchor="middle" fill="var(--accent-purple)" font-size="9.5" font-weight="700">traceId</text>
+    <text x="309" y="148" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Batches OTLP gRPC</text>
+    <text x="309" y="164" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Redacts PII attrs</text>
+
+    <!-- Tail Sampler -->
+    <rect x="434" y="68" width="166" height="122" rx="8" fill="var(--accent-amber)" fill-opacity="0.12" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="517" y="92" text-anchor="middle" fill="var(--accent-amber)" font-size="11" font-weight="700">Tail-Sampling Tier</text>
+    <text x="517" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="9">• Keep 100% status=ERROR</text>
+    <text x="517" y="132" text-anchor="middle" fill="var(--text-primary)" font-size="9">• Keep 100% latency &gt; 500ms</text>
+    <text x="517" y="150" text-anchor="middle" fill="var(--text-primary)" font-size="9">• Keep 1% healthy traffic</text>
+    <text x="517" y="172" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Buffers window (e.g. 10s)</text>
+
+    <!-- Backends -->
+    <rect x="652" y="52" width="144" height="44" rx="7" fill="var(--accent-emerald)" fill-opacity="0.14" stroke="var(--accent-emerald)"/>
+    <text x="724" y="72" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">Prometheus / Mimir</text>
+    <text x="724" y="86" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Metrics (RED / USE)</text>
+
+    <rect x="652" y="108" width="144" height="44" rx="7" fill="var(--accent-emerald)" fill-opacity="0.14" stroke="var(--accent-emerald)"/>
+    <text x="724" y="128" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">Loki / OpenSearch</text>
+    <text x="724" y="142" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">JSON Logs (traceId)</text>
+
+    <rect x="652" y="164" width="144" height="44" rx="7" fill="var(--accent-emerald)" fill-opacity="0.14" stroke="var(--accent-emerald)"/>
+    <text x="724" y="184" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">Tempo / Jaeger</text>
+    <text x="724" y="198" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Sampled Trace DAGs</text>
+
+    <!-- Connectors -->
+    <line x1="166" y1="74" x2="232" y2="112" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <line x1="166" y1="130" x2="232" y2="130" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <line x1="166" y1="186" x2="232" y2="148" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <line x1="384" y1="129" x2="432" y2="129" stroke="var(--accent-purple)" stroke-width="1.8"/>
+    <line x1="600" y1="112" x2="650" y2="74" stroke="var(--accent-amber)" stroke-width="1.6"/>
+    <line x1="600" y1="130" x2="650" y2="130" stroke="var(--accent-amber)" stroke-width="1.6"/>
+    <line x1="600" y1="148" x2="650" y2="186" stroke="var(--accent-amber)" stroke-width="1.6"/>
+  </svg>
+</div>
+
+<h2 id="sli-slo-error-budgets"><span class="level-tag level-2">Level 2 – SRE</span> 4. SLIs, SLOs, SLAs, Error Budgets &amp; Multi-Window Burn-Rate Alerting</h2>
+
+<div class="deep-dive-only">
+  <p>Reliability is a feature that competes directly with shipping velocity. Google SRE formalizes that trade-off using three crisp definitions:</p>
+  <ul>
+    <li><strong>SLI (Service Level Indicator):</strong> A quantitative measurement of user-facing reliability — e.g., <em>"percentage of HTTP <code>POST /orders</code> requests returning non-5xx within 400 ms over the last 30 days."</em></li>
+    <li><strong>SLO (Service Level Objective):</strong> The internal target for that SLI — e.g., <code>99.9%</code> over a rolling 30-day window.</li>
+    <li><strong>SLA (Service Level Agreement):</strong> An external contract with customers specifying penalties/credits if a looser target (e.g., <code>99.5%</code>) is breached.</li>
+    <li><strong>Error Budget:</strong> <code>100% - SLO</code>. At <code>99.9%</code> over 30 days (43,200 minutes), your team may spend <strong>43.2 minutes of equivalent downtime</strong> on risky launches, migrations, or chaos tests. Once exhausted, feature deploys pause until reliability stabilizes.</li>
+  </ul>
+
+  <h3>Multi-Window Burn-Rate Alerting (Eliminating Alert Fatigue)</h3>
+  <p>Naive static alerts ("page me if CPU &gt; 80%" or "error rate &gt; 0.5% for 1 min") cause <strong>alert fatigue</strong>: engineers get paged at 3 AM for harmless spikes and stop trusting alerts. Instead, page only when you are <em>burning your error budget fast enough to threaten the SLO</em> — and require <strong>both a long window and a short window</strong> to stay elevated (so alerts fire quickly on real incidents and clear immediately when recovered):</p>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Severity</th>
+          <th>Budget Burned</th>
+          <th>Burn Rate (vs 30-day SLO)</th>
+          <th>Long / Short Window</th>
+          <th>Action</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Critical (Page)</strong></td>
+          <td>2% of monthly budget in 1 hour</td>
+          <td><strong>14.4&times;</strong></td>
+          <td><code>1h</code> AND <code>5m</code></td>
+          <td>Wake on-call immediately</td>
+        </tr>
+        <tr>
+          <td><strong>Critical (Page)</strong></td>
+          <td>5% of monthly budget in 6 hours</td>
+          <td><strong>6&times;</strong></td>
+          <td><code>6h</code> AND <code>30m</code></td>
+          <td>Wake on-call (slower severe leak)</td>
+        </tr>
+        <tr>
+          <td><strong>Warning (Ticket)</strong></td>
+          <td>10% of monthly budget in 3 days</td>
+          <td><strong>1&times;–3&times;</strong></td>
+          <td><code>3d</code> AND <code>6h</code></td>
+          <td>Create Jira ticket for business hours</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<h2 id="debugging-dashboards-runbooks"><span class="level-tag level-3">Level 3 – Operations</span> 5. Distributed Debugging Workflows, Dashboards &amp; Runbooks</h2>
+
+<div class="deep-dive-only">
+  <h3>Debugging Tail Latency &amp; Fan-Out Amplification</h3>
+  <p>If a checkout endpoint fans out in parallel to 20 microservices, and each service has a <code>1%</code> probability of a slow 2-second GC pause or retry, the probability that <em>at least one</em> call is slow jumps to <code>1 - 0.99^20 = 18.2%</code>! Averages (<code>mean</code>) hide this completely. Always follow a disciplined triage workflow:</p>
+  <ol>
+    <li><strong>Start at the Symptom Dashboard (RED):</strong> Confirm whether the spike affects all traffic, one endpoint, or a single region/AZ.</li>
+    <li><strong>Compare p99 vs p50 &amp; Open Exemplars:</strong> Click a Prometheus histogram exemplar directly into Tempo/Jaeger to open a slow trace from that exact minute.</li>
+    <li><strong>Read the Trace Waterfall:</strong> Distinguish <em>serial blocking waits</em> (critical path) from <em>parallel fan-out</em>. Check whether the gap is inside a service's own CPU/lock time or waiting on an external I/O span (DB pool wait, Redis timeout, PSP retry).</li>
+    <li><strong>Pivot by <code>traceId</code> to Logs:</strong> Retrieve the structured JSON logs for that exact <code>traceId</code> to inspect exception messages, SQL deadlock codes, or payment gateway declines.</li>
+    <li><strong>Mitigate Using the Linked Runbook:</strong> Every paging alert MUST link directly to a concise runbook covering: (a) how to verify blast radius, (b) immediate safe mitigation (rollback, feature-flag off, shed load, fail over), and (c) escalation owner.</li>
+  </ol>
+</div>
+
+<h2 id="trace-walkthrough"><span class="level-tag level-3">Level 3 – Spring Boot</span> 6. Complete Multi-Service Trace Walkthrough (Order &rarr; Inventory &rarr; Payment)</h2>
+
+<div class="deep-dive-only">
+  <p>Below is a real trace waterfall for a single checkout request (<code>traceId: 4bf92f3577b34da6a3ce929d0e0e4736</code>) showing how <strong>OrderService</strong> calls <strong>InventoryService</strong> and <strong>PaymentService</strong> synchronously over HTTP (propagating <code>traceparent</code> automatically via Spring Boot 3 Micrometer Tracing + OpenTelemetry), exposing a <code>620 ms</code> Stripe PSP retry as the root cause of the <code>840 ms</code> p99 slowdown.</p>
+
+  <svg viewBox="0 0 820 268" width="100%" role="img" aria-label="Distributed trace waterfall diagram for OrderService calling InventoryService and PaymentService">
+    <rect x="0" y="0" width="820" height="268" rx="12" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1"/>
+    <text x="20" y="25" fill="var(--text-primary)" font-size="12.5" font-weight="700">Trace Waterfall · traceId: 4bf92f3577b34da6a3ce929d0e0e4736 · Total: 840 ms</text>
+
+    <!-- Timeline ticks -->
+    <line x1="250" y1="42" x2="795" y2="42" stroke="var(--border-strong)" stroke-width="1"/>
+    <text x="250" y="38" fill="var(--text-muted)" font-size="8.5">0 ms</text>
+    <text x="386" y="38" fill="var(--text-muted)" font-size="8.5">210 ms</text>
+    <text x="522" y="38" fill="var(--text-muted)" font-size="8.5">420 ms</text>
+    <text x="658" y="38" fill="var(--text-muted)" font-size="8.5">630 ms</text>
+    <text x="770" y="38" fill="var(--text-muted)" font-size="8.5">840 ms</text>
+
+    <!-- Vertical gridlines -->
+    <line x1="386" y1="42" x2="386" y2="246" stroke="var(--border-strong)" stroke-opacity="0.35" stroke-dasharray="3,3"/>
+    <line x1="522" y1="42" x2="522" y2="246" stroke="var(--border-strong)" stroke-opacity="0.35" stroke-dasharray="3,3"/>
+    <line x1="658" y1="42" x2="658" y2="246" stroke="var(--border-strong)" stroke-opacity="0.35" stroke-dasharray="3,3"/>
+
+    <!-- Span 1: OrderService root -->
+    <text x="20" y="68" fill="var(--accent-cyan)" font-size="10" font-weight="700">OrderService · POST /orders</text>
+    <rect x="250" y="54" width="545" height="20" rx="4" fill="var(--accent-cyan)" fill-opacity="0.28" stroke="var(--accent-cyan)"/>
+    <text x="522" y="68" text-anchor="middle" fill="var(--text-primary)" font-size="9" font-weight="600">840 ms (span: a1b2)</text>
+
+    <!-- Span 2: InventoryService -->
+    <text x="34" y="102" fill="var(--accent-emerald)" font-size="10" font-weight="700">↳ InventoryService · /reserve</text>
+    <rect x="268" y="88" width="90" height="20" rx="4" fill="var(--accent-emerald)" fill-opacity="0.28" stroke="var(--accent-emerald)"/>
+    <text x="313" y="102" text-anchor="middle" fill="var(--text-primary)" font-size="8.5">135 ms</text>
+
+    <!-- Span 3: Inventory DB -->
+    <text x="48" y="132" fill="var(--text-muted)" font-size="9.5">↳ PostgreSQL · UPDATE stock</text>
+    <rect x="282" y="118" width="54" height="18" rx="4" fill="var(--accent-purple)" fill-opacity="0.3" stroke="var(--accent-purple)"/>
+    <text x="309" y="131" text-anchor="middle" fill="var(--text-primary)" font-size="8">80 ms</text>
+
+    <!-- Span 4: PaymentService -->
+    <text x="34" y="168" fill="var(--accent-amber)" font-size="10" font-weight="700">↳ PaymentService · /charge</text>
+    <rect x="364" y="154" width="405" height="20" rx="4" fill="var(--accent-amber)" fill-opacity="0.26" stroke="var(--accent-amber)"/>
+    <text x="566" y="168" text-anchor="middle" fill="var(--text-primary)" font-size="9" font-weight="600">620 ms (critical path)</text>
+
+    <!-- Span 5: PSP Attempt 1 (timeout/retry) -->
+    <text x="48" y="198" fill="var(--accent-rose)" font-size="9.5">↳ PSP Gateway · attempt #1 (502)</text>
+    <rect x="378" y="184" width="235" height="18" rx="4" fill="var(--accent-rose)" fill-opacity="0.35" stroke="var(--accent-rose)"/>
+    <text x="495" y="197" text-anchor="middle" fill="var(--text-primary)" font-size="8">360 ms · ERROR 502</text>
+
+    <!-- Span 6: PSP Attempt 2 (ok) -->
+    <text x="48" y="228" fill="var(--accent-emerald)" font-size="9.5">↳ PSP Gateway · attempt #2 (200)</text>
+    <rect x="630" y="214" width="128" height="18" rx="4" fill="var(--accent-emerald)" fill-opacity="0.35" stroke="var(--accent-emerald)"/>
+    <text x="694" y="227" text-anchor="middle" fill="var(--text-primary)" font-size="8">195 ms · OK</text>
+  </svg>
+
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java 17</span><span>OrderCheckoutService.java (Spring Boot 3 + Micrometer Tracing)</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>package com.academy.orders;
+
+import io.micrometer.observation.Observation;
+import io.micrometer.observation.ObservationRegistry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.slf4j.MDC;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
+
+@Service
+public class OrderCheckoutService {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderCheckoutService.class);
+
+    private final RestClient restClient;
+    private final ObservationRegistry observations;
+
+    // RestClient built via Spring Boot's auto-configured RestClient.Builder automatically
+    // injects the W3C traceparent header onto outgoing calls to Inventory &amp; Payment services.
+    public OrderCheckoutService(RestClient.Builder builder, ObservationRegistry observations) {
+        this.restClient = builder.build();
+        this.observations = observations;
+    }
+
+    public OrderResult checkout(OrderRequest req) {
+        // Attach high-cardinality business key to MDC logs (NOT to Prometheus metric labels!)
+        MDC.put("orderId", req.orderId());
+        try {
+            return Observation.createNotStarted("order.checkout", observations)
+                    .lowCardinalityKeyValue("region", req.region())       // Safe metric label
+                    .highCardinalityKeyValue("order.id", req.orderId())   // Trace span attr only
+                    .observe(() -&gt; {
+                        log.info("checkout.started");
+
+                        restClient.post()
+                                .uri("http://inventory-service/api/v1/reserve")
+                                .body(req)
+                                .retrieve()
+                                .toBodilessEntity();
+
+                        PaymentResponse payment = restClient.post()
+                                .uri("http://payment-service/api/v1/charge")
+                                .body(req)
+                                .retrieve()
+                                .body(PaymentResponse.class);
+
+                        log.info("checkout.completed paymentStatus={}", payment.status());
+                        return new OrderResult(req.orderId(), payment.status());
+                    });
+        } finally {
+            MDC.remove("orderId");
+        }
+    }
+}</code></pre>
+  </div>
+
+  <div class="code-block" data-lang="xml">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">XML</span><span>logback-spring.xml (MDC JSON Pattern)</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>&lt;configuration&gt;
+  &lt;appender name="JSON_CONSOLE" class="ch.qos.logback.core.ConsoleAppender"&gt;
+    &lt;encoder class="net.logstash.logback.encoder.LogstashEncoder"&gt;
+      &lt;!-- Micrometer Tracing auto-populates traceId and spanId in MDC --&gt;
+      &lt;includeMdcKeyName&gt;traceId&lt;/includeMdcKeyName&gt;
+      &lt;includeMdcKeyName&gt;spanId&lt;/includeMdcKeyName&gt;
+      &lt;includeMdcKeyName&gt;orderId&lt;/includeMdcKeyName&gt;
+      &lt;customFields&gt;{"service":"order-service"}&lt;/customFields&gt;
+    &lt;/encoder&gt;
+  &lt;/appender&gt;
+  &lt;root level="INFO"&gt;
+    &lt;appender-ref ref="JSON_CONSOLE"/&gt;
+  &lt;/root&gt;
+&lt;/configuration&gt;</code></pre>
+  </div>
+
+  <p>With this setup, a single failing checkout emits correlated JSON logs across all three services sharing the exact same <code>traceId</code>, updates bounded RED histogram metrics (<code>region</code> only), and exports a complete span tree via OTLP to the OpenTelemetry Collector — turning a 45-minute blind grep session into a 90-second root-cause diagnosis. (See <a href="#/chapter/distributed-systems/case-distributed-payment">Case Study: Distributed Payment Processing</a> for the end-to-end payment ledger pattern.)</p>
+</div>
+
+<h2 id="interview-qa"><span class="level-tag level-3">Interview Mastery</span> Observability, Tracing &amp; SLO Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why can't you average Prometheus Summary quantiles (p99) across 20 pods?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Quantiles are non-linear statistics: averaging the p99 of pod A (handling 10,000 RPS) and pod B (handling 10 RPS) produces a mathematically meaningless number. Use a <strong>Histogram</strong> instead, sum the cumulative buckets (<code>le</code>) across all pods, and compute <code>histogram_quantile(0.99, ...)</code> at query time.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. When should you deploy tail-based sampling instead of head-based sampling?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Head-based sampling decides before the request finishes, so a 1% rate discards 99% of rare errors and slow outliers. Deploy <strong>tail-based sampling</strong> in your OTel Collector tier when you want to keep 100% of error traces and high-latency traces while still aggressively down-sampling routine healthy requests to control storage costs.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. What happens if someone adds <code>userId</code> as a Prometheus metric label?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>It causes <strong>cardinality explosion</strong>: every unique user ID spawns a separate time-series entry in the TSDB index and RAM, rapidly exhausting Prometheus memory and stalling dashboard queries. Put unbounded identifiers like <code>userId</code> or <code>orderId</code> in <strong>trace span attributes and structured JSON logs</strong> — never in metric labels.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How does multi-window burn-rate alerting reduce 3 AM false pages?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>It ties paging directly to the speed at which you are exhausting your monthly error budget (e.g., 14.4x burn rate = 2% of budget gone in 1 hour) and requires <strong>both a long window (1h) and a short window (5m)</strong> to exceed the threshold. Brief harmless blips never page, and once an incident is fixed the alert resolves within minutes instead of staying noisy for hours.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. How does trace context cross an asynchronous Kafka message boundary?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The producer injects the W3C <code>traceparent</code> string into the Kafka record headers before sending. When the consumer polls the record later, its OpenTelemetry instrumentation extracts <code>traceparent</code> from the headers and starts a child (or linked) span connected to the original producer trace, preserving end-to-end causality across async queues.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-observability-distributed">
+  <script type="application/json">
+    {
+      "title": "Module 12: Observability, Tracing & SLOs Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which Prometheus metric type lets you accurately aggregate p95/p99 latency across a fleet of 50 pods?",
+          "options": ["Counter", "Gauge", "Histogram", "Summary"],
+          "answer": 2,
+          "explanation": "Histograms store cumulative buckets that can be summed across pods before computing histogram_quantile(). Client-side Summaries cannot be accurately averaged across instances."
+        },
+        {
+          "type": "Scenario",
+          "question": "After adding orderId as a label on http_requests_total, Prometheus memory spikes and crashes. What caused this?",
+          "options": ["Tail-based sampling lag", "High-cardinality label explosion", "Missing W3C traceparent header", "Invalid JSON Logback encoder"],
+          "answer": 1,
+          "explanation": "Every unique orderId spawns a new time series in memory. Move unbounded IDs into structured logs and trace span attributes instead."
+        },
+        {
+          "type": "MCQ",
+          "question": "What are the four hyphen-separated fields inside the W3C traceparent header?",
+          "options": ["version-traceId-parentSpanId-traceFlags", "region-service-timestamp-status", "userId-spanId-latency-method", "cluster-pod-epoch-sequence"],
+          "answer": 0,
+          "explanation": "W3C traceparent uses version (00), 128-bit traceId, 64-bit parentSpanId, and traceFlags (e.g., 01 for sampled)."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your checkout service has a 99.9% availability SLO over a 30-day month (43,200 minutes). How large is its total monthly error budget?",
+          "options": ["4.32 minutes", "43.2 minutes", "120 minutes", "432 minutes"],
+          "answer": 1,
+          "explanation": "0.1% of 43,200 minutes equals 43.2 minutes of equivalent downtime per 30-day rolling window."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the key requirement when running tail-based sampling across multiple OpenTelemetry Collector instances?",
+          "options": ["Every pod must use Summary metrics", "All spans sharing the same traceId must be routed to the same collector instance", "Disable TLS on OTLP gRPC", "Drop all error spans above 500 ms"],
+          "answer": 1,
+          "explanation": "Tail sampling evaluates the complete trace after spans finish arriving, so a load-balancing exporter must consistently hash by traceId to co-locate all spans on one collector node."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/distributed-systems/distributed-caching-global" class="btn btn-outline">&larr; Previous: Module 11 — Distributed Caching &amp; Global</a>
+  <a href="#/chapter/distributed-systems/case-distributed-payment" class="btn btn-primary">Next: Case Study — Distributed Payment Processing &rarr;</a>
+</div>

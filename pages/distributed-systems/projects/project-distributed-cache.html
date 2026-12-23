@@ -1,0 +1,849 @@
+<!-- Phase 7 Distributed Systems — Project 2: Distributed Cache (Consistent Hashing) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Project 2: Distributed Cache (Consistent Hashing) — Quick Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Consistent Hashing:</strong> Modulo hashing (<code>hash(key) % N</code>) remaps nearly all keys when a node joins or leaves. Consistent hashing maps both nodes and keys onto a ring (<code>0 .. 2³²-1</code>) so only ~<code>K/N</code> keys move.</li>
+      <li><strong>Virtual Nodes (vnodes):</strong> Each physical node owns many positions (e.g., 100–150) on a <code>TreeMap&lt;Long, String&gt;</code> ring to smooth uneven key distribution and prevent hot shards.</li>
+      <li><strong>Replication Factor (<code>R</code>):</strong> Walking clockwise from a key's hash and picking the first <code>R</code> <em>distinct physical nodes</em> gives automatic replica placement.</li>
+      <li><strong>TTL &amp; Expiration:</strong> Store entries with <code>expiresAtEpochMs</code> (lazy eviction on read + periodic sweep) so stale data expires predictably.</li>
+      <li><strong>Read-Repair &amp; Node Eviction:</strong> Reads check replicas, pick the entry with the highest monotonic version/timestamp, and asynchronously repair stale replicas. Removing a node evicts it from the ring in <code>O(V log N)</code>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <p>By building and running this Java 17 / Spring Boot 3 project, you will learn how to:</p>
+  <ul>
+    <li>Implement a thread-safe <strong>Consistent Hashing ring</strong> using <code>TreeMap</code>, SHA-256 hashing, and configurable <strong>virtual nodes</strong>.</li>
+    <li>Route keys to <code>R</code> distinct physical replica nodes (<strong>replication factor</strong>) using clockwise ring traversal.</li>
+    <li>Build a <strong>TTL-aware in-memory node store</strong> supporting monotonic versions for conflict resolution.</li>
+    <li>Perform <strong>read-repair</strong> when replicas disagree on a key's value or version, and expose a <strong>node registration / eviction API</strong>.</li>
+    <li>Test ring balance, minimal remapping on node removal, TTL expiry, and read-repair with JUnit 5.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">⏰ Real-World Analogy — Clock-Face Locker Room</div>
+  <p>Imagine arranging storage lockers in a giant circle labeled like a 12-hour clock. Every guest drops their bag into the <strong>first locker clockwise</strong> from their ticket number. If Locker 3 breaks down and is removed, only the bags that belonged to Locker 3 shift forward to Locker 4 — nobody else moves their bag. Giving each attendant multiple evenly spaced locker numbers (virtual nodes) guarantees no single attendant gets buried in bags.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 1. PROJECT OVERVIEW & ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="overview-architecture"><span class="level-tag level-1">Architecture</span> 1. Project Overview &amp; Architecture</h2>
+
+<p>This project builds a self-contained <strong>Distributed Cache Router</strong> in Java 17 and Spring Boot 3, applying the concepts from <a href="#/chapter/distributed-systems/partitioning-sharding-hashing">Module 4: Partitioning, Sharding &amp; Consistent Hashing</a> and <a href="#/chapter/distributed-systems/replication-sync">Module 3: Replication &amp; Data Synchronization</a>. It models multiple logical cache shards inside a single JVM so you can inspect the exact ring topology, key placement, TTL expiration, replication, read-repair, and node eviction via REST APIs.</p>
+
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 800 320" width="100%" style="max-width:800px; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="ch-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="ch-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-emerald)"/>
+      </marker>
+      <marker id="ch-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-amber)"/>
+      </marker>
+    </defs>
+
+    <text x="400" y="26" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Consistent Hash Ring Router — Virtual Nodes, Replication (R=2) &amp; Read-Repair</text>
+
+    <!-- Client -->
+    <rect x="24" y="130" width="104" height="58" rx="10" fill="none" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="76" y="156" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">REST Client</text>
+    <text x="76" y="172" text-anchor="middle" fill="var(--text-muted)" font-size="9">PUT / GET / EVICT</text>
+
+    <line x1="128" y1="159" x2="170" y2="159" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#ch-cyan)"/>
+
+    <!-- Router -->
+    <rect x="174" y="96" width="160" height="126" rx="10" fill="var(--accent-cyan)" fill-opacity="0.08" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="254" y="122" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">CacheClusterService</text>
+    <text x="254" y="142" text-anchor="middle" fill="var(--text-muted)" font-size="9">ConsistentHashRing</text>
+    <text x="254" y="158" text-anchor="middle" fill="var(--text-muted)" font-size="9">TreeMap + 100 vnodes</text>
+    <line x1="192" y1="170" x2="316" y2="170" stroke="var(--border-strong)" stroke-width="1"/>
+    <text x="254" y="188" text-anchor="middle" fill="var(--accent-emerald)" font-size="9" font-weight="700">R = 2 distinct nodes</text>
+    <text x="254" y="204" text-anchor="middle" fill="var(--accent-amber)" font-size="9" font-weight="700">Read-Repair on GET</text>
+
+    <!-- Hash Ring visual -->
+    <circle cx="480" cy="164" r="96" fill="none" stroke="var(--border-strong)" stroke-width="3" stroke-dasharray="6,4"/>
+    <text x="480" y="158" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Hash Ring</text>
+    <text x="480" y="174" text-anchor="middle" fill="var(--text-muted)" font-size="9">0 … 2³² - 1</text>
+
+    <!-- Virtual Node Dots -->
+    <circle cx="480" cy="68" r="10" fill="var(--accent-emerald)"/>
+    <text x="480" y="52" text-anchor="middle" fill="var(--accent-emerald)" font-size="9" font-weight="700">node-A#1</text>
+
+    <circle cx="572" cy="138" r="10" fill="var(--accent-cyan)"/>
+    <text x="605" y="138" text-anchor="middle" fill="var(--accent-cyan)" font-size="9" font-weight="700">node-B#2</text>
+
+    <circle cx="534" cy="244" r="10" fill="var(--accent-amber)"/>
+    <text x="568" y="264" text-anchor="middle" fill="var(--accent-amber)" font-size="9" font-weight="700">node-C#1</text>
+
+    <circle cx="404" cy="222" r="10" fill="var(--accent-emerald)"/>
+    <text x="380" y="244" text-anchor="middle" fill="var(--accent-emerald)" font-size="9" font-weight="700">node-A#2</text>
+
+    <circle cx="394" cy="116" r="10" fill="var(--accent-cyan)"/>
+    <text x="366" y="102" text-anchor="middle" fill="var(--accent-cyan)" font-size="9" font-weight="700">node-B#1</text>
+
+    <!-- Key arrow -->
+    <circle cx="530" cy="84" r="5" fill="var(--accent-rose)"/>
+    <text x="556" y="80" text-anchor="middle" fill="var(--accent-rose)" font-size="9" font-weight="700">hash(key)</text>
+
+    <!-- Node Store Boxes -->
+    <line x1="634" y1="120" x2="664" y2="86" stroke="var(--accent-emerald)" stroke-width="1.6" marker-end="url(#ch-em)"/>
+    <line x1="634" y1="164" x2="664" y2="164" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#ch-cyan)"/>
+    <line x1="634" y1="208" x2="664" y2="240" stroke="var(--accent-amber)" stroke-width="1.6" marker-end="url(#ch-amber)"/>
+
+    <rect x="668" y="60" width="110" height="50" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="723" y="82" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">node-A Store</text>
+    <text x="723" y="98" text-anchor="middle" fill="var(--text-muted)" font-size="9">TTL + Version</text>
+
+    <rect x="668" y="139" width="110" height="50" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="723" y="161" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">node-B Store</text>
+    <text x="723" y="177" text-anchor="middle" fill="var(--text-muted)" font-size="9">TTL + Version</text>
+
+    <rect x="668" y="218" width="110" height="50" rx="8" fill="none" stroke="var(--accent-amber)" stroke-width="1.8"/>
+    <text x="723" y="240" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">node-C Store</text>
+    <text x="723" y="256" text-anchor="middle" fill="var(--text-muted)" font-size="9">TTL + Version</text>
+
+    <line x1="334" y1="159" x2="378" y2="159" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#ch-cyan)"/>
+    <text x="480" y="298" text-anchor="middle" fill="var(--text-muted)" font-size="9">DELETE /api/v1/cache/nodes/{id} evicts all virtual nodes and shifts only affected key ranges clockwise.</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 2. PROJECT FOLDER STRUCTURE -->
+<!-- ====================================================================== -->
+<h2 id="folder-structure"><span class="level-tag level-1">Structure</span> 2. Project Folder Structure</h2>
+
+<div class="code-block" data-lang="text">
+<pre>distributed-cache/
+├── pom.xml
+└── src/
+    ├── main/
+    │   ├── java/com/academy/cache/
+    │   │   ├── DistributedCacheApplication.java
+    │   │   ├── controller/
+    │   │   │   └── CacheController.java
+    │   │   ├── dto/
+    │   │   │   ├── CachePutRequest.java
+    │   │   │   └── CacheReadResponse.java
+    │   │   ├── model/
+    │   │   │   └── CacheEntry.java
+    │   │   └── core/
+    │   │       ├── ConsistentHashRing.java
+    │   │       ├── CacheNodeStore.java
+    │   │       └── CacheClusterService.java
+    │   └── resources/
+    │       └── application.yml
+    └── test/
+        └── java/com/academy/cache/core/
+            └── ConsistentHashRingTest.java</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 3. MAVEN DEPENDENCIES & CONFIGURATION -->
+<!-- ====================================================================== -->
+<h2 id="dependencies-config"><span class="level-tag level-2">Setup</span> 3. Maven Dependencies &amp; Configuration</h2>
+
+<h3><code>pom.xml</code> (excerpt)</h3>
+<div class="code-block" data-lang="xml">
+<pre>&lt;properties&gt;
+    &lt;java.version&gt;17&lt;/java.version&gt;
+    &lt;spring-boot.version&gt;3.2.5&lt;/spring-boot.version&gt;
+&lt;/properties&gt;
+
+&lt;dependencies&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
+        &lt;scope&gt;test&lt;/scope&gt;
+    &lt;/dependency&gt;
+&lt;/dependencies&gt;</pre>
+</div>
+
+<h3><code>src/main/resources/application.yml</code></h3>
+<div class="code-block" data-lang="yaml">
+<pre>server:
+  port: 8082
+
+spring:
+  application:
+    name: distributed-cache
+
+cache:
+  cluster:
+    initial-nodes:
+      - node-a
+      - node-b
+      - node-c
+    virtual-nodes: 100
+    replication-factor: 2
+    default-ttl-seconds: 300</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 4. COMPLETE JAVA 17 / SPRING BOOT SOURCE CODE -->
+<!-- ====================================================================== -->
+<h2 id="source-code"><span class="level-tag level-3">Source Code</span> 4. Complete Java 17 / Spring Boot Source Code</h2>
+
+<h3>Entry Point, Model &amp; DTOs</h3>
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
+
+@SpringBootApplication
+@EnableScheduling
+public class DistributedCacheApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(DistributedCacheApplication.class, args);
+    }
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache.model;
+
+public record CacheEntry(String value, long version, long expiresAtEpochMs) {
+    public boolean isExpired(long nowEpochMs) {
+        return nowEpochMs &gt;= expiresAtEpochMs;
+    }
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache.dto;
+
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+
+public record CachePutRequest(
+        @NotBlank String value,
+        @Min(1) Long ttlSeconds
+) {}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache.dto;
+
+import java.util.List;
+
+public record CacheReadResponse(
+        String key,
+        String value,
+        long version,
+        List&lt;String&gt; replicas,
+        List&lt;String&gt; repairedNodes
+) {}</pre>
+</div>
+
+<h3>ConsistentHashRing (<code>TreeMap</code> + Virtual Nodes + Replication)</h3>
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache.core;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.*;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+public class ConsistentHashRing {
+
+    private final int virtualNodesPerNode;
+    private final TreeMap&lt;Long, String&gt; ring = new TreeMap&lt;&gt;();
+    private final Set&lt;String&gt; physicalNodes = new LinkedHashSet&lt;&gt;();
+    private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+
+    public ConsistentHashRing(int virtualNodesPerNode) {
+        if (virtualNodesPerNode &lt;= 0) {
+            throw new IllegalArgumentException("virtualNodesPerNode must be positive");
+        }
+        this.virtualNodesPerNode = virtualNodesPerNode;
+    }
+
+    public void addNode(String nodeId) {
+        lock.writeLock().lock();
+        try {
+            if (!physicalNodes.add(nodeId)) {
+                return;
+            }
+            for (int i = 0; i &lt; virtualNodesPerNode; i++) {
+                long hash = hash(nodeId + "#vnode-" + i);
+                ring.put(hash, nodeId);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public boolean removeNode(String nodeId) {
+        lock.writeLock().lock();
+        try {
+            if (!physicalNodes.remove(nodeId)) {
+                return false;
+            }
+            for (int i = 0; i &lt; virtualNodesPerNode; i++) {
+                long hash = hash(nodeId + "#vnode-" + i);
+                ring.remove(hash, nodeId);
+            }
+            return true;
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public List&lt;String&gt; getReplicaNodes(String key, int replicationFactor) {
+        lock.readLock().lock();
+        try {
+            if (ring.isEmpty()) {
+                return List.of();
+            }
+            int target = Math.min(replicationFactor, physicalNodes.size());
+            Set&lt;String&gt; selected = new LinkedHashSet&lt;&gt;(target);
+            long keyHash = hash(key);
+
+            for (String node : ring.tailMap(keyHash, true).values()) {
+                selected.add(node);
+                if (selected.size() == target) {
+                    return List.copyOf(selected);
+                }
+            }
+            // Wrap around clockwise to the beginning of the ring
+            for (String node : ring.values()) {
+                selected.add(node);
+                if (selected.size() == target) {
+                    return List.copyOf(selected);
+                }
+            }
+            return List.copyOf(selected);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    public Set&lt;String&gt; getNodes() {
+        lock.readLock().lock();
+        try {
+            return Set.copyOf(physicalNodes);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    public int getVirtualNodeCount() {
+        lock.readLock().lock();
+        try {
+            return ring.size();
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    static long hash(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            // Unsigned 32-bit ring position [0, 2^32 - 1]
+            return ((long) (digest[0] &amp; 0xFF) &lt;&lt; 24)
+                 | ((long) (digest[1] &amp; 0xFF) &lt;&lt; 16)
+                 | ((long) (digest[2] &amp; 0xFF) &lt;&lt; 8)
+                 | ((long) (digest[3] &amp; 0xFF));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+}</pre>
+</div>
+
+<h3>CacheNodeStore &amp; CacheClusterService (TTL + Replication + Read-Repair)</h3>
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache.core;
+
+import com.academy.cache.model.CacheEntry;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class CacheNodeStore {
+
+    private final String nodeId;
+    private final ConcurrentHashMap&lt;String, CacheEntry&gt; entries = new ConcurrentHashMap&lt;&gt;();
+
+    public CacheNodeStore(String nodeId) {
+        this.nodeId = nodeId;
+    }
+
+    public String getNodeId() {
+        return nodeId;
+    }
+
+    public void putIfNewer(String key, CacheEntry incoming) {
+        entries.compute(key, (k, existing) -&gt; {
+            if (existing == null || incoming.version() &gt;= existing.version()) {
+                return incoming;
+            }
+            return existing;
+        });
+    }
+
+    public Optional&lt;CacheEntry&gt; get(String key, long nowEpochMs) {
+        CacheEntry entry = entries.get(key);
+        if (entry == null) {
+            return Optional.empty();
+        }
+        if (entry.isExpired(nowEpochMs)) {
+            entries.remove(key, entry);
+            return Optional.empty();
+        }
+        return Optional.of(entry);
+    }
+
+    public int purgeExpired(long nowEpochMs) {
+        int removed = 0;
+        for (var it = entries.entrySet().iterator(); it.hasNext(); ) {
+            var e = it.next();
+            if (e.getValue().isExpired(nowEpochMs) &amp;&amp; entries.remove(e.getKey(), e.getValue())) {
+                removed++;
+            }
+        }
+        return removed;
+    }
+
+    public int size() {
+        return entries.size();
+    }
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache.core;
+
+import com.academy.cache.dto.CacheReadResponse;
+import com.academy.cache.model.CacheEntry;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+
+@Service
+public class CacheClusterService {
+
+    private final ConsistentHashRing ring;
+    private final Map&lt;String, CacheNodeStore&gt; stores = new ConcurrentHashMap&lt;&gt;();
+    private final AtomicLong versionSeq = new AtomicLong(1);
+    private final int replicationFactor;
+    private final long defaultTtlSeconds;
+
+    public CacheClusterService(
+            @Value("${cache.cluster.initial-nodes:node-a,node-b,node-c}") List&lt;String&gt; initialNodes,
+            @Value("${cache.cluster.virtual-nodes:100}") int virtualNodes,
+            @Value("${cache.cluster.replication-factor:2}") int replicationFactor,
+            @Value("${cache.cluster.default-ttl-seconds:300}") long defaultTtlSeconds
+    ) {
+        this.ring = new ConsistentHashRing(virtualNodes);
+        this.replicationFactor = replicationFactor;
+        this.defaultTtlSeconds = defaultTtlSeconds;
+        for (String nodeId : initialNodes) {
+            addNode(nodeId);
+        }
+    }
+
+    public void addNode(String nodeId) {
+        stores.computeIfAbsent(nodeId, CacheNodeStore::new);
+        ring.addNode(nodeId);
+    }
+
+    public boolean evictNode(String nodeId) {
+        boolean removed = ring.removeNode(nodeId);
+        stores.remove(nodeId);
+        return removed;
+    }
+
+    public List&lt;String&gt; put(String key, String value, Long ttlSeconds) {
+        long ttl = (ttlSeconds != null &amp;&amp; ttlSeconds &gt; 0) ? ttlSeconds : defaultTtlSeconds;
+        long expiresAt = System.currentTimeMillis() + (ttl * 1000L);
+        CacheEntry entry = new CacheEntry(value, versionSeq.getAndIncrement(), expiresAt);
+
+        List&lt;String&gt; replicas = ring.getReplicaNodes(key, replicationFactor);
+        for (String nodeId : replicas) {
+            CacheNodeStore store = stores.get(nodeId);
+            if (store != null) {
+                store.putIfNewer(key, entry);
+            }
+        }
+        return replicas;
+    }
+
+    public Optional&lt;CacheReadResponse&gt; getWithReadRepair(String key) {
+        long now = System.currentTimeMillis();
+        List&lt;String&gt; replicas = ring.getReplicaNodes(key, replicationFactor);
+        Map&lt;String, CacheEntry&gt; responses = new HashMap&lt;&gt;();
+        CacheEntry newest = null;
+
+        for (String nodeId : replicas) {
+            CacheNodeStore store = stores.get(nodeId);
+            if (store == null) continue;
+            var hit = store.get(key, now);
+            if (hit.isPresent()) {
+                CacheEntry entry = hit.get();
+                responses.put(nodeId, entry);
+                if (newest == null || entry.version() &gt; newest.version()) {
+                    newest = entry;
+                }
+            }
+        }
+        if (newest == null) {
+            return Optional.empty();
+        }
+
+        // Read-repair missing or stale replicas with the newest version
+        List&lt;String&gt; repaired = new ArrayList&lt;&gt;();
+        for (String nodeId : replicas) {
+            CacheEntry seen = responses.get(nodeId);
+            if (seen == null || seen.version() &lt; newest.version()) {
+                CacheNodeStore store = stores.get(nodeId);
+                if (store != null) {
+                    store.putIfNewer(key, newest);
+                    repaired.add(nodeId);
+                }
+            }
+        }
+        return Optional.of(new CacheReadResponse(key, newest.value(), newest.version(), replicas, repaired));
+    }
+
+    public Map&lt;String, Object&gt; clusterStats() {
+        Map&lt;String, Integer&gt; keyCounts = new TreeMap&lt;&gt;();
+        stores.forEach((id, store) -&gt; keyCounts.put(id, store.size()));
+        return Map.of(
+                "nodes", ring.getNodes(),
+                "virtualNodes", ring.getVirtualNodeCount(),
+                "replicationFactor", replicationFactor,
+                "keysPerNode", keyCounts
+        );
+    }
+
+    @Scheduled(fixedDelay = 30_000)
+    public void sweepExpiredKeys() {
+        long now = System.currentTimeMillis();
+        stores.values().forEach(store -&gt; store.purgeExpired(now));
+    }
+}</pre>
+</div>
+
+<h3>CacheController</h3>
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache.controller;
+
+import com.academy.cache.core.CacheClusterService;
+import com.academy.cache.dto.CachePutRequest;
+import com.academy.cache.dto.CacheReadResponse;
+import jakarta.validation.Valid;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import java.util.List;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api/v1/cache")
+public class CacheController {
+
+    private final CacheClusterService cluster;
+
+    public CacheController(CacheClusterService cluster) {
+        this.cluster = cluster;
+    }
+
+    @PutMapping("/{key}")
+    public ResponseEntity&lt;Map&lt;String, Object&gt;&gt; put(
+            @PathVariable String key,
+            @Valid @RequestBody CachePutRequest request
+    ) {
+        List&lt;String&gt; replicas = cluster.put(key, request.value(), request.ttlSeconds());
+        return ResponseEntity.ok(Map.of("key", key, "replicas", replicas));
+    }
+
+    @GetMapping("/{key}")
+    public ResponseEntity&lt;CacheReadResponse&gt; get(@PathVariable String key) {
+        return cluster.getWithReadRepair(key)
+                .map(ResponseEntity::ok)
+                .orElseGet(() -&gt; ResponseEntity.notFound().build());
+    }
+
+    @PostMapping("/nodes/{nodeId}")
+    public ResponseEntity&lt;Map&lt;String, Object&gt;&gt; addNode(@PathVariable String nodeId) {
+        cluster.addNode(nodeId);
+        return ResponseEntity.ok(cluster.clusterStats());
+    }
+
+    @DeleteMapping("/nodes/{nodeId}")
+    public ResponseEntity&lt;Map&lt;String, Object&gt;&gt; evictNode(@PathVariable String nodeId) {
+        boolean removed = cluster.evictNode(nodeId);
+        return removed ? ResponseEntity.ok(cluster.clusterStats()) : ResponseEntity.notFound().build();
+    }
+
+    @GetMapping("/stats")
+    public ResponseEntity&lt;Map&lt;String, Object&gt;&gt; stats() {
+        return ResponseEntity.ok(cluster.clusterStats());
+    }
+}</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 5. REST API DOCUMENTATION -->
+<!-- ====================================================================== -->
+<h2 id="rest-api"><span class="level-tag level-2">API</span> 5. REST API Documentation</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Method</th><th>Endpoint</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>PUT</code></td><td><code>/api/v1/cache/{key}</code></td><td>Writes value with TTL to the first <code>R</code> distinct physical replica nodes on the ring.</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/v1/cache/{key}</code></td><td>Reads across replicas, returns highest version, and performs read-repair on missing/stale replicas.</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/v1/cache/nodes/{nodeId}</code></td><td>Adds a new physical node and its 100 virtual nodes to the ring.</td></tr>
+      <tr><td><code>DELETE</code></td><td><code>/api/v1/cache/nodes/{nodeId}</code></td><td>Evicts a node and all of its virtual nodes from the ring.</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/v1/cache/stats</code></td><td>Inspects active nodes, virtual node count, replication factor, and keys stored per node.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="code-block" data-lang="json">
+<pre>// PUT /api/v1/cache/user:1042
+{
+  "value": "{\"name\":\"Asha\",\"tier\":\"PRO\"}",
+  "ttlSeconds": 120
+}
+// 200 OK
+{
+  "key": "user:1042",
+  "replicas": ["node-b", "node-c"]
+}
+
+// GET /api/v1/cache/user:1042 (after node-a joins and becomes a new replica)
+{
+  "key": "user:1042",
+  "value": "{\"name\":\"Asha\",\"tier\":\"PRO\"}",
+  "version": 1,
+  "replicas": ["node-a", "node-b"],
+  "repairedNodes": ["node-a"]
+}</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 6. LOCAL SETUP & RUN INSTRUCTIONS -->
+<!-- ====================================================================== -->
+<h2 id="local-setup"><span class="level-tag level-1">Runbook</span> 6. Local Setup &amp; Run Instructions</h2>
+
+<div class="code-block" data-lang="bash">
+<pre># 1. Run the Spring Boot service (no external DB needed)
+./mvnw spring-boot:run
+
+# 2. Store a value with 120s TTL
+curl -X PUT http://localhost:8082/api/v1/cache/user:1042 \
+  -H "Content-Type: application/json" \
+  -d '{"value":"Asha","ttlSeconds":120}'
+
+# 3. Fetch key and observe assigned replicas
+curl http://localhost:8082/api/v1/cache/user:1042
+
+# 4. Add a 4th node and verify stats
+curl -X POST http://localhost:8082/api/v1/cache/nodes/node-d
+
+# 5. Evict a node
+curl -X DELETE http://localhost:8082/api/v1/cache/nodes/node-b</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 7. REQUEST FLOW WALKTHROUGH -->
+<!-- ====================================================================== -->
+<h2 id="flow-walkthrough"><span class="level-tag level-2">Trace</span> 7. Request Flow Walkthrough</h2>
+
+<ol>
+  <li><strong>Hash &amp; locate replicas:</strong> <code>ConsistentHashRing.getReplicaNodes(key, R)</code> computes an unsigned 32-bit SHA-256 hash and calls <code>ring.tailMap(keyHash, true)</code>, wrapping around to the start if necessary, collecting the first <code>R</code> distinct physical nodes.</li>
+  <li><strong>Versioned write:</strong> <code>CacheClusterService.put</code> stamps an <code>AtomicLong</code> version and expiration timestamp, then writes to all <code>R</code> replicas using <code>putIfNewer</code> so older writes never overwrite newer ones.</li>
+  <li><strong>Lazy TTL eviction:</strong> Reading an expired entry removes it immediately via conditional <code>entries.remove(key, entry)</code>, while a 30-second scheduled sweep frees memory from unread expired keys.</li>
+  <li><strong>Read-repair:</strong> If one replica misses the key (e.g., after a restart or ring change) or holds an older version, <code>getWithReadRepair</code> returns the newest value and writes it back to the lagging replicas.</li>
+</ol>
+
+<!-- ====================================================================== -->
+<!-- 8. UNIT / INTEGRATION TESTS -->
+<!-- ====================================================================== -->
+<h2 id="unit-tests"><span class="level-tag level-2">Testing</span> 8. Unit Tests (JUnit 5)</h2>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.cache.core;
+
+import org.junit.jupiter.api.Test;
+import java.util.List;
+import java.util.Set;
+import static org.junit.jupiter.api.Assertions.*;
+
+class ConsistentHashRingTest {
+
+    @Test
+    void returnsDistinctReplicaNodes() {
+        ConsistentHashRing ring = new ConsistentHashRing(50);
+        ring.addNode("node-a");
+        ring.addNode("node-b");
+        ring.addNode("node-c");
+
+        List&lt;String&gt; replicas = ring.getReplicaNodes("session:abc", 2);
+        assertEquals(2, replicas.size());
+        assertEquals(2, Set.copyOf(replicas).size());
+    }
+
+    @Test
+    void removingOneNodeMovesOnlyFractionOfKeys() {
+        ConsistentHashRing ring = new ConsistentHashRing(100);
+        ring.addNode("node-a");
+        ring.addNode("node-b");
+        ring.addNode("node-c");
+
+        int totalKeys = 1000;
+        String[] before = new String[totalKeys];
+        for (int i = 0; i &lt; totalKeys; i++) {
+            before[i] = ring.getReplicaNodes("k:" + i, 1).get(0);
+        }
+
+        ring.removeNode("node-b");
+        int moved = 0;
+        for (int i = 0; i &lt; totalKeys; i++) {
+            String after = ring.getReplicaNodes("k:" + i, 1).get(0);
+            if (!before[i].equals(after)) moved++;
+        }
+        // Expect roughly 1/3 (~333) of keys to move, far below modulo hashing (~667+)
+        assertTrue(moved &gt; 150 &amp;&amp; moved &lt; 520, "Moved keys out of expected range: " + moved);
+    }
+
+    @Test
+    void readRepairRestoresMissingReplica() {
+        CacheClusterService cluster = new CacheClusterService(List.of("node-a", "node-b"), 50, 2, 60);
+        cluster.put("k1", "v1", 60L);
+        cluster.addNode("node-c");
+
+        var read = cluster.getWithReadRepair("k1");
+        assertTrue(read.isPresent());
+        assertEquals("v1", read.get().value());
+    }
+}</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 9. PRODUCTION HARDENING & NEXT STEPS -->
+<!-- ====================================================================== -->
+<h2 id="production-hardening"><span class="level-tag level-3">Operations</span> 9. Production Hardening &amp; Next Steps</h2>
+
+<ul>
+  <li><strong>Real Network Transport:</strong> Replace in-process <code>CacheNodeStore</code> maps with gRPC/Netty RPC clients and connection pooling across actual pod IPs.</li>
+  <li><strong>Vector Clocks &amp; Quorums:</strong> For multi-coordinator writes, replace the single-JVM <code>AtomicLong</code> with Lamport/vector clocks and configurable <code>W + R &gt; N</code> quorums (see <a href="#/chapter/distributed-systems/case-kv-store">Case Study: Distributed Key-Value Store</a>).</li>
+  <li><strong>Memory Eviction Policy:</strong> Add LRU or TinyLFU bounded eviction alongside TTL so a burst of unique keys cannot trigger <code>OutOfMemoryError</code>.</li>
+  <li><strong>Active Anti-Entropy:</strong> Supplement read-repair with periodic Merkle tree comparisons between neighboring ring nodes to repair cold keys that are rarely read.</li>
+  <li><strong>Hot-Key Mitigation:</strong> Detect skewed keys and replicate hot keys across extra read replicas or a small local L1 Caffeine cache.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 10. INTERVIEW DISCUSSION -->
+<!-- ====================================================================== -->
+<h2 id="interview-discussion"><span class="level-tag level-3">Interviews</span> 10. Interview Discussion</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why use SHA-256 instead of Java's <code>String.hashCode()</code> for a consistent hash ring?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>String.hashCode()</code> clusters sequential keys like <code>node-a#vnode-0</code>, <code>node-a#vnode-1</code> tightly together and produces negative values. A cryptographic or avalanche hash like SHA-256 (or Murmur3/xxHash in production) spreads nodes and keys uniformly around the ring.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do virtual nodes solve heterogeneous hardware capacity?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Assigning virtual nodes proportional to server capacity (e.g., 200 vnodes for a 64 GB node vs 100 vnodes for a 32 GB node) naturally routes twice as much keyspace and traffic to the larger machine while keeping distribution smooth.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why must replica selection deduplicate physical node IDs while walking the ring?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>With virtual nodes, two adjacent positions on the ring might belong to the <em>same</em> physical machine. Using a <code>LinkedHashSet</code> guarantees all <code>R</code> replicas land on distinct physical servers so a single host crash doesn't destroy multiple replicas.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 11. KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-project-distributed-cache">
+  <script type="application/json">
+    {
+      "title": "Project 2: Distributed Cache (Consistent Hashing)",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Approximately what fraction of K keys remap when 1 of N balanced nodes is removed from a consistent hash ring?",
+          "options": ["All K keys", "K / N keys", "K / 2 keys", "Zero keys"],
+          "answer": 1,
+          "explanation": "Consistent hashing limits remapping to roughly the keys previously owned by the removed node (~K / N)."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why does ConsistentHashRing use a LinkedHashSet when selecting R replica nodes?",
+          "options": [
+            "To sort node names alphabetically.",
+            "To skip duplicate virtual nodes belonging to the same physical server while preserving clockwise order.",
+            "To compress cache values.",
+            "To enforce TTL expiration."
+          ],
+          "answer": 1,
+          "explanation": "Adjacent virtual nodes may map to the same physical host; deduplicating guarantees real fault isolation across R distinct nodes."
+        },
+        {
+          "type": "True / False",
+          "question": "Read-repair updates stale or missing replicas when a GET request discovers a higher version on another replica.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "Read-repair opportunistically heals lagging replicas on the read path using the highest observed version."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Related Chapters</h2>
+<div class="card">
+  <ul>
+    <li><a href="#/chapter/distributed-systems/project-distributed-order">← Project 1: Distributed Order Management</a></li>
+    <li><a href="#/chapter/distributed-systems/partitioning-sharding-hashing">Module 4: Partitioning, Sharding &amp; Consistent Hashing</a></li>
+    <li><a href="#/chapter/distributed-systems/distributed-caching-global">Module 11: Distributed Caching &amp; Global Systems</a></li>
+    <li><a href="#/chapter/distributed-systems/project-distributed-rate-limiter">Next Project → Project 3: Distributed Rate Limiter (Redis)</a></li>
+  </ul>
+</div>

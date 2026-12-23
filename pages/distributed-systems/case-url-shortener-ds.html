@@ -1,0 +1,457 @@
+<!-- Phase 7 Case Study: Distributed URL Shortener -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Distributed URL Shortener — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>ID Coordination:</strong> Never run <code>AUTO_INCREMENT</code> on a single DB. Use either a <strong>Snowflake ID generator</strong> (clock-dependent, zero write-path DB hop) or a <strong>Key Generation Service (KGS)</strong> backed by Raft/etcd allocating non-overlapping integer ranges (leases) in memory.</li>
+      <li><strong>CAP / PACELC Profile:</strong> Redirects (reads) are <strong>AP / PA/EL</strong> (serve from local cache/replica even during partitions). Custom alias creation (uniqueness check) is <strong>CP / PC/EC</strong> (requires quorum/unique constraint to prevent two users claiming the same alias).</li>
+      <li><strong>Sharding:</strong> Hash-partition by <code>shortCode</code> across shards (or consistent hashing ring with virtual nodes). Uniform distribution avoids hot shards on sequential writes, while a CDN + L1/L2 Redis cache absorbs viral read hot keys.</li>
+      <li><strong>Cache Protection:</strong> Bloom filter in front of storage blocks nonexistent key attacks (cache penetration); singleflight request coalescing + jittered TTL prevents stampedes.</li>
+      <li><strong>Clock Skew Defense:</strong> Snowflake workers detect NTP backward jumps, refuse IDs for small drift (&lt; 5 ms), or halt &amp; rotate worker IDs via etcd leases for larger drift.</li>
+      <li><strong>Analytics Path:</strong> Decoupled via Kafka with <code>acks=1</code>/<code>all</code> async batching—never block the HTTP <code>302</code> redirect path on analytics writes.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Compare <strong>Key Generation Service (KGS) range leases</strong> vs. <strong>Snowflake distributed IDs</strong>, including coordination overhead, predictability, and clock-skew failure modes.</li>
+    <li>Split read/write consistency guarantees correctly: <strong>CP uniqueness</strong> for custom alias allocation vs. <strong>AP ultra-low-latency</strong> global redirects.</li>
+    <li>Design a multi-tier caching and anti-penetration strategy using <strong>Bloom filters, consistent-hashed Redis clusters, and CDN edge caching</strong>.</li>
+    <li>Implement a thread-safe <strong>Java 17 Snowflake ID generator with clock-regression protection</strong> and Base62 encoder.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 1. PROBLEM STATEMENT -->
+<!-- ====================================================================== -->
+<h2 id="problem-statement">1. Problem Statement</h2>
+<p>A URL shortener looks deceptively simple on a single machine: insert a row into SQL, encode the auto-increment ID in Base62, and return a <code>302</code> redirect. At global scale, however, the problem transforms into a classic distributed systems challenge centered on <strong>coordination-free unique key generation</strong>, <strong>extreme read-heavy skew (100:1 read/write ratio)</strong>, <strong>cross-region replication lag</strong>, and <strong>defending hot shards from viral traffic</strong>.</p>
+<p>This case study focuses on the distributed systems internals that keep shortening linearizable for uniqueness, redirects sub-20 ms globally, and click analytics lossless without blocking the critical path. For foundational theory, see <a href="#/chapter/distributed-systems/time-ordering-clocks">Time, Ordering &amp; Logical Clocks</a>, <a href="#/chapter/distributed-systems/partitioning-sharding-hashing">Partitioning &amp; Consistent Hashing</a>, and <a href="#/chapter/distributed-systems/consensus-leader-election">Consensus &amp; Leader Election</a>.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#127915; Real-World Analogy — Pre-Printed Event Ticket Books</div>
+  <p>If 50 ticket sellers had to call one central manager to ask "what number comes next?" before selling every ticket, the queue would stall immediately. Instead, the manager (<strong>etcd/Raft coordinator</strong>) hands each booth a sealed book of 10,000 sequential tickets (a <strong>key-range lease</strong>). Each booth now hands out tickets at local memory speed with zero cross-booth coordination. Even if the manager briefly goes offline, sellers keep issuing tickets until their current book runs dry.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 2. FUNCTIONAL REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="functional-requirements">2. Functional Requirements</h2>
+<ul>
+  <li><strong>Shorten URL:</strong> Accept a long URL and return a unique 7–8 character Base62 short code (<code>[a-zA-Z0-9]</code>), with optional TTL expiration.</li>
+  <li><strong>Custom Alias:</strong> Allow callers to request a specific vanity code (e.g., <code>/launch26</code>), guaranteeing strict global uniqueness (rejecting collisions with <code>409 Conflict</code>).</li>
+  <li><strong>Redirect:</strong> Resolve <code>GET /{shortCode}</code> and return HTTP <code>302 Found</code> (to preserve click tracking) or <code>301 Moved Permanently</code> (for static CDN-offloaded redirects).</li>
+  <li><strong>Expiration &amp; Deletion:</strong> Soft-delete or expire URLs so subsequent lookups return <code>410 Gone</code> or <code>404 Not Found</code> and propagate invalidations across caches.</li>
+  <li><strong>Async Click Analytics:</strong> Record timestamp, geo-region, referrer, and user-agent per redirect without adding synchronous latency to the redirect path.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 3. NON-FUNCTIONAL REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="non-functional-requirements">3. Non-Functional Requirements</h2>
+<ul>
+  <li><strong>Availability:</strong> 99.99% availability on the redirect path (<code>&lt; 52.6 min/year</code> downtime); 99.9% on write/alias creation.</li>
+  <li><strong>Latency:</strong> p99 redirect latency &lt; 25 ms at the edge (cache hit) and &lt; 60 ms on L2/DB miss; p99 shorten latency &lt; 100 ms.</li>
+  <li><strong>Durability:</strong> Zero loss of committed short-to-long mappings (RPO = 0 within primary region via synchronous quorum replication).</li>
+  <li><strong>Scale &amp; Skew Resistance:</strong> Handle viral spikes where 20% of redirect traffic hits 0.1% of keys without cascading shard overload.</li>
+  <li><strong>Uniqueness Guarantee:</strong> Zero duplicate <code>shortCode</code> assignments across all concurrent workers and regions, even during leader failovers or NTP clock steps.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 4. CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="capacity-estimation">4. Capacity Estimation <em>(Illustrative Estimates)</em></h2>
+<p>The numbers below are <strong>illustrative back-of-the-envelope estimates</strong> used solely to size coordination leases, shard counts, and cache memory:</p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Illustrative Estimate</th><th>Distributed Systems Implication</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Write Rate (New URLs)</td><td>100M / month ≈ <strong>40 writes/s avg</strong>, 400/s peak</td><td>Low write volume; coordination bottleneck is <em>uniqueness</em>, not raw IOPS.</td></tr>
+      <tr><td>Read Rate (100:1 Ratio)</td><td>10B / month ≈ <strong>4,000 reads/s avg</strong>, 40K/s peak</td><td>Heavily read-skewed; CDN + Redis cluster absorb &gt;95% of traffic.</td></tr>
+      <tr><td>Storage (5 Years)</td><td>6B rows × ~500 B ≈ <strong>3 TB raw</strong> (~9 TB w/ RF=3)</td><td>Fits comfortably in 6–12 SSD shards; sharding driven by availability &amp; hot-key isolation.</td></tr>
+      <tr><td>Hot Cache (20% daily)</td><td>~20M active URLs × 500 B ≈ <strong>10 GB RAM</strong></td><td>Replicate the hot set across regional Redis nodes to avoid cross-region hops.</td></tr>
+      <tr><td>Keyspace (Base62)</td><td>7 chars = 62<sup>7</sup> ≈ <strong>3.52 trillion</strong> codes</td><td>Covers 6B URLs with 580× headroom; 8 chars yields 218 trillion.</td></tr>
+      <tr><td>Analytics Events</td><td>40K events/s peak × 300 B ≈ <strong>12 MB/s</strong></td><td>Partition Kafka topic by <code>shortCode</code> or ingest region; async batch to OLAP store.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 5. HIGH-LEVEL ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="high-level-architecture">5. High-Level Architecture</h2>
+<p>The architecture separates the <strong>ultra-fast AP redirect path</strong> (CDN, Redis L2, read replicas, Bloom filter) from the <strong>coordinated CP write path</strong> (etcd-backed KGS range allocator or Snowflake worker lease registry, primary shard quorum writes). Analytics flow asynchronously out-of-band via Kafka.</p>
+
+<svg viewBox="0 0 820 350" style="width:100%;height:auto;display:block;margin:16px 0;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Distributed URL Shortener Architecture">
+  <defs>
+    <marker id="url-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--border-strong)"/>
+    </marker>
+    <marker id="url-arrow-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="820" height="350" rx="12" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1"/>
+
+  <!-- Client & Edge -->
+  <rect x="20" y="135" width="95" height="62" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+  <text x="67" y="162" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Clients</text>
+  <text x="67" y="180" text-anchor="middle" fill="var(--text-muted)" font-size="10">POST / GET</text>
+
+  <rect x="148" y="135" width="110" height="62" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+  <text x="203" y="160" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">CDN / Edge</text>
+  <text x="203" y="177" text-anchor="middle" fill="var(--text-muted)" font-size="10">301/302 + WAF</text>
+
+  <!-- Write Path (Top) -->
+  <rect x="305" y="34" width="150" height="68" rx="8" fill="none" stroke="var(--accent-purple)" stroke-width="1.8"/>
+  <text x="380" y="60" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Write / Alias Svc</text>
+  <text x="380" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="10">Base62 + Range Lease</text>
+  <text x="380" y="91" text-anchor="middle" fill="var(--accent-purple)" font-size="9">CP for Custom Alias</text>
+
+  <rect x="505" y="24" width="145" height="68" rx="8" fill="none" stroke="var(--accent-amber)" stroke-width="1.8"/>
+  <text x="577" y="50" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">KGS Coordinator</text>
+  <text x="577" y="67" text-anchor="middle" fill="var(--text-muted)" font-size="10">etcd / Raft (3–5 nodes)</text>
+  <text x="577" y="81" text-anchor="middle" fill="var(--accent-amber)" font-size="9">Worker IDs &amp; Ranges</text>
+
+  <!-- Read Path (Middle) -->
+  <rect x="305" y="135" width="150" height="68" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="380" y="161" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redirect Service</text>
+  <text x="380" y="178" text-anchor="middle" fill="var(--text-muted)" font-size="10">Bloom Filter + L1 LRU</text>
+  <text x="380" y="192" text-anchor="middle" fill="var(--accent-emerald)" font-size="9">AP / Ultra-Low Latency</text>
+
+  <rect x="505" y="128" width="135" height="64" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+  <text x="572" y="154" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redis Cluster</text>
+  <text x="572" y="172" text-anchor="middle" fill="var(--text-muted)" font-size="10">16384 Hash Slots</text>
+
+  <!-- Storage Shards -->
+  <rect x="678" y="82" width="122" height="122" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+  <text x="739" y="110" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Sharded DB</text>
+  <text x="739" y="128" text-anchor="middle" fill="var(--text-muted)" font-size="10">Hash(shortCode)</text>
+  <text x="739" y="148" text-anchor="middle" fill="var(--text-muted)" font-size="10">Shard 0..N (RF=3)</text>
+  <text x="739" y="168" text-anchor="middle" fill="var(--accent-cyan)" font-size="9">Primary + 2 Replicas</text>
+  <text x="739" y="185" text-anchor="middle" fill="var(--text-muted)" font-size="9">Cross-Region Async</text>
+
+  <!-- Async Analytics (Bottom) -->
+  <rect x="305" y="250" width="175" height="66" rx="8" fill="none" stroke="var(--accent-rose)" stroke-width="1.6"/>
+  <text x="392" y="276" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Kafka Click Topic</text>
+  <text x="392" y="294" text-anchor="middle" fill="var(--text-muted)" font-size="10">Async Batched Producers</text>
+
+  <rect x="530" y="250" width="175" height="66" rx="8" fill="none" stroke="var(--accent-rose)" stroke-width="1.6"/>
+  <text x="617" y="276" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Stream + OLAP Store</text>
+  <text x="617" y="294" text-anchor="middle" fill="var(--text-muted)" font-size="10">Flink / ClickHouse</text>
+
+  <!-- Arrows -->
+  <line x1="115" y1="166" x2="146" y2="166" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#url-arrow-cyan)"/>
+  <line x1="258" y1="150" x2="303" y2="78" stroke="var(--border-strong)" stroke-width="1.5" marker-end="url(#url-arrow)"/>
+  <line x1="258" y1="166" x2="303" y2="166" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#url-arrow-cyan)"/>
+  <line x1="455" y1="62" x2="503" y2="58" stroke="var(--border-strong)" stroke-width="1.5" marker-end="url(#url-arrow)"/>
+  <line x1="455" y1="84" x2="676" y2="112" stroke="var(--border-strong)" stroke-width="1.5" marker-end="url(#url-arrow)"/>
+  <line x1="455" y1="164" x2="503" y2="160" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#url-arrow-cyan)"/>
+  <line x1="640" y1="160" x2="676" y2="152" stroke="var(--border-strong)" stroke-width="1.5" marker-end="url(#url-arrow)"/>
+  <line x1="380" y1="203" x2="380" y2="248" stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#url-arrow)"/>
+  <line x1="480" y1="283" x2="528" y2="283" stroke="var(--border-strong)" stroke-width="1.5" marker-end="url(#url-arrow)"/>
+
+  <text x="410" y="336" text-anchor="middle" fill="var(--text-muted)" font-size="10">Solid lines = synchronous request path · Dashed line = fire-and-forget async click event</text>
+</svg>
+
+<!-- ====================================================================== -->
+<!-- 6. CORE SERVICES -->
+<!-- ====================================================================== -->
+<h2 id="core-services">6. Core Services</h2>
+<ul>
+  <li><strong>Write &amp; Alias Service:</strong> Stateless service that acquires non-overlapping integer ranges from the KGS coordinator (or holds an etcd-leased 10-bit <code>workerId</code> for Snowflake generation), encodes the ID to Base62, validates URL safety, and executes a durable write to the owning shard.</li>
+  <li><strong>KGS / Lease Coordinator (etcd or Raft cluster):</strong> Stores a single monotonically increasing range cursor (e.g., compare-and-swap <code>next_block = 5_000_000 → 5_010_000</code>). It never sits on the per-request write path—only called once every 10,000 generated URLs.</li>
+  <li><strong>Redirect Service:</strong> Checks an in-process L1 LRU cache, then a Redis Cluster L2 cache, then a memory-resident Bloom filter (to short-circuit guaranteed nonexistent codes) before querying the owning shard replica.</li>
+  <li><strong>Invalidation / CDC Worker:</strong> Tails DB change streams (Debezium/WAL) or Kafka delete events to purge expired/deleted short codes from Redis and issue CDN surrogate-key purges.</li>
+  <li><strong>Analytics Collector:</strong> Buffers click metadata in memory and flushes compressed batches to Kafka asynchronously so slow brokers never degrade HTTP redirects.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 7. STORAGE DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="storage-design">7. Storage Design</h2>
+<p>The primary mapping table is a narrow, immutable key-value schema optimized for point lookups by <code>short_code</code>:</p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Column</th><th>Type</th><th>Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>short_code</code> (PK)</td><td><code>VARCHAR(12)</code></td><td>Case-sensitive collation (<code>BINARY</code> / <code>utf8mb4_bin</code>) so <code>aB</code> ≠ <code>Ab</code>.</td></tr>
+      <tr><td><code>long_url</code></td><td><code>TEXT</code></td><td>Target URL; indexed only if deduplicating identical URLs per tenant.</td></tr>
+      <tr><td><code>owner_id</code></td><td><code>BIGINT</code></td><td>Creator/tenant reference for quota enforcement and management UI.</td></tr>
+      <tr><td><code>created_at</code> / <code>expires_at</code></td><td><code>TIMESTAMP</code></td><td>UTC; nullable <code>expires_at</code> evaluated lazily on read + swept by TTL job.</td></tr>
+      <tr><td><code>status</code></td><td><code>SMALLINT</code></td><td><code>1=ACTIVE</code>, <code>2=EXPIRED</code>, <code>3=DISABLED</code> (tombstone prevents alias hijacking).</td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>KGS vs. Snowflake Trade-off:</strong> KGS range leases produce compact, gap-tolerant Base62 codes (7 characters) without any clock dependency, though unused codes in a crashed worker's leased range are skipped (acceptable—we have trillions of codes). Snowflake IDs require zero central range cursor calls once a <code>workerId</code> is leased, encode creation time implicitly, and fit in 64 bits (11 Base62 chars), but introduce <strong>NTP clock-skew sensitivity</strong> and leak rough creation timestamps unless XOR-obfuscated.</p>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <span>SnowflakeShortCodeGenerator.java — Clock-Skew Safe ID &amp; Base62 (Java 17)</span>
+    <button class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>package com.academy.ds.urlshortener;
+
+import java.util.Objects;
+
+public final class SnowflakeShortCodeGenerator {
+
+    private static final long EPOCH_MS = 1704067200000L; // 2024-01-01T00:00:00Z
+    private static final long WORKER_BITS = 10L;          // up to 1,024 leased workers
+    private static final long SEQ_BITS = 12L;             // 4,096 IDs per ms per worker
+    private static final long MAX_WORKER_ID = (1L &lt;&lt; WORKER_BITS) - 1;
+    private static final long MAX_SEQ = (1L &lt;&lt; SEQ_BITS) - 1;
+    private static final long WORKER_SHIFT = SEQ_BITS;
+    private static final long TIMESTAMP_SHIFT = SEQ_BITS + WORKER_BITS;
+    private static final long MAX_CLOCK_BACKWARD_MS = 5L;
+
+    private static final char[] BASE62 =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".toCharArray();
+
+    private final long workerId;
+    private long lastTimestamp = -1L;
+    private long sequence = 0L;
+
+    public SnowflakeShortCodeGenerator(long workerId) {
+        if (workerId &lt; 0 || workerId &gt; MAX_WORKER_ID) {
+            throw new IllegalArgumentException("workerId out of range: " + workerId);
+        }
+        this.workerId = workerId;
+    }
+
+    public synchronized String nextShortCode() {
+        long now = System.currentTimeMillis();
+        if (now &lt; lastTimestamp) {
+            long drift = lastTimestamp - now;
+            if (drift &lt;= MAX_CLOCK_BACKWARD_MS) {
+                waitUntilNextMillis(lastTimestamp);
+                now = System.currentTimeMillis();
+            } else {
+                // Fail fast: coordinator should revoke this worker lease and alert.
+                throw new IllegalStateException("Clock moved backwards by " + drift + " ms");
+            }
+        }
+
+        if (now == lastTimestamp) {
+            sequence = (sequence + 1) &amp; MAX_SEQ;
+            if (sequence == 0) {
+                now = waitUntilNextMillis(lastTimestamp);
+            }
+        } else {
+            sequence = 0L;
+        }
+
+        lastTimestamp = now;
+        long id = ((now - EPOCH_MS) &lt;&lt; TIMESTAMP_SHIFT)
+                | (workerId &lt;&lt; WORKER_SHIFT)
+                | sequence;
+        return encodeBase62(id);
+    }
+
+    private long waitUntilNextMillis(long targetMs) {
+        long ts = System.currentTimeMillis();
+        while (ts &lt;= targetMs) {
+            Thread.onSpinWait();
+            ts = System.currentTimeMillis();
+        }
+        return ts;
+    }
+
+    static String encodeBase62(long value) {
+        Objects.checkIndex(0, 1);
+        if (value == 0) return "0";
+        char[] buf = new char[12];
+        int pos = buf.length;
+        long n = value;
+        while (n &gt; 0) {
+            buf[--pos] = BASE62[(int) (n % 62)];
+            n /= 62;
+        }
+        return new String(buf, pos, buf.length - pos);
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 8. REPLICATION STRATEGY -->
+<!-- ====================================================================== -->
+<h2 id="replication-strategy">8. Replication Strategy</h2>
+<ul>
+  <li><strong>Intra-Region (Sync Quorum):</strong> Each shard runs a leader plus 2 replicas across separate Availability Zones. Writes commit when acknowledged by a majority (2 of 3) to guarantee RPO = 0 on single-AZ loss.</li>
+  <li><strong>Cross-Region (Async Replication):</strong> Short URL mappings replicate asynchronously to secondary regions (typical lag 50–250 ms). Because generated short codes are immutable once created, cross-region replication avoids update-update conflicts almost entirely.</li>
+  <li><strong>Custom Alias Edge Case:</strong> Custom aliases are routed strictly to the global primary (home) region for creation so two users in <code>us-east</code> and <code>eu-west</code> cannot simultaneously claim <code>/promo</code>.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 9. PARTITIONING / SHARDING -->
+<!-- ====================================================================== -->
+<h2 id="partitioning-sharding">9. Partitioning / Sharding</h2>
+<p>Always shard by <strong>hash of <code>short_code</code></strong> (using a consistent hashing ring with 100–200 virtual nodes per physical shard), <em>never</em> by sequential range of <code>created_at</code> or integer ID. Range sharding concentrates all newly created URL writes onto the single tail shard and puts recently shared links (which draw the majority of clicks) on that same hot node.</p>
+<p>Hash-based partitioning distributes both writes and reads uniformly, and virtual nodes let you add a new shard by migrating only ~1/(N+1) of the keyspace rather than rehashing everything. Read skew caused by a single viral link is absorbed by L1 in-memory caches and CDN edge PoPs—not by adding DB shards.</p>
+
+<!-- ====================================================================== -->
+<!-- 10. CONSISTENCY MODEL -->
+<!-- ====================================================================== -->
+<h2 id="consistency-model">10. Consistency Model (CAP / PACELC)</h2>
+<p>Like most real-world distributed systems, a URL shortener uses <strong>different consistency choices per operation</strong> (see <a href="#/chapter/distributed-systems/cap-pacelc-consistency">CAP, PACELC &amp; Consistency Models</a>):</p>
+<ul>
+  <li><strong>Custom Alias Creation → CP / PC/EC:</strong> Requires linearizable uniqueness (primary region quorum + DB unique constraint). During a partition isolating the primary, refusing alias creation is far safer than granting the same vanity URL to two companies.</li>
+  <li><strong>Random Short-Code Creation → AP within leased block:</strong> Because the KGS/etcd coordinator pre-allocated disjoint ranges while healthy, workers keep minting globally unique codes locally even if the coordinator briefly becomes unreachable.</li>
+  <li><strong>Redirects → AP / PA/EL:</strong> Every regional edge serves cached redirects immediately. A newly created URL might momentarily return <code>404</code> in a remote region for 100 ms—unless the creator's own session uses <strong>Read-Your-Writes</strong> routing (or a <code>region</code> hint) to hit the home shard on immediate test clicks.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 11. COMMUNICATION & PROTOCOLS -->
+<!-- ====================================================================== -->
+<h2 id="communication-protocols">11. Communication &amp; Protocols</h2>
+<ul>
+  <li><strong>External API:</strong> HTTPS / HTTP/2 (HTTP/3 at edge) with keep-alive connections and TLS termination at CDN/API Gateway.</li>
+  <li><strong>Internal RPC:</strong> gRPC over HTTP/2 with strict per-hop deadlines (e.g., 15 ms Redis timeout, 40 ms DB read timeout) and bounded retries only on idempotent reads.</li>
+  <li><strong>KGS Lease RPC:</strong> etcd v3 gRPC compare-and-swap (CAS) with TTL leases (30 s) renewed via heartbeat every 10 s for Snowflake worker IDs.</li>
+  <li><strong>Analytics Pipeline:</strong> Kafka binary protocol with <code>lz4</code> compression, <code>linger.ms=10</code>, and fire-and-forget async callbacks on the redirect service.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 12. FAILURE SCENARIOS -->
+<!-- ====================================================================== -->
+<h2 id="failure-scenarios">12. Failure Scenarios</h2>
+<ul>
+  <li><strong>KGS Coordinator (etcd) Outage:</strong> Workers continue serving from their existing in-memory ID ranges (sized for hours of peak write traffic). Alert fires when a worker's remaining block falls below 20%.</li>
+  <li><strong>Clock Jump Backward (Snowflake):</strong> NTP step moves wall clock backward; naive generators produce duplicate IDs. Defended by refusing IDs past a small spin-wait window and rotating worker lease IDs.</li>
+  <li><strong>Cache Penetration Attack:</strong> Attacker floods <code>GET /randomNonexistent99</code> bypassing Redis straight to DB shards. Mitigated by a counting/sharded Bloom filter plus negative caching (<code>NULL</code> sentinel, short 30–60 s TTL).</li>
+  <li><strong>Redis Node Failure / Cache Stampede:</strong> Hot viral key evicted simultaneously across threads; singleflight coalescing ensures only one request per host hits the shard while peers wait briefly for the populated value.</li>
+  <li><strong>Write Worker Crash Mid-Batch:</strong> Unissued keys in the crashed worker's leased range are simply discarded (no collision risk; slight ID gaps are harmless).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 13. RECOVERY & FAILOVER -->
+<!-- ====================================================================== -->
+<h2 id="recovery-failover">13. Recovery &amp; Failover</h2>
+<ul>
+  <li><strong>Shard Primary Failure:</strong> Raft/semi-sync failover promotes the most caught-up replica in &lt; 10 seconds while fencing the old primary with a higher epoch/term number.</li>
+  <li><strong>Redis Cluster Failover:</strong> Sentinel/Cluster promotes a replica for the affected hash slot range automatically; cold cache warms lazily using traffic shaping (rate-limiting DB fallback concurrency) to prevent thundering herd.</li>
+  <li><strong>Multi-Region Failover:</strong> DNS/Anycast health checks shift regional read traffic to the nearest healthy region. Writes queue or route to the promoted secondary primary only after verifying the old primary is fenced (to avoid split-brain custom alias collisions).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 14. OBSERVABILITY & SLOS -->
+<!-- ====================================================================== -->
+<h2 id="observability-slos">14. Observability &amp; SLOs</h2>
+<ul>
+  <li><strong>SLOs:</strong> Redirect availability ≥ 99.99% (30-day rolling error budget ≈ 4.3 min); p99 redirect latency &lt; 25 ms (cache hit) / &lt; 80 ms (origin miss); shorten success rate ≥ 99.95%.</li>
+  <li><strong>Key Distributed Metrics:</strong> KGS remaining range headroom (%), Snowflake clock-drift events/min, L1/L2 cache hit ratio, Bloom filter false-positive rate (target &lt; 1%), replication lag p99 (ms), and Kafka producer dropped-event count.</li>
+  <li><strong>Distributed Tracing:</strong> OpenTelemetry trace context propagated through edge → Redirect Service → Redis → DB shard so slow tails can be attributed immediately to cache misses vs. replica GC pauses (see <a href="#/chapter/distributed-systems/observability-distributed">Observability, Tracing &amp; SLOs</a>).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 15. KEY TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="key-trade-offs">15. Key Trade-offs</h2>
+<ul>
+  <li><strong>HTTP 302 vs. 301:</strong> <code>301</code> minimizes origin load because browsers cache redirects permanently, but blinds click analytics and makes link revocation impossible. <code>302</code> preserves analytics and editability at the cost of edge/Redis traffic.</li>
+  <li><strong>KGS Range Leases vs. Snowflake:</strong> KGS yields shorter 7-char codes and zero NTP risk; Snowflake eliminates central cursor state and supports high-throughput local minting at the cost of longer codes (unless obfuscated) and clock-skew management.</li>
+  <li><strong>Sequential Base62 vs. Shuffled Alphabet:</strong> Predictable sequential codes let competitors enumerate your URL creation rate and scrape links. Permuting the Base62 alphabet or XOR-ing the ID with a secret Feistel round breaks trivial enumeration while keeping uniqueness mathematically guaranteed.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 16. INTERVIEW DISCUSSION -->
+<!-- ====================================================================== -->
+<h2 id="interview-discussion">16. Interview Discussion</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you guarantee two concurrent requests never receive the same short code without a database lock per write?</button>
+    <div class="accordion-content">
+      <p>Coordinate at the <em>coarse</em> level, not per request. Either (a) use a Raft/etcd-backed KGS to issue disjoint integer range leases (e.g., 10,000 IDs per CAS call) that each worker consumes in local memory, or (b) lease unique 10-bit worker IDs so Snowflake generators combine timestamp + worker ID + local sequence without cross-node RPCs. Both keep the per-write path lock-free and globally collision-free.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">What happens if you use a Bloom filter to block cache penetration, and a user immediately deletes or creates a URL?</button>
+    <div class="accordion-content">
+      <p>Standard Bloom filters support insertions but not deletions—so creating a URL adds its code immediately (or accepts a tiny propagation lag via Kafka/CDC), while deleting a URL cannot clear the bit. Instead, mark the row as a <code>DISABLED</code> tombstone in DB and cache a short-lived tombstone entry in Redis so the lookup returns <code>410 Gone</code> without needing to rebuild the Bloom filter.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why is Snowflake risky if you ignore NTP clock synchronization?</button>
+    <div class="accordion-content">
+      <p>Snowflake embeds wall-clock milliseconds in its high bits. If NTP steps a server's clock backward by 50 ms, the generator can emit the exact same <code>(timestamp, workerId, sequence)</code> tuple it produced 50 ms ago—violating uniqueness. Production implementations track <code>lastTimestamp</code>, spin-wait on tiny regressions (&le; 5 ms), and fail fast / revoke the worker lease on larger jumps.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">A single celebrity tweets a short link and one Redis shard hits 100% CPU. How do you mitigate this hot-key problem?</button>
+    <div class="accordion-content">
+      <p>Adding more Redis shards will not help because a single key always hashes to one slot. Instead, push hot keys outward: (1) enable a tiny L1 in-process LRU cache (e.g., 10–30 s TTL) on every Redirect Service instance, (2) replicate hot keys across multiple Redis keys (salted read replicas) or route reads to Redis replica nodes, and (3) cache <code>302</code> responses briefly at the CDN edge for viral URLs.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 17. FOLLOW-UP QUESTIONS & QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="follow-up-questions">17. Follow-up Questions &amp; Self-Check</h2>
+<ul>
+  <li>How would you support <strong>multi-region active-active custom aliases</strong> with bounded latency? (Hint: regional ownership prefixes vs. global Spanner/CockroachDB unique index vs. Saga claim.)</li>
+  <li>How would you prevent a malicious user from using your shortener to generate <strong>phishing redirects</strong> asynchronously without slowing down writes?</li>
+  <li>If a key range lease is 100,000 IDs and workers restart hourly during deploys, how quickly would you exhaust a 7-char Base62 space?</li>
+</ul>
+
+<div data-quiz-id="ds-case-url-shortener-quiz">
+  <script type="application/json">
+  {
+    "title": "Distributed URL Shortener — Self-Check Quiz",
+    "questions": [
+      {
+        "question": "Why is a Key Generation Service (KGS) range-lease allocator preferred over a single database AUTO_INCREMENT per write?",
+        "options": [
+          "AUTO_INCREMENT cannot produce integers larger than 32 bits",
+          "Range leases amortize Raft/DB coordination across thousands of IDs so each write mints codes locally without cross-node locking",
+          "KGS automatically compresses long URLs into 7 bytes",
+          "Range leases eliminate the need to store mappings in a database"
+        ],
+        "correct": 1,
+        "explanation": "By leasing blocks (e.g., 10,000 IDs) via compare-and-swap, workers only contact the coordinator occasionally and survive brief coordinator outages."
+      },
+      {
+        "question": "Which CAP/PACELC classification best fits custom vanity alias creation versus redirects?",
+        "options": [
+          "Both should be strictly AP to maximize availability",
+          "Custom alias creation is CP (strict uniqueness), while redirects are AP / PA/EL (low-latency edge serving)",
+          "Custom alias creation is AP and redirects are CP",
+          "Both are CA because networks rarely partition"
+        ],
+        "correct": 1,
+        "explanation": "Two users must never receive the same vanity alias (CP uniqueness), whereas serving cached redirects with sub-25 ms latency favors AP/EL."
+      },
+      {
+        "question": "How does a Snowflake generator safely handle an NTP clock stepping backward by 200 ms?",
+        "options": [
+          "Ignore the drift and reuse sequence numbers starting from 0",
+          "Generate negative timestamps to avoid collisions",
+          "Fail fast, stop issuing IDs from that worker, alert, and rotate/revoke its worker lease",
+          "Switch automatically to MD5 hashing of the system time"
+        ],
+        "correct": 2,
+        "explanation": "Large backward clock jumps risk emitting duplicate (timestamp, workerId, sequence) IDs; failing fast preserves global uniqueness."
+      },
+      {
+        "question": "Why should you shard the mapping table by hash(short_code) instead of range(created_at)?",
+        "options": [
+          "Hash sharding makes SQL range queries faster",
+          "Range sharding concentrates all new writes and recent viral reads onto the single newest shard",
+          "Hash sharding eliminates the need for replicas",
+          "Base62 strings cannot be compared lexicographically"
+        ],
+        "correct": 1,
+        "explanation": "Hashing distributes both inserts and lookups evenly across all shards, avoiding hot-tail write and read bottlenecks."
+      }
+    ]
+  }
+  </script>
+</div>

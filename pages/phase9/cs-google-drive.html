@@ -1,0 +1,529 @@
+<div class="revision-only">
+  <div class="callout callout-tip">
+    <div class="callout-title">Case Study 7 Cheat Sheet — Google Drive (Cloud File Sync &amp; Storage)</div>
+    <ul>
+      <li><strong>Core Split:</strong> Separate the <strong>Metadata Plane</strong> (strong consistency, PostgreSQL + cursor log) from the <strong>Block Data Plane</strong> (immutable content-addressed 4 MB chunks in S3/GCS via presigned URLs).</li>
+      <li><strong>Dedup &amp; Delta Sync:</strong> Hash each chunk with <code>SHA-256</code> before uploading — skip blocks that already exist globally (or per-tenant) and only sync changed chunks on edits.</li>
+      <li><strong>Versioning:</strong> Files are immutable pointers to an ordered list of block hashes. Rollback is an <code>O(1)</code> metadata pointer swap to an older version manifest.</li>
+      <li><strong>Conflict Resolution:</strong> Optimistic concurrency via <code>base_version_id</code>. First writer wins; second writer forks a <code>(conflicted copy)</code> file instead of silently overwriting user data.</li>
+      <li><strong>Change Feed &amp; Notifications:</strong> Monotonic <code>cursor_seq</code> per workspace lets offline clients catch up reliably; WebSockets / long-polling only act as wake-up hints, never the source of truth.</li>
+      <li><strong>GC Safety:</strong> Never delete an unreferenced block immediately — enforce a 24–72 hour grace lease so concurrent in-flight uploads cannot lose referenced chunks.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives</div>
+  <ul>
+    <li>Design a scalable cloud file sync platform separating metadata commits from direct-to-object-store chunked uploads.</li>
+    <li>Apply fixed-size vs. content-defined chunking (CDC), <code>SHA-256</code> deduplication, and safe reference-counted garbage collection.</li>
+    <li>Model immutable file versioning, hierarchical folder trees, ACL sharing permissions, and monotonic delta-sync cursors.</li>
+    <li>Resolve concurrent offline edits deterministically with optimistic locking and non-destructive conflict copies.</li>
+    <li>Quantify storage, bandwidth, and metadata scale across 100M–1B users and articulate MVP → 10× → 100× trade-offs.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy: The Modular Library Filing Cabinet</div>
+  <p>Imagine storing a 1,000-page manuscript where changing a single typo on page 42 does <em>not</em> force you to photocopy and mail all 1,000 pages again. Instead, you slice the manuscript into numbered 4-page packets, stamp each packet with a unique fingerprint, and store only <strong>one copy</strong> of every unique packet in a giant warehouse. Each user's folder is just a lightweight index card listing which fingerprints belong together in order. Editing page 42 simply uploads <strong>one new packet</strong> and writes a fresh index card — keeping the old index card around for instant version rollback.</p>
+</div>
+
+<h2 id="part-a-problem">Part A: Problem Understanding &amp; Requirements</h2>
+<p>Google Drive (and Dropbox / OneDrive) must reliably store, synchronize, version, and share arbitrary files across desktop, mobile, and web clients while supporting flaky networks, huge binary files, and collaborative sharing at massive scale.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Upload / Download:</strong> Support files from 1 KB to 50 GB with pause/resume and chunk-level retry.</li>
+      <li><strong>Auto Sync Across Devices:</strong> Local edits propagate to every linked device within seconds when online.</li>
+      <li><strong>Delta Sync:</strong> Upload and download only changed byte ranges, never the whole file on minor edits.</li>
+      <li><strong>Version History:</strong> Retain immutable snapshots (e.g., last 30 days or 100 versions) with 1-click restore.</li>
+      <li><strong>Sharing &amp; ACLs:</strong> Share files/folders with users, groups, or public links (<code>VIEWER</code>, <code>COMMENTER</code>, <code>EDITOR</code>, <code>OWNER</code>).</li>
+      <li><strong>Offline Editing &amp; Conflict Handling:</strong> Edit while offline and reconcile cleanly on reconnect without data loss.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Durability:</strong> <code>99.999999999%</code> (11 nines) for committed file blocks; zero silent corruption.</li>
+      <li><strong>Availability:</strong> <code>99.99%</code> for metadata reads/downloads; graceful retry queue for uploads.</li>
+      <li><strong>Consistency:</strong> <strong>Strong consistency</strong> for metadata commits, version pointers, and ACL revocations; eventual consistency for search indexing and push wake-ups.</li>
+      <li><strong>Latency:</strong> Metadata listing <code>p99 &lt; 150 ms</code>; small-file sync notification <code>p95 &lt; 3 s</code>.</li>
+      <li><strong>Security:</strong> Encryption at rest &amp; in transit, short-lived presigned URLs, malware scanning, audit trail.</li>
+      <li><strong>Out of Scope (for this design):</strong> Real-time character-by-character Docs/Sheets editing (OT/CRDT engine) and full video transcoding pipeline.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="part-b-estimation">Part B: Capacity Estimation &amp; Formulas</h2>
+<p>Assume <strong>500M total users</strong>, <strong>100M DAU</strong>, average <strong>200 stored files</strong> per active user, and an average raw file size of <strong>1 MB</strong> (skewed toward small docs with occasional multi-GB archives).</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Formula / Assumption</th><th>100M DAU Estimate</th><th>10× Scale (1B DAU)</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Total Files</strong></td><td><code>500M × 200 files</code></td><td><code>100B</code> file records</td><td><code>1T</code> file records</td></tr>
+      <tr><td><strong>Raw Storage (Logical)</strong></td><td><code>500M × 2 GB avg active</code></td><td><code>1 EB</code> (1,000 PB)</td><td><code>10 EB</code></td></tr>
+      <tr><td><strong>Physical Block Storage</strong></td><td><code>Raw × (1 - 0.35 dedup) × 0.80 compress</code></td><td><code>~520 PB</code></td><td><code>~5.2 EB</code></td></tr>
+      <tr><td><strong>Upload QPS (avg / peak)</strong></td><td><code>100M DAU × 2 uploads / 86,400 s</code>; peak = <code>5×</code></td><td><code>~2,300/s</code> avg, <code>~11,500/s</code> peak</td><td><code>~23k/s</code> avg, <code>~115k/s</code> peak</td></tr>
+      <tr><td><strong>Download QPS (avg / peak)</strong></td><td><code>10:1 read:write</code> ratio</td><td><code>~23k/s</code> avg, <code>~115k/s</code> peak</td><td><code>~230k/s</code> avg, <code>~1.15M/s</code> peak</td></tr>
+      <tr><td><strong>Metadata Row Size</strong></td><td><code>~1 KB</code> (file + version + ACL refs)</td><td><code>~100 TB</code> hot metadata</td><td><code>~1 PB</code> hot metadata</td></tr>
+      <tr><td><strong>Chunk Size</strong></td><td><code>4 MB</code> fixed (or CDC <code>2–8 MB</code> avg)</td><td>1 GB file = <code>250</code> blocks</td><td><code>250</code> block refs / GB</td></tr>
+      <tr><td><strong>Sync Bandwidth (Ingress)</strong></td><td><code>2,300 uploads/s × 1 MB × 0.40 delta</code></td><td><code>~920 MB/s</code> (~7.4 Gbps)</td><td><code>~9.2 GB/s</code> (~74 Gbps)</td></tr>
+      <tr><td><strong>Notification Connections</strong></td><td><code>100M DAU × 30% concurrent × 1.5 devices</code></td><td><code>~45M</code> idle long-poll/WS sockets</td><td><code>~450M</code> concurrent sockets</td></tr>
+      <tr><td><strong>Redis Hot Metadata Cache</strong></td><td><code>20%</code> of active workspace metadata (<code>~2 TB</code>)</td><td><code>~2 TB</code> RAM (sharded)</td><td><code>~20 TB</code> RAM</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="callout callout-tip">
+  <div class="callout-title">Estimation Insight: Why Dedup + Delta Sync Dominate Unit Economics</div>
+  <p>Storing 1 EB raw in standard object storage at \$0.02/GB/month costs <strong>\$20M/month</strong> before replication. Content-addressed deduplication (30–40% savings on team assets, OS installers, and email attachments), compression, and tiered cold archival for untouched versions slash storage bills by over half — while delta sync cuts client egress/ingress bandwidth by 60–90% on frequent edits.</p>
+</div>
+
+<h2 id="part-c-api">Part C: API Design</h2>
+<p>Every upload follows a <strong>3-phase control/data plane handshake</strong> so large binary payloads bypass API application servers entirely and flow directly to object storage.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Method &amp; Endpoint</th><th>Purpose</th><th>Key Request / Response Details</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>POST /v1/uploads/init</code></td>
+        <td>Start resumable upload &amp; check block dedup</td>
+        <td>Body: <code>{ workspaceId, parentId, fileName, baseVersionId, blockHashes[] }</code> → Returns <code>{ uploadSessionId, missingBlocks[], presignedUrls[] }</code></td>
+      </tr>
+      <tr>
+        <td><code>PUT &lt;presigned-s3-url&gt;</code></td>
+        <td>Direct chunk upload to object store</td>
+        <td>Client streams 4 MB chunk with <code>Content-SHA256</code> header; retries individual failed chunk with zero API server CPU overhead.</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/uploads/{sessionId}/commit</code></td>
+        <td>Atomically finalize new file version</td>
+        <td>Header: <code>Idempotency-Key</code>. Returns <code>201 Created</code> with <code>{ fileId, versionId, cursorSeq }</code>, or <code>409 Conflict</code> with remote head version metadata.</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/sync/changes?cursor={seq}&amp;limit=200</code></td>
+        <td>Delta sync catch-up feed</td>
+        <td>Returns ordered metadata changes since <code>cursor</code> plus <code>nextCursor</code> and <code>hasMore</code>.</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/files/{fileId}/download</code></td>
+        <td>Fetch block manifest + download URLs</td>
+        <td>Returns ordered <code>blockHashes[]</code> with short-lived CDN/S3 presigned GET URLs (or byte-range delta diff vs client's current version).</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/files/{fileId}/versions/{vId}/restore</code></td>
+        <td>Rollback to historical snapshot</td>
+        <td>Creates a <em>new</em> head version pointing to the old block manifest (non-destructive history).</td>
+      </tr>
+      <tr>
+        <td><code>PUT /v1/files/{fileId}/acl</code></td>
+        <td>Grant / update / revoke sharing permissions</td>
+        <td>Body: <code>{ principalId, role: "VIEWER|EDITOR", inherit }</code> → Enforces caller <code>OWNER</code>/<code>EDITOR</code> check and invalidates ACL cache.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="part-d-db">Part D: Database Design &amp; Data Model</h2>
+<p>Metadata requires strict ACID transactions (rename, move, version commit, and cursor append must succeed or fail together), making <strong>sharded PostgreSQL</strong> (or Spanner/CockroachDB at 100× scale) the ideal primary metadata store, paired with <strong>S3/GCS</strong> for immutable binary blocks.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Table</th><th>Key Columns</th><th>Primary Key / Indexes</th><th>Sharding &amp; Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>files</code></td>
+        <td><code>file_id</code>, <code>workspace_id</code>, <code>parent_id</code>, <code>name</code>, <code>is_folder</code>, <code>head_version_id</code>, <code>status</code>, <code>updated_at</code></td>
+        <td>PK: <code>(workspace_id, file_id)</code>; Unique: <code>(workspace_id, parent_id, name)</code> where <code>status='ACTIVE'</code></td>
+        <td>Sharded by <code>workspace_id</code> so folder moves &amp; renames stay single-shard ACID.</td>
+      </tr>
+      <tr>
+        <td><code>file_versions</code></td>
+        <td><code>version_id</code>, <code>workspace_id</code>, <code>file_id</code>, <code>version_num</code>, <code>total_bytes</code>, <code>block_manifest_json</code>, <code>author_id</code>, <code>created_at</code></td>
+        <td>PK: <code>(workspace_id, version_id)</code>; Unique: <code>(file_id, version_num)</code></td>
+        <td>Immutable append-only snapshots; rollback inserts a new row copying the old manifest.</td>
+      </tr>
+      <tr>
+        <td><code>blocks</code></td>
+        <td><code>block_hash</code> (SHA-256), <code>tenant_scope</code>, <code>byte_size</code>, <code>storage_key</code>, <code>storage_tier</code>, <code>ref_count</code>, <code>last_seen_at</code></td>
+        <td>PK: <code>(tenant_scope, block_hash)</code>; Index: <code>(ref_count, last_seen_at)</code> for GC</td>
+        <td>Sharded by consistent hash of <code>block_hash</code>. <code>tenant_scope</code> prevents cross-tenant dedup probing.</td>
+      </tr>
+      <tr>
+        <td><code>upload_sessions</code></td>
+        <td><code>session_id</code>, <code>workspace_id</code>, <code>file_id</code>, <code>base_version_id</code>, <code>expected_hashes</code>, <code>state</code>, <code>expires_at</code></td>
+        <td>PK: <code>session_id</code>; TTL sweep index on <code>expires_at</code></td>
+        <td>Tracks resumable uploads; uncommitted sessions expire after 7 days.</td>
+      </tr>
+      <tr>
+        <td><code>acl_entries</code></td>
+        <td><code>resource_id</code>, <code>principal_id</code>, <code>principal_type</code>, <code>role</code>, <code>granted_by</code></td>
+        <td>PK: <code>(resource_id, principal_id)</code>; Reverse index: <code>(principal_id, resource_id)</code></td>
+        <td>Supports "Shared with Me" lookups and inherited folder ACL expansion.</td>
+      </tr>
+      <tr>
+        <td><code>change_log</code></td>
+        <td><code>workspace_id</code>, <code>cursor_seq</code> (monotonic), <code>event_type</code>, <code>file_id</code>, <code>version_id</code>, <code>created_at</code></td>
+        <td>PK: <code>(workspace_id, cursor_seq)</code></td>
+        <td>Drives deterministic delta sync. Compacted after 90 days (stale clients do full rescan).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="part-e-hld">Part E: High-Level Architecture</h2>
+<p>The diagram below separates the low-latency <strong>Control/Metadata Plane</strong> from the high-throughput <strong>Block Data Plane</strong> and asynchronous <strong>Sync Notification / GC Pipeline</strong>.</p>
+
+<div class="card" style="padding:14px; overflow-x:auto;">
+  <svg viewBox="0 0 920 430" width="100%" style="min-width:680px; display:block;" role="img" aria-label="Google Drive High-Level Architecture Diagram">
+    <defs>
+      <marker id="gd-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="#22d3ee"/>
+      </marker>
+      <marker id="gd-arrow-p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="#a78bfa"/>
+      </marker>
+      <marker id="gd-arrow-g" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="#34d399"/>
+      </marker>
+    </defs>
+
+    <!-- Background zone boxes -->
+    <rect x="195" y="16" width="510" height="190" rx="10" fill="rgba(34,211,238,0.04)" stroke="rgba(34,211,238,0.28)" stroke-dasharray="5 4"/>
+    <text x="208" y="34" fill="#22d3ee" font-size="11" font-weight="600">CONTROL &amp; METADATA PLANE (Strong Consistency)</text>
+
+    <rect x="195" y="226" width="510" height="104" rx="10" fill="rgba(52,211,153,0.04)" stroke="rgba(52,211,153,0.28)" stroke-dasharray="5 4"/>
+    <text x="208" y="244" fill="#34d399" font-size="11" font-weight="600">BLOCK DATA PLANE (Direct Presigned Upload / Download)</text>
+
+    <rect x="195" y="346" width="705" height="72" rx="10" fill="rgba(167,139,250,0.04)" stroke="rgba(167,139,250,0.28)" stroke-dasharray="5 4"/>
+    <text x="208" y="364" fill="#a78bfa" font-size="11" font-weight="600">ASYNC PIPELINE (Change Events, Malware Scan, Thumbnails &amp; Deferred GC)</text>
+
+    <!-- Clients -->
+    <rect x="18" y="95" width="140" height="78" rx="8" fill="#1e293b" stroke="#64748b" stroke-width="1.5"/>
+    <text x="88" y="121" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="700">Sync Clients</text>
+    <text x="88" y="139" text-anchor="middle" fill="#94a3b8" font-size="10">Desktop / Mobile / Web</text>
+    <text x="88" y="155" text-anchor="middle" fill="#22d3ee" font-size="9.5">Local Watcher + Chunk DB</text>
+
+    <!-- API Gateway -->
+    <rect x="215" y="54" width="128" height="62" rx="8" fill="#1e293b" stroke="#22d3ee" stroke-width="1.5"/>
+    <text x="279" y="80" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">API Gateway</text>
+    <text x="279" y="97" text-anchor="middle" fill="#94a3b8" font-size="9.5">TLS / Auth / Rate Limit</text>
+
+    <!-- Notification Gateway -->
+    <rect x="215" y="132" width="128" height="58" rx="8" fill="#1e293b" stroke="#a78bfa" stroke-width="1.5"/>
+    <text x="279" y="156" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="700">Sync Push Gateway</text>
+    <text x="279" y="173" text-anchor="middle" fill="#94a3b8" font-size="9.5">Long-Poll / WebSocket</text>
+
+    <!-- Metadata Service -->
+    <rect x="382" y="50" width="146" height="68" rx="8" fill="#1e293b" stroke="#22d3ee" stroke-width="1.5"/>
+    <text x="455" y="75" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">Metadata &amp; Commit</text>
+    <text x="455" y="92" text-anchor="middle" fill="#94a3b8" font-size="9.5">Versions, Conflicts, Cursor</text>
+    <text x="455" y="106" text-anchor="middle" fill="#94a3b8" font-size="9.5">ACL Check &amp; Upload Init</text>
+
+    <!-- Block Coordinator -->
+    <rect x="382" y="132" width="146" height="58" rx="8" fill="#1e293b" stroke="#34d399" stroke-width="1.5"/>
+    <text x="455" y="156" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="700">Block Coordinator</text>
+    <text x="455" y="173" text-anchor="middle" fill="#94a3b8" font-size="9.5">SHA-256 Dedup &amp; Presign</text>
+
+    <!-- Metadata DB -->
+    <rect x="562" y="50" width="128" height="68" rx="8" fill="#0f172a" stroke="#22d3ee" stroke-width="1.5"/>
+    <text x="626" y="75" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="700">PostgreSQL Shards</text>
+    <text x="626" y="92" text-anchor="middle" fill="#94a3b8" font-size="9.5">Files, Versions, ACLs</text>
+    <text x="626" y="106" text-anchor="middle" fill="#94a3b8" font-size="9.5">Change Log (Outbox)</text>
+
+    <!-- Redis -->
+    <rect x="562" y="132" width="128" height="58" rx="8" fill="#0f172a" stroke="#f59e0b" stroke-width="1.5"/>
+    <text x="626" y="156" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="700">Redis Cluster</text>
+    <text x="626" y="173" text-anchor="middle" fill="#94a3b8" font-size="9.5">ACL Cache &amp; Dedup Bloom</text>
+
+    <!-- KMS / Auth -->
+    <rect x="735" y="50" width="160" height="68" rx="8" fill="#1e293b" stroke="#f59e0b" stroke-width="1.5"/>
+    <text x="815" y="76" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="700">KMS &amp; IAM Service</text>
+    <text x="815" y="93" text-anchor="middle" fill="#94a3b8" font-size="9.5">Envelope DEK/KEK Keys</text>
+    <text x="815" y="107" text-anchor="middle" fill="#94a3b8" font-size="9.5">OAuth2 / Audit Logs</text>
+
+    <!-- Object Storage -->
+    <rect x="240" y="256" width="215" height="60" rx="8" fill="#0f172a" stroke="#34d399" stroke-width="1.5"/>
+    <text x="347" y="281" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="700">Object Storage (S3 / GCS)</text>
+    <text x="347" y="298" text-anchor="middle" fill="#94a3b8" font-size="9.5">Hot / Infrequent / Glacier Tiers</text>
+
+    <!-- CDN -->
+    <rect x="495" y="256" width="190" height="60" rx="8" fill="#1e293b" stroke="#34d399" stroke-width="1.5"/>
+    <text x="590" y="281" text-anchor="middle" fill="#f8fafc" font-size="12" font-weight="700">Edge CDN (Signed URLs)</text>
+    <text x="590" y="298" text-anchor="middle" fill="#94a3b8" font-size="9.5">Popular Shared Assets Cache</text>
+
+    <!-- Async Boxes -->
+    <rect x="215" y="372" width="160" height="36" rx="6" fill="#0f172a" stroke="#a78bfa" stroke-width="1.2"/>
+    <text x="295" y="394" text-anchor="middle" fill="#f8fafc" font-size="10.5" font-weight="600">Kafka Change &amp; Jobs Bus</text>
+
+    <rect x="405" y="372" width="145" height="36" rx="6" fill="#1e293b" stroke="#a78bfa" stroke-width="1.2"/>
+    <text x="477" y="394" text-anchor="middle" fill="#f8fafc" font-size="10.5" font-weight="600">Virus Scan &amp; Previews</text>
+
+    <rect x="575" y="372" width="145" height="36" rx="6" fill="#1e293b" stroke="#a78bfa" stroke-width="1.2"/>
+    <text x="647" y="394" text-anchor="middle" fill="#f8fafc" font-size="10.5" font-weight="600">Search Indexer (ES)</text>
+
+    <rect x="745" y="372" width="138" height="36" rx="6" fill="#1e293b" stroke="#f43f5e" stroke-width="1.2"/>
+    <text x="814" y="394" text-anchor="middle" fill="#f8fafc" font-size="10.5" font-weight="600">Deferred Block GC</text>
+
+    <!-- Arrows -->
+    <line x1="158" y1="112" x2="213" y2="88" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#gd-arrow)"/>
+    <line x1="158" y1="145" x2="213" y2="160" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#gd-arrow-p)"/>
+    <path d="M 88 173 L 88 286 L 238 286" fill="none" stroke="#34d399" stroke-width="1.8" marker-end="url(#gd-arrow-g)"/>
+    <text x="150" y="278" fill="#34d399" font-size="9.5" text-anchor="middle">Direct PUT/GET</text>
+
+    <line x1="343" y1="84" x2="380" y2="84" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#gd-arrow)"/>
+    <line x1="343" y1="98" x2="380" y2="152" stroke="#34d399" stroke-width="1.5" marker-end="url(#gd-arrow-g)"/>
+    <line x1="528" y1="84" x2="560" y2="84" stroke="#22d3ee" stroke-width="1.5" marker-end="url(#gd-arrow)"/>
+    <line x1="528" y1="160" x2="560" y2="160" stroke="#34d399" stroke-width="1.5" marker-end="url(#gd-arrow-g)"/>
+    <line x1="690" y1="84" x2="733" y2="84" stroke="#22d3ee" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#gd-arrow)"/>
+    <line x1="455" y1="256" x2="493" y2="256" stroke="#34d399" stroke-width="1.5"/>
+    <line x1="455" y1="286" x2="493" y2="286" stroke="#34d399" stroke-width="1.5" marker-end="url(#gd-arrow-g)"/>
+
+    <path d="M 626 118 L 626 125 L 708 125 L 708 336 L 295 336 L 295 370" fill="none" stroke="#a78bfa" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#gd-arrow-p)"/>
+    <line x1="295" y1="372" x2="295" y2="192" stroke="#a78bfa" stroke-width="1.2" stroke-dasharray="3 3" marker-end="url(#gd-arrow-p)"/>
+    <line x1="375" y1="390" x2="403" y2="390" stroke="#a78bfa" stroke-width="1.4" marker-end="url(#gd-arrow-p)"/>
+    <line x1="550" y1="390" x2="573" y2="390" stroke="#a78bfa" stroke-width="1.4" marker-end="url(#gd-arrow-p)"/>
+    <line x1="720" y1="390" x2="743" y2="390" stroke="#a78bfa" stroke-width="1.4" marker-end="url(#gd-arrow-p)"/>
+  </svg>
+</div>
+
+<h2 id="part-f-deep">Part F: Deep Technical Design — Core Workflows &amp; Failure Recovery</h2>
+<ol>
+  <li><strong>Chunking &amp; Delta Sync:</strong> Fixed 4 MB chunks are simple but suffer from the <em>boundary-shift problem</em> (inserting 1 byte at offset 0 changes every subsequent chunk hash). <strong>Content-Defined Chunking (CDC)</strong> using a rolling Rabin fingerprint slides a window until <code>hash &amp; mask == 0</code>, keeping boundaries aligned so 95%+ of unchanged blocks keep identical hashes even after mid-file insertions.</li>
+  <li><strong>Upload Dedup &amp; Commit:</strong> The client computes SHA-256 hashes locally and sends them to <code>/v1/uploads/init</code>. The Block Coordinator checks Redis/DB for existing hashes inside the same <code>tenant_scope</code> and returns presigned PUT URLs <em>only</em> for missing blocks. After uploading, <code>/commit</code> atomically verifies all blocks exist, increments reference counts, checks <code>base_version_id</code>, writes a new <code>file_versions</code> row, updates <code>files.head_version_id</code>, and appends a monotonic <code>change_log</code> record.</li>
+  <li><strong>Conflict Resolution:</strong> If Alice (offline) and Bob both edit <code>v5</code>, Bob commits <code>v6</code> first. When Alice reconnects and commits with <code>base_version_id = v5</code>, the conditional SQL update returns <code>0 rows</code>. The service never silently clobbers Bob's data — it returns <code>409 Conflict</code> and forks Alice's upload as <code>report (Alice's conflicted copy 2026-12-23).pdf</code> while alerting the user.</li>
+  <li><strong>Sync Notification Recovery:</strong> Push notifications are <em>hints</em> ("workspace W has new changes"). If a WebSocket drops or a message arrives out of order, the client simply polls <code>GET /v1/sync/changes?cursor=lastSeenSeq</code> to fetch the exact ordered diff.</li>
+  <li><strong>Failure Recovery Matrix:</strong>
+    <ul>
+      <li><em>Crash mid-upload:</em> Client resumes using <code>uploadSessionId</code>; already-uploaded blocks remain reusable via SHA-256.</li>
+      <li><em>Orphaned block (uploaded, never committed):</em> Deferred GC sweeps blocks with <code>ref_count = 0</code> whose <code>last_seen_at</code> is older than the 72-hour grace lease.</li>
+      <li><em>Corrupted chunk in transit:</em> End-to-end SHA-256 validation on both S3 PUT (<code>Content-SHA256</code>) and client download rejects corrupted bytes immediately and retries.</li>
+    </ul>
+  </li>
+</ol>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — Atomic Version Commit with Optimistic Conflict Forking</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>@Service
+public class DriveCommitService {
+
+    private final FileRepository fileRepo;
+    private final FileVersionRepository versionRepo;
+    private final BlockRepository blockRepo;
+    private final ChangeLogRepository changeLogRepo;
+
+    @Transactional
+    public CommitResponse commitVersion(CommitCommand cmd) {
+        // 1. Verify every referenced block exists in this tenant scope
+        int presentCount = blockRepo.countExistingBlocks(cmd.tenantScope(), cmd.blockHashes());
+        if (presentCount != cmd.distinctBlockCount()) {
+            throw new MissingBlocksException("Upload incomplete: one or more blocks missing");
+        }
+
+        // 2. Lock the file row and enforce optimistic concurrency on base_version_id
+        FileRow file = fileRepo.findForUpdate(cmd.workspaceId(), cmd.fileId())
+            .orElseThrow(() -&gt; new FileNotFoundException(cmd.fileId()));
+
+        if (!Objects.equals(file.headVersionId(), cmd.baseVersionId())) {
+            // Non-destructive conflict handling: fork user's version as a conflicted copy
+            FileRow fork = createConflictedCopy(file, cmd);
+            long forkSeq = changeLogRepo.appendEvent(cmd.workspaceId(), "FILE_CREATED", fork.id(), fork.headVersionId());
+            return CommitResponse.conflictFork(fork.id(), fork.name(), fork.headVersionId(), forkSeq);
+        }
+
+        // 3. Create immutable version manifest &amp; bump block ref counts
+        UUID newVersionId = UUID.randomUUID();
+        int nextVersionNum = file.versionNum() + 1;
+        versionRepo.insertImmutable(cmd.workspaceId(), newVersionId, file.id(),
+            nextVersionNum, cmd.totalBytes(), cmd.blockHashes(), cmd.actorId());
+        blockRepo.incrementRefCountsAndTouch(cmd.tenantScope(), cmd.blockHashes());
+
+        // 4. Swap head pointer + append monotonic cursor entry in same ACID transaction
+        fileRepo.advanceHead(cmd.workspaceId(), file.id(), newVersionId, nextVersionNum);
+        long seq = changeLogRepo.appendEvent(cmd.workspaceId(), "FILE_UPDATED", file.id(), newVersionId);
+
+        return CommitResponse.committed(file.id(), newVersionId, nextVersionNum, seq);
+    }
+
+    private FileRow createConflictedCopy(FileRow original, CommitCommand cmd) {
+        String conflictName = original.name() + " (conflicted copy " + Instant.now().toString().substring(0, 10) + ")";
+        UUID forkId = UUID.randomUUID();
+        UUID forkVerId = UUID.randomUUID();
+        FileRow fork = fileRepo.insertFile(cmd.workspaceId(), forkId, original.parentId(), conflictName, forkVerId);
+        versionRepo.insertImmutable(cmd.workspaceId(), forkVerId, forkId, 1, cmd.totalBytes(), cmd.blockHashes(), cmd.actorId());
+        blockRepo.incrementRefCountsAndTouch(cmd.tenantScope(), cmd.blockHashes());
+        return fork;
+    }
+}</code></pre>
+</div>
+
+<h2 id="part-g-scalability">Part G: Scalability &amp; Bottleneck Analysis</h2>
+<ul>
+  <li><strong>Metadata Hotspot (Mega Shared Folders):</strong> A company-wide folder with 50,000 members creates heavy read/write contention on one <code>workspace_id</code> shard. Mitigate with read replicas for listings, Redis caching of ACL closures, and async fan-out of notification wake-ups.</li>
+  <li><strong>Dedup Index Scale:</strong> Storing 100B+ SHA-256 block rows exceeds a single DB. Shard <code>blocks</code> by hash prefix across PostgreSQL shards and front negative lookups with a compact Bloom filter or Redis cache.</li>
+  <li><strong>Object Store Rate Limits &amp; Prefix Hotspots:</strong> Key objects using hash prefixes (e.g., <code>ab/cd/abcdef...</code>) so S3 partitions throughput evenly across thousands of prefix shards.</li>
+  <li><strong>Popular Shared File Egress:</strong> A viral public PDF can saturate origin S3 egress. Serve downloads for public/shared assets through edge CDN signed URLs with short TTLs.</li>
+</ul>
+
+<h2 id="part-h-reliability">Part H: Reliability, Fault Tolerance &amp; Disaster Recovery</h2>
+<ul>
+  <li><strong>Multi-AZ &amp; Cross-Region Durability:</strong> Object storage replicates blocks across ≥3 AZs (and async cross-region for enterprise compliance). PostgreSQL metadata uses synchronous standby failover in-region (<code>RPO = 0</code>) and continuous WAL archiving to a DR region (<code>RPO &lt; 1 min</code>, <code>RTO &lt; 15 min</code>).</li>
+  <li><strong>Idempotency Everywhere:</strong> Retrying <code>POST /commit</code> with the same <code>Idempotency-Key</code> returns the original <code>versionId</code> and <code>cursorSeq</code> without creating duplicate versions or double-incrementing <code>ref_count</code>.</li>
+  <li><strong>Graceful Degradation:</strong> If Kafka or the search indexer lags, uploads and downloads still succeed because <code>change_log</code> lives inside PostgreSQL; clients catch up seamlessly via polling.</li>
+  <li><strong>Background Scrubbing:</strong> Periodic checksum verification jobs detect silent bit-rot in cold tiers and repair objects from redundant replicas.</li>
+</ul>
+
+<h2 id="part-i-distributed">Part I: Distributed Systems Challenges</h2>
+<ul>
+  <li><strong>CAP / PACELC Choice:</strong> <strong>CP / PC-EC</strong> for metadata commits, version pointers, and ACL revocations (losing consistency risks silent overwrites or unauthorized reads). <strong>AP / PA-EL</strong> for search indexing, thumbnails, and push notifications.</li>
+  <li><strong>GC vs. Upload Race Condition:</strong> If a block hits <code>ref_count = 0</code> while another user is mid-commit reusing that exact hash, naive deletion corrupts the new file. Prevent this with a <strong>touch timestamp + 72-hour grace window</strong> and an atomic conditional delete check.</li>
+  <li><strong>ACL Inheritance &amp; Revocation Lag:</strong> Walking a 20-level deep folder tree on every download is too slow. Use materialized ACL caches (or a Zanzibar-style relation graph) invalidated immediately on permission revocation via Kafka + short TTL.</li>
+  <li><strong>Clock Skew:</strong> Never rely on client wall-clock timestamps to order versions or resolve conflicts. Use DB-assigned <code>version_num</code> and workspace-scoped monotonic <code>cursor_seq</code>.</li>
+</ul>
+
+<h2 id="part-j-security">Part J: Security, Privacy &amp; Observability</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Security &amp; Privacy</h3>
+    <ul>
+      <li><strong>Envelope Encryption:</strong> Each block/file is encrypted with a unique Data Encryption Key (DEK), wrapped by a tenant Key Encryption Key (KEK) in KMS.</li>
+      <li><strong>Dedup Side-Channel Mitigation:</strong> Cross-tenant dedup leaks whether another tenant owns a specific file hash ("oracle attack"). Scope dedup to <strong>per-tenant / per-enterprise</strong> boundaries.</li>
+      <li><strong>Presigned URL Hardening:</strong> Short TTL (5–15 min), scoped to exact HTTP verb + object key + <code>Content-SHA256</code>. Re-verify ACL before issuing download URLs.</li>
+      <li><strong>Malware Quarantine:</strong> Async ClamAV/ML scanner inspects newly committed blocks and marks infected files <code>QUARANTINED</code> before allowing downloads by other users.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Observability &amp; SLOs</h3>
+    <ul>
+      <li><strong>SLIs / SLOs:</strong> Metadata <code>p99 &lt; 150 ms</code>; commit success rate <code>99.99%</code>; sync propagation lag <code>p95 &lt; 3 s</code>; zero orphaned/missing block errors.</li>
+      <li><strong>Key Metrics:</strong> Dedup hit ratio (%), upload abort rate, conflict-fork rate, GC reclamation bytes/day, Kafka consumer lag, presigned URL 403/5xx rate.</li>
+      <li><strong>Distributed Tracing:</strong> OpenTelemetry trace ID threaded from client upload init → metadata commit → outbox → notification wakeup.</li>
+      <li><strong>Alerts:</strong> Page immediately on missing block references at commit/download time, cursor sequence gaps, or replication lag &gt; 30 s.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="part-k-tradeoffs">Part K: Trade-Offs, MVP &amp; 10× / 100× Evolution</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision / Stage</th><th>Choice &amp; Upside</th><th>Cost / Risk &amp; Trigger to Upgrade</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Fixed 4 MB vs. CDC Chunking</strong></td><td>CDC solves boundary-shift edits &amp; maximizes delta savings</td><td>Higher client CPU cost for rolling hash; start fixed 4 MB for MVP, add CDC for desktop sync client</td></tr>
+      <tr><td><strong>Global vs. Tenant-Scoped Dedup</strong></td><td>Tenant-scoped stops cross-tenant existence probing attacks</td><td>~10–15% less storage savings than global dedup — worth it for enterprise privacy</td></tr>
+      <tr><td><strong>MVP (100K Users)</strong></td><td>Single PostgreSQL primary + standby, S3 standard, fixed 4 MB blocks, simple HTTP polling every 15 s</td><td>Upgrade when polling QPS &gt; 10k/s or DB size &gt; 2 TB</td></tr>
+      <tr><td><strong>10× Scale (10M DAU)</strong></td><td>Shard metadata by <code>workspace_id</code>, Redis ACL cache, WebSocket/long-poll gateway, CDC chunking, S3 tiering</td><td>Upgrade when single-region DR or global latency hurts multi-continent teams</td></tr>
+      <tr><td><strong>100× Scale (100M+ DAU)</strong></td><td>Geo-distributed metadata (Spanner/CockroachDB), regional block storage near users, CDN edge downloads, Zanzibar ACL service</td><td>Eliminates cross-ocean metadata RTT and scales globally to 1T+ files</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="part-l-interview">Part L: Interview Prep &amp; Knowledge Check</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why shouldn't file uploads flow through your Spring Boot API servers?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Streaming gigabytes of binary data through application pods saturates pod network NICs, threads, and JVM buffers, starving fast metadata APIs (listings, ACL checks, renames). Issuing short-lived presigned URLs lets clients upload/download 4 MB chunks directly to S3/GCS while API servers handle only tiny JSON manifests.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you solve the boundary-shift problem in delta sync?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use Content-Defined Chunking (CDC) with a rolling hash (e.g., Rabin fingerprint). Instead of slicing strictly every 4 MB, slice whenever the rolling hash matches a bitmask pattern. Inserting bytes near the start only shifts the boundary of the edited chunk; all subsequent chunks snap back to their original boundaries and retain identical SHA-256 hashes.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Two users edit the same file offline. How do you prevent silent data loss?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Every commit carries <code>base_version_id</code>. Inside a transaction locking the file row, the server checks if <code>head_version_id == base_version_id</code>. The first writer advances the head pointer. The second writer fails the conditional check, so the server forks their blocks into a new file named <code>(conflicted copy)</code> and notifies both clients — preserving 100% of both edits.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What prevents garbage collection from deleting a block needed by a concurrent upload?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Deferred GC with a grace lease (e.g., 72 hours). When a block's <code>ref_count</code> drops to 0 (or when an upload creates a fresh block before commit), GC never deletes it immediately. It only deletes blocks whose <code>ref_count = 0</code> AND <code>last_seen_at &lt; now() - 72h</code>, re-verifying inside a guarded conditional check before removing the object from S3.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. Why is cross-tenant deduplication a security risk?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If an attacker knows (or guesses) the SHA-256 hash of a confidential document (like a leaked contract or salary sheet), global dedup lets them call <code>/uploads/init</code> and infer whether another company already stored that exact file based on whether the server skips uploading it. Scoping dedup per tenant/enterprise eliminates that oracle leak.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q6. How do you make file deletion and rollback fast across a 10 GB file?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Both are pure <code>O(1)</code> metadata operations. Deletion marks the file record <code>TRASHED</code> and lets async GC decrement reference counts later. Rollback inserts a new immutable <code>file_versions</code> row reusing the old version's ordered block hash manifest and swaps <code>head_version_id</code> — zero binary bytes are copied.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="p9-cs-google-drive">
+  <script type="application/json">
+    {
+      "title": "Case Study 7: Google Drive Knowledge Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What problem does Content-Defined Chunking (CDC) solve compared to fixed-size 4 MB chunks?",
+          "options": ["It eliminates the need for TLS encryption", "It prevents a 1-byte insertion near the start of a file from invalidating every subsequent chunk hash (boundary-shift problem)", "It replaces PostgreSQL with Redis", "It removes the need for version history"],
+          "answer": 1,
+          "explanation": "CDC uses a rolling fingerprint to place chunk boundaries based on content, so unchanged regions after an insertion keep the same chunk boundaries and hashes."
+        },
+        {
+          "type": "True / False",
+          "question": "In a reliable cloud sync engine, WebSocket push notifications should be treated as the authoritative source of truth for missed file edits.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Push notifications are only wake-up hints. Clients always catch up authoritatively via GET /v1/sync/changes?cursor=lastSeenSeq against the durable change_log."
+        },
+        {
+          "type": "Scenario",
+          "question": "Alice edits version 5 offline. Meanwhile Bob commits version 6. When Alice reconnects and calls /commit with baseVersionId=v5, what should the server do?",
+          "options": ["Silently overwrite Bob's version 6 with Alice's upload", "Delete both versions and ask them to re-upload", "Reject updating head and fork Alice's upload into a separate conflicted copy file", "Block Alice's account until an admin merges the file"],
+          "answer": 2,
+          "explanation": "Optimistic concurrency detects head != baseVersionId and forks Alice's upload into a non-destructive conflicted copy so neither user loses work."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why should garbage collection wait 24–72 hours before deleting a block whose ref_count reaches zero?",
+          "options": ["Because S3 does not allow deleting files faster than 24 hours", "To avoid a race condition where an in-flight upload references that exact block hash right as GC deletes it", "To inflate storage costs intentionally", "Because SHA-256 hashes expire after 24 hours"],
+          "answer": 1,
+          "explanation": "A grace lease (combined with a last_seen_at timestamp check) protects concurrent uploads and resumable sessions from referencing a freshly deleted block."
+        }
+      ]
+    }
+  </script>
+</div>

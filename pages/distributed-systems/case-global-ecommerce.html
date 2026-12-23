@@ -1,0 +1,365 @@
+<!-- Case Study: Global E-commerce Platform (Distributed Systems Deep Dive) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Case Study: Global E-commerce Platform — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Region Topology:</strong> <strong>Active-Active</strong> for global catalog browsing &amp; search (edge CDN + local read replicas); <strong>Home-Region Sticky (Cell-Based)</strong> for strongly consistent checkout, inventory reservation, and payments.</li>
+      <li><strong>Data Residency (GDPR):</strong> Pin EU/APAC PII and order ledgers to their home regional cluster via a lightweight global routing directory storing only opaque <code>userId → homeRegion</code>.</li>
+      <li><strong>Distributed Checkout:</strong> <strong>Orchestrated Saga</strong> (Reserve Stock → Auth Payment → Create Order → Emit Outbox Event) with idempotency keys and compensating release actions.</li>
+      <li><strong>CAP / PACELC:</strong> Split per bounded context — <strong>AP / PA/EL</strong> for catalog/reviews/cart reads; <strong>CP / PC/EC</strong> for inventory decrement &amp; financial ledger.</li>
+      <li><strong>Disaster Recovery:</strong> Active-passive home-region failover with continuous async replication, fenced promotion, and clear RPO/RTO targets.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Design a <strong>multi-region e-commerce architecture</strong> combining active-active read scaling with cell-based regional checkout consistency.</li>
+    <li>Enforce <strong>GDPR / data residency</strong> cleanly without cross-border PII leaks or expensive cross-region joins.</li>
+    <li>Coordinate inventory, payments, and orders reliably using an <strong>orchestrated Saga + transactional Outbox</strong>.</li>
+    <li>Implement a <strong>Java 17 GDPR-aware region router &amp; Saga checkout coordinator</strong>.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏪 Real-World Analogy — Global Showroom Catalog With Local Cash Registers</div>
+  <p>A multinational retailer prints identical product catalogs and display windows in every city so shoppers browse instantly (<strong>active-active reads</strong>). However, your customer file, local tax records, and bank terminal stay inside your home country's vault (<strong>data residency</strong>). When you check out, the clerk checks stock, swipes your card, and prints a receipt—and if the card declines after grabbing the box, the box goes straight back on the shelf (<strong>Saga compensation</strong>).</p>
+</div>
+
+<h2 id="problem-statement"><span class="level-tag level-1">1. Problem Statement</span></h2>
+<p>Architect a global e-commerce platform serving shoppers across North America, Europe, and Asia-Pacific with sub-200 ms catalog browsing, zero overselling during flash sales, strict regional data residency (e.g., GDPR keeping EU PII inside EU clusters), and resilient disaster recovery if an entire cloud region goes dark.</p>
+
+<h2 id="functional-requirements"><span class="level-tag level-1">2. Functional Requirements</span></h2>
+<ul>
+  <li><strong>Global Catalog &amp; Search:</strong> Fast browsing of product details, localized pricing/currency, reviews, and media worldwide.</li>
+  <li><strong>Cart &amp; Session:</strong> Persistent shopping cart synced across devices with high write availability.</li>
+  <li><strong>Checkout &amp; Order Placement:</strong> Atomic business workflow reserving warehouse inventory, authorizing payment, applying promotions, and creating the durable order record.</li>
+  <li><strong>Data Residency Compliance:</strong> Store and process customer PII and tax invoices exclusively within the user's legal home region.</li>
+  <li><strong>Order Tracking &amp; Notifications:</strong> Publish fulfillment events for shipping updates and receipts (see <a href="#/chapter/distributed-systems/case-distributed-notification">Distributed Notification</a>).</li>
+</ul>
+
+<h2 id="non-functional-requirements"><span class="level-tag level-1">3. Non-Functional Requirements</span></h2>
+<ul>
+  <li><strong>Latency:</strong> Catalog/search read p99 &lt; 150 ms globally; checkout submit p99 &lt; 800 ms (bounded mostly by external PSP auth).</li>
+  <li><strong>Availability:</strong> 99.99% catalog browsing availability; 99.95% checkout availability inside healthy regions.</li>
+  <li><strong>Correctness:</strong> Zero double-charges and zero negative inventory on strongly consistent checkout paths.</li>
+  <li><strong>DR Targets:</strong> Catalog RPO ≈ 0 / RTO &lt; 1 min (active-active); Checkout RPO &lt; 30 s / RTO &lt; 10 min on full region loss.</li>
+  <li><strong>Compliance:</strong> Cryptographic and geographic isolation of EU/regional PII; auditable deletion (right to be forgotten).</li>
+</ul>
+
+<h2 id="capacity-estimation"><span class="level-tag level-1">4. Capacity Estimation (Illustrative Estimates)</span></h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Illustrative Estimate</th><th>Engineering Implication</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Global Active Users</td><td>200M MAU / 25M DAU</td><td>Global CDN + regional read replicas required for sub-150 ms browsing.</td></tr>
+      <tr><td>Catalog Reads / sec</td><td>~250,000 avg / 1M peak</td><td>99% cacheable at CDN/edge + regional Elasticsearch clusters.</td></tr>
+      <tr><td>Orders / sec</td><td>~2,000 avg / 30,000 peak (Black Friday)</td><td>Hot SKU inventory requires warehouse/shard partitioning &amp; reservation leases.</td></tr>
+      <tr><td>PII / Order Storage</td><td>~50M orders/day avg × 3 KB ≈ 150 GB/day</td><td>~55 TB/year per global footprint, partitioned strictly by home region.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="high-level-architecture"><span class="level-tag level-2">5. High-Level Architecture</span></h2>
+<p>Global Anycast/GeoDNS routes shoppers to the nearest edge POP and <strong>Global API Gateway</strong>. Static assets and product pages serve directly from CDN and region-local <strong>Active-Active Catalog Replicas</strong>. Authenticated requests carrying PII or checkout mutations pass through a lightweight <strong>Residency Router</strong> consulting an opaque <code>userId → homeRegion</code> directory, pinning the Saga checkout, payment ledger, and user PII firmly inside the user's legal home region.</p>
+
+<div style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 920 370" width="100%" style="max-width:920px; display:block; margin:0 auto; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;" role="img" aria-label="Global E-commerce Multi-Region Active-Active and Home-Region Checkout Architecture">
+    <defs>
+      <marker id="ecArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+    </defs>
+    <text x="460" y="28" text-anchor="middle" fill="var(--text-primary)" font-size="15" font-weight="700">Active-Active Catalog + Home-Region Checkout (GDPR Data Residency)</text>
+
+    <!-- Global Edge -->
+    <rect x="240" y="46" width="440" height="48" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"></rect>
+    <text x="460" y="67" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Global Anycast DNS + CDN + Residency Router</text>
+    <text x="460" y="83" text-anchor="middle" fill="var(--accent-cyan)" font-size="10">Opaque Directory: userId → homeRegion (No PII stored globally)</text>
+
+    <!-- US Region -->
+    <rect x="24" y="122" width="420" height="196" rx="10" fill="none" stroke="var(--accent-emerald)" stroke-width="1.4" stroke-dasharray="5 4"></rect>
+    <text x="42" y="142" fill="var(--accent-emerald)" font-size="11" font-weight="700">US-East Region Cell</text>
+
+    <rect x="44" y="158" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"></rect>
+    <text x="132" y="182" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Catalog / Search</text>
+    <text x="132" y="200" text-anchor="middle" fill="var(--text-muted)" font-size="10">Active-Active Replica (AP)</text>
+
+    <rect x="248" y="158" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"></rect>
+    <text x="336" y="182" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Saga Checkout</text>
+    <text x="336" y="200" text-anchor="middle" fill="var(--text-muted)" font-size="10">Order + Stock + Pay (CP)</text>
+
+    <rect x="44" y="236" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"></rect>
+    <text x="132" y="260" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">US Warehouse Stock</text>
+    <text x="132" y="278" text-anchor="middle" fill="var(--text-muted)" font-size="10">Reservation Leases</text>
+
+    <rect x="248" y="236" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"></rect>
+    <text x="336" y="260" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">US PII &amp; Ledger DB</text>
+    <text x="336" y="278" text-anchor="middle" fill="var(--text-muted)" font-size="10">Stays Inside US Border</text>
+
+    <!-- EU Region -->
+    <rect x="476" y="122" width="420" height="196" rx="10" fill="none" stroke="var(--accent-purple)" stroke-width="1.4" stroke-dasharray="5 4"></rect>
+    <text x="494" y="142" fill="var(--accent-purple)" font-size="11" font-weight="700">EU-Central Region Cell (GDPR)</text>
+
+    <rect x="496" y="158" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"></rect>
+    <text x="584" y="182" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Catalog / Search</text>
+    <text x="584" y="200" text-anchor="middle" fill="var(--text-muted)" font-size="10">Active-Active Replica (AP)</text>
+
+    <rect x="700" y="158" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"></rect>
+    <text x="788" y="182" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Saga Checkout</text>
+    <text x="788" y="200" text-anchor="middle" fill="var(--text-muted)" font-size="10">Order + Stock + Pay (CP)</text>
+
+    <rect x="496" y="236" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"></rect>
+    <text x="584" y="260" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">EU Warehouse Stock</text>
+    <text x="584" y="278" text-anchor="middle" fill="var(--text-muted)" font-size="10">Reservation Leases</text>
+
+    <rect x="700" y="236" width="176" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.5"></rect>
+    <text x="788" y="260" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">EU PII &amp; Ledger DB</text>
+    <text x="788" y="278" text-anchor="middle" fill="var(--text-muted)" font-size="10">Stays Inside EU Border</text>
+
+    <!-- Routing Arrows -->
+    <line x1="340" y1="94" x2="132" y2="158" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#ecArr)"></line>
+    <line x1="400" y1="94" x2="336" y2="158" stroke="var(--accent-amber)" stroke-width="1.4" marker-end="url(#ecArr)"></line>
+    <line x1="520" y1="94" x2="584" y2="158" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#ecArr)"></line>
+    <line x1="580" y1="94" x2="788" y2="158" stroke="var(--accent-amber)" stroke-width="1.4" marker-end="url(#ecArr)"></line>
+
+    <!-- Intra-region Saga links -->
+    <line x1="248" y1="205" x2="220" y2="250" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#ecArr)"></line>
+    <line x1="336" y1="216" x2="336" y2="236" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#ecArr)"></line>
+    <line x1="700" y1="205" x2="672" y2="250" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#ecArr)"></line>
+    <line x1="788" y1="216" x2="788" y2="236" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#ecArr)"></line>
+
+    <!-- Async catalog replication -->
+    <line x1="220" y1="187" x2="496" y2="187" stroke="var(--accent-cyan)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#ecArr)" marker-start="url(#ecArr)"></line>
+
+    <text x="460" y="346" text-anchor="middle" fill="var(--text-muted)" font-size="11">Only non-PII catalog updates replicate globally; checkout, stock, payments, and PII remain isolated inside regional cells.</text>
+  </svg>
+</div>
+
+<h2 id="core-services"><span class="level-tag level-2">6. Core Services</span></h2>
+<ul>
+  <li><strong>Catalog &amp; Search Service:</strong> Serves product metadata, localized prices, and media URLs from edge caches and regional search indices.</li>
+  <li><strong>Cart Service:</strong> Stores transient carts in a fast AP KV store (DynamoDB Global Tables / Cassandra) using mergeable item maps so concurrent device edits don't lose items.</li>
+  <li><strong>Inventory Service:</strong> Tracks physical stock partitioned by <code>(warehouseId, skuId)</code> with time-bounded reservation leases to prevent overselling during payment auth (see <a href="#/chapter/distributed-systems/case-distributed-inventory">Distributed Inventory</a>).</li>
+  <li><strong>Payment &amp; Ledger Service:</strong> Executes idempotent PSP charges and double-entry accounting strictly inside the home region (see <a href="#/chapter/distributed-systems/case-distributed-payment">Distributed Payment</a>).</li>
+  <li><strong>Checkout Orchestrator (Saga):</strong> Drives the multi-step state machine with durable checkpoints and compensating rollbacks.</li>
+</ul>
+
+<h2 id="storage-design"><span class="level-tag level-2">7. Storage Design</span></h2>
+<ul>
+  <li><strong>Global Catalog:</strong> Multi-region replicated document store (no PII) feeding regional Redis caches and search indices.</li>
+  <li><strong>Order &amp; Financial Ledger:</strong> ACID relational DB (Postgres / Spanner / CockroachDB) inside each region with a <strong>transactional outbox</strong> table for reliable Kafka publishing.</li>
+  <li><strong>Inventory Reservations:</strong> Atomic conditional updates (<code>UPDATE inventory SET available = available - :qty WHERE sku_id = :sku AND available &gt;= :qty</code>) plus expiring lease rows reaped automatically if checkout abandons.</li>
+  <li><strong>Residency Directory:</strong> Small, globally replicated key-value lookup mapping opaque hashed <code>userId → homeRegion</code> so edge gateways route without inspecting or replicating PII.</li>
+</ul>
+
+<h2 id="replication-strategy"><span class="level-tag level-2">8. Replication Strategy</span></h2>
+<p>Non-PII catalog data replicates <strong>active-active asynchronously</strong> across all continents (last-write-wins or versioned SKU updates from a single regional catalog master). User PII, orders, and tax records replicate strictly <strong>within legal regional boundaries</strong> (e.g., Frankfurt ↔ Dublin inside the EU, never to US-East). Cart sessions replicate globally with CRDT-style add-wins map merges so a traveler switching regions keeps their basket.</p>
+
+<h2 id="partitioning-sharding"><span class="level-tag level-2">9. Partitioning / Sharding</span></h2>
+<ul>
+  <li><strong>Geographic Cell Sharding:</strong> Each region is an independent failure-domain cell (<code>US-East</code>, <code>EU-Central</code>, <code>AP-South</code>) containing its own compute, Kafka, DBs, and caches.</li>
+  <li><strong>Hot-SKU Flash-Sale Sharding:</strong> A single viral sneaker SKU creates severe row-lock contention on Postgres. Split its stock counter across <code>N</code> virtual warehouse buckets (<code>sku:123#bucket0..15</code>) and pick a bucket randomly (falling back to peers when empty) to multiply write throughput 16x.</li>
+  <li><strong>Order Partitioning:</strong> Shard orders by <code>userId</code> or <code>orderId</code> within the home region so user order history queries stay single-shard.</li>
+</ul>
+
+<h2 id="consistency-model"><span class="level-tag level-2">10. Consistency Model (CAP / PACELC)</span></h2>
+<p>Global e-commerce demonstrates why real systems never pick one single CAP label for the whole app:</p>
+<ul>
+  <li><strong>Catalog, Reviews, Search → AP / PA/EL:</strong> Showing a slightly stale price tag or review count for 500 ms is vastly preferable to taking down the storefront.</li>
+  <li><strong>Shopping Cart → AP / Session RYW:</strong> Merging concurrent adds is always preferable to blocking "Add to Cart."</li>
+  <li><strong>Inventory Reservation &amp; Payments → CP / PC/EC:</strong> Paying local quorum latency prevents overselling, double-charging, and ledger drift.</li>
+</ul>
+
+<h2 id="communication-protocols"><span class="level-tag level-2">11. Communication &amp; Protocols</span></h2>
+<ul>
+  <li><strong>External Edge:</strong> HTTPS/HTTP/3 through Anycast CDN with regional TLS termination.</li>
+  <li><strong>Checkout Saga:</strong> Sync gRPC calls for fast step execution within the home region, backed by Kafka outbox events for async post-order fulfillment, invoices, and notifications.</li>
+  <li><strong>Cross-Region Links:</strong> Strictly restricted to non-PII catalog sync, aggregated analytics, and opaque residency routing updates.</li>
+</ul>
+
+<h2 id="failure-scenarios"><span class="level-tag level-3">12. Failure Scenarios</span></h2>
+<ul>
+  <li><strong>Payment Timeout After Stock Reserve:</strong> Inventory is held, PSP charge succeeds late or hangs; without idempotency keys and reservation leases, stock stays stuck forever or the card is charged twice.</li>
+  <li><strong>Full Region Outage:</strong> EU-Central loses power/network; EU shoppers can still browse catalog from backup EU edges, while checkout must fail over safely inside legal EU boundaries (e.g., EU-West).</li>
+  <li><strong>Flash-Sale Thundering Herd:</strong> 100K shoppers click "Buy Now" for 500 concert tickets within 2 seconds, locking the database and cascading timeouts.</li>
+  <li><strong>Cross-Border Misrouting Bug:</strong> A gateway bug writes an EU customer's address into a US database, causing a compliance breach.</li>
+</ul>
+
+<h2 id="recovery-failover"><span class="level-tag level-3">13. Recovery &amp; Failover</span></h2>
+<ul>
+  <li><strong>Saga Compensations &amp; Lease Reaper:</strong> If payment fails, the orchestrator immediately emits <code>ReleaseStock</code>; if the orchestrator crashes mid-flight, a background reaper expires uncommitted leases and reconciles PSP status asynchronously.</li>
+  <li><strong>In-Region/In-Jurisdiction DR:</strong> Promote the EU-West warm standby database with strict fencing tokens (preventing split-brain with any recovering EU-Central primary) and update the residency router atomically.</li>
+  <li><strong>Flash-Sale Admission Control:</strong> Place a virtual waiting room / rate limiter in front of hot-SKU checkout so only sustainable RPS reaches the transactional DB.</li>
+</ul>
+
+<h2 id="observability-slos"><span class="level-tag level-3">14. Observability &amp; SLOs</span></h2>
+<ul>
+  <li><strong>Business &amp; Technical SLOs:</strong> Catalog p99 &lt; 150 ms (99.99% availability), checkout success rate &ge; 99.95%, zero negative inventory anomalies, Saga compensation completion &lt; 30 s.</li>
+  <li><strong>Residency Guardrails:</strong> Automated DLP/audit assertions verifying zero EU-tagged payloads appear in non-EU Kafka topics or DB clusters.</li>
+  <li><strong>Regional Dashboards:</strong> Split golden signals (latency, traffic, errors, saturation) per cell so a localized EU-Central issue never hides inside global averages.</li>
+</ul>
+
+<h2 id="key-tradeoffs"><span class="level-tag level-3">15. Key Trade-Offs</span></h2>
+<ul>
+  <li><strong>Home-Region Checkout vs. Global Active-Active Checkout:</strong> Active-active checkout across continents requires slow cross-region consensus (Spanner-style) or complex conflict resolution for stock/money. Home-region cells keep checkout fast, strongly consistent, and GDPR-compliant by construction.</li>
+  <li><strong>Saga vs. 2PC:</strong> 2PC holds blocking locks across microservices and cannot span external PSP APIs; Saga trades temporary eventual consistency for high availability and clean failure isolation.</li>
+  <li><strong>Virtual Stock Sharding:</strong> Eliminates hot-SKU lock contention during flash sales, at the cost of a small edge case where the very last few units may require checking multiple buckets.</li>
+</ul>
+
+<h3>Java 17 Implementation — GDPR Region Router &amp; Saga Checkout Coordinator</h3>
+<div class="code-block">
+<pre><code>import java.util.Map;
+
+public final class RegionalCheckoutCoordinator {
+    public record CheckoutCommand(String idempotencyKey, String userId, String skuId, int qty, long cents) {}
+    public record CheckoutResult(String status, String region, String orderId) {}
+
+    public interface ResidencyDirectory { String resolveHomeRegion(String userId); }
+    public interface InventoryClient {
+        boolean reserve(String key, String skuId, int qty);
+        void release(String key, String skuId, int qty);
+    }
+    public interface PaymentClient {
+        boolean authorize(String key, String userId, long cents);
+        void voidAuth(String key, String userId);
+    }
+    public interface OrderClient { String createOrderAndOutbox(String key, CheckoutCommand cmd); }
+
+    public record RegionalCell(InventoryClient inventory, PaymentClient payment, OrderClient orders) {}
+
+    private final ResidencyDirectory directory;
+    private final Map&lt;String, RegionalCell&gt; cells; // e.g., "US-EAST", "EU-CENTRAL"
+
+    public RegionalCheckoutCoordinator(ResidencyDirectory directory, Map&lt;String, RegionalCell&gt; cells) {
+        this.directory = directory;
+        this.cells = cells;
+    }
+
+    public CheckoutResult checkout(CheckoutCommand cmd) {
+        String region = directory.resolveHomeRegion(cmd.userId());
+        RegionalCell cell = cells.get(region);
+        if (cell == null) {
+            return new CheckoutResult("REGION_UNAVAILABLE", region, null);
+        }
+
+        // Step 1: Reserve inventory with idempotency key inside home region.
+        if (!cell.inventory().reserve(cmd.idempotencyKey(), cmd.skuId(), cmd.qty())) {
+            return new CheckoutResult("OUT_OF_STOCK", region, null);
+        }
+
+        // Step 2: Authorize payment; compensate inventory on failure.
+        boolean paid = false;
+        try {
+            paid = cell.payment().authorize(cmd.idempotencyKey(), cmd.userId(), cmd.cents());
+            if (!paid) {
+                cell.inventory().release(cmd.idempotencyKey(), cmd.skuId(), cmd.qty());
+                return new CheckoutResult("PAYMENT_DECLINED", region, null);
+            }
+
+            // Step 3: Persist order + outbox event atomically inside home region.
+            String orderId = cell.orders().createOrderAndOutbox(cmd.idempotencyKey(), cmd);
+            return new CheckoutResult("CONFIRMED", region, orderId);
+        } catch (RuntimeException ex) {
+            if (paid) {
+                cell.payment().voidAuth(cmd.idempotencyKey(), cmd.userId());
+            }
+            cell.inventory().release(cmd.idempotencyKey(), cmd.skuId(), cmd.qty());
+            return new CheckoutResult("FAILED_COMPENSATED", region, null);
+        }
+    }
+}</code></pre>
+</div>
+
+<h2 id="interview-discussion"><span class="level-tag level-3">16. Interview Discussion</span></h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why use active-active for catalog reads but cell-based home regions for checkout?</button>
+    <div class="accordion-content">
+      <p>Catalog data is read-heavy, mostly immutable, and free of PII—replicating it globally gives sub-150 ms latency everywhere with minimal risk. Checkout involves strongly consistent inventory, payments, and legally pinned PII; isolating it per home region avoids cross-continent consensus RTT, simplifies DR, and enforces data residency by construction.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you prevent an EU customer's personal data from leaking into a US database?</button>
+    <div class="accordion-content">
+      <p>Use a lightweight global residency directory mapping only opaque hashed <code>userId → homeRegion</code>. Edge routers pin every authenticated request carrying PII to its regional cell (e.g., EU-Central), which owns isolated databases, Kafka clusters, and encryption keys—with failover restricted to a secondary region inside the same legal jurisdiction (EU-West).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why is a Saga with reservation leases preferred over Two-Phase Commit (2PC) for checkout?</button>
+    <div class="accordion-content">
+      <p>2PC holds database locks across network calls and cannot include external payment gateways (Stripe/Adyen). A Saga commits short local transactions step-by-step using expiring inventory leases and idempotency keys, releasing stock via compensating actions whenever payment fails or times out.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you handle a flash sale of 1,000 concert tickets with 100,000 concurrent buyers?</button>
+    <div class="accordion-content">
+      <p>Combine admission control (virtual queue / rate limiter) at the edge with sharded virtual stock buckets in the Inventory Service (splitting 1,000 units across 16 rows/keys so updates parallelize without single-row lock contention), plus fast conditional decrements.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="follow-up-questions"><span class="level-tag level-3">17. Follow-up Questions &amp; Self-Check Quiz</span></h2>
+<ul>
+  <li>What happens if a shopper in the EU orders a gift that ships from a US warehouse—how do you preserve GDPR residency while reserving US stock?</li>
+  <li>How would you implement GDPR "Right to be Forgotten" across immutable Kafka logs, backups, and read replicas?</li>
+  <li>How do you handle currency conversion rates consistently between catalog display, cart, and final payment capture?</li>
+</ul>
+
+<div data-quiz-id="ds-global-ecommerce-quiz">
+  <script type="application/json">
+  {
+    "title": "Global E-commerce Platform Assessment",
+    "questions": [
+      {
+        "question": "Which combination of multi-region topologies best balances latency, consistency, and GDPR compliance?",
+        "options": [
+          "Single global Postgres primary in US-East for everything",
+          "Active-active global catalog reads + home-region cell-based checkout and PII storage",
+          "Active-active uncoordinated writes for inventory across all continents",
+          "Replicate all EU customer PII to every CDN edge node"
+        ],
+        "correct": 1,
+        "explanation": "Catalog reads scale globally with low latency via active-active replicas, while checkout and PII stay strictly consistent and compliant inside regional cells."
+      },
+      {
+        "question": "What information should a global GDPR-aware residency routing directory store?",
+        "options": [
+          "Full customer addresses, emails, and credit card numbers",
+          "Only opaque identifiers mapping userId to homeRegion",
+          "Unencrypted order invoice PDFs",
+          "Plaintext passwords for faster edge authentication"
+        ],
+        "correct": 1,
+        "explanation": "Storing only opaque routing metadata avoids replicating personal data across legal borders while allowing edge gateways to route requests accurately."
+      },
+      {
+        "question": "In the checkout Saga, what must happen if payment authorization is declined after inventory was reserved?",
+        "options": [
+          "Leave the inventory reserved permanently",
+          "Execute a compensating action to release the reserved inventory",
+          "Retry payment infinitely inside a blocking SQL transaction",
+          "Delete the product from the global catalog"
+        ],
+        "correct": 1,
+        "explanation": "Sagas maintain eventual consistency on failures via compensating transactions such as releasing held stock and expiring reservation leases."
+      },
+      {
+        "question": "How do you eliminate single-row database lock contention on a viral flash-sale SKU?",
+        "options": [
+          "Disable transactional integrity and allow negative inventory",
+          "Split the SKU's inventory count across N virtual buckets/shards paired with edge admission control",
+          "Move the inventory table onto the client browser's localStorage",
+          "Force all buyers to retry every 10 ms"
+        ],
+        "correct": 1,
+        "explanation": "Virtual stock sharding distributes concurrent decrements across multiple rows/keys, multiplying write throughput while admission control protects the DB."
+      }
+    ]
+  }
+  </script>
+</div>

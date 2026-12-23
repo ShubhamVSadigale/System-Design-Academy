@@ -1,0 +1,360 @@
+<!-- Phase 8 Module 9: Message-Driven Microservices (All 24 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M9: Message-Driven Microservices — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Kafka vs RabbitMQ:</strong> <strong>Kafka</strong> = distributed append-only log, replayable, massive throughput, pull-based consumers, ordering per partition. <strong>RabbitMQ</strong> = smart broker / dumb consumer, flexible routing (direct/topic/fanout/headers), per-message ACKs, native priority/TTL queues.</li>
+      <li><strong>Ordering Rule:</strong> Kafka guarantees ordering <strong>only within a single partition</strong>. Use a domain key (e.g., <code>orderId</code>) as the partition key to preserve per-order sequence.</li>
+      <li><strong>Delivery &amp; Idempotency:</strong> Networks deliver <strong>at-least-once</strong> in practice—design every consumer to be <strong>idempotent</strong> using a unique <code>eventId</code> + <strong>Inbox table</strong>.</li>
+      <li><strong>Dual-Write Cure:</strong> Use the <strong>Transactional Outbox Pattern</strong> (write business row + outbox row in one DB transaction) + CDC/relay publisher so events are never lost or phantom-emitted.</li>
+      <li><strong>Failure Pipeline:</strong> Retriable error → <strong>non-blocking retry topic</strong> with backoff; poison message / max retries exhausted → <strong>Dead Letter Queue (DLQ)</strong> + alert + replay runbook.</li>
+      <li><strong>Key Metrics:</strong> Watch <strong>consumer lag</strong>, processing latency p99, rebalance frequency, and <strong>DLQ depth &gt; 0</strong>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 9, you will be able to:</p>
+  <ul>
+    <li>Choose accurately between <strong>Apache Kafka</strong> and <strong>RabbitMQ</strong> based on throughput, replay, routing, and ordering requirements.</li>
+    <li>Design resilient <strong>producers, consumer groups, partitioning keys, retry queues, DLQs, and delayed messaging</strong> flows.</li>
+    <li>Eliminate dual-writes and duplicate side effects using the <strong>Transactional Outbox + Idempotent Inbox</strong> patterns in Spring Boot &amp; Kafka.</li>
+    <li>Manage <strong>event schemas/versioning, poison messages, backpressure, event replay, and consumer lag monitoring</strong> in production.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="interactive-broker-sim"><span class="level-tag level-1">Interactive Lab</span> Live Kafka Partition, Consumer Group &amp; DLQ Simulator</h2>
+<p>Add partitions, scale consumers inside a group, inject poison messages, and observe rebalancing, lag accumulation, and retry/DLQ routing in real time.</p>
+
+<div data-widget="p8-broker-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-4: EVENT-DRIVEN & BROKERS -->
+<!-- ====================================================================== -->
+<h2 id="event-driven-brokers"><span class="level-tag level-1">Topics 1–4</span> Event-Driven Architecture, Kafka &amp; RabbitMQ</h2>
+
+<h3>1. Event-Driven Microservices</h3>
+<p>Synchronous HTTP/gRPC chains create <strong>temporal coupling</strong>: if the Email or Analytics service slows down, Checkout fails. In <strong>event-driven microservices</strong>, services communicate asynchronously by publishing immutable facts (<strong>Events</strong>: <code>OrderPlaced</code>, <code>PaymentCaptured</code>) rather than issuing blocking RPCs. Producers don't know or care who subscribes—new downstream consumers (fraud detection, loyalty points, data lake) can plug in with zero changes to the Order service.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🧾 Real-World Analogy — Restaurant Kitchen Ticket Rail vs. Pneumatic Tube</div>
+  <p><strong>RabbitMQ</strong> is like a pneumatic tube routing task slips directly to specialized stations (grill, bar, dessert); once a chef marks the slip done, it goes in the trash. <strong>Kafka</strong> is a permanent ledger tape scrolling past every station—the grill chef reads every order to cook food, the cashier reads the same tape to tally revenue, and a new auditor arriving next week can rewind the tape from the beginning and replay every single order.</p>
+</div>
+
+<h3>2. Message Broker Architecture: Log vs. Queue</h3>
+<p>Modern brokers fall into two architectural camps: <strong>queue-based brokers</strong> push messages to workers and delete them on acknowledgment (optimal for discrete jobs and complex routing), while <strong>log-based brokers</strong> append records to immutable, time-retained partition logs where each consumer tracks its own read <strong>offset</strong> (optimal for high-throughput event streaming, fan-out, and replay).</p>
+
+<h3>3–4. Apache Kafka vs. RabbitMQ Deep Dive</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Apache Kafka (Log-Based)</th>
+        <th>RabbitMQ (Queue-Based / AMQP)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Core Model</strong></td>
+        <td>Topics split into ordered, immutable partitions; brokers replicate via ISR; metadata managed by <strong>KRaft</strong> (no ZooKeeper in modern versions).</td>
+        <td>Producers publish to <strong>Exchanges</strong> (Direct, Topic, Fanout, Headers), which route via bindings into <strong>Queues</strong>.</td>
+      </tr>
+      <tr>
+        <td><strong>Retention &amp; Replay</strong></td>
+        <td>Retains messages for days/weeks/forever (or compacted); replay simply resets consumer offsets.</td>
+        <td>Messages are deleted once acknowledged (except RabbitMQ Streams plugin).</td>
+      </tr>
+      <tr>
+        <td><strong>Throughput</strong></td>
+        <td>Millions of msgs/sec using sequential disk I/O, batching, and Linux <code>sendfile</code> zero-copy.</td>
+        <td>Tens of thousands of msgs/sec (higher with Quorum/Stream queues); excels at low-latency routing.</td>
+      </tr>
+      <tr>
+        <td><strong>Ordering</strong></td>
+        <td>Strict ordering <strong>within a partition</strong>; scale parallelism with more partitions.</td>
+        <td>FIFO per single queue when consumed by one worker; breaks with competing consumers + retries.</td>
+      </tr>
+      <tr>
+        <td><strong>Best Fit</strong></td>
+        <td>Event sourcing, CDC, analytics pipelines, multi-consumer fan-out, audit logs, replayable workflows.</td>
+        <td>Background task queues, complex topic/header routing, per-message TTL/priority, request-reply RPC.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 5-10: PRODUCERS, CONSUMERS, PARTITIONS & GUARANTEES -->
+<!-- ====================================================================== -->
+<h2 id="producers-consumers-guarantees"><span class="level-tag level-2">Topics 5–10</span> Producers, Consumers, Partitioning &amp; Delivery Guarantees</h2>
+
+<h3>5. Producer Design</h3>
+<p>Tune Kafka producers deliberately for the durability-vs-throughput trade-off: set <code>acks=all</code> with <code>min.insync.replicas=2</code> (and replication factor 3) so acknowledged writes survive a broker crash; enable <code>enable.idempotence=true</code> so producer retries never create duplicate records inside a partition; batch efficiently with <code>linger.ms=5..20</code>, <code>batch.size=32768</code>, and <code>compression.type=lz4</code> or <code>zstd</code>.</p>
+
+<h3>6. Consumer Design</h3>
+<p>Consumers pull batches in a loop via <code>poll()</code>. Keep processing bounded so you never exceed <code>max.poll.interval.ms</code> (which triggers a costly rebalance!). Disable <code>enable.auto.commit</code> and commit offsets <strong>only after</strong> business state is safely persisted (manual commit).</p>
+
+<h3>7. Consumer Groups &amp; Rebalancing</h3>
+<p>Each partition in a topic is assigned to <strong>at most one consumer</strong> inside a given <strong>Consumer Group</strong>. If a topic has 6 partitions and your group has 3 instances, each handles 2 partitions. Scaling to 8 instances leaves 2 idle! Use <strong>CooperativeStickyAssignor</strong> instead of eager rebalancing so adding/restarting one pod does not pause the entire group (stop-the-world rebalance).</p>
+
+<h3>8–9. Partitioning Strategies &amp; Ordering Guarantees</h3>
+<p>Kafka routes keyed records via <code>murmur2(key) % numPartitions</code>. Setting the key to <code>orderId</code> guarantees that <code>OrderCreated → OrderPaid → OrderShipped</code> all land in the <strong>same partition</strong> and execute in order. Beware <strong>hot partitions</strong>: if a celebrity tenant generates 40% of all events, keying only by <code>tenantId</code> overloads one consumer. Mitigate with salted keys (when strict cross-subkey order isn't needed) or isolated dedicated topics.</p>
+
+<h3>10. Delivery Guarantees</h3>
+<ul>
+  <li><strong>At-Most-Once:</strong> Commit offset <em>before</em> processing. Zero duplicates, but crashes lose messages (acceptable for non-critical metrics).</li>
+  <li><strong>At-Least-Once:</strong> Commit offset <em>after</em> processing. Zero loss, but crashes before commit cause duplicates (the <strong>production default</strong> paired with idempotent consumers).</li>
+  <li><strong>Effectively-Once (Exact-Once Semantics):</strong> Kafka transactions cover <em>Kafka → Kafka</em> read-process-write atomic streams; across an external DB + Kafka, combine <strong>Outbox + Idempotent Inbox</strong>.</li>
+</ul>
+
+<!-- Inline SVG: Outbox -> Kafka -> Retry/DLQ -> Inbox -->
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 820 220" width="100%" style="max-width:820px; background:var(--bg-surface-2); border:1px solid var(--border); border-radius:12px; padding:8px;" role="img" aria-label="Reliable event pipeline with Outbox, Kafka, Retry Queue, DLQ, and Inbox">
+    <defs>
+      <marker id="arr-msg" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+    <text x="410" y="26" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">End-to-End Reliable Event Pipeline: Outbox → Broker → Retry/DLQ → Idempotent Inbox</text>
+
+    <rect x="20" y="55" width="140" height="80" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="90" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Order Service</text>
+    <text x="90" y="102" text-anchor="middle" fill="var(--text-muted)" font-size="10">1 DB Tx: orders +</text>
+    <text x="90" y="117" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">outbox_events</text>
+
+    <rect x="198" y="55" width="110" height="80" rx="8" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="2"/>
+    <text x="253" y="85" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">CDC / Relay</text>
+    <text x="253" y="104" text-anchor="middle" fill="var(--text-muted)" font-size="10">Debezium / Poller</text>
+    <text x="253" y="119" text-anchor="middle" fill="var(--accent-amber)" font-size="9.5">acks=all</text>
+
+    <rect x="346" y="45" width="135" height="100" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="413" y="68" text-anchor="middle" fill="var(--accent-cyan)" font-size="12" font-weight="700">Kafka Topic</text>
+    <rect x="362" y="78" width="103" height="16" rx="3" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="413" y="90" text-anchor="middle" fill="var(--text-muted)" font-size="9">Partition 0 (key)</text>
+    <rect x="362" y="98" width="103" height="16" rx="3" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="413" y="110" text-anchor="middle" fill="var(--text-muted)" font-size="9">Partition 1 (key)</text>
+    <rect x="362" y="118" width="103" height="16" rx="3" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="413" y="130" text-anchor="middle" fill="var(--text-muted)" font-size="9">Partition 2 (key)</text>
+
+    <rect x="520" y="55" width="145" height="80" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="592" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Payment Worker</text>
+    <text x="592" y="102" text-anchor="middle" fill="var(--text-muted)" font-size="10">1 DB Tx: charge +</text>
+    <text x="592" y="117" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">inbox_processed</text>
+
+    <rect x="520" y="158" width="115" height="44" rx="7" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="1.8"/>
+    <text x="577" y="177" text-anchor="middle" fill="var(--accent-amber)" font-size="10.5" font-weight="700">Retry Topics</text>
+    <text x="577" y="192" text-anchor="middle" fill="var(--text-muted)" font-size="9">10s → 1m → 5m</text>
+
+    <rect x="678" y="158" width="120" height="44" rx="7" fill="var(--bg-surface)" stroke="var(--accent-rose)" stroke-width="1.8"/>
+    <text x="738" y="177" text-anchor="middle" fill="var(--accent-rose)" font-size="10.5" font-weight="700">DLQ Topic</text>
+    <text x="738" y="192" text-anchor="middle" fill="var(--text-muted)" font-size="9">Alert + Replay</text>
+
+    <line x1="160" y1="95" x2="196" y2="95" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#arr-msg)"/>
+    <line x1="308" y1="95" x2="344" y2="95" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#arr-msg)"/>
+    <line x1="481" y1="95" x2="518" y2="95" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#arr-msg)"/>
+    <line x1="577" y1="135" x2="577" y2="156" stroke="var(--accent-amber)" stroke-width="1.8" marker-end="url(#arr-msg)"/>
+    <line x1="635" y1="180" x2="676" y2="180" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#arr-msg)"/>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 11-18: IDEMPOTENCY, RETRIES, DLQ, SCHEMAS, OUTBOX & INBOX -->
+<!-- ====================================================================== -->
+<h2 id="resilient-patterns"><span class="level-tag level-2">Topics 11–18</span> Idempotency, Retry/DLQ, Schemas, Outbox &amp; Inbox</h2>
+
+<h3>11. Idempotent Consumers</h3>
+<p>Every event carries a globally unique <code>eventId</code> (UUID). An <strong>idempotent consumer</strong> produces the exact same final state whether it processes an event once or ten times. Enforce idempotency via a database unique constraint (<code>inbox_events.event_id</code>), conditional status updates (<code>WHERE status = 'PENDING'</code>), or Redis <code>SET key value NX EX</code> deduplication locks for non-DB side effects like emails.</p>
+
+<h3>12–13. Non-Blocking Retry Queues &amp; Dead Letter Queues (DLQ)</h3>
+<p>Never sleep inside a Kafka consumer thread to wait for a retry—you block the whole partition and trigger a rebalance! Instead, use Spring Kafka's <code>@RetryableTopic</code> to route failed transient errors to tiered delay topics (<code>orders.retry-10s</code>, <code>orders.retry-1m</code>, <code>orders.retry-5m</code>). After max attempts (or immediately on non-retriable validation errors), forward the record with exception headers (stack trace, original topic/partition/offset, timestamp) to a <strong>Dead Letter Queue (<code>orders.dlt</code>)</strong> and fire an alert.</p>
+
+<h3>14. Delayed &amp; Scheduled Messaging</h3>
+<p>For use cases like "cancel unpaid order after 15 minutes", RabbitMQ offers TTL + dead-letter exchanges or the delayed-message plugin. In Kafka, either maintain a dedicated DB-backed scheduler polling due rows into a topic, or use a delayed-topic relay service that sleeps until <code>executeAt</code> before forwarding.</p>
+
+<h3>15. Event Schema Management &amp; Versioning</h3>
+<p>Unvalidated JSON drifts silently and breaks consumers. Use <strong>Apache Avro</strong> or <strong>Protobuf</strong> backed by a <strong>Schema Registry</strong> enforcing compatibility rules on every CI build:</p>
+<ul>
+  <li><strong>Backward compatible:</strong> New consumer reads old events (add optional fields with defaults; never delete required fields).</li>
+  <li><strong>Forward compatible:</strong> Old consumer reads new events (ignore unknown fields).</li>
+  <li><strong>Full compatible:</strong> Both backward and forward—recommended default for long-lived Kafka topics.</li>
+</ul>
+
+<h3>16. Choreography vs. Orchestration</h3>
+<p>In <strong>Choreography</strong>, services react directly to each other's events (loose coupling, great for 2–4 steps, hard to trace at 10+ steps). In <strong>Orchestration</strong>, a central workflow engine (e.g., Temporal, Camunda, or a dedicated Saga orchestrator) commands each step and handles compensations explicitly. See <a href="#/chapter/microservices/microservices-data-management">Module 7: Data Management</a> for full Saga deep dives.</p>
+
+<h3>17–18. Transactional Outbox &amp; Inbox Patterns</h3>
+<p>The <strong>Transactional Outbox</strong> solves the producer-side dual write: insert the domain entity and an <code>outbox_events</code> row inside the <em>same local ACID transaction</em>; a relay poller or <strong>Debezium CDC</strong> streams outbox rows to Kafka. The <strong>Inbox Pattern</strong> solves the consumer-side dual write: insert <code>eventId</code> into <code>inbox_events</code> (primary key) inside the <em>same transaction</em> as your domain update. A duplicate delivery hits a unique-constraint violation and is safely ignored.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 19-24: POISON, BACKPRESSURE, REPLAY & MONITORING -->
+<!-- ====================================================================== -->
+<h2 id="operations-reliability"><span class="level-tag level-3">Topics 19–24</span> Poison Messages, Backpressure, Replay &amp; Monitoring</h2>
+
+<ul>
+  <li><strong>19. Poison Messages:</strong> Malformed JSON or corrupt Avro bytes crash naive consumers in an infinite loop on the same offset. Wrap deserializers with Spring Kafka's <code>ErrorHandlingDeserializer</code> so bad payloads are immediately routed to the DLQ without stalling the partition.</li>
+  <li><strong>20. Backpressure:</strong> Kafka's pull model provides natural backpressure—slow consumers simply lag behind while brokers buffer safely on disk. Inside the worker, bound internal thread pools and use <code>pause()</code>/<code>resume()</code> on partitions if downstream DBs saturate.</li>
+  <li><strong>21. Event Replay &amp; Reprocessing:</strong> To rebuild a read model or recover from a bug, reset a consumer group's offset by timestamp (<code>kafka-consumer-groups --reset-offsets --to-datetime</code>) into a fresh group ID. Guard external side effects (emails, card charges) behind a <code>replayMode</code> flag so historical events never re-charge customers!</li>
+  <li><strong>22. Reliable Processing Checklist:</strong> <code>acks=all</code> + <code>min.insync.replicas=2</code> + Outbox + Schema Registry + manual commit + Inbox deduplication + retry topics + DLQ + graceful shutdown (drain in-flight batch on <code>SIGTERM</code>).</li>
+  <li><strong>23. Pipeline Monitoring:</strong> Track <strong>consumer lag</strong> (alerts on rising slope, not just a single spike), <strong>messages/sec</strong>, <strong>processing p99 latency</strong>, <strong>rebalance count</strong>, and <strong>DLQ depth</strong>. Propagate W3C <code>traceparent</code> inside Kafka message headers so OpenTelemetry traces link producer and consumer spans seamlessly.</li>
+  <li><strong>24. Production Readiness:</strong> Document topic ownership, retention, DLQ replay runbooks, and run regular chaos drills (kill a broker, stall a consumer, inject a poison message) before launch.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SPRING BOOT KAFKA + INBOX CODE EXAMPLE -->
+<!-- ====================================================================== -->
+<h2 id="spring-kafka-inbox"><span class="level-tag level-3">Java 17 Lab</span> Spring Boot Kafka Consumer with Idempotent Inbox &amp; Non-Blocking Retry</h2>
+
+<div class="code-block" data-lang="java">
+<pre><code>@Component
+public class OrderPlacedConsumer {
+
+    private final InboxRepository inboxRepo;
+    private final PaymentService paymentService;
+
+    public OrderPlacedConsumer(InboxRepository inboxRepo, PaymentService paymentService) {
+        this.inboxRepo = inboxRepo;
+        this.paymentService = paymentService;
+    }
+
+    @RetryableTopic(
+        attempts = "4",
+        backoff = @Backoff(delay = 10_000, multiplier = 3.0, maxDelay = 300_000),
+        dltTopicSuffix = ".dlt",
+        exclude = { IllegalArgumentException.class } // Route validation/poison errors straight to DLT
+    )
+    @KafkaListener(topics = "orders.placed", groupId = "payment-service")
+    @Transactional
+    public void onOrderPlaced(OrderPlacedEvent event,
+                              @Header(KafkaHeaders.RECEIVED_KEY) String orderId) {
+        // Inbox Pattern: atomic deduplication inside the SAME DB transaction as payment creation
+        int inserted = inboxRepo.insertIfAbsent(event.eventId(), "orders.placed", Instant.now());
+        if (inserted == 0) {
+            // Already processed on a previous delivery — safely acknowledge &amp; skip
+            return;
+        }
+
+        paymentService.authorizePayment(orderId, event.customerId(), event.amountCents());
+    }
+
+    @DltHandler
+    public void handleDeadLetter(OrderPlacedEvent event,
+                                 @Header(KafkaHeaders.EXCEPTION_MESSAGE) String error) {
+        // Persist alert record / increment Prometheus counter for operator triage &amp; replay
+        paymentService.recordDeadLetter(event.eventId(), error);
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="messaging-interviews"><span class="level-tag level-3">Interview Prep</span> Top 5 Message-Driven Microservices Q&amp;As</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <div class="accordion-header">1. How do you guarantee strict ordering for an order's lifecycle events in Kafka?</div>
+    <div class="accordion-body">
+      <p>Use <code>orderId</code> as the Kafka <strong>message key</strong> so every event for that order hashes to the same partition. Enable <code>enable.idempotence=true</code> on the producer to prevent reordering during network retries, and avoid parallel worker threads that process records from the same partition out of order.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">2. Why do you need BOTH Transactional Outbox and Idempotent Inbox?</div>
+    <div class="accordion-body">
+      <p>The <strong>Outbox</strong> protects the <em>producer side</em> so a committed database change never fails to publish its event (eliminating lost events). Because relays and networks provide at-least-once delivery, the <strong>Inbox</strong> protects the <em>consumer side</em> so duplicate deliveries never apply side effects twice.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">3. What happens if you run 12 consumers in a group subscribed to a topic with 6 partitions?</div>
+    <div class="accordion-body">
+      <p>Six consumers each receive one partition, and the other six remain <strong>completely idle</strong> because Kafka assigns each partition to at most one consumer per group. To increase consumer parallelism, you must increase the topic's partition count (or decouple slow I/O carefully while respecting key ordering).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">4. Why is sleeping inside a Kafka consumer for retries an anti-pattern?</div>
+    <div class="accordion-body">
+      <p>Blocking the poll thread freezes processing for every healthy message behind the failing record on that partition and risks exceeding <code>max.poll.interval.ms</code>, which kicks the consumer out of the group and causes a rebalance storm. Route failed messages to non-blocking <strong>retry topics</strong> instead.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">5. How do you handle a poison message that throws a JSON deserialization exception?</div>
+    <div class="accordion-body">
+      <p>Configure <code>ErrorHandlingDeserializer</code> around your JSON/Avro deserializer so corrupt bytes are captured as an exception header instead of crashing the poll loop. Immediately forward the record to the <strong>DLQ</strong>, alert on-call engineers, and continue advancing the partition offset for valid messages.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="messaging-quiz"><span class="level-tag level-1">Self-Check</span> Module 9 Quiz</h2>
+
+<div data-quiz-id="p8-messaging-quiz">
+  <script type="application/json">
+  {
+    "title": "Message-Driven Microservices Assessment",
+    "questions": [
+      {
+        "question": "In Apache Kafka, within what boundary is strict message ordering guaranteed?",
+        "options": [
+          "Across the entire Kafka cluster",
+          "Across all partitions of a topic",
+          "Within a single partition only",
+          "Only when auto-commit is enabled"
+        ],
+        "correct": 2,
+        "explanation": "Kafka only guarantees ordering inside a single partition. Partitioning by a domain key (e.g., orderId) keeps related events in order."
+      },
+      {
+        "question": "What problem does the Transactional Outbox pattern solve?",
+        "options": [
+          "Slow HTTP compression on edge proxies",
+          "The dual-write inconsistency between updating a database and publishing an event to a broker",
+          "Reducing Docker image size",
+          "Preventing poison messages during JSON parsing"
+        ],
+        "correct": 1,
+        "explanation": "Writing the domain row and outbox row inside one ACID transaction guarantees events are never lost or emitted for rolled-back transactions."
+      },
+      {
+        "question": "Which Schema Registry compatibility mode allows both new consumers to read old events AND old consumers to read new events?",
+        "options": [
+          "NONE",
+          "BACKWARD only",
+          "FORWARD only",
+          "FULL compatibility"
+        ],
+        "correct": 3,
+        "explanation": "FULL compatibility enforces both backward and forward compatibility, making rolling upgrades safe in both directions."
+      },
+      {
+        "question": "What happens when a single bad payload causes a Kafka consumer's deserializer to fail repeatedly on the same offset?",
+        "options": [
+          "Kafka automatically skips the message after 3 seconds",
+          "It becomes a poison message stalling the partition unless ErrorHandlingDeserializer routes it to a DLQ",
+          "RabbitMQ picks it up automatically",
+          "The consumer group shrinks to 0 permanently"
+        ],
+        "correct": 1,
+        "explanation": "Without ErrorHandlingDeserializer + DLQ routing, a poison message blocks offset advancement indefinitely on that partition."
+      },
+      {
+        "question": "A Kafka consumer commits its offset ONLY AFTER persisting the result inside an idempotent Inbox transaction. Which delivery semantic is this?",
+        "options": [
+          "At-most-once",
+          "At-least-once with idempotent deduplication (effectively-once business effect)",
+          "Best-effort broadcast",
+          "Synchronous two-phase commit"
+        ],
+        "correct": 1,
+        "explanation": "Committing after processing guarantees at-least-once delivery; pairing it with an atomic Inbox table deduplicates retries so the business effect happens exactly once."
+      }
+    ]
+  }
+  </script>
+</div>

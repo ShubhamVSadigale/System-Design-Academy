@@ -1,0 +1,1018 @@
+<div class="revision-only">
+  <div class="callout callout-tip">
+    <div class="callout-title">E-Commerce Microservices Platform — Quick Revision Cheat Sheet</div>
+    <ul>
+      <li><strong>8 Services:</strong> API Gateway, User, Product, Inventory, Cart, Order, Payment, and Notification — each independently deployable with its own datastore or cache.</li>
+      <li><strong>Traffic &amp; Edge:</strong> Spring Cloud Gateway handles JWT validation, correlation IDs, rate limiting, and service-discovery routing via Eureka (or Kubernetes DNS in cluster mode).</li>
+      <li><strong>Data Consistency:</strong> Database-per-Service eliminates shared-table coupling. Order checkout uses a <strong>Choreography/Orchestration Saga + Transactional Outbox</strong> over Kafka to avoid fragile 2PC locks.</li>
+      <li><strong>State &amp; Speed:</strong> Redis backs shopping carts (fast TTL hashes), JWT revocation/rate-limit counters, and hot product catalog reads.</li>
+      <li><strong>Observability:</strong> Micrometer Tracing + OpenTelemetry propagates W3C <code>traceparent</code> headers across REST and Kafka into Zipkin so one order ID traces end-to-end.</li>
+    </ul>
+  </div>
+</div>
+
+<p>This capstone project builds a production-style, <strong>8-service E-Commerce Microservices Platform</strong> using <strong>Java 17 LTS and Spring Boot 3.2</strong>. Rather than wiring everything into a single database, you will isolate bounded contexts, enforce stateless JWT authentication at the edge, coordinate checkout with a Kafka-backed <strong>Saga and Transactional Outbox</strong>, cache hot reads in Redis, and trace every request across service boundaries with OpenTelemetry and Zipkin.</p>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives</div>
+  <ul>
+    <li>Architect an 8-service e-commerce topology with <strong>Spring Cloud Gateway</strong>, service discovery (Eureka), and strict <strong>Database-per-Service</strong> isolation.</li>
+    <li>Implement stateless edge authentication with signed <strong>JWT tokens</strong> and propagate identity headers (<code>X-User-Id</code>, <code>X-User-Roles</code>) to downstream services.</li>
+    <li>Guarantee atomic event publishing during checkout using the <strong>Transactional Outbox Pattern</strong> paired with Apache Kafka.</li>
+    <li>Handle partial failures (out-of-stock or declined payment) cleanly via <strong>idempotent Saga compensations</strong> without distributed locks.</li>
+    <li>Run the full platform locally with a single <code>docker-compose.yml</code>, verify end-to-end order flows, and test Saga transitions with JUnit 5.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy: A Modern Department Store Fulfillment Center</div>
+  <p>Imagine an online order moving through specialized teams instead of one overwhelmed clerk. The <strong>front reception desk (API Gateway)</strong> checks your membership pass (JWT) and directs you. The <strong>catalog showroom (Product Service)</strong> keeps popular displays up front (Redis). When you check out, the <strong>Order Desk</strong> writes a carbon-copy slip (Outbox table) in the same drawer as your order receipt, then sends pneumatic-tube tickets (Kafka events) to the <strong>Warehouse (Inventory)</strong>, <strong>Cashier (Payment)</strong>, and <strong>Mailroom (Notification)</strong>. If your card declines, a cancellation ticket flows back so the warehouse returns the items to the shelf.</p>
+</div>
+
+<h2 id="ecommerce-architecture">1. System Architecture Diagram (8 Services)</h2>
+<p>Clients interact exclusively with <strong>Spring Cloud Gateway</strong>. Synchronous REST handles immediate reads/commands, while Apache Kafka decouples checkout side effects, payment processing, inventory reservation, and notifications.</p>
+
+<svg viewBox="0 0 880 430" width="100%" role="img" aria-label="8-service E-Commerce Microservices Architecture Diagram" style="background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: 12px; margin: 16px 0;">
+  <defs>
+    <marker id="p8ec-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+    </marker>
+    <marker id="p8ec-arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber)"/>
+    </marker>
+    <marker id="p8ec-arrow-muted" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"/>
+    </marker>
+  </defs>
+
+  <!-- Client -->
+  <rect x="20" y="102" width="100" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-primary)" stroke-width="1.8"/>
+  <text x="70" y="128" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Client App</text>
+  <text x="70" y="145" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Web / Mobile</text>
+
+  <!-- API Gateway -->
+  <rect x="155" y="88" width="136" height="86" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="223" y="114" text-anchor="middle" fill="var(--accent-cyan)" font-size="11" font-weight="700">1. API Gateway</text>
+  <text x="223" y="131" text-anchor="middle" fill="var(--text-primary)" font-size="9.5">Spring Cloud GW :8080</text>
+  <text x="223" y="147" text-anchor="middle" fill="var(--text-muted)" font-size="9">JWT, Rate Limit, Trace</text>
+  <text x="223" y="161" text-anchor="middle" fill="var(--text-muted)" font-size="9">lb:// Service Routing</text>
+
+  <line x1="120" y1="131" x2="153" y2="131" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#p8ec-arrow-cyan)"/>
+
+  <!-- Eureka Discovery -->
+  <rect x="155" y="18" width="136" height="44" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5" stroke-dasharray="4 3"/>
+  <text x="223" y="38" text-anchor="middle" fill="var(--accent-purple)" font-size="10.5" font-weight="700">Eureka Discovery</text>
+  <text x="223" y="52" text-anchor="middle" fill="var(--text-muted)" font-size="9">Registry :8761</text>
+  <line x1="223" y1="62" x2="223" y2="86" stroke="var(--text-muted)" stroke-width="1.3" stroke-dasharray="3 3" marker-end="url(#p8ec-arrow-muted)"/>
+
+  <!-- Service Row -->
+  <!-- 2. User -->
+  <rect x="340" y="20" width="122" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="401" y="42" text-anchor="middle" fill="var(--accent-emerald)" font-size="10.5" font-weight="700">2. User Service</text>
+  <text x="401" y="57" text-anchor="middle" fill="var(--text-muted)" font-size="9">:8081 | Postgres</text>
+  <text x="401" y="70" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Auth, JWT Issue</text>
+
+  <!-- 3. Product -->
+  <rect x="478" y="20" width="122" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="539" y="42" text-anchor="middle" fill="var(--accent-emerald)" font-size="10.5" font-weight="700">3. Product Service</text>
+  <text x="539" y="57" text-anchor="middle" fill="var(--text-muted)" font-size="9">:8082 | Postgres</text>
+  <text x="539" y="70" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Catalog + Redis</text>
+
+  <!-- 4. Cart -->
+  <rect x="616" y="20" width="122" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="677" y="42" text-anchor="middle" fill="var(--accent-emerald)" font-size="10.5" font-weight="700">4. Cart Service</text>
+  <text x="677" y="57" text-anchor="middle" fill="var(--text-muted)" font-size="9">:8084 | Redis Hash</text>
+  <text x="677" y="70" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">TTL Ephemeral Cart</text>
+
+  <!-- 5. Order -->
+  <rect x="340" y="114" width="144" height="70" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="412" y="138" text-anchor="middle" fill="var(--accent-cyan)" font-size="10.5" font-weight="700">5. Order Service</text>
+  <text x="412" y="153" text-anchor="middle" fill="var(--text-primary)" font-size="9">:8085 | order_db</text>
+  <text x="412" y="168" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Saga + Outbox Table</text>
+
+  <!-- 6. Inventory -->
+  <rect x="506" y="114" width="128" height="70" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.8"/>
+  <text x="570" y="138" text-anchor="middle" fill="var(--accent-rose)" font-size="10.5" font-weight="700">6. Inventory</text>
+  <text x="570" y="153" text-anchor="middle" fill="var(--text-primary)" font-size="9">:8083 | inv_db</text>
+  <text x="570" y="168" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Reserve / Release</text>
+
+  <!-- 7. Payment -->
+  <rect x="656" y="114" width="128" height="70" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.8"/>
+  <text x="720" y="138" text-anchor="middle" fill="var(--accent-amber)" font-size="10.5" font-weight="700">7. Payment</text>
+  <text x="720" y="153" text-anchor="middle" fill="var(--text-primary)" font-size="9">:8086 | pay_db</text>
+  <text x="720" y="168" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Idempotent Charge</text>
+
+  <!-- Gateway to services lines -->
+  <line x1="291" y1="108" x2="338" y2="49" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#p8ec-arrow-cyan)"/>
+  <line x1="291" y1="131" x2="338" y2="145" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#p8ec-arrow-cyan)"/>
+  <path d="M 291 100 L 315 100 L 315 90 L 539 90 L 539 80" fill="none" stroke="var(--accent-cyan)" stroke-width="1.2" marker-end="url(#p8ec-arrow-cyan)"/>
+  <path d="M 315 90 L 677 90 L 677 80" fill="none" stroke="var(--accent-cyan)" stroke-width="1.2" marker-end="url(#p8ec-arrow-cyan)"/>
+
+  <!-- Kafka Event Bus -->
+  <rect x="315" y="232" width="525" height="58" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="2"/>
+  <text x="577" y="255" text-anchor="middle" fill="var(--accent-amber)" font-size="11.5" font-weight="700">Apache Kafka Event Bus (KRaft :9092)</text>
+  <text x="577" y="274" text-anchor="middle" fill="var(--text-muted)" font-size="9.2">Topics: order.events  |  inventory.events  |  payment.events  |  notification.dlq</text>
+
+  <!-- Async Arrows to/from Kafka -->
+  <line x1="412" y1="184" x2="412" y2="230" stroke="var(--accent-amber)" stroke-width="1.8" marker-end="url(#p8ec-arrow-amber)"/>
+  <line x1="570" y1="184" x2="570" y2="230" stroke="var(--accent-amber)" stroke-width="1.8" marker-end="url(#p8ec-arrow-amber)"/>
+  <line x1="720" y1="184" x2="720" y2="230" stroke="var(--accent-amber)" stroke-width="1.8" marker-end="url(#p8ec-arrow-amber)"/>
+
+  <!-- 8. Notification -->
+  <rect x="506" y="330" width="166" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.8"/>
+  <text x="589" y="355" text-anchor="middle" fill="var(--accent-purple)" font-size="10.5" font-weight="700">8. Notification Service</text>
+  <text x="589" y="371" text-anchor="middle" fill="var(--text-primary)" font-size="9">:8087 | Email / SMS Log</text>
+  <text x="589" y="384" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">Kafka Consumer Group</text>
+  <line x1="589" y1="290" x2="589" y2="328" stroke="var(--accent-amber)" stroke-width="1.8" marker-end="url(#p8ec-arrow-amber)"/>
+
+  <!-- Shared Infra: Redis & Zipkin -->
+  <rect x="20" y="232" width="128" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"/>
+  <text x="84" y="255" text-anchor="middle" fill="var(--accent-rose)" font-size="10.5" font-weight="700">Redis 7 (:6379)</text>
+  <text x="84" y="272" text-anchor="middle" fill="var(--text-muted)" font-size="9">Cart, Cache, Limits</text>
+
+  <rect x="166" y="232" width="125" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+  <text x="228" y="255" text-anchor="middle" fill="var(--accent-purple)" font-size="10.5" font-weight="700">Zipkin (:9411)</text>
+  <text x="228" y="272" text-anchor="middle" fill="var(--text-muted)" font-size="9">OTel Trace UI</text>
+
+  <rect x="20" y="330" width="445" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+  <text x="242" y="354" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Database-per-Service Isolation (PostgreSQL 16)</text>
+  <text x="242" y="373" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">user_db  |  product_db  |  inventory_db  |  order_db (+ outbox_events)  |  payment_db</text>
+
+  <!-- Trace Legend -->
+  <text x="760" y="356" text-anchor="middle" fill="var(--text-muted)" font-size="9">Solid Cyan = Sync REST</text>
+  <text x="760" y="372" text-anchor="middle" fill="var(--accent-amber)" font-size="9">Solid Amber = Async Kafka</text>
+  <text x="760" y="388" text-anchor="middle" fill="var(--accent-purple)" font-size="9">Dashed = Discovery/Trace</text>
+</svg>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Service</th>
+        <th>Port</th>
+        <th>Datastore</th>
+        <th>Primary Responsibility</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td>1</td><td><strong>API Gateway</strong></td><td><code>8080</code></td><td>Redis (rate limit)</td><td>JWT validation, correlation IDs, route matching, edge throttling</td></tr>
+      <tr><td>2</td><td><strong>User Service</strong></td><td><code>8081</code></td><td><code>user_db</code> (Postgres)</td><td>Registration, BCrypt login, signed JWT issuance, profile lookup</td></tr>
+      <tr><td>3</td><td><strong>Product Service</strong></td><td><code>8082</code></td><td><code>product_db</code> + Redis</td><td>Catalog CRUD, category search, cache-aside hot SKU reads</td></tr>
+      <tr><td>4</td><td><strong>Inventory Service</strong></td><td><code>8083</code></td><td><code>inventory_db</code></td><td>Atomic stock reservations, release compensations, SKU availability</td></tr>
+      <tr><td>5</td><td><strong>Cart Service</strong></td><td><code>8084</code></td><td>Redis Hashes</td><td>Sub-10ms cart mutations with 7-day TTL per user</td></tr>
+      <tr><td>6</td><td><strong>Order Service</strong></td><td><code>8085</code></td><td><code>order_db</code> + Outbox</td><td>Order state machine, Saga coordinator, transactional outbox relay</td></tr>
+      <tr><td>7</td><td><strong>Payment Service</strong></td><td><code>8086</code></td><td><code>payment_db</code></td><td>Idempotent charging, refund compensation, gateway adapter</td></tr>
+      <tr><td>8</td><td><strong>Notification Service</strong></td><td><code>8087</code></td><td>Stateless consumer</td><td>Consumes order/payment events, renders templates, DLQ retries</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="ecommerce-folder-structure">2. Multi-Module Maven Folder Structure</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>Repository Layout</span>
+    <span class="code-lang">text</span>
+  </div>
+  <pre><code>ecommerce-microservices/
+├── pom.xml                          # Parent POM (Java 17, Spring Boot 3.2.5, Spring Cloud 2023.0.1)
+├── docker-compose.yml               # Full local stack: Postgres, Redis, Kafka, Zipkin, Eureka + 8 apps
+├── discovery-server/                # Eureka Server (:8761)
+├── common-events/                   # Shared immutable event records (OrderCreatedEvent, etc.)
+├── api-gateway/                     # Spring Cloud Gateway + JWT filter + Redis rate limiter
+├── user-service/                    # Auth &amp; JWT issuing service
+├── product-service/                 # Catalog + Redis cache-aside
+├── inventory-service/               # Stock reservation + compensating release
+├── cart-service/                    # Redis Hash shopping cart
+├── order-service/                   # Order Saga + Transactional Outbox publisher
+├── payment-service/                 # Idempotent payment processor
+└── notification-service/            # Kafka consumer + DLQ handler</code></pre>
+</div>
+
+<h2 id="ecommerce-config">3. Parent <code>pom.xml</code> &amp; Service Configuration</h2>
+<p>Pin Spring Boot <code>3.2.5</code> and Spring Cloud <code>2023.0.1</code> in the parent POM so every service shares compatible tracing, gateway, and Kafka dependencies.</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>pom.xml (Parent)</span>
+    <span class="code-lang">xml</span>
+  </div>
+  <pre><code>&lt;project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+         http://maven.apache.org/xsd/maven-4.0.0.xsd"&gt;
+  &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+
+  &lt;parent&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+    &lt;version&gt;3.2.5&lt;/version&gt;
+    &lt;relativePath/&gt;
+  &lt;/parent&gt;
+
+  &lt;groupId&gt;com.academy.ecommerce&lt;/groupId&gt;
+  &lt;artifactId&gt;ecommerce-microservices&lt;/artifactId&gt;
+  &lt;version&gt;1.0.0&lt;/version&gt;
+  &lt;packaging&gt;pom&lt;/packaging&gt;
+
+  &lt;modules&gt;
+    &lt;module&gt;common-events&lt;/module&gt;
+    &lt;module&gt;discovery-server&lt;/module&gt;
+    &lt;module&gt;api-gateway&lt;/module&gt;
+    &lt;module&gt;user-service&lt;/module&gt;
+    &lt;module&gt;product-service&lt;/module&gt;
+    &lt;module&gt;inventory-service&lt;/module&gt;
+    &lt;module&gt;cart-service&lt;/module&gt;
+    &lt;module&gt;order-service&lt;/module&gt;
+    &lt;module&gt;payment-service&lt;/module&gt;
+    &lt;module&gt;notification-service&lt;/module&gt;
+  &lt;/modules&gt;
+
+  &lt;properties&gt;
+    &lt;java.version&gt;17&lt;/java.version&gt;
+    &lt;spring-cloud.version&gt;2023.0.1&lt;/spring-cloud.version&gt;
+    &lt;jjwt.version&gt;0.12.5&lt;/jjwt.version&gt;
+  &lt;/properties&gt;
+
+  &lt;dependencyManagement&gt;
+    &lt;dependencies&gt;
+      &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.cloud&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-cloud-dependencies&lt;/artifactId&gt;
+        &lt;version&gt;${spring-cloud.version}&lt;/version&gt;
+        &lt;type&gt;pom&lt;/type&gt;
+        &lt;scope&gt;import&lt;/scope&gt;
+      &lt;/dependency&gt;
+      &lt;dependency&gt;
+        &lt;groupId&gt;io.micrometer&lt;/groupId&gt;
+        &lt;artifactId&gt;micrometer-tracing-bridge-otel&lt;/artifactId&gt;
+        &lt;version&gt;1.2.5&lt;/version&gt;
+      &lt;/dependency&gt;
+      &lt;dependency&gt;
+        &lt;groupId&gt;io.opentelemetry&lt;/groupId&gt;
+        &lt;artifactId&gt;opentelemetry-exporter-zipkin&lt;/artifactId&gt;
+        &lt;version&gt;1.36.0&lt;/version&gt;
+      &lt;/dependency&gt;
+    &lt;/dependencies&gt;
+  &lt;/dependencyManagement&gt;
+&lt;/project&gt;</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>api-gateway/src/main/resources/application.yml</span>
+    <span class="code-lang">yaml</span>
+  </div>
+  <pre><code>server:
+  port: 8080
+
+spring:
+  application:
+    name: api-gateway
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: 6379
+  cloud:
+    gateway:
+      discovery:
+        locator:
+          enabled: false
+      routes:
+        - id: user-service
+          uri: lb://USER-SERVICE
+          predicates:
+            - Path=/api/v1/auth/**,/api/v1/users/**
+        - id: product-service
+          uri: lb://PRODUCT-SERVICE
+          predicates:
+            - Path=/api/v1/products/**
+        - id: cart-service
+          uri: lb://CART-SERVICE
+          predicates:
+            - Path=/api/v1/cart/**
+          filters:
+            - JwtAuthFilter
+        - id: order-service
+          uri: lb://ORDER-SERVICE
+          predicates:
+            - Path=/api/v1/orders/**
+          filters:
+            - JwtAuthFilter
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 20
+                redis-rate-limiter.burstCapacity: 40
+        - id: inventory-service
+          uri: lb://INVENTORY-SERVICE
+          predicates:
+            - Path=/api/v1/inventory/**
+        - id: payment-service
+          uri: lb://PAYMENT-SERVICE
+          predicates:
+            - Path=/api/v1/payments/**
+
+app:
+  jwt:
+    secret: ${JWT_SECRET:change-me-to-a-32-byte-minimum-hmac-secret-key}
+
+eureka:
+  client:
+    service-url:
+      defaultZone: ${EUREKA_URL:http://localhost:8761/eureka}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus
+  tracing:
+    sampling:
+      probability: 1.0
+  zipkin:
+    tracing:
+      endpoint: ${ZIPKIN_URL:http://localhost:9411/api/v2/spans}</code></pre>
+</div>
+
+<h2 id="ecommerce-core-code">4. Core Java 17 / Spring Boot 3 Implementation</h2>
+
+<h3>4.1 Edge JWT Validation Filter (API Gateway)</h3>
+<p>The gateway verifies the HMAC-signed JWT once at the perimeter, attaches <code>X-User-Id</code> and <code>X-User-Roles</code> headers, and rejects tampered or expired tokens with <code>401 Unauthorized</code> before they consume downstream threads.</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>api-gateway/.../JwtAuthFilter.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.ecommerce.gateway.filter;
+
+import io.jsonwebtoken.Claims;
+import io.jsonwebtoken.JwtException;
+import io.jsonwebtoken.Jwts;
+import io.jsonwebtoken.security.Keys;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cloud.gateway.filter.GatewayFilter;
+import org.springframework.cloud.gateway.filter.factory.AbstractGatewayFilterFactory;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.stereotype.Component;
+import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Mono;
+
+import javax.crypto.SecretKey;
+import java.nio.charset.StandardCharsets;
+
+@Component
+public class JwtAuthFilter extends AbstractGatewayFilterFactory&lt;JwtAuthFilter.Config&gt; {
+
+    private final SecretKey signingKey;
+
+    public JwtAuthFilter(@Value("${app.jwt.secret}") String secret) {
+        super(Config.class);
+        this.signingKey = Keys.hmacShaKeyFor(secret.getBytes(StandardCharsets.UTF_8));
+    }
+
+    @Override
+    public GatewayFilter apply(Config config) {
+        return (exchange, chain) -&gt; {
+            String header = exchange.getRequest().getHeaders().getFirst(HttpHeaders.AUTHORIZATION);
+            if (header == null || !header.startsWith("Bearer ")) {
+                return unauthorized(exchange);
+            }
+            String token = header.substring(7);
+            try {
+                Claims claims = Jwts.parser()
+                        .verifyWith(signingKey)
+                        .build()
+                        .parseSignedClaims(token)
+                        .getPayload();
+
+                ServerHttpRequest mutated = exchange.getRequest().mutate()
+                        .header("X-User-Id", claims.getSubject())
+                        .header("X-User-Roles", String.valueOf(claims.get("roles", String.class)))
+                        .build();
+                return chain.filter(exchange.mutate().request(mutated).build());
+            } catch (JwtException ex) {
+                return unauthorized(exchange);
+            }
+        };
+    }
+
+    private Mono&lt;Void&gt; unauthorized(ServerWebExchange exchange) {
+        exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+        return exchange.getResponse().setComplete();
+    }
+
+    public static class Config {}
+}</code></pre>
+</div>
+
+<h3>4.2 Shared Immutable Event Contracts (<code>common-events</code>)</h3>
+<div class="code-block">
+  <div class="code-header">
+    <span>common-events/.../OrderEvents.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.ecommerce.events;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+public final class OrderEvents {
+    private OrderEvents() {}
+
+    public record OrderItemPayload(String sku, int quantity, BigDecimal unitPrice) {}
+
+    public record OrderCreatedEvent(
+            UUID eventId,
+            UUID orderId,
+            String userId,
+            List&lt;OrderItemPayload&gt; items,
+            BigDecimal totalAmount,
+            Instant occurredAt
+    ) {}
+
+    public record InventoryReservedEvent(UUID eventId, UUID orderId, boolean success, String reason) {}
+
+    public record PaymentProcessedEvent(UUID eventId, UUID orderId, String paymentRef, boolean success, String reason) {}
+
+    public record OrderStatusChangedEvent(UUID eventId, UUID orderId, String userId, String status, String reason) {}
+}</code></pre>
+</div>
+
+<h3>4.3 Order Service: Saga Coordinator + Transactional Outbox</h3>
+<p>To prevent the classic <em>dual-write bug</em> (saving the order to Postgres while failing to publish to Kafka), the Order Service writes both the <code>orders</code> row and the <code>outbox_events</code> row inside a single <code>@Transactional</code> boundary. A scheduled relay publishes pending rows to Kafka and marks them sent.</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>order-service/.../OrderSagaService.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.ecommerce.order.service;
+
+import com.academy.ecommerce.events.OrderEvents.*;
+import com.academy.ecommerce.order.domain.Order;
+import com.academy.ecommerce.order.domain.OrderStatus;
+import com.academy.ecommerce.order.domain.OutboxEvent;
+import com.academy.ecommerce.order.dto.CreateOrderRequest;
+import com.academy.ecommerce.order.repository.OrderRepository;
+import com.academy.ecommerce.order.repository.OutboxEventRepository;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.List;
+import java.util.UUID;
+
+@Service
+public class OrderSagaService {
+
+    private final OrderRepository orderRepo;
+    private final OutboxEventRepository outboxRepo;
+    private final KafkaTemplate&lt;String, String&gt; kafkaTemplate;
+    private final ObjectMapper objectMapper;
+
+    public OrderSagaService(OrderRepository orderRepo,
+                            OutboxEventRepository outboxRepo,
+                            KafkaTemplate&lt;String, String&gt; kafkaTemplate,
+                            ObjectMapper objectMapper) {
+        this.orderRepo = orderRepo;
+        this.outboxRepo = outboxRepo;
+        this.kafkaTemplate = kafkaTemplate;
+        this.objectMapper = objectMapper;
+    }
+
+    @Transactional
+    public Order createOrder(String userId, CreateOrderRequest req) {
+        BigDecimal total = req.items().stream()
+                .map(i -&gt; i.unitPrice().multiply(BigDecimal.valueOf(i.quantity())))
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+
+        Order order = Order.createPending(userId, req.items(), total, req.idempotencyKey());
+        Order saved = orderRepo.save(order);
+
+        OrderCreatedEvent event = new OrderCreatedEvent(
+                UUID.randomUUID(), saved.getId(), userId,
+                req.items(), total, Instant.now()
+        );
+        saveOutbox("order.events", saved.getId().toString(), "ORDER_CREATED", event);
+        return saved;
+    }
+
+    @KafkaListener(topics = "inventory.events", groupId = "order-saga-group")
+    @Transactional
+    public void onInventoryResult(String json) throws JsonProcessingException {
+        InventoryReservedEvent evt = objectMapper.readValue(json, InventoryReservedEvent.class);
+        Order order = orderRepo.findById(evt.orderId()).orElseThrow();
+        if (order.getStatus() != OrderStatus.PENDING) {
+            return; // Idempotent guard against duplicate Kafka delivery
+        }
+        if (evt.success()) {
+            order.setStatus(OrderStatus.INVENTORY_RESERVED);
+            saveOutbox("payment.commands", order.getId().toString(), "CHARGE_ORDER", order);
+        } else {
+            order.setStatus(OrderStatus.CANCELLED);
+            order.setFailureReason(evt.reason());
+            saveOutbox("order.events", order.getId().toString(), "ORDER_CANCELLED",
+                    new OrderStatusChangedEvent(UUID.randomUUID(), order.getId(), order.getUserId(), "CANCELLED", evt.reason()));
+        }
+        orderRepo.save(order);
+    }
+
+    @KafkaListener(topics = "payment.events", groupId = "order-saga-group")
+    @Transactional
+    public void onPaymentResult(String json) throws JsonProcessingException {
+        PaymentProcessedEvent evt = objectMapper.readValue(json, PaymentProcessedEvent.class);
+        Order order = orderRepo.findById(evt.orderId()).orElseThrow();
+        if (order.getStatus() != OrderStatus.INVENTORY_RESERVED) {
+            return;
+        }
+        if (evt.success()) {
+            order.setStatus(OrderStatus.CONFIRMED);
+            saveOutbox("order.events", order.getId().toString(), "ORDER_CONFIRMED",
+                    new OrderStatusChangedEvent(UUID.randomUUID(), order.getId(), order.getUserId(), "CONFIRMED", "Paid: " + evt.paymentRef()));
+        } else {
+            order.setStatus(OrderStatus.CANCELLED);
+            order.setFailureReason(evt.reason());
+            // Compensating command triggers Inventory Service stock release
+            saveOutbox("inventory.commands", order.getId().toString(), "RELEASE_STOCK", evt.orderId());
+            saveOutbox("order.events", order.getId().toString(), "ORDER_CANCELLED",
+                    new OrderStatusChangedEvent(UUID.randomUUID(), order.getId(), order.getUserId(), "CANCELLED", evt.reason()));
+        }
+        orderRepo.save(order);
+    }
+
+    @Scheduled(fixedDelay = 1000)
+    @Transactional
+    public void relayOutbox() {
+        List&lt;OutboxEvent&gt; pending = outboxRepo.findTop50ByPublishedFalseOrderByCreatedAtAsc();
+        for (OutboxEvent evt : pending) {
+            kafkaTemplate.send(evt.getTopic(), evt.getAggregateId(), evt.getPayload());
+            evt.markPublished();
+        }
+    }
+
+    private void saveOutbox(String topic, String key, String type, Object payload) {
+        try {
+            OutboxEvent row = new OutboxEvent(topic, key, type, objectMapper.writeValueAsString(payload));
+            outboxRepo.save(row);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize outbox payload", e);
+        }
+    }
+}</code></pre>
+</div>
+
+<h3>4.4 Inventory &amp; Payment Consumers (Idempotent Reserve / Compensate)</h3>
+<div class="code-block">
+  <div class="code-header">
+    <span>inventory-service/.../InventoryEventHandler.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.ecommerce.inventory.service;
+
+import com.academy.ecommerce.events.OrderEvents.InventoryReservedEvent;
+import com.academy.ecommerce.events.OrderEvents.OrderCreatedEvent;
+import com.academy.ecommerce.inventory.domain.InventoryItem;
+import com.academy.ecommerce.inventory.domain.StockReservation;
+import com.academy.ecommerce.inventory.repository.InventoryRepository;
+import com.academy.ecommerce.inventory.repository.ReservationRepository;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.UUID;
+
+@Service
+public class InventoryEventHandler {
+
+    private final InventoryRepository inventoryRepo;
+    private final ReservationRepository reservationRepo;
+    private final KafkaTemplate&lt;String, Object&gt; kafkaTemplate;
+    private final ObjectMapper mapper;
+
+    public InventoryEventHandler(InventoryRepository inventoryRepo,
+                                 ReservationRepository reservationRepo,
+                                 KafkaTemplate&lt;String, Object&gt; kafkaTemplate,
+                                 ObjectMapper mapper) {
+        this.inventoryRepo = inventoryRepo;
+        this.reservationRepo = reservationRepo;
+        this.kafkaTemplate = kafkaTemplate;
+        this.mapper = mapper;
+    }
+
+    @KafkaListener(topics = "order.events", groupId = "inventory-group")
+    @Transactional
+    public void reserveStock(String json) throws Exception {
+        if (!json.contains("\"items\"")) {
+            return; // Ignore non-OrderCreated status change events
+        }
+        OrderCreatedEvent evt = mapper.readValue(json, OrderCreatedEvent.class);
+        if (reservationRepo.existsByOrderId(evt.orderId())) {
+            return; // Idempotency guard
+        }
+
+        for (var item : evt.items()) {
+            InventoryItem stock = inventoryRepo.findBySkuForUpdate(item.sku())
+                    .orElse(null);
+            if (stock == null || stock.getAvailableQty() &lt; item.quantity()) {
+                kafkaTemplate.send("inventory.events", evt.orderId().toString(),
+                        new InventoryReservedEvent(UUID.randomUUID(), evt.orderId(), false,
+                                "Insufficient stock for SKU " + item.sku()));
+                return;
+            }
+            stock.reserve(item.quantity());
+            inventoryRepo.save(stock);
+            reservationRepo.save(new StockReservation(evt.orderId(), item.sku(), item.quantity()));
+        }
+
+        kafkaTemplate.send("inventory.events", evt.orderId().toString(),
+                new InventoryReservedEvent(UUID.randomUUID(), evt.orderId(), true, "RESERVED"));
+    }
+
+    @KafkaListener(topics = "inventory.commands", groupId = "inventory-group")
+    @Transactional
+    public void releaseStock(String orderIdJson) throws Exception {
+        UUID orderId = mapper.readValue(orderIdJson, UUID.class);
+        reservationRepo.findByOrderIdAndReleasedFalse(orderId).forEach(res -&gt; {
+            inventoryRepo.findBySkuForUpdate(res.getSku()).ifPresent(stock -&gt; {
+                stock.release(res.getQuantity());
+                inventoryRepo.save(stock);
+            });
+            res.markReleased();
+            reservationRepo.save(res);
+        });
+    }
+}</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>notification-service/.../NotificationListener.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.ecommerce.notification;
+
+import com.academy.ecommerce.events.OrderEvents.OrderStatusChangedEvent;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Service;
+
+@Service
+public class NotificationListener {
+
+    private static final Logger log = LoggerFactory.getLogger(NotificationListener.class);
+    private final ObjectMapper mapper;
+
+    public NotificationListener(ObjectMapper mapper) {
+        this.mapper = mapper;
+    }
+
+    @KafkaListener(topics = "order.events", groupId = "notification-group")
+    public void handleOrderNotification(String payload) throws Exception {
+        if (!payload.contains("\"status\"")) {
+            return;
+        }
+        OrderStatusChangedEvent event = mapper.readValue(payload, OrderStatusChangedEvent.class);
+        // Replace logger with SMTP / SES / Twilio provider adapter in production
+        log.info("Notify user={} order={} status={} reason={}",
+                event.userId(), event.orderId(), event.status(), event.reason());
+    }
+}</code></pre>
+</div>
+
+<h2 id="ecommerce-lifecycle">5. End-to-End Order Lifecycle Walkthrough</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Happy Path (Confirmed Order)</h3>
+    <ol>
+      <li><code>POST /api/v1/orders</code> hits <strong>API Gateway</strong>; JWT is verified and <code>X-User-Id</code> is injected.</li>
+      <li><strong>Order Service</strong> atomically saves <code>Order(PENDING)</code> + <code>OutboxEvent(ORDER_CREATED)</code> in <code>order_db</code>.</li>
+      <li>Outbox relay publishes to Kafka topic <code>order.events</code>.</li>
+      <li><strong>Inventory Service</strong> locks SKU rows (<code>SELECT ... FOR UPDATE</code>), decrements available qty, emits <code>InventoryReservedEvent(true)</code>.</li>
+      <li><strong>Order Service</strong> transitions order to <code>INVENTORY_RESERVED</code> and dispatches <code>CHARGE_ORDER</code>.</li>
+      <li><strong>Payment Service</strong> charges idempotently using <code>orderId</code> as key and emits <code>PaymentProcessedEvent(true)</code>.</li>
+      <li><strong>Order Service</strong> sets <code>CONFIRMED</code>; <strong>Notification Service</strong> emails the customer receipt.</li>
+    </ol>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Failure Path (Payment Declined Compensation)</h3>
+    <ol>
+      <li>Steps 1–4 succeed and stock is reserved for the order.</li>
+      <li><strong>Payment Service</strong> receives a decline from the card processor and emits <code>PaymentProcessedEvent(false, "INSUFFICIENT_FUNDS")</code>.</li>
+      <li><strong>Order Service</strong> transitions status to <code>CANCELLED</code> and writes two outbox entries: <code>RELEASE_STOCK</code> and <code>ORDER_CANCELLED</code>.</li>
+      <li><strong>Inventory Service</strong> consumes <code>inventory.commands</code>, marks the reservation released, and restores available quantity.</li>
+      <li><strong>Notification Service</strong> notifies the customer that payment failed and no charge occurred.</li>
+      <li>Because every consumer checks prior state/idempotency keys, Kafka retries never double-charge or double-restore stock.</li>
+    </ol>
+  </div>
+</div>
+
+<h2 id="ecommerce-docker-compose">6. Complete <code>docker-compose.yml</code></h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>docker-compose.yml</span>
+    <span class="code-lang">yaml</span>
+  </div>
+  <pre><code>services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: secret
+      POSTGRES_DB: order_db
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./infra/init-dbs.sql:/docker-entrypoint-initdb.d/init-dbs.sql
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+
+  kafka:
+    image: apache/kafka:3.7.0
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  zipkin:
+    image: openzipkin/zipkin:3
+    ports: ["9411:9411"]
+
+  discovery-server:
+    build: ./discovery-server
+    ports: ["8761:8761"]
+
+  api-gateway:
+    build: ./api-gateway
+    ports: ["8080:8080"]
+    environment:
+      EUREKA_URL: http://discovery-server:8761/eureka
+      REDIS_HOST: redis
+      ZIPKIN_URL: http://zipkin:9411/api/v2/spans
+    depends_on: [discovery-server, redis, zipkin]
+
+  user-service:
+    build: ./user-service
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/user_db
+      EUREKA_URL: http://discovery-server:8761/eureka
+    depends_on: [postgres, discovery-server]
+
+  product-service:
+    build: ./product-service
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/product_db
+      REDIS_HOST: redis
+      EUREKA_URL: http://discovery-server:8761/eureka
+    depends_on: [postgres, redis, discovery-server]
+
+  inventory-service:
+    build: ./inventory-service
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/inventory_db
+      KAFKA_BOOTSTRAP: kafka:9092
+      EUREKA_URL: http://discovery-server:8761/eureka
+    depends_on: [postgres, kafka, discovery-server]
+
+  cart-service:
+    build: ./cart-service
+    environment:
+      REDIS_HOST: redis
+      EUREKA_URL: http://discovery-server:8761/eureka
+    depends_on: [redis, discovery-server]
+
+  order-service:
+    build: ./order-service
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/order_db
+      KAFKA_BOOTSTRAP: kafka:9092
+      EUREKA_URL: http://discovery-server:8761/eureka
+      ZIPKIN_URL: http://zipkin:9411/api/v2/spans
+    depends_on: [postgres, kafka, discovery-server, zipkin]
+
+  payment-service:
+    build: ./payment-service
+    environment:
+      DB_URL: jdbc:postgresql://postgres:5432/payment_db
+      KAFKA_BOOTSTRAP: kafka:9092
+      EUREKA_URL: http://discovery-server:8761/eureka
+    depends_on: [postgres, kafka, discovery-server]
+
+  notification-service:
+    build: ./notification-service
+    environment:
+      KAFKA_BOOTSTRAP: kafka:9092
+      EUREKA_URL: http://discovery-server:8761/eureka
+    depends_on: [kafka, discovery-server]
+
+volumes:
+  pgdata:</code></pre>
+</div>
+
+<h2 id="ecommerce-api">7. REST API Reference &amp; Sample JSON</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Method</th><th>Endpoint (via Gateway :8080)</th><th>Auth</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>POST</code></td><td><code>/api/v1/auth/login</code></td><td>Public</td><td>Authenticate user and issue JWT</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/v1/products/{sku}</code></td><td>Public</td><td>Fetch catalog item (Redis cache-aside)</td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/v1/cart/items</code></td><td>JWT</td><td>Upsert item quantity in Redis cart hash</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/v1/orders</code></td><td>JWT</td><td>Create order &amp; start Saga (<code>202 Accepted</code>)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/v1/orders/{orderId}</code></td><td>JWT</td><td>Poll current Saga state (<code>PENDING</code> / <code>CONFIRMED</code> / <code>CANCELLED</code>)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>POST /api/v1/orders — Request &amp; Response</span>
+    <span class="code-lang">json</span>
+  </div>
+  <pre><code>// Request
+{
+  "idempotencyKey": "chk-8e1f4c2a-91d0",
+  "items": [
+    { "sku": "LAPTOP-PRO-16", "quantity": 1, "unitPrice": 1899.00 },
+    { "sku": "USB-C-HUB-7",   "quantity": 2, "unitPrice": 49.50 }
+  ]
+}
+
+// 202 Accepted Response
+{
+  "orderId": "c7a8d1f0-4c92-4e8e-b71d-08b22e3d9011",
+  "userId": "usr_42",
+  "status": "PENDING",
+  "totalAmount": 1998.00,
+  "createdAt": "2026-12-23T17:10:00Z"
+}</code></pre>
+</div>
+
+<h2 id="ecommerce-setup">8. Local Setup, Run &amp; Verification</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>Build, Launch &amp; Smoke Test</span>
+    <span class="code-lang">bash</span>
+  </div>
+  <pre><code># 1. Build all 10 Maven modules (skip tests during initial image build)
+mvn -T 1C clean package -DskipTests
+
+# 2. Boot infrastructure + all 8 microservices + Eureka + Zipkin
+docker compose up --build -d
+
+# 3. Verify Eureka registry and Gateway health
+curl http://localhost:8080/actuator/health
+# Open Zipkin UI at http://localhost:9411 to inspect distributed traces
+
+# 4. Run unit tests for Order Saga
+mvn test -pl order-service</code></pre>
+</div>
+
+<h2 id="ecommerce-tests">9. JUnit 5 Verification Test (Order Saga Compensation)</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>order-service/src/test/.../OrderSagaServiceTest.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.ecommerce.order.service;
+
+import com.academy.ecommerce.events.OrderEvents.PaymentProcessedEvent;
+import com.academy.ecommerce.order.domain.Order;
+import com.academy.ecommerce.order.domain.OrderStatus;
+import com.academy.ecommerce.order.domain.OutboxEvent;
+import com.academy.ecommerce.order.repository.OrderRepository;
+import com.academy.ecommerce.order.repository.OutboxEventRepository;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
+import org.mockito.InjectMocks;
+import org.mockito.Mock;
+import org.mockito.Spy;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.kafka.core.KafkaTemplate;
+
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class OrderSagaServiceTest {
+
+    @Mock OrderRepository orderRepo;
+    @Mock OutboxEventRepository outboxRepo;
+    @Mock KafkaTemplate&lt;String, String&gt; kafkaTemplate;
+    @Spy  ObjectMapper objectMapper = new ObjectMapper();
+    @InjectMocks OrderSagaService sagaService;
+
+    @Test
+    void paymentDeclineCancelsOrderAndSchedulesStockRelease() throws Exception {
+        UUID orderId = UUID.randomUUID();
+        Order order = new Order(orderId, "usr_42", OrderStatus.INVENTORY_RESERVED);
+        when(orderRepo.findById(orderId)).thenReturn(Optional.of(order));
+
+        PaymentProcessedEvent declined = new PaymentProcessedEvent(
+                UUID.randomUUID(), orderId, "pay_001", false, "INSUFFICIENT_FUNDS");
+
+        sagaService.onPaymentResult(objectMapper.writeValueAsString(declined));
+
+        assertEquals(OrderStatus.CANCELLED, order.getStatus());
+        assertEquals("INSUFFICIENT_FUNDS", order.getFailureReason());
+
+        ArgumentCaptor&lt;OutboxEvent&gt; captor = ArgumentCaptor.forClass(OutboxEvent.class);
+        verify(outboxRepo, times(2)).save(captor.capture());
+        List&lt;String&gt; topics = captor.getAllValues().stream().map(OutboxEvent::getTopic).toList();
+        assertEquals(List.of("inventory.commands", "order.events"), topics);
+    }
+}</code></pre>
+</div>
+
+<p>Explore the concepts behind this build in <a href="#/chapter/microservices/microservices-data-management">Microservices Data Management</a>, <a href="#/chapter/microservices/api-gateway-discovery">API Gateway &amp; Service Discovery</a>, and <a href="#/chapter/microservices/message-driven-microservices">Message-Driven Microservices</a>, or compare with the <a href="#/chapter/scalability/project-url-shortener">Scalable URL Shortener Project</a>.</p>
+
+<h2 id="ecommerce-faq">10. Architecture Q&amp;A</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why use the Transactional Outbox instead of calling kafkaTemplate.send() inside @Transactional?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>PostgreSQL and Kafka do not share an ACID transaction. Calling Kafka directly inside a database transaction can produce phantom events (Kafka succeeds, DB commit rolls back) or lost events (DB commits, broker crashes). Writing an <code>outbox_events</code> row inside the same DB transaction guarantees atomic persistence; a relay worker (or Debezium CDC) then publishes at-least-once.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does Kafka at-least-once delivery stay safe from duplicate stock deductions?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Every consumer enforces idempotency against its own local datastore. The Inventory Service checks <code>reservationRepo.existsByOrderId(orderId)</code> inside a transaction before decrementing SKU counts, and the Order Service guards state transitions (only advancing from <code>PENDING</code> to <code>INVENTORY_RESERVED</code>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When would you swap Eureka for Kubernetes DNS in production?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When deploying on Kubernetes, native <code>Service</code> objects and CoreDNS already provide pod discovery and load balancing. Removing Eureka cuts an extra control-plane component and avoids duplicate heartbeat traffic while keeping the exact same gateway route predicates pointed at <code>http://order-service:8085</code>.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="p8-project-ecommerce-platform">
+  <script type="application/json">
+    {
+      "title": "E-Commerce Microservices Platform Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why does OrderSagaService write OrderCreatedEvent to an outbox_events table instead of sending directly to Kafka inside createOrder()?",
+          "options": ["To reduce PostgreSQL disk usage", "To prevent dual-write inconsistency between the database commit and Kafka publish", "To bypass JWT authentication at the API gateway", "To enable synchronous HTTP 2-phase commits"],
+          "answer": 1,
+          "explanation": "PostgreSQL and Kafka cannot share a single ACID transaction. The Transactional Outbox guarantees that the order row and event record commit or roll back atomically."
+        },
+        {
+          "type": "Scenario",
+          "question": "Inventory has already reserved stock for Order #101, and Payment Service emits PaymentProcessedEvent(success=false). What should OrderSagaService do next?",
+          "options": ["Delete the order row silently", "Keep the order in INVENTORY_RESERVED forever", "Transition the order to CANCELLED and emit a RELEASE_STOCK compensating command", "Ask the API Gateway to roll back PostgreSQL"],
+          "answer": 2,
+          "explanation": "In a Saga, downstream failures are undone by explicit compensating commands—here releasing the reserved inventory and notifying the user."
+        },
+        {
+          "type": "True / False",
+          "question": "Validating JWTs inside Spring Cloud Gateway and forwarding X-User-Id prevents unauthorized requests from consuming downstream service threads.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True—terminating bad or expired tokens at the edge protects downstream microservices from wasted compute and database load."
+        }
+      ]
+    }
+  </script>
+</div>

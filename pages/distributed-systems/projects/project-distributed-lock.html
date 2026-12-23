@@ -1,0 +1,611 @@
+<!-- Phase 7 Project 5: Distributed Lock Service (Spring Boot 3 + Redis + Fencing Tokens) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#128274; Distributed Lock Service — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Coordinate mutually exclusive access to a shared resource across stateless nodes <em>without</em> allowing GC pauses or network delays to cause split-brain corrupt writes.</li>
+      <li><strong>Atomic Acquire:</strong> Redis <code>SET lock:{resource} {ownerToken} NX PX {ttlMs}</code> — single atomic command; never <code>SETNX</code> followed by <code>EXPIRE</code>.</li>
+      <li><strong>Safe Release:</strong> Atomic <strong>Lua compare-and-delete</strong> script checks <code>GET key == ownerToken</code> before calling <code>DEL key</code>, so an expired holder can never delete someone else's lock.</li>
+      <li><strong>Lease Renewal Guard:</strong> Background watchdog extends TTL only while the caller still owns the lock (<code>PEXPIRE</code> via Lua) and stops immediately on release or ownership loss.</li>
+      <li><strong>Fencing Token Defense:</strong> Every lock grant increments a monotonic counter (<code>INCR lock:fence:{resource}</code>). The downstream storage layer rejects any write whose token is &le; <code>lastSeenToken</code>, defeating zombie holders after GC pauses.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Build</div>
+  <p>By completing this Spring Boot 3 + Redis project, you will be able to:</p>
+  <ul>
+    <li>Implement atomic lease-based lock acquisition with <code>SET NX PX</code> and cryptographically unique owner tokens.</li>
+    <li>Write and execute Redis <strong>Lua scripts</strong> for race-free compare-and-delete unlock and conditional lease renewal.</li>
+    <li>Issue strictly monotonic <strong>fencing tokens</strong> using Redis <code>INCR</code> to protect downstream databases from stale writers.</li>
+    <li>Enforce storage-side fencing validation so a paused "zombie" client's delayed write is deterministically rejected.</li>
+    <li>Verify concurrency edge cases (contention, wrong-owner unlock, stale fencing token) using <strong>JUnit 5</strong>.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#128273; Real-World Analogy — The Bank Vault With Numbered Sign-In Tickets</div>
+  <p>Imagine a bank vault room where only one auditor may inspect the ledger at a time. Each auditor gets a timed passkey (<strong>Redis lease</strong>) with a personal badge ID (<strong>ownerToken</strong>) so nobody can accidentally cancel another auditor's pass. But what if Auditor A freezes mid-step (a <strong>JVM GC pause</strong>), their timer expires, and Auditor B enters with a new pass? When Auditor A wakes up, they still think they hold the vault! A <strong>fencing token</strong> solves this like a monotonically numbered ticket stamped on every write: the vault clerk tracks the highest ticket ever accepted (#42) and immediately turns away Auditor A's outdated ticket (#41).</p>
+</div>
+
+<h2 id="architecture"><span class="level-tag level-1">Level 1 – Architecture</span> Fencing Token Flow &amp; Zombie Defense</h2>
+
+<p>A distributed lock alone only gives <em>advisory</em> mutual exclusion in asynchronous networks because any client can suffer an arbitrary stop-the-world GC pause right after acquiring the lock. Combining a Redis lease with a storage-side fencing check guarantees correctness even when leases expire mid-flight.</p>
+
+<div class="diagram-container" style="margin:20px 0;">
+  <svg viewBox="0 0 860 305" width="100%" role="img" aria-label="Distributed Lock with Fencing Tokens Diagram" style="display:block; background:var(--bg-surface, #0f172a); border:1px solid var(--border, #334155); border-radius:12px;">
+    <defs>
+      <marker id="lockArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary, #94a3b8)"/>
+      </marker>
+    </defs>
+
+    <!-- Client A -->
+    <rect x="24" y="34" width="160" height="78" rx="10" fill="var(--bg-card, #1e293b)" stroke="#ef4444" stroke-width="1.8"/>
+    <text x="104" y="60" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="13" font-weight="600">Client A (GC Pause)</text>
+    <text x="104" y="80" text-anchor="middle" fill="#f59e0b" font-size="11">Token #33 &bull; Lease expired</text>
+    <text x="104" y="97" text-anchor="middle" fill="#ef4444" font-size="10">Wakes up late &amp; writes</text>
+
+    <!-- Client B -->
+    <rect x="24" y="182" width="160" height="78" rx="10" fill="var(--bg-card, #1e293b)" stroke="#10b981" stroke-width="1.8"/>
+    <text x="104" y="208" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="13" font-weight="600">Client B (Active)</text>
+    <text x="104" y="228" text-anchor="middle" fill="#10b981" font-size="11">Token #34 &bull; Holds lease</text>
+    <text x="104" y="245" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">Writes safely</text>
+
+    <!-- Lock Service -->
+    <rect x="255" y="75" width="175" height="145" rx="10" fill="var(--bg-card, #1e293b)" stroke="var(--accent, #6366f1)" stroke-width="1.8"/>
+    <text x="342" y="102" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="13" font-weight="600">Lock Service</text>
+    <text x="342" y="124" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">SET NX PX (Acquire)</text>
+    <text x="342" y="144" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">INCR (Fencing Token)</text>
+    <text x="342" y="164" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">Lua PEXPIRE (Renew)</text>
+    <text x="342" y="184" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">Lua Compare+DEL</text>
+
+    <!-- Redis -->
+    <rect x="495" y="34" width="150" height="90" rx="10" fill="var(--bg-card, #1e293b)" stroke="#38bdf8" stroke-width="1.8"/>
+    <text x="570" y="62" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="13" font-weight="600">Redis</text>
+    <text x="570" y="83" text-anchor="middle" fill="#38bdf8" font-size="11">lock:ledger &rarr; uuidB</text>
+    <text x="570" y="102" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">fence:ledger &rarr; 34</text>
+
+    <!-- Protected Storage -->
+    <rect x="495" y="168" width="335" height="104" rx="10" fill="var(--bg-card, #1e293b)" stroke="#10b981" stroke-width="1.8"/>
+    <text x="662" y="196" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="13" font-weight="600">Protected Storage (Fencing Guard)</text>
+    <text x="662" y="218" text-anchor="middle" fill="#10b981" font-size="11">IF incomingToken &gt; lastToken (34) &rarr; ACCEPT &amp; UPDATE</text>
+    <text x="662" y="240" text-anchor="middle" fill="#ef4444" font-size="11">Client A sends #33 &le; 34 &rarr; 409 CONFLICT (REJECTED)</text>
+
+    <!-- Arrows -->
+    <line x1="184" y1="88" x2="255" y2="120" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#lockArrow)"/>
+    <line x1="184" y1="210" x2="255" y2="175" stroke="#10b981" stroke-width="1.6" marker-end="url(#lockArrow)"/>
+    <line x1="430" y1="115" x2="495" y2="82" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#lockArrow)"/>
+    <line x1="184" y1="234" x2="495" y2="225" stroke="#10b981" stroke-width="1.8" marker-end="url(#lockArrow)"/>
+    <path d="M 184 52 C 320 5, 650 5, 662 168" fill="none" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="5 4" marker-end="url(#lockArrow)"/>
+    <text x="530" y="22" text-anchor="middle" fill="#ef4444" font-size="10">Delayed stale write (#33)</text>
+  </svg>
+</div>
+
+<h2 id="folder-structure"><span class="level-tag level-2">Level 2 – Project Layout</span> Folder Structure &amp; Configuration</h2>
+
+<pre class="code-block"><code class="language-text">distributed-lock-service/
+├── pom.xml
+├── src/main/resources/
+│   └── application.yml
+├── src/main/java/com/academy/lock/
+│   ├── DistributedLockApplication.java
+│   ├── model/
+│   │   ├── LockLease.java
+│   │   └── FencedWriteResult.java
+│   ├── service/
+│   │   ├── RedisDistributedLockService.java
+│   │   ├── LeaseRenewalGuard.java
+│   │   └── FencedStorageService.java
+│   └── api/
+│       └── DistributedLockController.java
+└── src/test/java/com/academy/lock/
+    └── DistributedLockServiceTest.java</code></pre>
+
+<h3 id="pom-xml"><code>pom.xml</code> (Key Dependencies)</h3>
+<pre class="code-block"><code class="language-xml">&lt;project xmlns="http://maven.apache.org/POM/4.0.0"&gt;
+  &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+  &lt;parent&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+    &lt;version&gt;3.3.2&lt;/version&gt;
+  &lt;/parent&gt;
+  &lt;groupId&gt;com.academy&lt;/groupId&gt;
+  &lt;artifactId&gt;distributed-lock-service&lt;/artifactId&gt;
+  &lt;version&gt;1.0.0&lt;/version&gt;
+  &lt;properties&gt;
+    &lt;java.version&gt;17&lt;/java.version&gt;
+  &lt;/properties&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-data-redis&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
+      &lt;scope&gt;test&lt;/scope&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/project&gt;</code></pre>
+
+<h3 id="application-yml"><code>application.yml</code></h3>
+<pre class="code-block"><code class="language-yaml">server:
+  port: 8085
+
+spring:
+  application:
+    name: distributed-lock-service
+  data:
+    redis:
+      host: localhost
+      port: 6379
+      timeout: 2s
+
+app:
+  lock:
+    default-ttl-ms: 15000
+    renew-interval-ms: 5000</code></pre>
+
+<h2 id="implementation"><span class="level-tag level-3">Level 3 – Java 17 Code</span> Complete Spring Boot Implementation</h2>
+
+<h3 id="models">1. Lease &amp; Fenced Write Models</h3>
+<pre class="code-block"><code class="language-java">package com.academy.lock.model;
+
+public record LockLease(
+    String resource,
+    String ownerToken,
+    long fencingToken,
+    long ttlMs
+) {}
+
+public record FencedWriteResult(
+    boolean accepted,
+    long currentFencingToken,
+    String message
+) {}</code></pre>
+
+<h3 id="lock-service">2. Redis Lock Service (<code>SET NX PX</code>, <code>INCR</code>, Lua Unlock &amp; Renew)</h3>
+<pre class="code-block"><code class="language-java">package com.academy.lock.service;
+
+import com.academy.lock.model.LockLease;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.stereotype.Service;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Optional;
+import java.util.UUID;
+
+@Service
+public class RedisDistributedLockService {
+
+    private static final String UNLOCK_LUA = """
+        if redis.call('GET', KEYS[1]) == ARGV[1] then
+            return redis.call('DEL', KEYS[1])
+        else
+            return 0
+        end
+        """;
+
+    private static final String RENEW_LUA = """
+        if redis.call('GET', KEYS[1]) == ARGV[1] then
+            return redis.call('PEXPIRE', KEYS[1], ARGV[2])
+        else
+            return 0
+        end
+        """;
+
+    private final StringRedisTemplate redis;
+    private final DefaultRedisScript&lt;Long&gt; unlockScript;
+    private final DefaultRedisScript&lt;Long&gt; renewScript;
+
+    public RedisDistributedLockService(StringRedisTemplate redis) {
+        this.redis = redis;
+        this.unlockScript = new DefaultRedisScript&lt;&gt;(UNLOCK_LUA, Long.class);
+        this.renewScript = new DefaultRedisScript&lt;&gt;(RENEW_LUA, Long.class);
+    }
+
+    public Optional&lt;LockLease&gt; tryAcquire(String resource, long ttlMs) {
+        String lockKey = lockKey(resource);
+        String ownerToken = UUID.randomUUID().toString();
+        Boolean acquired = redis.opsForValue()
+                .setIfAbsent(lockKey, ownerToken, Duration.ofMillis(ttlMs));
+
+        if (!Boolean.TRUE.equals(acquired)) {
+            return Optional.empty();
+        }
+
+        // Monotonically increasing fencing token for downstream stale-write defense
+        Long fence = redis.opsForValue().increment(fenceKey(resource));
+        long fencingToken = fence != null ? fence : 1L;
+        return Optional.of(new LockLease(resource, ownerToken, fencingToken, ttlMs));
+    }
+
+    public boolean renew(String resource, String ownerToken, long ttlMs) {
+        Long result = redis.execute(
+                renewScript,
+                List.of(lockKey(resource)),
+                ownerToken,
+                String.valueOf(ttlMs)
+        );
+        return Long.valueOf(1L).equals(result);
+    }
+
+    public boolean release(String resource, String ownerToken) {
+        Long result = redis.execute(
+                unlockScript,
+                List.of(lockKey(resource)),
+                ownerToken
+        );
+        return Long.valueOf(1L).equals(result);
+    }
+
+    private String lockKey(String resource) {
+        return "lock:" + resource;
+    }
+
+    private String fenceKey(String resource) {
+        return "lock:fence:" + resource;
+    }
+}</code></pre>
+
+<h3 id="renewal-guard">3. Lease Renewal Guard (Watchdog Pattern)</h3>
+<pre class="code-block"><code class="language-java">package com.academy.lock.service;
+
+import com.academy.lock.model.LockLease;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+import java.util.concurrent.*;
+
+@Component
+public class LeaseRenewalGuard {
+    private static final Logger log = LoggerFactory.getLogger(LeaseRenewalGuard.class);
+
+    private final RedisDistributedLockService lockService;
+    private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -&gt; {
+        Thread t = new Thread(r, "lock-lease-watchdog");
+        t.setDaemon(true);
+        return t;
+    });
+
+    public LeaseRenewalGuard(RedisDistributedLockService lockService) {
+        this.lockService = lockService;
+    }
+
+    public AutoCloseable startRenewal(LockLease lease, long renewIntervalMs) {
+        ScheduledFuture&lt;?&gt; future = scheduler.scheduleAtFixedRate(() -&gt; {
+            boolean renewed = lockService.renew(lease.resource(), lease.ownerToken(), lease.ttlMs());
+            if (!renewed) {
+                log.warn("Lost ownership of lock={} token={}; halting renewal",
+                        lease.resource(), lease.fencingToken());
+            }
+        }, renewIntervalMs, renewIntervalMs, TimeUnit.MILLISECONDS);
+
+        return () -&gt; {
+            future.cancel(false);
+            lockService.release(lease.resource(), lease.ownerToken());
+        };
+    }
+}</code></pre>
+
+<h3 id="fenced-storage">4. Storage-Side Fencing Check</h3>
+<pre class="code-block"><code class="language-java">package com.academy.lock.service;
+
+import com.academy.lock.model.FencedWriteResult;
+import org.springframework.stereotype.Service;
+
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
+
+@Service
+public class FencedStorageService {
+    private record VersionedRecord(long lastToken, String value) {}
+
+    private final Map&lt;String, AtomicReference&lt;VersionedRecord&gt;&gt; store = new ConcurrentHashMap&lt;&gt;();
+
+    /**
+     * Atomically rejects any write whose fencing token is not strictly greater
+     * than the highest token already accepted for this resource.
+     */
+    public FencedWriteResult writeWithFence(String resource, long fencingToken, String payload) {
+        AtomicReference&lt;VersionedRecord&gt; slot = store.computeIfAbsent(
+                resource, k -&gt; new AtomicReference&lt;&gt;(new VersionedRecord(0L, "")));
+
+        while (true) {
+            VersionedRecord current = slot.get();
+            if (fencingToken &lt;= current.lastToken()) {
+                return new FencedWriteResult(
+                        false,
+                        current.lastToken(),
+                        "Stale fencing token " + fencingToken + " rejected (latest=" + current.lastToken() + ")"
+                );
+            }
+            var next = new VersionedRecord(fencingToken, payload);
+            if (slot.compareAndSet(current, next)) {
+                return new FencedWriteResult(true, fencingToken, "Write accepted");
+            }
+        }
+    }
+}</code></pre>
+
+<h3 id="controller">5. REST API Controller</h3>
+<pre class="code-block"><code class="language-java">package com.academy.lock.api;
+
+import com.academy.lock.model.FencedWriteResult;
+import com.academy.lock.model.LockLease;
+import com.academy.lock.service.FencedStorageService;
+import com.academy.lock.service.RedisDistributedLockService;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.Min;
+import jakarta.validation.constraints.NotBlank;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.Map;
+
+record AcquireRequest(@NotBlank String resource, @Min(1000) long ttlMs) {}
+record ReleaseRequest(@NotBlank String resource, @NotBlank String ownerToken) {}
+record FencedWriteRequest(@NotBlank String resource, @Min(1) long fencingToken, @NotBlank String payload) {}
+
+@RestController
+@RequestMapping("/api/v1/locks")
+public class DistributedLockController {
+
+    private final RedisDistributedLockService lockService;
+    private final FencedStorageService storageService;
+
+    public DistributedLockController(
+            RedisDistributedLockService lockService,
+            FencedStorageService storageService) {
+        this.lockService = lockService;
+        this.storageService = storageService;
+    }
+
+    @PostMapping("/acquire")
+    public ResponseEntity&lt;?&gt; acquire(@Valid @RequestBody AcquireRequest req) {
+        return lockService.tryAcquire(req.resource(), req.ttlMs())
+                .&lt;ResponseEntity&lt;?&gt;&gt;map(ResponseEntity::ok)
+                .orElseGet(() -&gt; ResponseEntity.status(HttpStatus.CONFLICT)
+                        .body(Map.of("error", "Lock already held for " + req.resource())));
+    }
+
+    @PostMapping("/release")
+    public ResponseEntity&lt;Map&lt;String, Object&gt;&gt; release(@Valid @RequestBody ReleaseRequest req) {
+        boolean released = lockService.release(req.resource(), req.ownerToken());
+        HttpStatus status = released ? HttpStatus.OK : HttpStatus.CONFLICT;
+        return ResponseEntity.status(status).body(Map.of("released", released));
+    }
+
+    @PostMapping("/fenced-write")
+    public ResponseEntity&lt;FencedWriteResult&gt; write(@Valid @RequestBody FencedWriteRequest req) {
+        FencedWriteResult result = storageService.writeWithFence(
+                req.resource(), req.fencingToken(), req.payload());
+        HttpStatus status = result.accepted() ? HttpStatus.OK : HttpStatus.CONFLICT;
+        return ResponseEntity.status(status).body(result);
+    }
+}</code></pre>
+
+<h2 id="api-docs"><span class="level-tag level-4">Level 4 – API &amp; Setup</span> API Contract, Sample JSON &amp; Running Locally</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Method</th>
+        <th>Endpoint</th>
+        <th>Success / Conflict</th>
+        <th>Purpose</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>POST</code></td>
+        <td><code>/api/v1/locks/acquire</code></td>
+        <td><code>200 OK / 409</code></td>
+        <td>Atomically acquires lease via <code>SET NX PX</code> and returns monotonic <code>fencingToken</code>.</td>
+      </tr>
+      <tr>
+        <td><code>POST</code></td>
+        <td><code>/api/v1/locks/release</code></td>
+        <td><code>200 OK / 409</code></td>
+        <td>Runs Lua compare-and-delete using <code>ownerToken</code>. Returns <code>409</code> if expired or stolen.</td>
+      </tr>
+      <tr>
+        <td><code>POST</code></td>
+        <td><code>/api/v1/locks/fenced-write</code></td>
+        <td><code>200 OK / 409</code></td>
+        <td>Validates <code>fencingToken &gt; lastToken</code> before committing write.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre class="code-block"><code class="language-json">// 1) Acquire response (200 OK)
+{
+  "resource": "ledger:settlement-2026-12",
+  "ownerToken": "a1b2c3d4-9f8e-4c7b-9a21-0123456789ab",
+  "fencingToken": 34,
+  "ttlMs": 15000
+}
+
+// 2) Stale client write (409 Conflict)
+{
+  "accepted": false,
+  "currentFencingToken": 34,
+  "message": "Stale fencing token 33 rejected (latest=34)"
+}</code></pre>
+
+<h3 id="setup">Quick Local Setup</h3>
+<ol>
+  <li>Start Redis locally on <code>localhost:6379</code> (e.g., <code>docker run -p 6379:6379 redis:7</code>).</li>
+  <li>Run <code>mvn test</code> to validate lock acquisition, Lua ownership checks, and stale-token rejection.</li>
+  <li>Start the app with <code>mvn spring-boot:run</code>, call <code>/acquire</code> twice for the same resource to see <code>200</code> then <code>409 Conflict</code>, and test <code>/fenced-write</code> with descending tokens.</li>
+</ol>
+
+<h3 id="flow-walkthrough">Step-by-Step Execution Flow</h3>
+<ol>
+  <li><strong>Acquire:</strong> <code>SET lock:resource uuid NX PX ttl</code> grants exclusivity atomically. Only the winner runs <code>INCR lock:fence:resource</code> to obtain a strictly higher fencing token.</li>
+  <li><strong>Renew:</strong> During long critical sections, <code>LeaseRenewalGuard</code> refreshes TTL every <code>ttl/3</code> via Lua compare-and-<code>PEXPIRE</code>.</li>
+  <li><strong>Guard Storage:</strong> Even if a GC pause expires the lease and Client B acquires token <code>#34</code>, Client A's delayed write with <code>#33</code> fails the CAS check in <code>FencedStorageService</code>.</li>
+  <li><strong>Release:</strong> On exit, <code>AutoCloseable</code> cancels the watchdog and runs Lua compare-and-delete so only the true owner removes the key.</li>
+</ol>
+
+<h2 id="testing"><span class="level-tag level-4">Level 4 – Verification</span> JUnit 5 Unit Test Suite</h2>
+
+<pre class="code-block"><code class="language-java">package com.academy.lock;
+
+import com.academy.lock.service.FencedStorageService;
+import com.academy.lock.service.RedisDistributedLockService;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.data.redis.core.script.RedisScript;
+
+import java.time.Duration;
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.*;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class DistributedLockServiceTest {
+
+    @Mock private StringRedisTemplate redis;
+    @Mock private ValueOperations&lt;String, String&gt; valueOps;
+
+    @Test
+    void acquiresLockAndIssuesMonotonicFencingToken() {
+        when(redis.opsForValue()).thenReturn(valueOps);
+        when(valueOps.setIfAbsent(eq("lock:job-1"), anyString(), eq(Duration.ofMillis(10000))))
+                .thenReturn(true);
+        when(valueOps.increment("lock:fence:job-1")).thenReturn(34L);
+
+        var service = new RedisDistributedLockService(redis);
+        var lease = service.tryAcquire("job-1", 10000);
+
+        assertTrue(lease.isPresent());
+        assertEquals(34L, lease.get().fencingToken());
+    }
+
+    @Test
+    void rejectsWrongOwnerOnLuaRelease() {
+        when(redis.execute(any(RedisScript.class), eq(List.of("lock:job-1")), eq("stale-uuid")))
+                .thenReturn(0L);
+
+        var service = new RedisDistributedLockService(redis);
+        assertFalse(service.release("job-1", "stale-uuid"));
+    }
+
+    @Test
+    void fencedStorageRejectsStaleZombieWrite() {
+        var storage = new FencedStorageService();
+
+        var first = storage.writeWithFence("ledger", 34L, "commit-B");
+        var stale = storage.writeWithFence("ledger", 33L, "zombie-A");
+
+        assertTrue(first.accepted());
+        assertFalse(stale.accepted());
+        assertEquals(34L, stale.currentFencingToken());
+    }
+}</code></pre>
+
+<h2 id="interview-qa"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is a simple Redis DEL unsafe for releasing a distributed lock?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If Client A stalls past its TTL, Redis auto-expires the key and Client B acquires the lock. When Client A resumes and runs plain <code>DEL</code>, it wipes out <strong>Client B's</strong> active lock! A Lua compare-and-delete script makes checking the owner token and deleting atomic.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why do we still need fencing tokens if we already have LeaseRenewalGuard?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The watchdog thread lives inside the same JVM as the worker. During a full stop-the-world GC pause, the watchdog pauses too, so it cannot renew the lease before Redis expires it. Storage-side fencing tokens remain the ultimate correctness barrier.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. When should you prefer ZooKeeper/etcd over Redis for distributed locking?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>For <strong>correctness-critical leader election</strong> where asynchronous Redis replication could lose an acknowledged lock on failover, use a CP consensus system like ZooKeeper or etcd (Raft). Redis excels for high-throughput, efficiency-oriented locks paired with fencing tokens.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="ds-project-lock">
+  <script type="application/json">
+    {
+      "title": "Project 5: Distributed Lock Service Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which combination guarantees atomic lock acquisition with expiration in Redis?",
+          "options": [
+            "SETNX followed by EXPIRE",
+            "SET key token NX PX ttlMs",
+            "GET followed by SETEX",
+            "INCR followed by EXPIRE"
+          ],
+          "answer": 1,
+          "explanation": "SET key token NX PX ttlMs checks existence, sets the owner token, and attaches a millisecond TTL in a single atomic operation."
+        },
+        {
+          "type": "MCQ",
+          "question": "Storage already accepted fencing token 34. Client A wakes from a GC pause and sends a write with token 33. What must storage do?",
+          "options": [
+            "Overwrite the value and decrement the counter to 33.",
+            "Reject the write with 409 Conflict because 33 <= 34.",
+            "Queue the write behind token 34.",
+            "Extend Client A's Redis TTL."
+          ],
+          "answer": 1,
+          "explanation": "Fencing checks enforce strictly monotonic token progression, so any write with token <= lastAcceptedToken is deterministically rejected."
+        },
+        {
+          "type": "True / False",
+          "question": "Running a background watchdog thread in the same JVM guarantees a lock lease can never expire during a GC pause.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. A stop-the-world GC pause freezes the watchdog thread alongside application threads, which is why storage-side fencing tokens are mandatory for safety."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Related Chapters</h2>
+<div class="card">
+  <ul>
+    <li><a href="#/chapter/distributed-systems/coordination-locking">Module 7: Distributed Coordination &amp; Locking</a> &middot; <a href="#/chapter/distributed-systems/consensus-leader-election">Module 5: Consensus &amp; Leader Election</a></li>
+    <li><a href="#/chapter/distributed-systems/project-distributed-notification">&larr; Project 4: Distributed Notification System</a> &middot; <a href="#/chapter/distributed-systems/ds-interview-100">100+ Distributed Systems Q&amp;As &rarr;</a></li>
+  </ul>
+</div>

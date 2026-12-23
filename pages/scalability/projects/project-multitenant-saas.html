@@ -1,0 +1,604 @@
+<div class="revision-only">
+  <div class="callout callout-tip">
+    <div class="callout-title">Project 4 Rapid Cheat Sheet — Multi-Tenant SaaS Backend</div>
+    <ul>
+      <li><strong>Tenant Resolution:</strong> Extract <code>X-Tenant-Id</code> or JWT <code>tenant_id</code> claim in a servlet filter, bind to <code>ThreadLocal</code> via <code>TenantContext</code>, and <strong>always clear in <code>finally</code></strong>.</li>
+      <li><strong>3 Isolation Strategies:</strong> Shared DB + <code>tenant_id</code> column (cheapest, highest density), Schema-per-Tenant (balanced), Database-per-Tenant (strongest compliance &amp; blast-radius isolation).</li>
+      <li><strong>RBAC:</strong> Enforce tenant-scoped roles (<code>TENANT_ADMIN</code>, <code>MANAGER</code>, <code>VIEWER</code>) with Spring Security <code>@PreAuthorize</code> — never trust client-sent role headers.</li>
+      <li><strong>Noisy-Neighbor Protection:</strong> Per-tenant sliding-window / token-bucket rate limits in Redis keyed by <code>ratelimit:{tenantId}</code>, tuned by subscription tier (FREE / PRO / ENTERPRISE).</li>
+      <li><strong>Compliance:</strong> Immutable append-only <code>audit_logs</code> recording actor, tenant, action, resource ID, IP, and timestamp.</li>
+    </ul>
+  </div>
+</div>
+
+<p>In <strong>Project 4: Multi-Tenant SaaS Backend</strong>, you will engineer a secure B2B platform where hundreds or thousands of customer organizations (<em>tenants</em>) share one Spring Boot application safely. You will implement tenant context propagation, compare the three classic database isolation models, enforce Role-Based Access Control (RBAC), load tenant-specific feature flags/configs, apply Redis-backed per-tenant rate limiting, and capture immutable audit logs.</p>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives</div>
+  <ul>
+    <li>Propagate tenant identity safely across HTTP filters, services, and repositories using a leak-proof <code>TenantContext</code>.</li>
+    <li>Trade off <strong>Shared DB (Discriminator Column)</strong>, <strong>Separate Schema</strong>, and <strong>Separate Database</strong> isolation models for cost, security, and ops overhead.</li>
+    <li>Implement dynamic JDBC routing with Spring's <code>AbstractRoutingDataSource</code> for enterprise tenants.</li>
+    <li>Protect against noisy neighbors using tiered per-tenant Redis rate limiting and tenant-specific configuration.</li>
+    <li>Enforce RBAC with Spring Security and record tamper-evident audit trails for every state-changing action.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy: Apartment Buildings vs. Private Villas</div>
+  <p><strong>Shared DB (row-level <code>tenant_id</code>)</strong> is an apartment building where every resident shares utilities and security guards check unit numbers on every door. <strong>Schema-per-Tenant</strong> is a row of townhouses sharing land and plumbing but with completely separate interiors. <strong>Database-per-Tenant</strong> is a gated estate of private villas — expensive to maintain, yet a plumbing leak or subpoena at one villa never touches the neighbors.</p>
+</div>
+
+<h2 id="p4-isolation">1. Comparing Multi-Tenant Data Isolation Strategies</h2>
+<svg viewBox="0 0 840 240" width="100%" role="img" aria-label="Three Multi-Tenant Database Isolation Strategies" style="background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: 12px; margin: 16px 0;">
+  <!-- Strategy 1 -->
+  <rect x="20" y="20" width="250" height="200" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="145" y="46" text-anchor="middle" fill="var(--accent-cyan)" font-size="11.5" font-weight="700">1. SHARED DB + TENANT_ID</text>
+  <rect x="44" y="64" width="202" height="106" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.5"/>
+  <text x="145" y="84" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Single PostgreSQL DB</text>
+  <rect x="58" y="96" width="174" height="20" rx="4" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1"/>
+  <text x="145" y="110" text-anchor="middle" fill="var(--text-muted)" font-size="9">tenant_id = 'acme' | row 1</text>
+  <rect x="58" y="120" width="174" height="20" rx="4" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1"/>
+  <text x="145" y="134" text-anchor="middle" fill="var(--text-muted)" font-size="9">tenant_id = 'globex' | row 2</text>
+  <rect x="58" y="144" width="174" height="20" rx="4" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1"/>
+  <text x="145" y="158" text-anchor="middle" fill="var(--text-muted)" font-size="9">tenant_id = 'initech' | row 3</text>
+  <text x="145" y="194" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Lowest Cost • Highest Density</text>
+
+  <!-- Strategy 2 -->
+  <rect x="295" y="20" width="250" height="200" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="2"/>
+  <text x="420" y="46" text-anchor="middle" fill="var(--accent-purple)" font-size="11.5" font-weight="700">2. SCHEMA-PER-TENANT</text>
+  <rect x="319" y="64" width="202" height="106" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.5"/>
+  <text x="420" y="84" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Single DB, Separate Schemas</text>
+  <rect x="332" y="98" width="54" height="58" rx="5" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+  <text x="359" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="9">acme</text>
+  <rect x="393" y="98" width="54" height="58" rx="5" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+  <text x="420" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="9">globex</text>
+  <rect x="454" y="98" width="54" height="58" rx="5" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+  <text x="481" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="9">initech</text>
+  <text x="420" y="194" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Balanced Isolation • Per-Schema Backup</text>
+
+  <!-- Strategy 3 -->
+  <rect x="570" y="20" width="250" height="200" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2"/>
+  <text x="695" y="46" text-anchor="middle" fill="var(--accent-emerald)" font-size="11.5" font-weight="700">3. DATABASE-PER-TENANT</text>
+  <rect x="594" y="76" width="60" height="86" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="624" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-weight="600">DB</text>
+  <text x="624" y="130" text-anchor="middle" fill="var(--text-muted)" font-size="9">acme</text>
+  <rect x="665" y="76" width="60" height="86" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="2"/>
+  <text x="695" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-weight="600">DB</text>
+  <text x="695" y="130" text-anchor="middle" fill="var(--text-muted)" font-size="9">globex</text>
+  <rect x="736" y="76" width="60" height="86" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2"/>
+  <text x="766" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-weight="600">DB</text>
+  <text x="766" y="130" text-anchor="middle" fill="var(--text-muted)" font-size="9">initech</text>
+  <text x="695" y="194" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Strongest Isolation • Compliance Ready</text>
+</svg>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Dimension</th><th>Shared DB (<code>tenant_id</code>)</th><th>Schema-per-Tenant</th><th>Database-per-Tenant</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Data Isolation</strong></td><td>Logical (app + optional Postgres RLS)</td><td>Schema boundary</td><td>Physical / instance boundary</td></tr>
+      <tr><td><strong>Cost per Tenant</strong></td><td>Very low</td><td>Medium</td><td>High (dedicated pools &amp; instances)</td></tr>
+      <tr><td><strong>Schema Migrations</strong></td><td>Single Flyway run</td><td>Loop over N schemas</td><td>Orchestrate across N databases</td></tr>
+      <tr><td><strong>Noisy-Neighbor Risk</strong></td><td>High (shared IOPS/CPU)</td><td>Medium</td><td>Low (full isolation)</td></tr>
+      <tr><td><strong>Best Fit</strong></td><td>Freemium / SMB SaaS (10,000+ tenants)</td><td>Mid-market B2B (100–2,000 tenants)</td><td>Enterprise / HIPAA / EU residency</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="p4-folder-structure">2. Project Folder Structure</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>multitenant-saas/ Directory Layout</span>
+    <span class="code-lang">text</span>
+  </div>
+  <pre><code>multitenant-saas/
+├── pom.xml
+└── src/
+    ├── main/
+    │   ├── java/com/academy/saas/
+    │   │   ├── MultiTenantSaasApplication.java
+    │   │   ├── tenant/
+    │   │   │   ├── TenantContext.java
+    │   │   │   ├── TenantResolutionFilter.java
+    │   │   │   ├── TenantRoutingDataSource.java
+    │   │   │   ├── Tenant.java                # Plan tier, rate limit, feature flags
+    │   │   │   └── TenantRepository.java
+    │   │   ├── security/
+    │   │   │   ├── Role.java                  # TENANT_ADMIN, MANAGER, VIEWER
+    │   │   │   └── SecurityConfig.java
+    │   │   ├── ratelimit/
+    │   │   │   └── TenantRateLimitFilter.java # Redis token/window limiter
+    │   │   ├── audit/
+    │   │   │   ├── AuditLog.java
+    │   │   │   ├── AuditLogRepository.java
+    │   │   │   └── AuditService.java
+    │   │   └── workspace/
+    │   │       ├── Project.java               # Scoped by tenant_id
+    │   │       ├── ProjectController.java
+    │   │       └── ProjectService.java
+    │   └── resources/
+    │       └── application.yml
+    └── test/
+        └── java/com/academy/saas/
+            └── TenantIsolationTest.java</code></pre>
+</div>
+
+<h2 id="p4-config">3. Maven Dependencies &amp; Configuration</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>pom.xml (Key Dependencies)</span>
+    <span class="code-lang">xml</span>
+  </div>
+  <pre><code>&lt;dependencies&gt;
+  &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-security&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-data-jpa&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-data-redis&lt;/artifactId&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;org.postgresql&lt;/groupId&gt;&lt;artifactId&gt;postgresql&lt;/artifactId&gt;&lt;scope&gt;runtime&lt;/scope&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;&lt;scope&gt;test&lt;/scope&gt;&lt;/dependency&gt;
+  &lt;dependency&gt;&lt;groupId&gt;org.springframework.security&lt;/groupId&gt;&lt;artifactId&gt;spring-security-test&lt;/artifactId&gt;&lt;scope&gt;test&lt;/scope&gt;&lt;/dependency&gt;
+&lt;/dependencies&gt;</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>src/main/resources/application.yml</span>
+    <span class="code-lang">yaml</span>
+  </div>
+  <pre><code>server:
+  port: 8081
+
+spring:
+  application:
+    name: multitenant-saas
+  datasource:
+    url: jdbc:postgresql://localhost:5432/saas_shared
+    username: saas_user
+    password: saas_password
+  jpa:
+    hibernate:
+      ddl-auto: update
+    open-in-view: false
+  data:
+    redis:
+      host: localhost
+      port: 6379
+
+saas:
+  isolation-mode: SHARED_DB   # SHARED_DB | SCHEMA_PER_TENANT | DATABASE_PER_TENANT
+  rate-limit:
+    free-rpm: 60
+    pro-rpm: 600
+    enterprise-rpm: 3000</code></pre>
+</div>
+
+<h2 id="p4-java-code">4. Core Java 17 Implementation</h2>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>tenant/TenantContext.java &amp; TenantRoutingDataSource.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.saas.tenant;
+
+import org.springframework.jdbc.datasource.lookup.AbstractRoutingDataSource;
+
+public final class TenantContext {
+
+    private static final ThreadLocal&lt;String&gt; CURRENT_TENANT = new ThreadLocal&lt;&gt;();
+
+    private TenantContext() {}
+
+    public static void setTenantId(String tenantId) {
+        CURRENT_TENANT.set(tenantId);
+    }
+
+    public static String getTenantId() {
+        return CURRENT_TENANT.get();
+    }
+
+    public static String requireTenantId() {
+        String id = CURRENT_TENANT.get();
+        if (id == null || id.isBlank()) {
+            throw new IllegalStateException("Tenant context is missing on current thread");
+        }
+        return id;
+    }
+
+    public static void clear() {
+        CURRENT_TENANT.remove();
+    }
+}
+
+public class TenantRoutingDataSource extends AbstractRoutingDataSource {
+    @Override
+    protected Object determineCurrentLookupKey() {
+        return TenantContext.getTenantId();
+    }
+}</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>tenant/TenantResolutionFilter.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.saas.tenant;
+
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.slf4j.MDC;
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
+import org.springframework.http.MediaType;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+import java.io.IOException;
+import java.util.regex.Pattern;
+
+@Component
+@Order(Ordered.HIGHEST_PRECEDENCE + 1)
+public class TenantResolutionFilter extends OncePerRequestFilter {
+
+    private static final Pattern SAFE_TENANT_ID = Pattern.compile("^[a-z0-9][a-z0-9-]{1,48}$");
+
+    @Override
+    protected boolean shouldNotFilter(HttpServletRequest request) {
+        String path = request.getRequestURI();
+        return path.startsWith("/actuator") || path.startsWith("/api/v1/tenants/register");
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request,
+                                    HttpServletResponse response,
+                                    FilterChain filterChain) throws ServletException, IOException {
+        String tenantId = request.getHeader("X-Tenant-Id");
+        if (tenantId == null || !SAFE_TENANT_ID.matcher(tenantId).matches()) {
+            response.setStatus(HttpServletResponse.SC_BAD_REQUEST);
+            response.setContentType(MediaType.APPLICATION_JSON_VALUE);
+            response.getWriter().write("{\"error\":\"Missing or invalid X-Tenant-Id header\"}");
+            return;
+        }
+
+        TenantContext.setTenantId(tenantId);
+        MDC.put("tenantId", tenantId);
+        try {
+            filterChain.doFilter(request, response);
+        } finally {
+            // Mandatory cleanup so pooled Tomcat threads never leak data across tenants!
+            TenantContext.clear();
+            MDC.remove("tenantId");
+        }
+    }
+}</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>ratelimit/TenantRateLimitFilter.java — Tiered Redis Limiter</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.saas.ratelimit;
+
+import com.academy.saas.tenant.Tenant;
+import com.academy.saas.tenant.TenantContext;
+import com.academy.saas.tenant.TenantRepository;
+import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+import java.io.IOException;
+import java.time.Duration;
+import java.time.Instant;
+
+@Component
+public class TenantRateLimitFilter extends OncePerRequestFilter {
+
+    private final StringRedisTemplate redisTemplate;
+    private final TenantRepository tenantRepository;
+
+    public TenantRateLimitFilter(StringRedisTemplate redisTemplate,
+                                 TenantRepository tenantRepository) {
+        this.redisTemplate = redisTemplate;
+        this.tenantRepository = tenantRepository;
+    }
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest request,
+                                    HttpServletResponse response,
+                                    FilterChain filterChain) throws ServletException, IOException {
+        String tenantId = TenantContext.getTenantId();
+        if (tenantId == null) {
+            filterChain.doFilter(request, response);
+            return;
+        }
+
+        int limitPerMinute = tenantRepository.findById(tenantId)
+            .map(Tenant::getRateLimitPerMinute)
+            .orElse(60);
+
+        long minuteBucket = Instant.now().getEpochSecond() / 60;
+        String key = "rl:" + tenantId + ":" + minuteBucket;
+
+        Long count = redisTemplate.opsForValue().increment(key);
+        if (count != null &amp;&amp; count == 1L) {
+            redisTemplate.expire(key, Duration.ofSeconds(65));
+        }
+
+        response.setHeader("X-RateLimit-Limit", String.valueOf(limitPerMinute));
+        response.setHeader("X-RateLimit-Remaining", String.valueOf(Math.max(0, limitPerMinute - (count == null ? 0 : count))));
+
+        if (count != null &amp;&amp; count &gt; limitPerMinute) {
+            response.setStatus(429);
+            response.setHeader("Retry-After", "60");
+            response.setContentType("application/json");
+            response.getWriter().write("{\"error\":\"Tenant rate limit exceeded\"}");
+            return;
+        }
+
+        filterChain.doFilter(request, response);
+    }
+}</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>audit/AuditService.java &amp; workspace/ProjectController.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.saas.audit;
+
+import com.academy.saas.tenant.TenantContext;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Propagation;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class AuditService {
+
+    private final AuditLogRepository auditLogRepository;
+
+    public AuditService(AuditLogRepository auditLogRepository) {
+        this.auditLogRepository = auditLogRepository;
+    }
+
+    @Transactional(propagation = Propagation.REQUIRES_NEW)
+    public void record(String actor, String action, String resourceId, String detail) {
+        AuditLog entry = new AuditLog(
+            TenantContext.requireTenantId(), actor, action, resourceId, detail
+        );
+        auditLogRepository.save(entry);
+    }
+}
+
+package com.academy.saas.workspace;
+
+import com.academy.saas.audit.AuditService;
+import com.academy.saas.tenant.TenantContext;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import org.springframework.security.access.prepost.PreAuthorize;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+import java.util.List;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/v1/projects")
+public class ProjectController {
+
+    private final ProjectRepository projectRepository;
+    private final AuditService auditService;
+
+    public ProjectController(ProjectRepository projectRepository, AuditService auditService) {
+        this.projectRepository = projectRepository;
+        this.auditService = auditService;
+    }
+
+    @GetMapping
+    @PreAuthorize("hasAnyRole('TENANT_ADMIN','MANAGER','VIEWER')")
+    public List&lt;Project&gt; list() {
+        // Every query MUST filter explicitly by TenantContext.requireTenantId()
+        return projectRepository.findAllByTenantId(TenantContext.requireTenantId());
+    }
+
+    @PostMapping
+    @PreAuthorize("hasAnyRole('TENANT_ADMIN','MANAGER')")
+    public Project create(@Valid @RequestBody CreateProjectRequest req, Authentication auth) {
+        String tenantId = TenantContext.requireTenantId();
+        Project saved = projectRepository.save(new Project(UUID.randomUUID(), tenantId, req.name()));
+        auditService.record(auth.getName(), "PROJECT_CREATED", saved.getId().toString(), saved.getName());
+        return saved;
+    }
+
+    @DeleteMapping("/{id}")
+    @PreAuthorize("hasRole('TENANT_ADMIN')")
+    public void delete(@PathVariable UUID id, Authentication auth) {
+        String tenantId = TenantContext.requireTenantId();
+        projectRepository.deleteByIdAndTenantId(id, tenantId);
+        auditService.record(auth.getName(), "PROJECT_DELETED", id.toString(), "Deleted project");
+    }
+
+    public record CreateProjectRequest(@NotBlank String name) {}
+}</code></pre>
+</div>
+
+<h2 id="p4-rest-api">5. REST API &amp; Sample JSON Payloads</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>Tenant Registration &amp; Scoped Project Creation</span>
+    <span class="code-lang">json</span>
+  </div>
+  <pre><code>// POST /api/v1/projects
+// Headers:
+//   X-Tenant-Id: acme-corp
+//   Authorization: Bearer &lt;jwt-with-role-TENANT_ADMIN&gt;
+{
+  "name": "Q4 Analytics Rollout"
+}
+
+// Response (HTTP 200 OK)
+{
+  "id": "8c1f2e90-7b1a-4c3f-9d1a-556677889900",
+  "tenantId": "acme-corp",
+  "name": "Q4 Analytics Rollout",
+  "createdAt": "2026-12-23T17:32:00Z"
+}
+
+// Audit Log Row Written Automatically (append-only)
+{
+  "tenantId": "acme-corp",
+  "actor": "maya@acme.com",
+  "action": "PROJECT_CREATED",
+  "resourceId": "8c1f2e90-7b1a-4c3f-9d1a-556677889900",
+  "detail": "Q4 Analytics Rollout",
+  "timestamp": "2026-12-23T17:32:00Z"
+}</code></pre>
+</div>
+
+<h2 id="p4-tests">6. Automated JUnit 5 Tests</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>src/test/java/com/academy/saas/TenantIsolationTest.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.saas;
+
+import com.academy.saas.tenant.TenantContext;
+import com.academy.saas.tenant.TenantResolutionFilter;
+import jakarta.servlet.FilterChain;
+import org.junit.jupiter.api.Test;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.mock.web.MockHttpServletResponse;
+
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class TenantIsolationTest {
+
+    @Test
+    void filterSetsAndClearsTenantContextEvenOnException() throws Exception {
+        TenantResolutionFilter filter = new TenantResolutionFilter();
+        MockHttpServletRequest req = new MockHttpServletRequest("GET", "/api/v1/projects");
+        req.addHeader("X-Tenant-Id", "acme-corp");
+        MockHttpServletResponse res = new MockHttpServletResponse();
+
+        AtomicReference&lt;String&gt; observedInside = new AtomicReference&lt;&gt;();
+        FilterChain chain = (request, response) -&gt; {
+            observedInside.set(TenantContext.getTenantId());
+            throw new RuntimeException("Simulated downstream failure");
+        };
+
+        assertThrows(RuntimeException.class, () -&gt; filter.doFilter(req, res, chain));
+        assertEquals("acme-corp", observedInside.get());
+        assertNull(TenantContext.getTenantId(), "ThreadLocal must be cleared to prevent cross-tenant leaks");
+    }
+
+    @Test
+    void filterRejectsInvalidTenantHeader() throws Exception {
+        TenantResolutionFilter filter = new TenantResolutionFilter();
+        MockHttpServletRequest req = new MockHttpServletRequest("GET", "/api/v1/projects");
+        req.addHeader("X-Tenant-Id", "acme; DROP TABLE users;--");
+        MockHttpServletResponse res = new MockHttpServletResponse();
+
+        filter.doFilter(req, res, (r, s) -&gt; fail("Filter chain must not execute"));
+        assertEquals(400, res.getStatus());
+    }
+}</code></pre>
+</div>
+
+<h2 id="p4-run">7. Setup &amp; Run Instructions</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>Run Locally</span>
+    <span class="code-lang">bash</span>
+  </div>
+  <pre><code># 1. Start PostgreSQL and Redis
+docker run -d --name saas-pg -e POSTGRES_DB=saas_shared -e POSTGRES_USER=saas_user -e POSTGRES_PASSWORD=saas_password -p 5432:5432 postgres:16
+docker run -d --name saas-redis -p 6379:6379 redis:7-alpine
+
+# 2. Run isolation tests
+./mvnw test
+
+# 3. Start the SaaS backend
+./mvnw spring-boot:run
+
+# 4. Verify rate limit headers
+curl -i -H "X-Tenant-Id: acme-corp" http://localhost:8081/api/v1/projects</code></pre>
+</div>
+
+<h2 id="p4-qa">8. Architecture Q&amp;A</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is clearing ThreadLocal in a finally block mandatory in Spring Boot?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Tomcat reuses worker threads across thousands of requests. If Tenant A's request throws an exception and skips <code>TenantContext.clear()</code>, the next request handled by that thread — potentially for Tenant B — could inherit Tenant A's ID and read or mutate Tenant A's private data. A <code>try { ... } finally { TenantContext.clear(); }</code> guarantees zero cross-tenant bleed.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you prevent a noisy neighbor from exhausting shared database resources?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Combine tiered Redis per-tenant rate limiting (returning <code>429 Too Many Requests</code> with <code>Retry-After</code>), query timeouts, pagination caps, and — for high-volume enterprise tenants — graduating them from Shared DB to a dedicated Database-per-Tenant cluster via <code>TenantRoutingDataSource</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why does AuditService use Propagation.REQUIRES_NEW?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Security-sensitive events (like denied deletions or failed authorization attempts) should still persist even if the outer business transaction rolls back. <code>REQUIRES_NEW</code> commits the audit log independently in its own transaction.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="p8-project-multitenant-saas">
+  <script type="application/json">
+    {
+      "title": "Project 4: Multi-Tenant SaaS Backend Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which multi-tenant isolation strategy offers the strongest physical isolation and blast-radius containment for regulated enterprise customers?",
+          "options": ["Shared DB with tenant_id column", "Database-per-Tenant", "Shared table without index", "In-memory HashMap per tenant"],
+          "answer": 1,
+          "explanation": "Database-per-Tenant physically separates storage, backups, and connection pools per tenant, minimizing blast radius and satisfying strict compliance mandates."
+        },
+        {
+          "type": "True / False",
+          "question": "In a multi-tenant Spring Boot API, trusting an X-Tenant-Id header without validating it against the authenticated JWT claim is safe for production.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Clients can spoof headers. Production systems must always cross-check or derive the tenant ID from the cryptographically signed JWT or session."
+        },
+        {
+          "type": "Scenario",
+          "question": "One FREE-tier tenant suddenly sends 5,000 requests/minute and degrades latency for all other tenants. What defense stops this immediately?",
+          "options": [
+            "Doubling the JVM heap size",
+            "Per-tenant Redis rate limiting returning HTTP 429 Too Many Requests",
+            "Disabling audit logging",
+            "Turning off Hibernate validation"
+          ],
+          "answer": 1,
+          "explanation": "Per-tenant rate limiting isolates traffic spikes to the offending tenant, protecting shared compute and database capacity for everyone else."
+        }
+      ]
+    }
+  </script>
+</div>

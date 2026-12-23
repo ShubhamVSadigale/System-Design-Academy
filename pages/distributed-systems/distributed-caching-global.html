@@ -1,0 +1,756 @@
+<!-- Phase 7 Distributed Systems — Module 11: Distributed Caching & Global Multi-Region Systems -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Module 11: Distributed Caching &amp; Global Systems — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Multi-Tier Cache (L1 + L2):</strong> <em>L1</em> in-process Caffeine (~10–100 &mu;s, zero network hop, bounded heap, short TTL) + <em>L2</em> Redis Cluster (~0.5–2 ms, shared across fleet). Invalidate L1 across pods via Redis Pub/Sub or Kafka broadcast.</li>
+      <li><strong>Write/Read Patterns:</strong> <em>Cache-Aside</em> (lazy load + invalidate on write), <em>Read-Through</em> (cache loads DB), <em>Write-Through</em> (sync write cache+DB), <em>Write-Behind</em> (async batched DB flush; fastest, risk of loss).</li>
+      <li><strong>4 Classic Failure Modes:</strong> <em>Stampede / Dogpile</em> (singleflight / per-key mutex, jitter, logical expiration), <em>Penetration</em> (Bloom filter + short-TTL null cache), <em>Avalanche</em> (staggered TTLs, HA replicas, circuit breaker), <em>Hot Keys</em> (local L1 copy, key salting <code>key:0..N</code>, read replicas).</li>
+      <li><strong>Redis Cluster vs Sentinel:</strong> <em>Sentinel</em> = HA failover for a single primary/replica shard (no horizontal write sharding). <em>Cluster</em> = 16,384 hash slots (<code>CRC16(key) mod 16384</code>), gossip protocol, hash tags <code>{user:42}:profile</code> for multi-key commands.</li>
+      <li><strong>Memcached vs Redis:</strong> Memcached is multi-threaded, simple slab-allocated KV strings, ephemeral. Redis adds rich structures (Hashes, ZSETs, Streams, HyperLogLog), Lua scripting, RDB/AOF durability, Pub/Sub, and built-in Cluster sharding.</li>
+      <li><strong>Global Traffic Routing:</strong> <em>Anycast</em> (BGP routes to closest PoP; stateless/L3–L4), <em>GeoDNS</em> (location-based DNS; TTL lag), <em>Latency-Based Routing (LBR)</em> (RTT-aware DNS). Combine with <em>CDN Edge Caching + Origin Shielding</em> to collapse regional misses.</li>
+      <li><strong>Multi-Region Topology:</strong> <em>Active-Passive</em> (simple consistency, higher failover RTO) vs <em>Active-Active</em> (low local latency, hard conflict resolution/CRDTs/home-region writes). Respect <em>data residency (GDPR)</em>, <em>speed-of-light RTT</em> (~60–150 ms cross-ocean), <em>RPO/RTO</em> targets, and prevent <em>split-brain</em> via fencing/quorum.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master (20 Topics)</div>
+  <p>After completing Module 11, you will be able to design, debug, and defend globally distributed caching layers and multi-region architectures:</p>
+  <ul>
+    <li>Architect <strong>multi-tier (L1 Caffeine + L2 Redis)</strong> caches with distributed coherence and cross-pod invalidation.</li>
+    <li>Select among <strong>cache-aside, read-through, write-through, and write-behind</strong> patterns based on consistency and latency budgets.</li>
+    <li>Mitigate <strong>cache stampede/dogpile, penetration (Bloom filters), avalanche, and hot-key skew</strong> under viral load.</li>
+    <li>Explain <strong>Redis Cluster internals</strong> (16,384 hash slots, gossip, failover, hash tags), <strong>Sentinel vs Cluster</strong>, and <strong>Memcached vs Redis</strong>.</li>
+    <li>Route global traffic with <strong>Anycast, GeoDNS, and latency-based routing</strong> behind a <strong>CDN with origin shielding</strong>.</li>
+    <li>Evaluate <strong>Active-Passive vs Active-Active</strong>, <strong>GDPR data residency</strong>, <strong>speed-of-light replication lag</strong>, <strong>RPO vs RTO</strong>, <strong>split-brain</strong>, and <strong>DR drills</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="caching-hierarchy"><span class="level-tag level-1">Level 1 – Core Caching</span> 1. Local vs Distributed vs Multi-Tier (L1 + L2) Caching</h2>
+
+<div class="deep-dive-only">
+  <p>At global scale, a single caching tier rarely satisfies both microsecond latency and fleet-wide memory efficiency. Every additional network hop adds jitter, serialization overhead, and tail-latency amplification during traffic spikes. Production backends therefore distinguish three topologies:</p>
+  <ul>
+    <li><strong>Local (In-Process / L1) Cache:</strong> Lives directly inside the application JVM heap (for example, <strong>Caffeine</strong> using the Window TinyLFU admission policy). Reads take ~10–100 nanoseconds with zero network serialization. The downside is <em>fragmented memory</em> (100 pods duplicate the same entry 100 times), cold starts on deploys, and <em>cache divergence</em> where pod A serves a newer value than pod B.</li>
+    <li><strong>Distributed (L2) Cache:</strong> A dedicated remote cluster (typically <strong>Redis</strong> or <strong>Memcached</strong>) shared by every stateless service pod. Reads take ~0.5–2 ms over the datacenter network. It maximizes hit ratio, survives pod restarts, and provides a single authoritative cached view — at the cost of network bandwidth, NIC saturation on hot keys, and extra failure modes.</li>
+    <li><strong>Multi-Tier (L1 + L2) Hybrid Cache:</strong> Combines both! Every pod checks a small, bounded L1 Caffeine cache first (absorbs 80–95% of extreme hot-key reads like feature flags, product prices, or tenant config). Only L1 misses fall through to L2 Redis, and only L2 misses hit the backing database.</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — International Bookstore Logistics</div>
+    <p>Think of a global publisher selling a bestseller. An <strong>L1 cache</strong> is the stack of 10 copies sitting beside the cashier (instant grab, tiny space). The <strong>L2 cache</strong> is the city warehouse shared by every bookstore branch (short courier trip, huge stock). A <strong>CDN with Origin Shield</strong> is the regional distribution hub on each continent, preventing 500 city warehouses from calling the single printing press in London at the exact same moment.</p>
+  </div>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Dimension</th>
+          <th>Local Cache (L1 — Caffeine)</th>
+          <th>Distributed Cache (L2 — Redis)</th>
+          <th>Multi-Tier (L1 + L2)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Read Latency (p50 / p99)</strong></td>
+          <td>~0.01 ms / 0.05 ms</td>
+          <td>~0.5 ms / 2–4 ms</td>
+          <td>~0.02 ms on L1 hit; ~1 ms on L2 hit</td>
+        </tr>
+        <tr>
+          <td><strong>Serialization Cost</strong></td>
+          <td>None (direct object reference)</td>
+          <td>CPU + network payload bytes</td>
+          <td>Zero on L1 hit</td>
+        </tr>
+        <tr>
+          <td><strong>Consistency Across Pods</strong></td>
+          <td>Eventual (diverges until TTL/evict)</td>
+          <td>Strong per-key within primary shard</td>
+          <td>Eventual on L1; strong on L2</td>
+        </tr>
+        <tr>
+          <td><strong>Hot-Key Resilience</strong></td>
+          <td>Excellent (no single NIC bottleneck)</td>
+          <td>Vulnerable (single shard saturates)</td>
+          <td>Excellent (L1 absorbs hot burst)</td>
+        </tr>
+        <tr>
+          <td><strong>Blast Radius on Crash</strong></td>
+          <td>Single pod loses warm cache</td>
+          <td>Shard failover affects subset of keys</td>
+          <td>L1 cushions brief L2 blips</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<h2 id="caching-patterns"><span class="level-tag level-1">Level 1 – Core Caching</span> 2. Cache-Aside, Read-Through, Write-Through &amp; Write-Behind</h2>
+
+<div class="deep-dive-only">
+  <p>How reads and writes coordinate across L1, L2, and the database determines your staleness window, write latency, and crash safety:</p>
+  <ul>
+    <li><strong>Cache-Aside (Lazy Loading):</strong> The application explicitly reads the cache; on a miss, it queries the DB and writes the result back to the cache. On writes, it updates the DB first and <em>deletes</em> (invalidates) the cache key rather than updating it. Deleting avoids stale overwrites when two concurrent writes race.</li>
+    <li><strong>Read-Through:</strong> The application treats the cache as the sole data source. On a miss, the cache library or sidecar invokes a registered <code>CacheLoader</code> to fetch from the DB, populate the entry, and return it. Simplifies caller code and integrates naturally with singleflight coalescing.</li>
+    <li><strong>Write-Through:</strong> Every write synchronously updates both the cache and the database before acknowledging the caller. Cached entries remain fresh with zero lazy-load miss penalty for newly written data, but write latency equals the sum of cache + DB round trips (and unaccessed writes pollute RAM).</li>
+    <li><strong>Write-Behind (Write-Back):</strong> The application writes to the cache and receives an immediate acknowledgement; a background worker asynchronously batches and flushes dirty entries to the database. Delivers extreme write throughput and absorbs bursty counters (e.g., view counts, likes), but risks silent data loss if the cache node crashes before flushing.</li>
+  </ul>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Pattern</th>
+          <th>Read Path</th>
+          <th>Write Path</th>
+          <th>Consistency Risk</th>
+          <th>Primary Use Case</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Cache-Aside</strong></td>
+          <td>App checks cache → DB → populate</td>
+          <td>Update DB → <code>DEL</code> key</td>
+          <td>Brief race if slow reader repopulates stale row</td>
+          <td>General-purpose read-heavy APIs</td>
+        </tr>
+        <tr>
+          <td><strong>Read-Through</strong></td>
+          <td>Cache invokes DB loader on miss</td>
+          <td>Usually paired with write-through/aside</td>
+          <td>Same as cache-aside without manual boilerplate</td>
+          <td>SDK/ORM caches, Caffeine/Redis proxies</td>
+        </tr>
+        <tr>
+          <td><strong>Write-Through</strong></td>
+          <td>Direct cache hit (fresh)</td>
+          <td>Sync write cache + DB together</td>
+          <td>Low; partial failure needs retry/idempotency</td>
+          <td>Financial profiles, user settings, inventory metadata</td>
+        </tr>
+        <tr>
+          <td><strong>Write-Behind</strong></td>
+          <td>Direct cache hit (latest)</td>
+          <td>Write cache → async batch DB flush</td>
+          <td>High on node crash before flush; ordering tricks</td>
+          <td>Telemetry counters, ad clicks, gaming leaderboards</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <div class="callout callout-warning">
+    <div class="callout-title">Classic Pitfall — Why "Update DB then Delete Cache" Beats "Delete then Update"</div>
+    <p>If Thread A deletes the cache key <em>before</em> updating the DB, Thread B can miss the cache, read the old DB value, and write it back to the cache right after Thread A commits — leaving stale data pinned until TTL expiry. Always <strong>commit to the DB first, then delete the cache key</strong>. For mission-critical invariants, publish invalidation events via the <strong>Transactional Outbox</strong> (see <a href="#/chapter/distributed-systems/distributed-transactions">Module 6: Distributed Transactions &amp; Outbox</a>) so a process crash between DB commit and cache delete never leaves permanent staleness.</p>
+  </div>
+</div>
+
+<h2 id="coherence-invalidation"><span class="level-tag level-2">Level 2 – Internals</span> 3. Cache Coherence &amp; Invalidation in Distributed Clusters</h2>
+
+<div class="deep-dive-only">
+  <p>In a single JVM, invalidating a key is a one-line map removal. Across 200 microservices pods in multiple availability zones, <strong>cache coherence</strong> ensures every L1 copy converges rapidly after a mutation:</p>
+  <ol>
+    <li><strong>Short Bounded TTLs:</strong> Every L1 entry carries an explicit hard expiration (e.g., 5–30 seconds) plus jitter. TTL is your non-negotiable safety net when an invalidation message is dropped.</li>
+    <li><strong>Pub/Sub Broadcast Invalidation:</strong> When a service mutates entity <code>product:881</code>, it deletes <code>product:881</code> in Redis and publishes an event to a Redis Pub/Sub channel (<code>cache:evict</code>). Every pod subscribes and immediately evicts that key from its local Caffeine instance. Remember: Redis Pub/Sub is <em>fire-and-forget</em> — if a pod briefly disconnects, it misses the message and relies on its L1 TTL.</li>
+    <li><strong>Durable Log (Kafka / CDC) Invalidation:</strong> When stale windows must be tightly bounded even during network blips, stream database change events (Debezium CDC) into a compacted Kafka topic or consumer group per service instance. Each pod replays missed evictions upon reconnect.</li>
+    <li><strong>Versioned / Monotonic Keys:</strong> Embed an immutable revision number in the key (<code>product:881:v14</code>). Older versions are never overwritten; readers pick up <code>v15</code> once the pointer changes, completely eliminating race-condition stale overwrites.</li>
+    <li><strong>Delayed Double-Delete:</strong> For stubborn cache-aside races, delete the key immediately after the DB write and schedule a second best-effort delete 200–500 ms later to clear any slow in-flight reader that cached pre-commit state.</li>
+  </ol>
+
+  <svg viewBox="0 0 820 270" width="100%" role="img" aria-label="Multi-tier L1 Caffeine and L2 Redis Cluster architecture with Pub/Sub invalidation">
+    <rect x="0" y="0" width="820" height="270" rx="12" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1"/>
+    <text x="20" y="26" fill="var(--text-primary)" font-size="13" font-weight="700">Multi-Tier Cache (L1 Caffeine + L2 Redis Cluster) &amp; Broadcast Invalidation</text>
+
+    <!-- App Pod A -->
+    <rect x="24" y="48" width="165" height="90" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="106" y="68" text-anchor="middle" fill="var(--accent-cyan)" font-size="11" font-weight="700">App Pod A (Write)</text>
+    <rect x="40" y="78" width="133" height="44" rx="6" fill="var(--accent-cyan)" fill-opacity="0.12" stroke="var(--accent-cyan)"/>
+    <text x="106" y="97" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="600">L1: Caffeine</text>
+    <text x="106" y="112" text-anchor="middle" fill="var(--text-muted)" font-size="9">TTL 15s · W-TinyLFU</text>
+
+    <!-- App Pod B -->
+    <rect x="24" y="158" width="165" height="90" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="106" y="178" text-anchor="middle" fill="var(--accent-cyan)" font-size="11" font-weight="700">App Pod B (Read)</text>
+    <rect x="40" y="188" width="133" height="44" rx="6" fill="var(--accent-cyan)" fill-opacity="0.12" stroke="var(--accent-cyan)"/>
+    <text x="106" y="207" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="600">L1: Caffeine</text>
+    <text x="106" y="222" text-anchor="middle" fill="var(--text-muted)" font-size="9">Evicts on Pub/Sub</text>
+
+    <!-- Redis Cluster Box -->
+    <rect x="260" y="48" width="320" height="198" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.5" stroke-dasharray="6,3"/>
+    <text x="420" y="68" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">L2: Redis Cluster (16,384 Hash Slots · Gossip Mesh)</text>
+
+    <!-- Shard 1 -->
+    <rect x="278" y="84" width="90" height="72" rx="6" fill="var(--accent-emerald)" fill-opacity="0.12" stroke="var(--accent-emerald)"/>
+    <text x="323" y="104" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Shard 1 (P)</text>
+    <text x="323" y="120" text-anchor="middle" fill="var(--text-muted)" font-size="9">Slots 0–5460</text>
+    <text x="323" y="142" text-anchor="middle" fill="var(--accent-emerald)" font-size="8.5">+ Replica 1R</text>
+
+    <!-- Shard 2 -->
+    <rect x="376" y="84" width="90" height="72" rx="6" fill="var(--accent-emerald)" fill-opacity="0.12" stroke="var(--accent-emerald)"/>
+    <text x="421" y="104" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Shard 2 (P)</text>
+    <text x="421" y="120" text-anchor="middle" fill="var(--text-muted)" font-size="9">5461–10922</text>
+    <text x="421" y="142" text-anchor="middle" fill="var(--accent-emerald)" font-size="8.5">+ Replica 2R</text>
+
+    <!-- Shard 3 -->
+    <rect x="474" y="84" width="90" height="72" rx="6" fill="var(--accent-emerald)" fill-opacity="0.12" stroke="var(--accent-emerald)"/>
+    <text x="519" y="104" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Shard 3 (P)</text>
+    <text x="519" y="120" text-anchor="middle" fill="var(--text-muted)" font-size="9">10923–16383</text>
+    <text x="519" y="142" text-anchor="middle" fill="var(--accent-emerald)" font-size="8.5">+ Replica 3R</text>
+
+    <!-- Pub/Sub bus -->
+    <rect x="278" y="176" width="286" height="52" rx="6" fill="var(--accent-purple)" fill-opacity="0.14" stroke="var(--accent-purple)"/>
+    <text x="421" y="198" text-anchor="middle" fill="var(--accent-purple)" font-size="10" font-weight="700">Pub/Sub Channel: cache:evict (or CDC/Kafka)</text>
+    <text x="421" y="214" text-anchor="middle" fill="var(--text-muted)" font-size="9">1. Update DB → 2. DEL L2 → 3. PUBLISH evict key</text>
+
+    <!-- Primary DB -->
+    <rect x="646" y="88" width="150" height="106" rx="8" fill="var(--accent-amber)" fill-opacity="0.12" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="721" y="118" text-anchor="middle" fill="var(--accent-amber)" font-size="11" font-weight="700">Primary Database</text>
+    <text x="721" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="10">PostgreSQL / MySQL</text>
+    <text x="721" y="156" text-anchor="middle" fill="var(--text-muted)" font-size="9">Source of Truth</text>
+    <text x="721" y="174" text-anchor="middle" fill="var(--text-muted)" font-size="9">Singleflight Miss Load</text>
+
+    <!-- Arrows -->
+    <line x1="189" y1="96" x2="274" y2="112" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <polygon points="278,113 269,107 271,116" fill="var(--accent-cyan)"/>
+    <text x="225" y="92" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">CRC16 slot</text>
+
+    <line x1="278" y1="205" x2="193" y2="205" stroke="var(--accent-purple)" stroke-width="1.8" stroke-dasharray="4,2"/>
+    <polygon points="189,205 197,201 197,209" fill="var(--accent-purple)"/>
+    <text x="234" y="220" text-anchor="middle" fill="var(--accent-purple)" font-size="8.5">evict(key)</text>
+
+    <line x1="564" y1="120" x2="642" y2="132" stroke="var(--accent-amber)" stroke-width="1.8"/>
+    <polygon points="646,133 637,127 638,136" fill="var(--accent-amber)"/>
+    <text x="610" y="114" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">miss / write</text>
+  </svg>
+</div>
+
+<h2 id="failure-modes"><span class="level-tag level-2">Level 2 – Resilience</span> 4. Distributed Cache Failure Modes: Stampede, Penetration, Avalanche &amp; Hot Keys</h2>
+
+<div class="deep-dive-only">
+  <p>A cache that boosts throughput 50x also introduces asymmetric failure modes: when the cache misbehaves, 100% of previously absorbed traffic slams the database simultaneously.</p>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Failure Mode</th>
+          <th>Exact Trigger</th>
+          <th>Primary Symptom</th>
+          <th>Production Mitigations</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Cache Stampede (Dogpile)</strong></td>
+          <td>A single ultra-hot key expires while thousands of concurrent requests arrive</td>
+          <td>Sudden spike of identical slow DB queries for 1 key; DB CPU hits 100%</td>
+          <td><strong>Singleflight</strong> (in-process) + Redis <code>SET NX PX</code> per-key mutex, <strong>probabilistic early expiration</strong> (XFetch), logical expiration with stale-while-revalidate</td>
+        </tr>
+        <tr>
+          <td><strong>Cache Penetration</strong></td>
+          <td>Callers repeatedly request keys that <em>never exist</em> in the DB (scrapers, randomized IDs, deleted items)</td>
+          <td>0% hit rate; every request bypasses cache straight to DB</td>
+          <td><strong>Bloom Filter</strong> (compact bit array in Redis/L1 rejecting impossible IDs in O(1)) + <strong>short-TTL negative caching</strong> (store sentinel <code>__NULL__</code> for 30–120s) + API input validation</td>
+        </tr>
+        <tr>
+          <td><strong>Cache Avalanche</strong></td>
+          <td>Huge batch of keys expire simultaneously (same TTL) OR entire Redis cluster crashes</td>
+          <td>Cluster-wide hit-rate cliff; cascading retries knock out primary DB</td>
+          <td><strong>Jittered TTLs</strong> (<code>base + rand(0..20%)</code>), HA replicas across AZs, circuit breaker + degraded fallback, L1 cushion, staggered warmup</td>
+        </tr>
+        <tr>
+          <td><strong>Hot Keys</strong></td>
+          <td>Celebrity post / flash sale routes 300K RPS to 1 key residing on 1 Redis shard</td>
+          <td>One shard hits 100% CPU/NIC while all other shards sit idle</td>
+          <td><strong>L1 Caffeine</strong> short-TTL copy (5s), <strong>key salting/splitting</strong> (<code>sku:99#0..7</code> read randomly), read-from-replica routing</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>How Bloom Filters Block Penetration</h3>
+  <p>A <strong>Bloom filter</strong> uses a bit array of size <em>m</em> and <em>k</em> independent hash functions. Inserting an existing user ID sets <em>k</em> bits to 1. On lookup, if <em>any</em> of the <em>k</em> bits is 0, the ID is <strong>guaranteed not to exist</strong> (zero false negatives) and is rejected immediately before touching Redis or PostgreSQL. A 1% false-positive rate requires roughly <strong>9.6 bits per key</strong> — meaning 100 million valid IDs consume only ~120 MB of RAM. Note that standard Bloom filters do not support deletion; use a <strong>Counting Bloom Filter</strong> or periodic rebuild when IDs are frequently purged.</p>
+</div>
+
+<h2 id="redis-internals"><span class="level-tag level-2">Level 2 – Internals</span> 5. Redis Cluster Internals, Sentinel vs Cluster &amp; Memcached vs Redis</h2>
+
+<div class="deep-dive-only">
+  <h3>Redis Cluster: 16,384 Hash Slots &amp; Gossip Protocol</h3>
+  <p>Unlike naive <code>hash(key) % N</code> sharding (which reshuffles nearly every key when a node joins or dies), <strong>Redis Cluster</strong> introduces a fixed logical layer of <strong>16,384 hash slots</strong> (<code>0</code> through <code>16383</code>). Every key maps to a deterministic slot via:</p>
+  <p><code>slot = CRC16(key) mod 16384</code></p>
+  <p>Why 16,384 instead of 65,536? Each node broadcasts its owned slots as a bitmap inside every gossip heartbeat message (every second). A 16,384-slot bitmap takes exactly <strong>2 KB</strong> (16,384 / 8 bytes), whereas 65,536 slots would consume 8 KB per heartbeat across large clusters.</p>
+  <ul>
+    <li><strong>Smart Clients &amp; Redirections:</strong> Cluster-aware clients (Lettuce, Jedis Cluster) cache the slot-to-node map. If a slot is migrating or the client map is stale, Redis replies with <code>-MOVED &lt;slot&gt; &lt;host:port&gt;</code> (permanent map update) or <code>-ASK &lt;slot&gt; &lt;host:port&gt;</code> (one-shot redirect during live slot migration).</li>
+    <li><strong>Hash Tags for Multi-Key Atomicity:</strong> Commands touching multiple keys (<code>MGET</code>, Lua scripts, <code>MULTI/EXEC</code>) fail with <code>CROSSSLOT</code> if keys map to different shards. Wrap a shared prefix in curly braces — e.g. <code>{cart:77}:items</code> and <code>{cart:77}:meta</code> — so Redis hashes only <code>cart:77</code> and co-locates them on the exact same slot.</li>
+    <li><strong>Gossip &amp; Failover:</strong> Nodes exchange <code>PING</code>/<code>PONG</code> messages on the cluster bus port (data port + 10,000). When a majority of primaries mark a primary as <code>PFAIL → FAIL</code>, its replica triggers an election and promotes itself, advertising the new epoch. Note that replication is <strong>asynchronous</strong>, so acknowledged writes on the old primary can still be lost during abrupt failover (see <a href="#/chapter/distributed-systems/replication-sync">Module 3: Replication</a> and <a href="#/chapter/distributed-systems/partitioning-sharding-hashing">Module 4: Partitioning &amp; Consistent Hashing</a>).</li>
+  </ul>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Feature</th>
+          <th>Redis Sentinel</th>
+          <th>Redis Cluster</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Horizontal Write Scaling</strong></td>
+          <td>No (single primary shard)</td>
+          <td>Yes (16,384 slots across up to ~1,000 nodes)</td>
+        </tr>
+        <tr>
+          <td><strong>Dataset Size Limit</strong></td>
+          <td>RAM of 1 machine</td>
+          <td>Combined RAM of all primary shards</td>
+        </tr>
+        <tr>
+          <td><strong>Multi-Key / Transactions</strong></td>
+          <td>Unrestricted</td>
+          <td>Same hash slot only (use <code>{tag}</code>)</td>
+        </tr>
+        <tr>
+          <td><strong>Multiple Logical DBs</strong></td>
+          <td>Supported (<code>SELECT 0..15</code>)</td>
+          <td>Not supported (always DB 0)</td>
+        </tr>
+        <tr>
+          <td><strong>When to Choose</strong></td>
+          <td>Dataset &lt; 32–64 GB, simple HA failover</td>
+          <td>Large dataset, high write QPS, multi-shard scale</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Memcached vs Redis</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Criterion</th>
+          <th>Memcached</th>
+          <th>Redis</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Execution Model</strong></td>
+          <td>Multi-threaded worker pool (scales vertically across CPU cores)</td>
+          <td>Single-threaded command execution (+ optional I/O threads)</td>
+        </tr>
+        <tr>
+          <td><strong>Data Structures</strong></td>
+          <td>Opaque key-value strings only (max value 1 MB default)</td>
+          <td>Strings, Hashes, Lists, Sets, ZSETs, Bitmaps, HyperLogLog, Streams</td>
+        </tr>
+        <tr>
+          <td><strong>Memory Allocation</strong></td>
+          <td>Slab allocator (low fragmentation for uniform objects)</td>
+          <td>jemalloc with dynamic sizing &amp; compact encodings</td>
+        </tr>
+        <tr>
+          <td><strong>Persistence &amp; HA</strong></td>
+          <td>None (pure ephemeral RAM; client-side consistent hashing)</td>
+          <td>RDB snapshots, AOF log, replication, Sentinel, native Cluster</td>
+        </tr>
+        <tr>
+          <td><strong>Server-Side Scripting</strong></td>
+          <td>None</td>
+          <td>Atomic Lua scripts &amp; Redis Functions</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<h2 id="global-routing-cdn"><span class="level-tag level-3">Level 3 – Global Scale</span> 6. Global Traffic Routing, CDN Edge Caching &amp; Origin Shielding</h2>
+
+<div class="deep-dive-only">
+  <p>Once your user base spans North America, Europe, and Asia-Pacific, regional latency is dominated by physics — packets travel through fiber at roughly two-thirds the speed of light (~200 km/ms). Even an infinitely fast database in Virginia adds ~140 ms round-trip time (RTT) for a user in Tokyo before TLS handshakes and HTTP retries even begin.</p>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Routing Strategy</th>
+          <th>Layer</th>
+          <th>How It Picks a Region</th>
+          <th>Trade-offs &amp; Failover Speed</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Anycast IP</strong></td>
+          <td>L3 / BGP</td>
+          <td>All global PoPs advertise the exact same IP; internet routers send packets to shortest AS-path</td>
+          <td>Sub-second failover, ideal for DNS/CDNs/DDoS absorption. Risk: BGP flaps can break long-lived TCP connections mid-flight</td>
+        </tr>
+        <tr>
+          <td><strong>GeoDNS</strong></td>
+          <td>DNS</td>
+          <td>Authoritative DNS returns the IP of the region mapped to the resolver's country/continent</td>
+          <td>Easy to enforce GDPR data residency. Caveats: VPNs/ISP resolvers misplace users; DNS TTL caching delays failover (30–300s)</td>
+        </tr>
+        <tr>
+          <td><strong>Latency-Based Routing (LBR)</strong></td>
+          <td>DNS + Telemetry</td>
+          <td>Routes user to whichever healthy region exhibits the lowest measured RTT</td>
+          <td>Optimal network performance regardless of political borders; requires health checks and TTL-aware failover</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>CDN Edge Caching &amp; Origin Shielding</h3>
+  <p>A <strong>Content Delivery Network (CDN)</strong> places hundreds of Points of Presence (PoPs) close to eyeballs, terminating TLS locally and caching static assets (JS/CSS/images/video segments) plus cacheable API GET responses using HTTP headers such as <code>Cache-Control: public, max-age=60, stale-while-revalidate=30</code> and <code>ETag</code>.</p>
+  <p>Without protection, a newly published asset expiring simultaneously across 200 global PoPs causes <strong>200 parallel cache-miss fetches</strong> to strike your origin server. <strong>Origin Shielding</strong> inserts a dedicated mid-tier regional super-cache between the edge PoPs and your origin. Only the single Origin Shield fetches from the origin on a miss, collapsing 200 origin hits into <strong>1</strong> and dramatically boosting overall cache-hit ratio.</p>
+
+  <svg viewBox="0 0 820 265" width="100%" role="img" aria-label="Global traffic routing with Anycast, CDN Origin Shield, and Active-Active multi-region">
+    <rect x="0" y="0" width="820" height="265" rx="12" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1"/>
+    <text x="20" y="26" fill="var(--text-primary)" font-size="13" font-weight="700">Global Traffic Routing → CDN Edge PoPs → Origin Shield → Multi-Region Active-Active</text>
+
+    <!-- Users -->
+    <rect x="24" y="64" width="108" height="44" rx="8" fill="var(--accent-cyan)" fill-opacity="0.14" stroke="var(--accent-cyan)"/>
+    <text x="78" y="84" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">EU Users</text>
+    <text x="78" y="99" text-anchor="middle" fill="var(--text-muted)" font-size="9">GDPR Scope</text>
+
+    <rect x="24" y="156" width="108" height="44" rx="8" fill="var(--accent-cyan)" fill-opacity="0.14" stroke="var(--accent-cyan)"/>
+    <text x="78" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">US Users</text>
+    <text x="78" y="191" text-anchor="middle" fill="var(--text-muted)" font-size="9">East / West</text>
+
+    <!-- DNS / Anycast -->
+    <rect x="172" y="98" width="136" height="68" rx="8" fill="var(--accent-purple)" fill-opacity="0.14" stroke="var(--accent-purple)"/>
+    <text x="240" y="122" text-anchor="middle" fill="var(--accent-purple)" font-size="10.5" font-weight="700">Anycast / GeoDNS</text>
+    <text x="240" y="139" text-anchor="middle" fill="var(--text-primary)" font-size="9">LBR + Health Checks</text>
+    <text x="240" y="154" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">TLS Termination</text>
+
+    <!-- CDN Edge + Shield -->
+    <rect x="348" y="54" width="140" height="66" rx="8" fill="var(--accent-emerald)" fill-opacity="0.12" stroke="var(--accent-emerald)"/>
+    <text x="418" y="76" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">CDN Edge PoPs</text>
+    <text x="418" y="92" text-anchor="middle" fill="var(--text-muted)" font-size="9">Static &amp; Public GET</text>
+    <text x="418" y="106" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">5–25 ms HIT</text>
+
+    <rect x="348" y="144" width="140" height="66" rx="8" fill="var(--accent-amber)" fill-opacity="0.14" stroke="var(--accent-amber)"/>
+    <text x="418" y="166" text-anchor="middle" fill="var(--accent-amber)" font-size="10" font-weight="700">Origin Shield</text>
+    <text x="418" y="182" text-anchor="middle" fill="var(--text-muted)" font-size="9">Collapses 200 misses</text>
+    <text x="418" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="8.5">into 1 origin fetch</text>
+
+    <!-- Regions -->
+    <rect x="546" y="48" width="248" height="86" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="670" y="68" text-anchor="middle" fill="var(--accent-cyan)" font-size="10.5" font-weight="700">Region A: eu-central-1 (Frankfurt)</text>
+    <text x="670" y="88" text-anchor="middle" fill="var(--text-primary)" font-size="9.5">App Pods + L1/L2 Redis + Regional DB</text>
+    <text x="670" y="108" text-anchor="middle" fill="var(--text-muted)" font-size="9">PII stays in EU (GDPR Residency)</text>
+    <text x="670" y="123" text-anchor="middle" fill="var(--accent-emerald)" font-size="8.5">Active Reads &amp; Writes</text>
+
+    <rect x="546" y="160" width="248" height="86" rx="8" fill="none" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="670" y="180" text-anchor="middle" fill="var(--accent-rose)" font-size="10.5" font-weight="700">Region B: us-east-1 (Virginia)</text>
+    <text x="670" y="200" text-anchor="middle" fill="var(--text-primary)" font-size="9.5">App Pods + L1/L2 Redis + Regional DB</text>
+    <text x="670" y="220" text-anchor="middle" fill="var(--text-muted)" font-size="9">US Users + Global Catalog Replica</text>
+    <text x="670" y="235" text-anchor="middle" fill="var(--accent-emerald)" font-size="8.5">Active Reads &amp; Writes</text>
+
+    <!-- Arrows -->
+    <line x1="132" y1="86" x2="170" y2="120" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <line x1="132" y1="178" x2="170" y2="144" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <line x1="308" y1="120" x2="346" y2="87" stroke="var(--accent-purple)" stroke-width="1.6"/>
+    <line x1="418" y1="120" x2="418" y2="142" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+    <line x1="488" y1="168" x2="544" y2="96" stroke="var(--accent-amber)" stroke-width="1.6"/>
+    <line x1="488" y1="184" x2="544" y2="202" stroke="var(--accent-amber)" stroke-width="1.6"/>
+
+    <!-- Cross-region async replication -->
+    <line x1="670" y1="134" x2="670" y2="158" stroke="var(--accent-rose)" stroke-width="1.8" stroke-dasharray="4,2"/>
+    <text x="742" y="150" text-anchor="middle" fill="var(--accent-rose)" font-size="8.5">~80–100 ms RTT</text>
+  </svg>
+</div>
+
+<h2 id="multi-region-dr"><span class="level-tag level-3">Level 3 – Global Scale</span> 7. Multi-Region Active-Passive vs Active-Active, GDPR, RPO/RTO &amp; Split-Brain</h2>
+
+<div class="deep-dive-only">
+  <p>Before deploying across multiple continents, test failover behavior and replication lag trade-offs in the interactive simulator below.</p>
+</div>
+
+<div data-widget="ds-multiregion-sim"></div>
+
+<div class="deep-dive-only">
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Property</th>
+          <th>Active-Passive (Warm / Cold Standby)</th>
+          <th>Active-Active (Multi-Region)</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Traffic Serving</strong></td>
+          <td>1 primary region serves writes (and most reads); standby waits</td>
+          <td>All regions actively serve local reads and writes</td>
+        </tr>
+        <tr>
+          <td><strong>Write Consistency</strong></td>
+          <td>Simple single-leader ordering; zero write-write conflicts</td>
+          <td>Hard! Needs CRDTs, LWW, home-region pinning, or Paxos/Spanner</td>
+        </tr>
+        <tr>
+          <td><strong>Local User Latency</strong></td>
+          <td>Remote users suffer cross-ocean RTT for writes</td>
+          <td>Low latency for users in every served region</td>
+        </tr>
+        <tr>
+          <td><strong>Failover RTO</strong></td>
+          <td>Minutes to tens of minutes (DNS + DB promotion)</td>
+          <td>Seconds (shift traffic to surviving active region)</td>
+        </tr>
+        <tr>
+          <td><strong>Infrastructure Cost</strong></td>
+          <td>Moderate (standby may be scaled down until DR)</td>
+          <td>High (full capacity + cross-region replication traffic)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>Speed of Light, Data Residency &amp; Compliance (GDPR)</h3>
+  <ul>
+    <li><strong>Cross-Region Replication Latency:</strong> Synchronous replication across Virginia and Frankfurt incurs at least ~75–90 ms RTT per commit (and 2× that for consensus rounds). Therefore, cross-region replication is almost always <strong>asynchronous</strong> unless you use specialized geo-distributed consensus systems (e.g., Google Spanner with TrueTime, CockroachDB regional-by-row).</li>
+    <li><strong>Data Residency &amp; GDPR:</strong> Regulations such as GDPR, Schrems II, and regional banking laws forbid storing or replicating personally identifiable information (PII) outside approved jurisdictions. Enforce residency via <strong>user-pinned regional shards (cells)</strong>: EU user rows live strictly in <code>eu-central-1</code> while only anonymized global catalog data replicates worldwide.</li>
+  </ul>
+
+  <h3>RPO vs RTO, Cross-Region Split-Brain &amp; DR Drills</h3>
+  <ul>
+    <li><strong>RPO (Recovery Point Objective):</strong> Maximum acceptable data loss measured in time (e.g., RPO = 5 s means async replication lag must remain under 5 seconds).</li>
+    <li><strong>RTO (Recovery Time Objective):</strong> Maximum acceptable downtime before traffic resumes cleanly (e.g., RTO = 2 min for automated failover vs 4 hours for cold backup restore).</li>
+    <li><strong>Split-Brain Across Regions:</strong> If the transatlantic fiber link drops, Region A and Region B may both believe the other died and both accept authoritative writes — causing irreconcilable divergence. Prevent this with an <strong>odd-numbered global witness/arbiter</strong> (3-region quorum), <strong>fencing tokens</strong> (see <a href="#/chapter/distributed-systems/coordination-locking">Module 7: Distributed Coordination &amp; Locking</a>), and refusing automatic promotion without quorum confirmation.</li>
+    <li><strong>Disaster Recovery (DR) Drills:</strong> An untested failover plan is fiction. Schedule recurring <strong>Game Days</strong> (quarterly full regional evacuations in production) to uncover stale DNS TTLs, missing IAM roles, cold caches, and broken runbooks before a real outage strikes (see <a href="#/chapter/distributed-systems/reliability-fault-tolerance">Module 10: Reliability &amp; Chaos Engineering</a>).</li>
+  </ul>
+</div>
+
+<h2 id="java-implementation"><span class="level-tag level-3">Level 3 – Java 17</span> 8. Production Multi-Tier Cache (L1 Caffeine + L2 Redis + Singleflight)</h2>
+
+<div class="deep-dive-only">
+  <p>The following Java 17 service implements a production-grade two-tier cache combining <strong>Caffeine (L1)</strong>, <strong>Redis (L2)</strong>, an in-process <strong>singleflight request coalescer</strong> (<code>ConcurrentHashMap&lt;String, CompletableFuture&lt;T&gt;&gt;</code>) to crush cache stampedes, <strong>negative null caching</strong> against penetration, and <strong>TTL jitter</strong> to eliminate avalanches.</p>
+
+  <div class="code-block" data-lang="java">
+    <div class="code-header">
+      <div class="code-meta"><span class="code-lang">Java 17</span><span>MultiTierCacheService.java</span></div>
+      <button type="button" class="copy-code-btn">Copy</button>
+    </div>
+<pre><code>package com.academy.cache;
+
+import com.github.benmanes.caffeine.cache.Cache;
+import com.github.benmanes.caffeine.cache.Caffeine;
+import org.springframework.data.redis.core.StringRedisTemplate;
+
+import java.time.Duration;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ThreadLocalRandom;
+import java.util.function.Supplier;
+
+public class MultiTierCacheService {
+
+    private static final String NULL_SENTINEL = "__NULL__";
+
+    private final Cache&lt;String, String&gt; l1Cache;
+    private final StringRedisTemplate redis;
+    private final ConcurrentHashMap&lt;String, CompletableFuture&lt;String&gt;&gt; inFlight = new ConcurrentHashMap&lt;&gt;();
+    private final String invalidationChannel;
+
+    public MultiTierCacheService(StringRedisTemplate redis, String invalidationChannel) {
+        this.redis = redis;
+        this.invalidationChannel = invalidationChannel;
+        this.l1Cache = Caffeine.newBuilder()
+                .maximumSize(50_000)
+                .expireAfterWrite(Duration.ofSeconds(15))
+                .recordStats()
+                .build();
+    }
+
+    /**
+     * Read path: L1 Caffeine -&gt; L2 Redis -&gt; Singleflight DB load with negative caching + jittered TTL.
+     */
+    public Optional&lt;String&gt; getOrLoad(String key, Duration l2BaseTtl, Supplier&lt;Optional&lt;String&gt;&gt; dbLoader) {
+        // 1. Fast L1 hit (zero network hop)
+        String l1Hit = l1Cache.getIfPresent(key);
+        if (l1Hit != null) {
+            return decode(l1Hit);
+        }
+
+        // 2. Coalesce concurrent L1 misses on the exact same key (Singleflight)
+        CompletableFuture&lt;String&gt; created = new CompletableFuture&lt;&gt;();
+        CompletableFuture&lt;String&gt; existing = inFlight.putIfAbsent(key, created);
+        if (existing != null) {
+            // Wait for the single leader thread in this JVM to finish loading
+            return decode(existing.join());
+        }
+
+        try {
+            // 3. Double-check L2 Redis inside the leader
+            String l2Hit = redis.opsForValue().get(key);
+            if (l2Hit != null) {
+                l1Cache.put(key, l2Hit);
+                created.complete(l2Hit);
+                return decode(l2Hit);
+            }
+
+            // 4. L2 miss -&gt; fetch authoritative data from DB
+            Optional&lt;String&gt; loaded = dbLoader.get();
+            String encoded = loaded.orElse(NULL_SENTINEL);
+            Duration ttl = loaded.isPresent()
+                    ? addJitter(l2BaseTtl, 0.20)          // Defend against cache avalanche
+                    : Duration.ofSeconds(45);             // Short negative cache against penetration
+
+            redis.opsForValue().set(key, encoded, ttl);
+            l1Cache.put(key, encoded);
+            created.complete(encoded);
+            return loaded;
+        } catch (RuntimeException ex) {
+            created.completeExceptionally(ex);
+            throw ex;
+        } finally {
+            inFlight.remove(key, created);
+        }
+    }
+
+    /**
+     * Write-side invalidation: commit DB first, then delete L2 + broadcast L1 eviction.
+     */
+    public void invalidate(String key) {
+        redis.delete(key);
+        l1Cache.invalidate(key);
+        redis.convertAndSend(invalidationChannel, key);
+    }
+
+    /**
+     * Callback invoked by RedisMessageListenerContainer on every pod.
+     */
+    public void onInvalidationEvent(String key) {
+        l1Cache.invalidate(key);
+    }
+
+    private Optional&lt;String&gt; decode(String value) {
+        return NULL_SENTINEL.equals(value) ? Optional.empty() : Optional.of(value);
+    }
+
+    private Duration addJitter(Duration base, double ratio) {
+        long baseMs = base.toMillis();
+        long extraMs = ThreadLocalRandom.current().nextLong(0, Math.max(1, (long) (baseMs * ratio)));
+        return Duration.ofMillis(baseMs + extraMs);
+    }
+}</code></pre>
+  </div>
+</div>
+
+<h2 id="interview-qa"><span class="level-tag level-3">Interview Mastery</span> Distributed Caching &amp; Multi-Region Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why not rely solely on Redis instead of adding an L1 Caffeine cache in every pod?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Even a healthy Redis cluster adds ~0.5–2 ms of network RTT and serialization overhead per lookup. Under a massive hot-key spike (e.g., homepage config or a celebrity drop), every request hits the <strong>single shard owning that key's hash slot</strong>, saturating its single command thread and NIC. Adding a tiny, bounded L1 Caffeine cache with a 5–15 second TTL absorbs 90%+ of hot reads directly inside each pod's RAM with zero network hop, turning a shard bottleneck into trivially scalable pod CPU.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you invalidate L1 caches cleanly across 300 pods when a record changes?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Follow a three-layer defense: (1) commit to the DB and delete the key from Redis L2, (2) publish an eviction event on Redis Pub/Sub (or a durable Kafka/CDC topic when missed messages are unacceptable) so every pod evicts its local L1 key immediately, and (3) keep a short hard TTL (15–30 seconds) on L1 so any disconnected pod heals automatically.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why does Redis Cluster use exactly 16,384 hash slots instead of 65,536?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Cluster nodes periodically gossip their owned slots inside a packed bitmap header on every ping message. With 16,384 slots, the bitmap is <strong>2 KB</strong> (16,384 / 8 bytes); with 65,536 slots, it jumps to 8 KB per message, multiplying cluster-bus bandwidth overhead. Because Redis Cluster rarely exceeds ~1,000 nodes, 16,384 slots still provides plenty of fine-grained rebalancing resolution.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How do you prevent cross-region split-brain during a transatlantic network partition?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Never allow two symmetric regions to independently self-promote during a partition. Use an <strong>odd-numbered quorum (3 regions or a lightweight global arbiter/witness)</strong> so at most one side holds a majority, pair leader promotion with <strong>monotonic fencing tokens</strong> rejected by downstream storage, or adopt an Active-Active cell architecture where each user/tenant has a strict home region for authoritative writes.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. What is Origin Shielding on a CDN and what problem does it solve?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Without Origin Shielding, every edge PoP fetches uncached or expired objects directly from your origin servers — meaning a global cache miss across 200 PoPs causes 200 simultaneous origin hits. An Origin Shield acts as a shared mid-tier caching layer between all edge PoPs and your origin, coalescing those 200 misses into a single origin fetch.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-distributed-caching-global">
+  <script type="application/json">
+    {
+      "title": "Module 11: Distributed Caching & Global Systems Check",
+      "questions": [
+        {
+          "type": "Scenario",
+          "question": "A flash-sale SKU receives 250,000 RPS and lives on a single Redis Cluster shard. That shard hits 100% CPU while the other 15 shards stay below 10%. What is the fastest effective mitigation?",
+          "options": ["Increase Redis Cluster hash slots to 65,536", "Add a short-TTL L1 Caffeine cache in each app pod (or salt the key across shards)", "Disable Redis Pub/Sub", "Switch the DB from PostgreSQL to MySQL"],
+          "answer": 1,
+          "explanation": "This is a classic hot-key problem. Placing a short-TTL L1 in-process cache in each pod (or splitting/salting the key across multiple slots) spreads the read load off the single hot shard."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which data structure most memory-efficiently blocks repeated cache-penetration queries for nonexistent IDs?",
+          "options": ["Sorted Set (ZSET)", "Bloom Filter paired with short-TTL negative caching", "Redis Pub/Sub channel", "Write-Behind queue"],
+          "answer": 1,
+          "explanation": "A Bloom filter rejects definitely-absent keys in O(1) time using ~9.6 bits per element (at 1% FP rate). Pairing it with short-TTL null caching covers false positives."
+        },
+        {
+          "type": "MCQ",
+          "question": "How do you run an atomic MGET or Lua script across two related keys in Redis Cluster without hitting CROSSSLOT?",
+          "options": ["Enable SELECT 1 on the connection", "Use hash tags such as {order:42}:items and {order:42}:status", "Switch from Lettuce to Jedis", "Lower the key TTL below 10 seconds"],
+          "answer": 1,
+          "explanation": "Redis Cluster hashes only the substring inside curly braces when present, guaranteeing both keys land in the exact same hash slot."
+        },
+        {
+          "type": "Scenario",
+          "question": "EU regulations prohibit storing German citizens' PII outside the European Union, yet your product also operates in the US. What architecture best meets both compliance and latency goals?",
+          "options": ["Active-Active full database mirroring between Frankfurt and Virginia", "GeoDNS routing with cell-based home-region pinning so EU PII stays exclusively in eu-central-1", "Store all PII globally in a single CDN edge cache", "Use write-behind caching from US directly to EU"],
+          "answer": 1,
+          "explanation": "Cell-based regional pinning with GeoDNS keeps EU user data strictly inside EU infrastructure (satisfying GDPR data residency) while keeping local latency low."
+        },
+        {
+          "type": "MCQ",
+          "question": "What does RPO (Recovery Point Objective) measure in a multi-region disaster recovery plan?",
+          "options": ["Maximum acceptable downtime before traffic is restored", "Maximum acceptable data loss measured in time", "Number of CDN PoPs serving static files", "Average TLS handshake duration across continents"],
+          "answer": 1,
+          "explanation": "RPO quantifies how much recent data loss is tolerable (e.g., 5 seconds of async replication lag). RTO measures the maximum acceptable downtime during recovery."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/distributed-systems/reliability-fault-tolerance" class="btn btn-outline">&larr; Previous: Module 10 — Reliability &amp; Chaos</a>
+  <a href="#/chapter/distributed-systems/observability-distributed" class="btn btn-primary">Next: Module 12 — Observability, Tracing &amp; SLOs &rarr;</a>
+</div>

@@ -1,0 +1,372 @@
+<!-- Phase 8 Scalability & Microservices — Case Study: Netflix Microservices Architecture -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Netflix Microservices — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Control Plane vs Data Plane:</strong> AWS hosts the <strong>control plane</strong> (identity, catalog, recommendations, playback authorization, billing). <strong>Open Connect</strong> (purpose-built CDN appliances placed inside ISPs) handles the high-bandwidth <strong>data plane</strong> (adaptive bitrate video bytes).</li>
+      <li><strong>Edge &amp; API Gateway:</strong> Edge traffic hits DNS/ELB then <strong>Zuul</strong> (edge gateway for routing, auth, rate limiting, canary/traffic shifting) and GraphQL Federation (<strong>DGS</strong> framework / federated supergraph) for client-tailored aggregation.</li>
+      <li><strong>Resilience First:</strong> Strict timeouts, bulkhead isolation, circuit breaking (historically Hystrix; later Resilience4j/adaptive concurrency limits), graceful fallbacks (e.g., cached/popular rows when personalization degrades), and <strong>Chaos Engineering</strong> (Chaos Monkey / Simian Army).</li>
+      <li><strong>Data &amp; Caching:</strong> Polyglot storage—<strong>Cassandra</strong> (wide-column, tunable consistency, multi-region replication), <strong>EVCache</strong> (distributed Memcached-based caching), RDS/Cockroach-style relational stores for transactional domains, plus <strong>Kafka</strong> for event streaming and analytics.</li>
+      <li><strong>Multi-Region HA:</strong> Active-active AWS multi-region architecture with DNS-based failover (Route 53) and traffic evacuation playbooks to survive an entire cloud region outage.</li>
+      <li><strong>Deployment &amp; Scale:</strong> Immutable AMIs/containers deployed via <strong>Spinnaker</strong> with automated canary analysis (Kayenta), autoscaling on request/CPU/queue signals, and aggressive horizontal scaling.</li>
+      <li><strong>Key Trade-Off:</strong> High operational maturity and multi-region infrastructure cost in exchange for global availability, ISP-local video delivery, and rapid autonomous team deployments.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Separate a streaming platform into a <strong>Cloud Control Plane</strong> and a <strong>CDN Data Plane</strong> (Open Connect model) to decouple request logic from video egress.</li>
+    <li>Design resilient <strong>API Gateway, BFF/GraphQL aggregation, polyglot database ownership, and multi-tier caching</strong> for global read-heavy traffic.</li>
+    <li>Apply <strong>graceful degradation, adaptive concurrency limiting, Chaos Engineering, and active-active multi-region failover</strong>.</li>
+    <li>Clearly separate <strong>publicly documented Netflix engineering concepts</strong> (TechBlog/open-source) from <strong>educational reference designs</strong> used to illustrate patterns in Java 17 / Spring Boot.</li>
+  </ul>
+  <p><em>Accuracy Note:</em> This page synthesizes publicly documented Netflix engineering patterns (e.g., Zuul, EVCache, Cassandra, Open Connect, Spinnaker, DGS/GraphQL Federation, Chaos Monkey). Exact internal service names, schemas, SLAs, traffic numbers, and proprietary algorithms are omitted; Spring Boot code snippets are <strong>educational reference designs</strong>.</p>
+</div>
+
+<h2 id="business-requirements"><span class="level-tag level-1">Level 1 – Beginner</span> Business Context, FR &amp; NFR</h2>
+
+<div class="deep-dive-only">
+  <p>Netflix operates a global subscription video-on-demand (SVOD) platform serving hundreds of millions of households across TVs, mobile devices, browsers, and game consoles. The core architectural insight is that <strong>metadata and personalization traffic</strong> (small JSON/GraphQL payloads, dynamic, compute-heavy) has completely different scaling economics from <strong>video streaming bytes</strong> (multi-gigabit sequential reads, cacheable, ISP-bandwidth dominated).</p>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>Browse &amp; Discovery:</strong> Render personalized home rows, title details, trailers, and search across device profiles.</li>
+    <li><strong>Playback Authorization &amp; Manifest:</strong> Verify subscription, geo-licensing, concurrency limits, and DRM rights; return signed CDN URLs and adaptive bitrate (ABR) manifest.</li>
+    <li><strong>Video Streaming:</strong> Deliver smooth 720p/1080p/4K playback using ABR switching based on live client bandwidth.</li>
+    <li><strong>Continue Watching &amp; Progress:</strong> Record playback bookmarks and viewing history across devices.</li>
+    <li><strong>Billing &amp; Account Management:</strong> Handle sign-ups, plan changes, renewals, and parental controls.</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR) — Educational Targets</h3>
+  <ul>
+    <li><strong>Availability:</strong> Very high availability for playback initiation and catalog browsing (e.g., 99.99% target in reference designs); tolerate single-AZ and even full cloud-region outages.</li>
+    <li><strong>Latency:</strong> Low p99 API latency for home-page metadata and playback start (rebuffer-free startup), with video chunks served from edge nodes inside or near ISP networks.</li>
+    <li><strong>Graceful Degradation:</strong> If recommendations or ratings fail, still play video using cached/non-personalized fallback rows rather than returning HTTP 500.</li>
+    <li><strong>Security &amp; Compliance:</strong> Strong DRM, signed URLs, geo-blocking enforcement, and PCI-scoped payment isolation.</li>
+    <li><strong>Independent Velocity:</strong> Hundreds of autonomous teams deploying independently without coordinated monolith releases.</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Central Box Office vs Local Theater Vaults</div>
+    <p>Think of the <strong>AWS control plane</strong> as the global box office and concierge: it checks your membership card, recommends movies, and hands you a stamped ticket. <strong>Open Connect</strong> is a network of neighborhood cinema vaults stocked overnight with the actual film reels. You never ask the corporate headquarters to mail you a film frame-by-frame—you check in at the box office once and stream straight from the vault down the street.</p>
+  </div>
+</div>
+
+<h2 id="service-boundaries"><span class="level-tag level-2">Level 2 – Technical</span> Service Boundaries &amp; Bounded Contexts</h2>
+
+<div class="deep-dive-only">
+  <p>Following <a href="#/chapter/microservices/microservices-fundamentals">Module 4: Microservices Fundamentals &amp; DDD</a>, a reference streaming architecture splits around stable business capabilities with distinct failure domains and scaling profiles:</p>
+  <ul>
+    <li><strong>Identity &amp; Membership Context:</strong> Accounts, profiles, auth tokens, subscription tier entitlements.</li>
+    <li><strong>Catalog &amp; Metadata Context:</strong> Titles, episodes, localized synopses, artwork variants, availability windows.</li>
+    <li><strong>Personalization &amp; Ranking Context:</strong> Home-page row generation, recommendation ranking, A/B experimentation assignments.</li>
+    <li><strong>Playback &amp; Licensing Context:</strong> Entitlement checks, geo-licensing rules, concurrency enforcement, DRM license tokens, Open Connect URL steering.</li>
+    <li><strong>Viewing History &amp; Bookmarks Context:</strong> High-write ingestion of playback heartbeats ("resume at 42:18").</li>
+    <li><strong>Video Encoding &amp; Media Pipeline (Offline):</strong> Ingests masters, transcodes ABR ladders (multiple codecs/resolutions), pushes assets to Open Connect appliances during off-peak hours.</li>
+    <li><strong>Billing &amp; Payments Context:</strong> Strictly isolated subscription billing and payment gateway adapters.</li>
+  </ul>
+</div>
+
+<h2 id="architecture-diagram"><span class="level-tag level-2">Level 2 – Technical</span> High-Level Architecture (Control Plane vs Data Plane)</h2>
+
+<svg viewBox="0 0 860 320" width="100%" style="max-width:860px;display:block;margin:20px auto;" role="img" aria-label="Netflix-style Control Plane and Open Connect Data Plane architecture diagram">
+  <rect x="10" y="10" width="840" height="300" rx="14" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="30" y="34" fill="var(--text-secondary)" font-size="11" font-weight="700">CLIENTS</text>
+  <rect x="24" y="48" width="110" height="64" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="79" y="76" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Smart TV / Mobile</text>
+  <text x="79" y="94" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Web / Console</text>
+
+  <!-- Control Plane -->
+  <rect x="172" y="28" width="664" height="176" rx="12" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.8" stroke-dasharray="6 3"/>
+  <text x="190" y="50" fill="var(--accent)" font-size="11" font-weight="700">CLOUD CONTROL PLANE (AWS Multi-Region Active-Active — Reference View)</text>
+
+  <rect x="190" y="68" width="118" height="66" rx="8" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="249" y="94" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Edge Gateway</text>
+  <text x="249" y="110" text-anchor="middle" fill="var(--text-secondary)" font-size="10">ELB + Zuul</text>
+  <text x="249" y="124" text-anchor="middle" fill="var(--accent)" font-size="9">Auth · Rate Limit</text>
+
+  <rect x="336" y="68" width="118" height="66" rx="8" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="395" y="94" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">API Federation</text>
+  <text x="395" y="110" text-anchor="middle" fill="var(--text-secondary)" font-size="10">GraphQL / DGS</text>
+  <text x="395" y="124" text-anchor="middle" fill="#10b981" font-size="9">BFF Aggregation</text>
+
+  <rect x="486" y="60" width="132" height="36" rx="6" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.4"/>
+  <text x="552" y="82" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Catalog &amp; Search</text>
+
+  <rect x="486" y="102" width="132" height="36" rx="6" fill="var(--bg-card)" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="552" y="124" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Personalization / ML</text>
+
+  <rect x="486" y="144" width="132" height="36" rx="6" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.4"/>
+  <text x="552" y="166" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Playback &amp; DRM</text>
+
+  <rect x="654" y="60" width="160" height="38" rx="18" fill="#10b981" fill-opacity="0.14" stroke="#10b981" stroke-width="1.5"/>
+  <text x="734" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">EVCache (Memcached)</text>
+
+  <rect x="654" y="106" width="160" height="38" rx="18" fill="var(--accent)" fill-opacity="0.14" stroke="var(--accent)" stroke-width="1.5"/>
+  <text x="734" y="129" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Cassandra (Multi-Region)</text>
+
+  <rect x="654" y="152" width="160" height="36" rx="18" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="734" y="174" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Kafka Event Streams</text>
+
+  <!-- Data Plane -->
+  <rect x="172" y="220" width="664" height="72" rx="12" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.8"/>
+  <text x="190" y="242" fill="#10b981" font-size="11" font-weight="700">DATA PLANE — OPEN CONNECT CDN (ISP-Embedded Appliances)</text>
+  <rect x="190" y="252" width="190" height="28" rx="6" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.3"/>
+  <text x="285" y="270" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">ISP Edge Appliance (Video Chunks)</text>
+  <rect x="412" y="252" width="180" height="28" rx="6" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.3"/>
+  <text x="502" y="270" text-anchor="middle" fill="var(--text-primary)" font-size="10">Signed URL + ABR Manifest</text>
+  <rect x="624" y="252" width="190" height="28" rx="6" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.3"/>
+  <text x="719" y="270" text-anchor="middle" fill="var(--text-primary)" font-size="10">Off-Peak Pre-Fill from Encoding</text>
+
+  <!-- Connections -->
+  <line x1="134" y1="78" x2="190" y2="96" stroke="var(--accent)" stroke-width="2"/>
+  <line x1="134" y1="98" x2="190" y2="264" stroke="#10b981" stroke-width="2.2" stroke-dasharray="5 3"/>
+  <line x1="308" y1="101" x2="336" y2="101" stroke="var(--text-secondary)" stroke-width="1.8"/>
+  <line x1="454" y1="92" x2="486" y2="78" stroke="var(--text-secondary)" stroke-width="1.4"/>
+  <line x1="454" y1="101" x2="486" y2="120" stroke="var(--text-secondary)" stroke-width="1.4"/>
+  <line x1="454" y1="112" x2="486" y2="162" stroke="var(--text-secondary)" stroke-width="1.4"/>
+  <line x1="618" y1="78" x2="654" y2="78" stroke="var(--text-secondary)" stroke-width="1.3"/>
+  <line x1="618" y1="120" x2="654" y2="125" stroke="var(--text-secondary)" stroke-width="1.3"/>
+  <line x1="618" y1="162" x2="654" y2="170" stroke="var(--text-secondary)" stroke-width="1.3"/>
+  <line x1="552" y1="180" x2="502" y2="252" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="4 3"/>
+</svg>
+
+<h2 id="api-data-comm"><span class="level-tag level-2">Level 2 – Technical</span> API Design, Database Ownership &amp; Communication</h2>
+
+<div class="deep-dive-only">
+  <h3>API Design (Federated Edge + Internal Contracts)</h3>
+  <p>Publicly, Netflix has documented moving toward a <strong>federated GraphQL API</strong> (powered by its open-source DGS ecosystem) sitting behind the edge gateway so TVs, phones, and browsers request exactly the fields they need without chatty round trips or brittle one-size-fits-all REST payloads. Internally, strongly typed contracts (gRPC/Protobuf and internal REST) govern service-to-service RPCs—see <a href="#/chapter/microservices/api-gateway-discovery">Module 6: API Gateway &amp; Service Discovery</a>.</p>
+  <ul>
+    <li><code>POST /api/v1/playback/manifest</code> — Educational reference endpoint: validates entitlement, geo-IP, and device DRM capability, returning signed edge URLs and ABR track list.</li>
+    <li><code>POST /graphql</code> — Federated query fetching home rows, localized metadata, and resume offsets in a single round trip with strict query-depth/cost limits.</li>
+    <li><code>POST /api/v1/progress/heartbeat</code> — Idempotent periodic write recording viewing timestamp (eventual consistency acceptable).</li>
+  </ul>
+
+  <h3>Database Ownership (Polyglot Persistence)</h3>
+  <p>Each domain owns its store per <a href="#/chapter/microservices/microservices-data-management">Module 7: Microservices Data Management</a>:</p>
+  <ul>
+    <li><strong>Cassandra:</strong> High-availability, write-heavy, multi-region replicated domains (e.g., viewing history, bookmarks, user metadata patterns) using tuned consistency (e.g., <code>LOCAL_QUORUM</code>).</li>
+    <li><strong>EVCache (Memcached-based):</strong> Ultra-fast read-through/look-aside cache replicated asynchronously across zones/regions for hot catalog and recommendation payloads.</li>
+    <li><strong>Relational Stores (RDS / MySQL / PostgreSQL equivalents):</strong> Transactional billing, subscription ledger, and catalog authoring where ACID invariants matter.</li>
+    <li><strong>Kafka:</strong> Durable event backbone carrying playback telemetry, experimentation impressions, and cache-invalidation/change-data events.</li>
+  </ul>
+
+  <h3>Communication Strategy</h3>
+  <p><strong>Synchronous RPC (gRPC/HTTP):</strong> Used strictly on the critical playback/auth path with aggressive deadlines, hedged retries (only for idempotent reads), and concurrency limits. <strong>Asynchronous Events (Kafka):</strong> Used for viewing analytics, billing notifications, recommendation retraining, and audit trails so downstream slowness never delays hitting "Play"—see <a href="#/chapter/microservices/message-driven-microservices">Module 9: Message-Driven Microservices</a>.</p>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — Educational Reference: Playback Manifest Fallback with Resilience4j</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>@Service
+public class PlaybackOrchestrationService {
+    private final EntitlementClient entitlementClient;
+    private final PersonalizationClient personalizationClient;
+    private final EdgeUrlSigner edgeUrlSigner;
+    private final HomeRowCache fallbackCache;
+
+    public PlaybackOrchestrationService(
+            EntitlementClient entitlementClient,
+            PersonalizationClient personalizationClient,
+            EdgeUrlSigner edgeUrlSigner,
+            HomeRowCache fallbackCache) {
+        this.entitlementClient = entitlementClient;
+        this.personalizationClient = personalizationClient;
+        this.edgeUrlSigner = edgeUrlSigner;
+        this.fallbackCache = fallbackCache;
+    }
+
+    @CircuitBreaker(name = "personalization", fallbackMethod = "defaultRowsFallback")
+    @TimeLimiter(name = "personalization")
+    public CompletableFuture&lt;List&lt;ContentRow&gt;&gt; loadHomeRows(String profileId, String region) {
+        return CompletableFuture.supplyAsync(() -&gt;
+            personalizationClient.rankRows(profileId, region));
+    }
+
+    // Graceful degradation: never break browsing if ML ranking times out
+    private CompletableFuture&lt;List&lt;ContentRow&gt;&gt; defaultRowsFallback(
+            String profileId, String region, Throwable ex) {
+        return CompletableFuture.completedFuture(fallbackCache.getPopularRowsForRegion(region));
+    }
+
+    public PlaybackManifest authorizePlayback(String accountId, String titleId, String geoCode) {
+        EntitlementDecision decision = entitlementClient.check(accountId, titleId, geoCode);
+        if (!decision.allowed()) {
+            throw new PlaybackDeniedException(decision.reason());
+        }
+        String signedUrl = edgeUrlSigner.sign(titleId, decision.profileId(), Duration.ofMinutes(15));
+        return new PlaybackManifest(titleId, signedUrl, decision.maxResolution());
+    }
+}</code></pre>
+</div>
+
+<h2 id="caching-lb-scale-deploy"><span class="level-tag level-3">Level 3 – Advanced</span> Caching, Load Balancing, Scaling &amp; Deployment</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Multi-Tier Caching:</strong> (1) Client-side manifest &amp; artwork cache; (2) Open Connect ISP-local edge cache holding encoded video segments; (3) Regional <strong>EVCache</strong> cluster caching hot metadata, A/B configs, and precomputed home rows—see <a href="#/chapter/scalability/caching-performance-scale">Module 8: Caching &amp; Performance at Scale</a>.</li>
+    <li><strong>Load Balancing &amp; Traffic Shifting:</strong> DNS/Route 53 routes clients to the closest healthy AWS region (plus active-active evacuation controls). Inside a region, L4/L7 load balancers distribute traffic across stateless Zuul edge pods with zone-aware routing to avoid cross-AZ latency/cost—see <a href="#/chapter/scalability/load-balancing-traffic">Module 3: Load Balancing &amp; Traffic Mgmt</a>.</li>
+    <li><strong>Scaling Strategy:</strong> Control-plane services autoscale horizontally using predictive schedules (evening prime-time ramps) plus reactive CPU/latency/concurrency signals. Data-plane capacity scales by deploying additional Open Connect Appliances (OCAs) directly inside ISP PoPs.</li>
+    <li><strong>Deployment Strategy:</strong> Immutable deployments orchestrated via <strong>Spinnaker</strong> using red/black (blue-green) server groups and automated canary analysis (comparing error rates, latency, and JVM metrics between baseline and canary)—see <a href="#/chapter/microservices/cicd-deployment-strategies">Module 12: CI/CD &amp; Deployment Strategies</a>.</li>
+  </ul>
+</div>
+
+<h2 id="security-observability-failures"><span class="level-tag level-3">Level 3 – Advanced</span> Security, Observability, Failures &amp; Cost</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Security:</strong> mTLS between internal services, short-lived identity tokens, strict geo-licensing checks, DRM license issuance, and time-bounded signed URLs on Open Connect appliances—see <a href="#/chapter/microservices/microservices-security">Module 13: Microservices Security</a>.</li>
+    <li><strong>Observability:</strong> High-dimensional metrics (similar to Netflix Atlas/Prometheus), structured logs, distributed tracing across gateway → federation → backend services, and real-time client QoE telemetry (startup time, rebuffer ratio, bitrate)—see <a href="#/chapter/microservices/observability-production-ops">Module 14: Observability &amp; Prod Operations</a>.</li>
+    <li><strong>Failure Scenarios &amp; Resilience:</strong>
+      <ul>
+        <li><em>Recommendation service outage:</em> Circuit breaker trips; home page degrades to cached popular rows.</li>
+        <li><em>Bad deploy causes latency spike:</em> Automated canary fails health checks; Spinnaker halts rollout and rolls traffic back to the healthy server group.</li>
+        <li><em>Full AWS region degradation:</em> Traffic evacuation playbook shifts DNS weight to healthy regions backed by replicated Cassandra/EVCache data.</li>
+        <li><em>Chaos testing:</em> Controlled fault injection validates fallback paths continuously rather than during real outages.</li>
+      </ul>
+    </li>
+    <li><strong>Cost Considerations:</strong> Serving petabytes of video out of public cloud egress would be prohibitively expensive; embedding Open Connect appliances inside ISPs drastically reduces transit cost and latency. Control-plane optimization uses reserved/spot compute patterns, predictive autoscaling, and keeping hot reads in EVCache.</li>
+  </ul>
+</div>
+
+<h2 id="tradeoffs"><span class="level-tag level-3">Level 3 – Advanced</span> Architectural Trade-Offs</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Benefit</th>
+        <th>Cost / Risk</th>
+        <th>When to Copy It</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Open Connect (Own CDN)</strong></td>
+        <td>Drastic egress savings, ISP-local low latency</td>
+        <td>Hardware capex, ISP partnerships, fleet ops</td>
+        <td>Only at massive video scale (else use CloudFront/Cloudflare)</td>
+      </tr>
+      <tr>
+        <td><strong>Active-Active Multi-Region</strong></td>
+        <td>Survives regional cloud outages cleanly</td>
+        <td>2–3× infra cost, cross-region replication lag</td>
+        <td>Mission-critical global consumer platforms</td>
+      </tr>
+      <tr>
+        <td><strong>Graceful Fallback Rows</strong></td>
+        <td>Playback &amp; browsing stay up during partial faults</td>
+        <td>Fallback paths can rot without chaos testing</td>
+        <td>Almost always for read-heavy consumer APIs</td>
+      </tr>
+      <tr>
+        <td><strong>GraphQL Federation (BFF)</strong></td>
+        <td>Tailored payloads across TV/mobile/web</td>
+        <td>Query cost governance, N+1 resolver risk</td>
+        <td>Multiple heterogeneous clients calling many services</td>
+      </tr>
+      <tr>
+        <td><strong>Cassandra + EVCache</strong></td>
+        <td>High write availability &amp; sub-ms cache reads</td>
+        <td>Eventual consistency, dual-read/invalidation complexity</td>
+        <td>High-scale non-financial metadata &amp; viewing state</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-qas">Interview Follow-Ups &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why separate the control plane (AWS) from the data plane (Open Connect)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The control plane handles small, dynamic, personalized requests (auth, licensing, ranking) that benefit from elastic cloud compute. The data plane ships massive, static, cacheable video files. Keeping them separate avoids saturating cloud egress, slashes transit costs, puts bytes physically closer to viewers inside ISP networks, and keeps video playback resilient even when non-critical backend services degrade.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. If the personalization microservice goes down at peak time, what should the user experience?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Users should <strong>never</strong> see a blank error screen. Strict timeouts and circuit breakers isolate the failing dependency and trigger a graceful fallback serving precomputed, regionally cached "Popular / Trending" rows so users can keep browsing and clicking Play. Remember to test that fallback regularly via fault injection so it doesn't silently break.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you prevent retry storms when a downstream microservice slows down?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Combine short explicit deadlines, bounded retries with exponential backoff + jitter, a retry budget (e.g., max 10% retry traffic), and adaptive concurrency limits / circuit breakers that shed excess load early. Never retry non-idempotent mutations blindly without idempotency keys.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why wouldn't a startup copy Netflix's exact microservices architecture on day one?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Netflix's architecture solves extreme global scale, ISP transit economics, and hundreds of autonomous teams. A small startup lacks the traffic to justify hardware CDNs, active-active multi-region replication, or dozens of distributed services. Start with a Modular Monolith + managed CDN (e.g., CloudFront) and extract services only when scaling or team bottlenecks are proven.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-case-netflix">
+  <script type="application/json">
+    {
+      "title": "Case Study: Netflix Microservices Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In the publicly documented Netflix architecture, what is the primary role of Open Connect?",
+          "options": ["Running user login and password hashing", "Serving encoded video bytes directly from CDN appliances placed inside/near ISPs", "Training recommendation ML models", "Managing PostgreSQL billing transactions"],
+          "answer": 1,
+          "explanation": "Open Connect forms the high-bandwidth data plane that delivers static video chunks close to viewers, keeping AWS focused on the control plane."
+        },
+        {
+          "type": "Scenario",
+          "question": "During Friday prime time, the ML recommendation service starts timing out at 3 seconds. What is the best resilience behavior for the Home API?",
+          "options": ["Retry 5 times synchronously on the caller thread", "Return HTTP 500 for the entire home screen", "Trip the circuit breaker/timeout and serve regionally cached fallback rows", "Block playback until ML recovers"],
+          "answer": 2,
+          "explanation": "Graceful degradation keeps browsing and playback available using cached non-personalized rows while isolating the unhealthy service."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which combination best describes Netflix's publicly discussed deployment safety strategy?",
+          "options": ["Manual Friday night FTP uploads", "Immutable red/black (blue-green) deployments with automated canary analysis via Spinnaker", "In-place patching on a single shared server", "Editing production JAR files directly"],
+          "answer": 1,
+          "explanation": "Automated canary analysis compares key metrics of the new version against baseline before promoting full traffic."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why are Kafka-style asynchronous events preferred over synchronous RPC for viewing analytics and playback heartbeats?",
+          "options": ["Analytics must block video startup", "Asynchronous events decouple downstream latency and failures from the critical playback path", "Kafka replaces the need for DRM", "Events guarantee zero network bandwidth usage"],
+          "answer": 1,
+          "explanation": "Breaking temporal coupling ensures analytics outages or batch spikes never degrade playback initiation."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/advanced-scalability-patterns" class="btn btn-outline">← Previous: Module 15 — Advanced Patterns &amp; Service Mesh</a>
+  <a href="#/chapter/microservices/case-uber" class="btn btn-primary">Next: Case Study — Uber Microservices →</a>
+</div>

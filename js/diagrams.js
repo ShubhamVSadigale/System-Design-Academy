@@ -61,6 +61,9 @@ import {
   renderCacheSim,
   renderArchBuilder
 } from './phase6-hld.js';
+import { registerDistributedWidgets } from './phase7-distributed.js';
+import { registerPhase8Widgets } from './phase8-scalability.js';
+import { registerPhase9Widgets } from './phase9-cases.js';
 
 export function initDiagramsAndSimulations(root) {
   // Phase 1 widgets
@@ -134,6 +137,15 @@ export function initDiagramsAndSimulations(root) {
   root.querySelectorAll('[data-widget="hld-rate-limiter-sim"]').forEach(renderRateLimiterSim);
   root.querySelectorAll('[data-widget="hld-cache-sim"]').forEach(renderCacheSim);
   root.querySelectorAll('[data-widget="hld-arch-builder"]').forEach(renderArchBuilder);
+
+  // Phase 7 widgets (11 Distributed Systems Simulators & Mock Interview Mode)
+  registerDistributedWidgets(root);
+
+  // Phase 8 widgets (14 Scalability & Microservices Simulators & Mock Interview Mode)
+  registerPhase8Widgets(root);
+
+  // Phase 9 widgets (13 Case Study Simulators, Estimator, Builder & Interview Simulator)
+  registerPhase9Widgets(root);
 }
 
 // --------------------------------------------------------------------------

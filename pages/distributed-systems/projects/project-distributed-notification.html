@@ -1,0 +1,744 @@
+<!-- Phase 7 Project 4: Distributed Notification System (Spring Boot 3 + Kafka) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(99,102,241,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Distributed Notification System — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Deliver high-volume notifications across <strong>Email, SMS, and Push</strong> reliably under at-least-once Kafka semantics without spamming users with duplicates or losing messages when a provider stalls.</li>
+      <li><strong>Key Guarantees:</strong> Idempotent deduplication via Redis/DB <code>idempotencyKey</code>, pluggable <strong>Provider Strategy</strong> pattern, non-blocking exponential retries with Spring Kafka <code>@RetryableTopic</code>, and terminal failure isolation via <code>@DltHandler</code> (DLQ).</li>
+      <li><strong>Partitioning Strategy:</strong> Key Kafka records by <code>userId</code> (or <code>recipient</code>) so per-user notification ordering is preserved while scaling horizontally across partitions.</li>
+      <li><strong>Failure Handling:</strong> Transient 5xx/timeouts retry across <code>notifications.retry-0/1/2</code> (1s &rarr; 4s &rarr; 16s backoff); permanent 4xx errors skip retries or route directly to <code>notifications.dlt</code> for inspection &amp; replay.</li>
+      <li><strong>Status API:</strong> Track <code>ACCEPTED &rarr; PROCESSING &rarr; SENT | RETRYING | DEAD_LETTERED</code> so upstream callers can poll delivery state asynchronously.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Build</div>
+  <p>By completing this Spring Boot 3 + Apache Kafka project, you will be able to:</p>
+  <ul>
+    <li>Design an asynchronous notification ingestion API returning <code>202 Accepted</code> backed by a Kafka producer keyed for parallel throughput.</li>
+    <li>Enforce <strong>at-most-once delivery effects</strong> on top of at-least-once Kafka delivery using atomic <code>idempotencyKey</code> deduplication.</li>
+    <li>Decouple channel integrations (Email, SMS, Push) cleanly with the <strong>Strategy</strong> pattern wired via Spring dependency injection.</li>
+    <li>Configure non-blocking exponential backoff retries with <code>@RetryableTopic</code> and safely quarantine poison pills in a Dead Letter Topic (<code>@DltHandler</code>).</li>
+    <li>Write deterministic <strong>JUnit 5 + Mockito</strong> unit tests verifying deduplication, strategy dispatch, and retry/DLQ error paths.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#128236; Real-World Analogy — The Regional Postal Sorting Hub</div>
+  <p>Think of a national postal hub receiving millions of letters for Email, SMS, and Push carriers. Instead of making the sender stand at the counter until the recipient opens their mailbox, the clerk stamps each envelope with a unique <strong>tracking ID</strong> (<code>idempotencyKey</code>), drops it onto a conveyor belt (<strong>Kafka topic</strong>), and hands back a receipt (<code>202 Accepted</code>). Specialized carrier chutes (<strong>Provider Strategy</strong>) pick up the mail. If a local carrier van breaks down, the hub sets the parcel on a timed <strong>re-attempt rack</strong> (<code>@RetryableTopic</code>) rather than freezing the entire conveyor belt. If an address is permanently undeliverable after three tries, it moves to the <strong>Dead Letter room</strong> (<code>@DltHandler</code>) so operations can inspect and replay it manually.</p>
+</div>
+
+<h2 id="architecture"><span class="level-tag level-1">Level 1 – Architecture</span> System Design &amp; Event Flow</h2>
+
+<p>Synchronous HTTP calls to third-party providers (SendGrid, Twilio, FCM) turn a 20 ms checkout into a 5-second outage whenever a provider degrades. Decoupling ingestion from delivery with Kafka absorbs traffic bursts, isolates slow channels, and lets retries happen asynchronously with exponential backoff.</p>
+
+<div class="diagram-container" style="margin:20px 0;">
+  <svg viewBox="0 0 860 310" width="100%" role="img" aria-label="Distributed Notification System Architecture" style="display:block; background:var(--bg-surface, #0f172a); border:1px solid var(--border, #334155); border-radius:12px;">
+    <defs>
+      <marker id="notifArrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary, #94a3b8)"/>
+      </marker>
+    </defs>
+
+    <!-- Client -->
+    <rect x="20" y="95" width="110" height="68" rx="10" fill="var(--bg-card, #1e293b)" stroke="var(--accent, #6366f1)" stroke-width="1.8"/>
+    <text x="75" y="124" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="13" font-weight="600">Client / Order</text>
+    <text x="75" y="143" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">POST /notify</text>
+
+    <!-- Producer API -->
+    <rect x="170" y="85" width="145" height="88" rx="10" fill="var(--bg-card, #1e293b)" stroke="#38bdf8" stroke-width="1.8"/>
+    <text x="242" y="114" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="13" font-weight="600">Notification API</text>
+    <text x="242" y="133" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">Validate + Persist</text>
+    <text x="242" y="150" text-anchor="middle" fill="#38bdf8" font-size="11">202 Accepted</text>
+
+    <!-- Kafka Main Topic -->
+    <rect x="360" y="60" width="150" height="72" rx="10" fill="var(--bg-card, #1e293b)" stroke="#10b981" stroke-width="1.8"/>
+    <text x="435" y="88" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="600">Kafka Main Topic</text>
+    <text x="435" y="106" text-anchor="middle" fill="#10b981" font-size="11">notifications.main</text>
+    <text x="435" y="122" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="10">key = userId</text>
+
+    <!-- Retry Topics -->
+    <rect x="360" y="154" width="150" height="62" rx="10" fill="var(--bg-card, #1e293b)" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="5 3"/>
+    <text x="435" y="179" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="600">@RetryableTopic</text>
+    <text x="435" y="198" text-anchor="middle" fill="#f59e0b" font-size="11">1s &rarr; 4s &rarr; 16s</text>
+
+    <!-- DLT -->
+    <rect x="360" y="236" width="150" height="54" rx="10" fill="var(--bg-card, #1e293b)" stroke="#ef4444" stroke-width="1.6"/>
+    <text x="435" y="260" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="600">Dead Letter Topic</text>
+    <text x="435" y="277" text-anchor="middle" fill="#ef4444" font-size="11">notifications.dlt</text>
+
+    <!-- Consumer -->
+    <rect x="555" y="75" width="150" height="106" rx="10" fill="var(--bg-card, #1e293b)" stroke="var(--accent, #6366f1)" stroke-width="1.8"/>
+    <text x="630" y="102" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="13" font-weight="600">Worker Consumer</text>
+    <text x="630" y="122" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">1. Dedup Check</text>
+    <text x="630" y="139" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">2. Resolve Strategy</text>
+    <text x="630" y="156" text-anchor="middle" fill="var(--text-secondary, #94a3b8)" font-size="11">3. Update Status</text>
+
+    <!-- Providers -->
+    <rect x="742" y="38" width="98" height="44" rx="8" fill="var(--bg-card, #1e293b)" stroke="#10b981" stroke-width="1.5"/>
+    <text x="791" y="65" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12">Email (SES)</text>
+
+    <rect x="742" y="102" width="98" height="44" rx="8" fill="var(--bg-card, #1e293b)" stroke="#38bdf8" stroke-width="1.5"/>
+    <text x="791" y="129" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12">SMS (Twilio)</text>
+
+    <rect x="742" y="166" width="98" height="44" rx="8" fill="var(--bg-card, #1e293b)" stroke="#a78bfa" stroke-width="1.5"/>
+    <text x="791" y="193" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12">Push (FCM)</text>
+
+    <!-- Dedup / Status Store -->
+    <rect x="555" y="220" width="150" height="70" rx="10" fill="var(--bg-card, #1e293b)" stroke="#10b981" stroke-width="1.6"/>
+    <text x="630" y="248" text-anchor="middle" fill="var(--text-primary, #f8fafc)" font-size="12" font-weight="600">Idempotency &amp;</text>
+    <text x="630" y="266" text-anchor="middle" fill="#10b981" font-size="11">Delivery Status Store</text>
+
+    <!-- Arrows -->
+    <line x1="130" y1="129" x2="170" y2="129" stroke="var(--text-secondary, #94a3b8)" stroke-width="1.6" marker-end="url(#notifArrow)"/>
+    <line x1="315" y1="115" x2="360" y2="96" stroke="var(--text-secondary, #94a3b8)" stroke-width="1.6" marker-end="url(#notifArrow)"/>
+    <line x1="510" y1="96" x2="555" y2="108" stroke="var(--text-secondary, #94a3b8)" stroke-width="1.6" marker-end="url(#notifArrow)"/>
+    <line x1="555" y1="158" x2="510" y2="180" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#notifArrow)"/>
+    <line x1="435" y1="216" x2="435" y2="236" stroke="#ef4444" stroke-width="1.5" marker-end="url(#notifArrow)"/>
+    <line x1="630" y1="181" x2="630" y2="220" stroke="#10b981" stroke-width="1.5" marker-end="url(#notifArrow)"/>
+    <line x1="705" y1="100" x2="742" y2="62" stroke="var(--text-secondary, #94a3b8)" stroke-width="1.5" marker-end="url(#notifArrow)"/>
+    <line x1="705" y1="126" x2="742" y2="124" stroke="var(--text-secondary, #94a3b8)" stroke-width="1.5" marker-end="url(#notifArrow)"/>
+    <line x1="705" y1="152" x2="742" y2="186" stroke="var(--text-secondary, #94a3b8)" stroke-width="1.5" marker-end="url(#notifArrow)"/>
+  </svg>
+</div>
+
+<h2 id="folder-structure"><span class="level-tag level-2">Level 2 – Project Layout</span> Folder Structure &amp; Configuration</h2>
+
+<pre class="code-block"><code class="language-text">distributed-notification-service/
+├── pom.xml
+├── src/main/resources/
+│   └── application.yml
+├── src/main/java/com/academy/notification/
+│   ├── NotificationApplication.java
+│   ├── api/
+│   │   ├── NotificationController.java
+│   │   └── NotificationRequest.java
+│   ├── model/
+│   │   ├── NotificationChannel.java
+│   │   ├── NotificationEvent.java
+│   │   └── DeliveryStatus.java
+│   ├── provider/
+│   │   ├── NotificationProvider.java
+│   │   ├── EmailProvider.java
+│   │   ├── SmsProvider.java
+│   │   └── PushProvider.java
+│   ├── service/
+│   │   ├── IdempotencyStore.java
+│   │   ├── DeliveryStatusStore.java
+│   │   └── NotificationProducer.java
+│   └── consumer/
+│       └── NotificationConsumer.java
+└── src/test/java/com/academy/notification/
+    └── NotificationConsumerTest.java</code></pre>
+
+<h3 id="pom-xml"><code>pom.xml</code> (Key Dependencies)</h3>
+<pre class="code-block"><code class="language-xml">&lt;project xmlns="http://maven.apache.org/POM/4.0.0"&gt;
+  &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+  &lt;parent&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+    &lt;version&gt;3.3.2&lt;/version&gt;
+  &lt;/parent&gt;
+  &lt;groupId&gt;com.academy&lt;/groupId&gt;
+  &lt;artifactId&gt;distributed-notification-service&lt;/artifactId&gt;
+  &lt;version&gt;1.0.0&lt;/version&gt;
+  &lt;properties&gt;
+    &lt;java.version&gt;17&lt;/java.version&gt;
+  &lt;/properties&gt;
+  &lt;dependencies&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.kafka&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-kafka&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-data-redis&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
+      &lt;scope&gt;test&lt;/scope&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+      &lt;groupId&gt;org.springframework.kafka&lt;/groupId&gt;
+      &lt;artifactId&gt;spring-kafka-test&lt;/artifactId&gt;
+      &lt;scope&gt;test&lt;/scope&gt;
+    &lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/project&gt;</code></pre>
+
+<h3 id="application-yml"><code>application.yml</code></h3>
+<pre class="code-block"><code class="language-yaml">server:
+  port: 8084
+
+spring:
+  application:
+    name: distributed-notification-service
+  data:
+    redis:
+      host: localhost
+      port: 6379
+  kafka:
+    bootstrap-servers: localhost:9092
+    producer:
+      acks: all
+      retries: 3
+      properties:
+        enable.idempotence: true
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+    consumer:
+      group-id: notification-workers
+      auto-offset-reset: earliest
+      enable-auto-commit: false
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: com.academy.notification.model
+
+app:
+  kafka:
+    topic: notifications.main
+  idempotency:
+    ttl-hours: 24</code></pre>
+
+<h2 id="implementation"><span class="level-tag level-3">Level 3 – Java 17 Code</span> Complete Spring Boot Implementation</h2>
+
+<h3 id="models">1. Domain Models &amp; Channel Enum</h3>
+<pre class="code-block"><code class="language-java">package com.academy.notification.model;
+
+public enum NotificationChannel {
+    EMAIL, SMS, PUSH
+}
+
+public enum DeliveryStatus {
+    ACCEPTED, PROCESSING, SENT, RETRYING, DUPLICATE_SKIPPED, DEAD_LETTERED
+}
+
+public record NotificationEvent(
+    String notificationId,
+    String idempotencyKey,
+    String userId,
+    NotificationChannel channel,
+    String recipient,
+    String subject,
+    String body
+) {}</code></pre>
+
+<h3 id="providers">2. Provider Strategy Pattern (Email / SMS / Push)</h3>
+<pre class="code-block"><code class="language-java">package com.academy.notification.provider;
+
+import com.academy.notification.model.NotificationChannel;
+import com.academy.notification.model.NotificationEvent;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Component;
+
+public interface NotificationProvider {
+    NotificationChannel channel();
+    void send(NotificationEvent event);
+}
+
+@Component
+public class EmailProvider implements NotificationProvider {
+    private static final Logger log = LoggerFactory.getLogger(EmailProvider.class);
+
+    @Override
+    public NotificationChannel channel() {
+        return NotificationChannel.EMAIL;
+    }
+
+    @Override
+    public void send(NotificationEvent event) {
+        if (event.recipient() == null || !event.recipient().contains("@")) {
+            throw new IllegalArgumentException("Invalid email recipient: " + event.recipient());
+        }
+        log.info("Sent EMAIL id={} to={} subject={}",
+                event.notificationId(), event.recipient(), event.subject());
+    }
+}
+
+@Component
+public class SmsProvider implements NotificationProvider {
+    private static final Logger log = LoggerFactory.getLogger(SmsProvider.class);
+
+    @Override
+    public NotificationChannel channel() {
+        return NotificationChannel.SMS;
+    }
+
+    @Override
+    public void send(NotificationEvent event) {
+        if (event.recipient() == null || event.recipient().isBlank()) {
+            throw new IllegalArgumentException("SMS phone number is required");
+        }
+        log.info("Sent SMS id={} to={}", event.notificationId(), event.recipient());
+    }
+}
+
+@Component
+public class PushProvider implements NotificationProvider {
+    private static final Logger log = LoggerFactory.getLogger(PushProvider.class);
+
+    @Override
+    public NotificationChannel channel() {
+        return NotificationChannel.PUSH;
+    }
+
+    @Override
+    public void send(NotificationEvent event) {
+        log.info("Sent PUSH id={} deviceToken={}", event.notificationId(), event.recipient());
+    }
+}</code></pre>
+
+<h3 id="stores">3. Atomic Idempotency Dedup &amp; Delivery Status Stores</h3>
+<pre class="code-block"><code class="language-java">package com.academy.notification.service;
+
+import com.academy.notification.model.DeliveryStatus;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Service
+public class IdempotencyStore {
+    private final StringRedisTemplate redis;
+    private final Duration ttl;
+
+    public IdempotencyStore(
+            StringRedisTemplate redis,
+            @Value("${app.idempotency.ttl-hours:24}") long ttlHours) {
+        this.redis = redis;
+        this.ttl = Duration.ofHours(ttlHours);
+    }
+
+    /**
+     * Atomically reserves the idempotency key with SET NX EX.
+     * Returns true ONLY for the first caller; duplicates return false.
+     */
+    public boolean markIfFirst(String idempotencyKey, String notificationId) {
+        String key = "notif:dedup:" + idempotencyKey;
+        Boolean inserted = redis.opsForValue().setIfAbsent(key, notificationId, ttl);
+        return Boolean.TRUE.equals(inserted);
+    }
+
+    public void releaseOnRetryableFailure(String idempotencyKey) {
+        redis.delete("notif:dedup:" + idempotencyKey);
+    }
+}
+
+@Service
+public class DeliveryStatusStore {
+    private final Map&lt;String, DeliveryStatus&gt; statuses = new ConcurrentHashMap&lt;&gt;();
+
+    public void update(String notificationId, DeliveryStatus status) {
+        statuses.put(notificationId, status);
+    }
+
+    public Optional&lt;DeliveryStatus&gt; find(String notificationId) {
+        return Optional.ofNullable(statuses.get(notificationId));
+    }
+}</code></pre>
+
+<h3 id="producer-consumer">4. Kafka Producer, <code>@RetryableTopic</code> Consumer &amp; <code>@DltHandler</code></h3>
+<pre class="code-block"><code class="language-java">package com.academy.notification.consumer;
+
+import com.academy.notification.model.DeliveryStatus;
+import com.academy.notification.model.NotificationChannel;
+import com.academy.notification.model.NotificationEvent;
+import com.academy.notification.provider.NotificationProvider;
+import com.academy.notification.service.DeliveryStatusStore;
+import com.academy.notification.service.IdempotencyStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.kafka.annotation.DltHandler;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.annotation.RetryableTopic;
+import org.springframework.kafka.retrytopic.DltStrategy;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.stereotype.Component;
+
+import java.util.EnumMap;
+import java.util.List;
+import java.util.Map;
+
+@Component
+public class NotificationConsumer {
+    private static final Logger log = LoggerFactory.getLogger(NotificationConsumer.class);
+
+    private final IdempotencyStore idempotencyStore;
+    private final DeliveryStatusStore statusStore;
+    private final Map&lt;NotificationChannel, NotificationProvider&gt; providers;
+
+    public NotificationConsumer(
+            IdempotencyStore idempotencyStore,
+            DeliveryStatusStore statusStore,
+            List&lt;NotificationProvider&gt; providerList) {
+        this.idempotencyStore = idempotencyStore;
+        this.statusStore = statusStore;
+        this.providers = new EnumMap&lt;&gt;(NotificationChannel.class);
+        for (NotificationProvider p : providerList) {
+            this.providers.put(p.channel(), p);
+        }
+    }
+
+    @RetryableTopic(
+        attempts = "4",
+        backoff = @Backoff(delay = 1000, multiplier = 4.0, maxDelay = 30000),
+        exclude = { IllegalArgumentException.class },
+        dltStrategy = DltStrategy.FAIL_ON_ERROR,
+        autoCreateTopics = "true"
+    )
+    @KafkaListener(topics = "${app.kafka.topic:notifications.main}", groupId = "notification-workers")
+    public void onNotification(NotificationEvent event) {
+        if (!idempotencyStore.markIfFirst(event.idempotencyKey(), event.notificationId())) {
+            log.warn("Duplicate notification skipped key={} id={}",
+                    event.idempotencyKey(), event.notificationId());
+            statusStore.update(event.notificationId(), DeliveryStatus.DUPLICATE_SKIPPED);
+            return;
+        }
+
+        statusStore.update(event.notificationId(), DeliveryStatus.PROCESSING);
+        NotificationProvider provider = providers.get(event.channel());
+        if (provider == null) {
+            throw new IllegalArgumentException("Unsupported channel: " + event.channel());
+        }
+
+        try {
+            provider.send(event);
+            statusStore.update(event.notificationId(), DeliveryStatus.SENT);
+        } catch (IllegalArgumentException permanentEx) {
+            statusStore.update(event.notificationId(), DeliveryStatus.DEAD_LETTERED);
+            throw permanentEx;
+        } catch (RuntimeException transientEx) {
+            // Release dedup lock so the upcoming retry attempt can execute
+            idempotencyStore.releaseOnRetryableFailure(event.idempotencyKey());
+            statusStore.update(event.notificationId(), DeliveryStatus.RETRYING);
+            throw transientEx;
+        }
+    }
+
+    @DltHandler
+    public void handleDeadLetter(
+            NotificationEvent event,
+            @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
+            @Header(value = KafkaHeaders.EXCEPTION_MESSAGE, required = false) String errorMsg) {
+        statusStore.update(event.notificationId(), DeliveryStatus.DEAD_LETTERED);
+        log.error("Notification routed to DLT topic={} id={} key={} reason={}",
+                topic, event.notificationId(), event.idempotencyKey(), errorMsg);
+    }
+}</code></pre>
+
+<h3 id="controller">5. Producer Service &amp; REST API Controller</h3>
+<pre class="code-block"><code class="language-java">package com.academy.notification.api;
+
+import com.academy.notification.model.DeliveryStatus;
+import com.academy.notification.model.NotificationChannel;
+import com.academy.notification.model.NotificationEvent;
+import com.academy.notification.service.DeliveryStatusStore;
+import jakarta.validation.Valid;
+import jakarta.validation.constraints.NotBlank;
+import jakarta.validation.constraints.NotNull;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.ResponseEntity;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.Map;
+import java.util.UUID;
+
+record NotificationRequest(
+    @NotBlank String idempotencyKey,
+    @NotBlank String userId,
+    @NotNull NotificationChannel channel,
+    @NotBlank String recipient,
+    String subject,
+    @NotBlank String body
+) {}
+
+@RestController
+@RequestMapping("/api/v1/notifications")
+public class NotificationController {
+    private final KafkaTemplate&lt;String, NotificationEvent&gt; kafkaTemplate;
+    private final DeliveryStatusStore statusStore;
+    private final String topic;
+
+    public NotificationController(
+            KafkaTemplate&lt;String, NotificationEvent&gt; kafkaTemplate,
+            DeliveryStatusStore statusStore,
+            @Value("${app.kafka.topic:notifications.main}") String topic) {
+        this.kafkaTemplate = kafkaTemplate;
+        this.statusStore = statusStore;
+        this.topic = topic;
+    }
+
+    @PostMapping
+    public ResponseEntity&lt;Map&lt;String, Object&gt;&gt; enqueue(@Valid @RequestBody NotificationRequest req) {
+        String id = "ntf_" + UUID.randomUUID();
+        NotificationEvent event = new NotificationEvent(
+                id, req.idempotencyKey(), req.userId(),
+                req.channel(), req.recipient(), req.subject(), req.body()
+        );
+        statusStore.update(id, DeliveryStatus.ACCEPTED);
+        kafkaTemplate.send(topic, req.userId(), event);
+        return ResponseEntity.accepted().body(Map.of(
+                "notificationId", id,
+                "status", DeliveryStatus.ACCEPTED.name()
+        ));
+    }
+
+    @GetMapping("/{notificationId}/status")
+    public ResponseEntity&lt;Map&lt;String, String&gt;&gt; getStatus(@PathVariable String notificationId) {
+        return statusStore.find(notificationId)
+                .map(s -&gt; ResponseEntity.ok(Map.of("notificationId", notificationId, "status", s.name())))
+                .orElseGet(() -&gt; ResponseEntity.notFound().build());
+    }
+}</code></pre>
+
+<h2 id="api-docs"><span class="level-tag level-4">Level 4 – API &amp; Setup</span> API Contract, Sample JSON &amp; Running Locally</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Method</th>
+        <th>Endpoint</th>
+        <th>Status</th>
+        <th>Description</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>POST</code></td>
+        <td><code>/api/v1/notifications</code></td>
+        <td><code>202 Accepted</code></td>
+        <td>Validates request, marks <code>ACCEPTED</code>, publishes event keyed by <code>userId</code> to Kafka.</td>
+      </tr>
+      <tr>
+        <td><code>GET</code></td>
+        <td><code>/api/v1/notifications/{id}/status</code></td>
+        <td><code>200 OK / 404</code></td>
+        <td>Returns current lifecycle state (<code>ACCEPTED</code>, <code>PROCESSING</code>, <code>SENT</code>, <code>RETRYING</code>, <code>DUPLICATE_SKIPPED</code>, <code>DEAD_LETTERED</code>).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<pre class="code-block"><code class="language-json">// Request: POST /api/v1/notifications
+{
+  "idempotencyKey": "ord-9042-shipped-email",
+  "userId": "usr_4421",
+  "channel": "EMAIL",
+  "recipient": "alex@example.com",
+  "subject": "Your order #9042 has shipped!",
+  "body": "Track your package using code TRK-8821."
+}
+
+// Response: 202 Accepted
+{
+  "notificationId": "ntf_7b9f0e2c-4112-4a9b-8d2e-0a1b2c3d4e5f",
+  "status": "ACCEPTED"
+}</code></pre>
+
+<h3 id="setup">Quick Local Setup</h3>
+<ol>
+  <li>Start Redis (<code>localhost:6379</code>) and Apache Kafka (<code>localhost:9092</code>) via Docker Compose.</li>
+  <li>Run <code>mvn test</code> to verify the JUnit 5 suite passes cleanly without external brokers.</li>
+  <li>Launch with <code>mvn spring-boot:run</code>, send the sample <code>POST</code> request above, and poll <code>/status</code> to observe <code>SENT</code>.</li>
+  <li>Simulate a permanent failure using <code>"recipient": "not-an-email"</code> to confirm <code>IllegalArgumentException</code> skips retries and lands directly in <code>notifications.dlt</code>.</li>
+</ol>
+
+<h3 id="flow-walkthrough">Step-by-Step Execution Flow</h3>
+<ol>
+  <li><strong>Ingest:</strong> <code>NotificationController</code> validates payload constraints, writes <code>ACCEPTED</code>, sends to <code>notifications.main</code> keyed by <code>userId</code>, and returns <code>202 Accepted</code> in milliseconds.</li>
+  <li><strong>Dedup Gate:</strong> <code>NotificationConsumer</code> calls <code>redis.opsForValue().setIfAbsent(...)</code>. On Kafka rebalance or producer retry, duplicate messages return <code>false</code> and exit immediately without double-sending.</li>
+  <li><strong>Strategy Dispatch:</strong> An <code>EnumMap&lt;NotificationChannel, NotificationProvider&gt;</code> routes the event in O(1) time to Email, SMS, or Push without <code>if/else</code> chains.</li>
+  <li><strong>Exponential Retry vs DLT:</strong> Transient errors release the dedup key and bounce to <code>@RetryableTopic</code> (1s &rarr; 4s &rarr; 16s). Permanent <code>IllegalArgumentException</code> or exhausted attempts route straight to <code>@DltHandler</code> for alerting and manual replay.</li>
+</ol>
+
+<h2 id="testing"><span class="level-tag level-4">Level 4 – Verification</span> JUnit 5 Unit Test Suite</h2>
+
+<pre class="code-block"><code class="language-java">package com.academy.notification;
+
+import com.academy.notification.consumer.NotificationConsumer;
+import com.academy.notification.model.DeliveryStatus;
+import com.academy.notification.model.NotificationChannel;
+import com.academy.notification.model.NotificationEvent;
+import com.academy.notification.provider.NotificationProvider;
+import com.academy.notification.service.DeliveryStatusStore;
+import com.academy.notification.service.IdempotencyStore;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.util.List;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class NotificationConsumerTest {
+
+    @Mock private IdempotencyStore idempotencyStore;
+    @Mock private NotificationProvider emailProvider;
+
+    private DeliveryStatusStore statusStore;
+    private NotificationConsumer consumer;
+
+    @BeforeEach
+    void setUp() {
+        statusStore = new DeliveryStatusStore();
+        when(emailProvider.channel()).thenReturn(NotificationChannel.EMAIL);
+        consumer = new NotificationConsumer(idempotencyStore, statusStore, List.of(emailProvider));
+    }
+
+    @Test
+    void deliversFirstOccurrenceAndMarksSent() {
+        var event = new NotificationEvent(
+                "ntf_1", "key-1", "u1", NotificationChannel.EMAIL,
+                "user@example.com", "Hi", "Welcome");
+        when(idempotencyStore.markIfFirst("key-1", "ntf_1")).thenReturn(true);
+
+        consumer.onNotification(event);
+
+        verify(emailProvider, times(1)).send(event);
+        assertEquals(DeliveryStatus.SENT, statusStore.find("ntf_1").orElseThrow());
+    }
+
+    @Test
+    void skipsDuplicateEventWithoutCallingProvider() {
+        var event = new NotificationEvent(
+                "ntf_2", "key-dup", "u1", NotificationChannel.EMAIL,
+                "user@example.com", "Hi", "Welcome");
+        when(idempotencyStore.markIfFirst("key-dup", "ntf_2")).thenReturn(false);
+
+        consumer.onNotification(event);
+
+        verify(emailProvider, never()).send(any());
+        assertEquals(DeliveryStatus.DUPLICATE_SKIPPED, statusStore.find("ntf_2").orElseThrow());
+    }
+
+    @Test
+    void releasesDedupKeyOnTransientFailureSoRetryRuns() {
+        var event = new NotificationEvent(
+                "ntf_3", "key-retry", "u1", NotificationChannel.EMAIL,
+                "user@example.com", "Hi", "Welcome");
+        when(idempotencyStore.markIfFirst("key-retry", "ntf_3")).thenReturn(true);
+        doThrow(new RuntimeException("Provider 503")).when(emailProvider).send(event);
+
+        assertThrows(RuntimeException.class, () -&gt; consumer.onNotification(event));
+
+        verify(idempotencyStore).releaseOnRetryableFailure("key-retry");
+        assertEquals(DeliveryStatus.RETRYING, statusStore.find("ntf_3").orElseThrow());
+    }
+
+    @Test
+    void routesExhaustedEventToDeadLetterStatus() {
+        var event = new NotificationEvent(
+                "ntf_4", "key-dead", "u1", NotificationChannel.EMAIL,
+                "bad-email", "Hi", "Welcome");
+
+        consumer.handleDeadLetter(event, "notifications.dlt", "Invalid email recipient");
+
+        assertEquals(DeliveryStatus.DEAD_LETTERED, statusStore.find("ntf_4").orElseThrow());
+    }
+}</code></pre>
+
+<h2 id="interview-qa"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why release the Redis idempotency key on transient failures inside NotificationConsumer?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If the dedup key stayed set after a provider 503 timeout, the subsequent <code>@RetryableTopic</code> attempt would wrongly classify the message as a duplicate and silently drop it. Releasing the key on transient exceptions lets retries execute while still protecting against duplicate concurrent deliveries.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why use non-blocking @RetryableTopic instead of sleeping inside the @KafkaListener thread?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Sleeping on the main consumer thread causes <strong>head-of-line blocking</strong> for the entire partition and can exceed <code>max.poll.interval.ms</code>, triggering a stop-the-world consumer group rebalance. Retry topics move failing messages aside so healthy traffic keeps flowing at full speed.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you handle the tiny window where provider.send() succeeds but the worker crashes before marking SENT?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because the Redis dedup key was reserved <em>before</em> invoking the provider, a Kafka redelivery after crash will skip re-sending. For external providers that support it (like Twilio or Stripe), also pass the same <code>idempotencyKey</code> in the outbound HTTP header for true end-to-end safety.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="ds-project-notification">
+  <script type="application/json">
+    {
+      "title": "Project 4: Distributed Notification System Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why does @RetryableTopic exclude IllegalArgumentException in this service?",
+          "options": [
+            "Kafka cannot serialize IllegalArgumentException.",
+            "Malformed payloads are permanent errors that retrying will never fix, so they should go straight to the DLT.",
+            "IllegalArgumentException automatically restarts the JVM.",
+            "It enables batch compression."
+          ],
+          "answer": 1,
+          "explanation": "Permanent validation errors (like a missing '@' in an email) waste retry capacity and delay alerting; skipping retries routes them directly to the Dead Letter Topic."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which Redis command guarantees that only one concurrent consumer claims an idempotencyKey?",
+          "options": [
+            "GET followed by SET",
+            "SET key value NX EX ttl (setIfAbsent)",
+            "LPUSH",
+            "PUBLISH"
+          ],
+          "answer": 1,
+          "explanation": "A separate GET then SET has a check-then-act race condition. SET NX EX executes atomically inside Redis's single-threaded command loop."
+        },
+        {
+          "type": "True / False",
+          "question": "Sleeping for 16 seconds inside a @KafkaListener method is safe for production retries.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False. Blocking the listener thread stalls every other record on that partition and risks triggering repeated consumer group rebalances."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Related Chapters</h2>
+<div class="card">
+  <ul>
+    <li><a href="#/chapter/distributed-systems/messaging-kafka-internals">Module 9: Messaging &amp; Kafka Internals</a> &middot; <a href="#/chapter/distributed-systems/case-distributed-notification">Case Study: Distributed Notification System</a></li>
+    <li><a href="#/chapter/distributed-systems/project-distributed-rate-limiter">&larr; Project 3: Distributed Rate Limiter</a> &middot; <a href="#/chapter/distributed-systems/project-distributed-lock">Project 5: Distributed Lock Service &rarr;</a></li>
+  </ul>
+</div>

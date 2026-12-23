@@ -10,12 +10,14 @@ const DEFAULT_STATE = {
   theme: 'dark',
   readingMode: 'deep',
   fontSize: 'md',
+  displayName: '',
   completedChapters: [],
   bookmarks: [],
   notes: {},
   quizScores: {},
   flashcardMastery: {},
   recentVisits: [],
+  visitTimestamps: {},  // { [chapterId]: ISO string }
   lastVisited: null,
   studyDays: {},        // { 'YYYY-MM-DD': minutes }
   totalMinutes: 0
@@ -35,13 +37,15 @@ function loadState() {
     return {
       ...structuredClone(DEFAULT_STATE),
       ...parsed,
-      notes: parsed.notes || {},
-      quizScores: parsed.quizScores || {},
-      flashcardMastery: parsed.flashcardMastery || {},
-      studyDays: parsed.studyDays || {},
-      completedChapters: Array.isArray(parsed.completedChapters) ? parsed.completedChapters : [],
-      bookmarks: Array.isArray(parsed.bookmarks) ? parsed.bookmarks : [],
-      recentVisits: Array.isArray(parsed.recentVisits) ? parsed.recentVisits : []
+      displayName: typeof parsed.displayName === 'string' ? parsed.displayName : '',
+      notes: parsed.notes && typeof parsed.notes === 'object' ? parsed.notes : {},
+      quizScores: parsed.quizScores && typeof parsed.quizScores === 'object' ? parsed.quizScores : {},
+      flashcardMastery: parsed.flashcardMastery && typeof parsed.flashcardMastery === 'object' ? parsed.flashcardMastery : {},
+      studyDays: parsed.studyDays && typeof parsed.studyDays === 'object' ? parsed.studyDays : {},
+      visitTimestamps: parsed.visitTimestamps && typeof parsed.visitTimestamps === 'object' ? parsed.visitTimestamps : {},
+      completedChapters: Array.isArray(parsed.completedChapters) ? [...new Set(parsed.completedChapters.filter((x) => typeof x === 'string'))] : [],
+      bookmarks: Array.isArray(parsed.bookmarks) ? [...new Set(parsed.bookmarks.filter((x) => typeof x === 'string'))] : [],
+      recentVisits: Array.isArray(parsed.recentVisits) ? [...new Set(parsed.recentVisits.filter((x) => typeof x === 'string'))].slice(0, 12) : []
     };
   } catch {
     return structuredClone(DEFAULT_STATE);
@@ -137,15 +141,40 @@ export function getFlashcardStatus(cardId) {
 }
 
 export function recordVisit(chapterId) {
+  if (!chapterId) return;
   state.lastVisited = chapterId;
   state.recentVisits = [
     chapterId,
     ...state.recentVisits.filter((id) => id !== chapterId)
-  ].slice(0, 8);
+  ].slice(0, 12);
+  state.visitTimestamps[chapterId] = new Date().toISOString();
   const today = todayKey();
   if (!state.studyDays[today]) {
     state.studyDays[today] = 0;
   }
+  saveState();
+}
+
+export function getVisitTimestamp(chapterId) {
+  return state.visitTimestamps[chapterId] || null;
+}
+
+export function formatRelativeTime(iso) {
+  if (!iso) return '';
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'Just now';
+  if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+  const days = Math.floor(diffSec / 86400);
+  if (days === 1) return 'Yesterday';
+  if (days < 7) return `${days}d ago`;
+  return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+export function setDisplayName(name) {
+  state.displayName = String(name || '').trim().slice(0, 40);
   saveState();
 }
 

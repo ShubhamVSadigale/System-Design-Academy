@@ -1,0 +1,597 @@
+<!-- Phase 7 Distributed Systems — Module 9: Messaging & Kafka Distributed Internals -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(6,182,212,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Messaging &amp; Kafka Distributed Internals — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Async Messaging?</strong> Temporal decoupling, load leveling (shock absorption), fan-out to independent consumers, retryability, and failure isolation without cascading synchronous waits.</li>
+      <li><strong>Queue vs. Log:</strong> Traditional <em>message queues</em> (RabbitMQ) delete a message once acknowledged. <em>Append-only event logs</em> (Kafka) retain messages by time/size/compaction so consumers replay independently using offsets.</li>
+      <li><strong>Delivery Guarantees:</strong> <em>At-most-once</em> (commit before process — may lose), <em>At-least-once</em> (commit after process — may duplicate, requires idempotency), <em>Effectively/Exactly-once (EOS)</em> (idempotent producer + transactions + read-process-write atomic commit within Kafka).</li>
+      <li><strong>Kafka Hierarchy:</strong> Cluster → Brokers (one active KRaft Controller quorum) → Topics → Partitions (unit of ordering &amp; parallelism) → Log Segments (<code>.log</code>, <code>.index</code>, <code>.timeindex</code>) → Offsets.</li>
+      <li><strong>Durability Formula:</strong> <code>acks=all</code> + <code>min.insync.replicas=2</code> + <code>replication.factor=3</code> + <code>enable.idempotence=true</code> + <code>unclean.leader.election.enable=false</code> prevents committed data loss during single-broker failure.</li>
+      <li><strong>Consumer Groups:</strong> Each partition is assigned to <em>at most one</em> consumer inside a group. Prefer <code>CooperativeStickyAssignor</code> over eager rebalancing to avoid stop-the-world pauses.</li>
+      <li><strong>Why Kafka Is Fast:</strong> Sequential append-only disk I/O + OS page cache + zero-copy (<code>sendfile</code>) + end-to-end batching &amp; compression (LZ4/Zstd).</li>
+      <li><strong>Poison Pills &amp; Failures:</strong> Non-blocking retry topics (exponential backoff) → Dead-Letter Topic (DLT/DLQ) after max attempts, plus idempotency keys to safely deduplicate redeliveries.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of this module (28 core topics), you will be able to:</p>
+  <ul>
+    <li>Contrast synchronous RPC against asynchronous messaging, point-to-point queues, pub/sub broadcast, and durable event logs.</li>
+    <li>Reason precisely about <strong>at-most-once, at-least-once, and Kafka effectively-once (EOS)</strong> delivery guarantees and design <strong>idempotent consumers</strong>.</li>
+    <li>Explain <strong>Apache Kafka internals</strong>: brokers, topics, partitions, segments, offsets, KRaft vs. ZooKeeper, Leader/Follower replication, High Watermark, and In-Sync Replicas (ISR).</li>
+    <li>Tune durability and throughput with <code>acks=0/1/all</code>, <code>min.insync.replicas</code>, batching, compression, log compaction, and retention policies.</li>
+    <li>Design resilient consumer groups with <strong>cooperative sticky rebalancing</strong>, backpressure, retry topics, poison-pill handling, and Dead-Letter Queues (DLQ/DLT).</li>
+    <li>Compare <strong>Kafka vs. RabbitMQ</strong> (exchanges, bindings, routing keys, prefetch, DLX) and implement production <strong>Spring Kafka</strong> producers and manual-ack consumers with DLT routing.</li>
+  </ul>
+</div>
+
+<h2 id="why-async-messaging"><span class="level-tag level-1">Level 1 – Beginner</span> Why Asynchronous Messaging, Models &amp; Core Roles</h2>
+
+<div class="deep-dive-only">
+  <p>In a tightly coupled synchronous microservice architecture, an order service calls inventory, payment, tax, fraud, and notification services sequentially over HTTP or gRPC. If any single downstream service stalls for 10 seconds or goes offline, the caller's thread pool exhausts, tail latency spikes, and a localized outage cascades into a platform-wide failure. Total availability multiplies across synchronous dependencies: five services each at 99.9% availability yield only <code>0.999^5 ≈ 99.5%</code> combined availability.</p>
+
+  <p><strong>Asynchronous messaging</strong> introduces a durable intermediary—a <strong>message broker</strong> or <strong>event streaming platform</strong>—between the service that produces a fact or command (<strong>producer</strong>) and the services that react to it (<strong>consumers</strong>). This yields five architectural superpowers:</p>
+  <ul>
+    <li><strong>Temporal Decoupling:</strong> Producers and consumers do not need to be online or healthy at the exact same instant. Consumers catch up once they recover.</li>
+    <li><strong>Load Leveling (Shock Absorption):</strong> During a flash sale, traffic may surge 20× in 30 seconds. Brokers absorb bursts on disk while downstream databases consume at a steady, sustainable rate.</li>
+    <li><strong>Fan-Out &amp; Extensibility:</strong> A single <code>OrderPlaced</code> event can simultaneously drive billing, analytics, fraud scoring, and email notifications—and new consumers can subscribe later without modifying the producer.</li>
+    <li><strong>Failure Isolation &amp; Retryability:</strong> A crashed notification worker does not roll back a completed customer checkout.</li>
+    <li><strong>Ordered Buffering &amp; Replay:</strong> Log-based brokers allow new services or bug fixes to reprocess historical events deterministically.</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Kitchen Order Ticket Rail vs. Broadcast Radio</div>
+    <p>A <strong>point-to-point message queue</strong> is like a restaurant's order ticket rail: ten line cooks (competing consumers) pull tickets off the rail, and each burger ticket is cooked <em>once</em> and then discarded. By contrast, an <strong>append-only event log (Kafka)</strong> is like a flight recorder ledger kept at the pass: every order is permanently numbered and written in chronological order. The kitchen, the accountant, the inventory clerk, and a newly hired auditor can each read the exact same ledger at their own pace using their own bookmark (<strong>offset</strong>), and even flip back a page to replay earlier entries.</p>
+  </div>
+
+  <h3>Point-to-Point vs. Publish/Subscribe vs. Event Log</h3>
+  <p>Every messaging system fits into one or more communication topologies:</p>
+  <ul>
+    <li><strong>Point-to-Point (Work Queue):</strong> Each message is routed to a queue and processed by exactly <em>one</em> consumer instance among a pool of competing workers. Ideal for background jobs like PDF generation, video transcoding, and email dispatch.</li>
+    <li><strong>Publish/Subscribe (Pub/Sub):</strong> Each published message is delivered to <em>every</em> interested subscriber group (one independent copy per subscription). Ideal for broadcasting domain events across bounded contexts.</li>
+    <li><strong>Event Log (Hybrid in Kafka):</strong> Kafka unifies both models via <strong>consumer groups</strong>. Across <em>different</em> consumer groups, a topic behaves as Pub/Sub (every group sees all events). <em>Within</em> the same consumer group, partitions are divided among instances so the topic behaves as a scaled Point-to-Point work queue.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Traditional Message Queue (e.g., RabbitMQ)</th>
+        <th>Distributed Event Log (e.g., Apache Kafka)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Core Data Structure</strong></td>
+        <td>Smart broker with in-memory/paged FIFO queues and exchanges</td>
+        <td>Immutable, partitioned append-only commit log on disk</td>
+      </tr>
+      <tr>
+        <td><strong>Message Lifecycle</strong></td>
+        <td>Deleted as soon as consumer sends <code>ACK</code></td>
+        <td>Retained for configured time/size or compacted by key</td>
+      </tr>
+      <tr>
+        <td><strong>Consumption Model</strong></td>
+        <td>Broker <em>pushes</em> messages to consumers (bounded by prefetch)</td>
+        <td>Consumers <em>pull</em> batches from broker at their own pace</td>
+      </tr>
+      <tr>
+        <td><strong>Replayability</strong></td>
+        <td>None after ACK (requires external store or shovel)</td>
+        <td>Trivial: reset consumer group offset to an earlier offset/timestamp</td>
+      </tr>
+      <tr>
+        <td><strong>Ordering Guarantee</strong></td>
+        <td>FIFO per single queue (broken with retries/multiple consumers)</td>
+        <td>Strict FIFO per partition (even with many consumers in a group)</td>
+      </tr>
+      <tr>
+        <td><strong>Routing Flexibility</strong></td>
+        <td>Rich (direct, topic wildcard, fanout, headers exchanges)</td>
+        <td>Simple topic + partition key routing (filtering done by consumers)</td>
+      </tr>
+      <tr>
+        <td><strong>Typical Throughput</strong></td>
+        <td>Tens of thousands msg/s per cluster node</td>
+        <td>Hundreds of thousands to millions msg/s per cluster</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="delivery-guarantees"><span class="level-tag level-2">Level 2 – Technical</span> Delivery Guarantees, Ordering, Idempotency &amp; Failure Handling</h2>
+
+<div class="deep-dive-only">
+  <p>Because networks drop packets, brokers restart, and consumers crash mid-processing, distributed messaging cannot rely on the naive assumption that every message arrives once and only once. You must explicitly engineer for one of three <strong>delivery semantics</strong>:</p>
+
+  <ul>
+    <li><strong>At-Most-Once (0 or 1):</strong> The producer fires and forgets (<code>acks=0</code>), or the consumer commits its offset <em>before</em> finishing business logic. Fast and duplicate-free, but a crash drops messages permanently. Acceptable for high-volume telemetry, clickstreams, or ephemeral metrics where occasional loss is harmless.</li>
+    <li><strong>At-Least-Once (1 or more):</strong> The producer retries until broker confirms durability, and the consumer commits its offset <em>only after</em> processing and persisting state. Zero silent message loss, but duplicates occur whenever a producer retries a timed-out write or a consumer crashes between updating its database and committing the Kafka offset. This is the practical industry default.</li>
+    <li><strong>Effectively-Once / Exactly-Once Semantics (EOS):</strong> Guarantees each event's state transition applies <em>exactly once</em> end-to-end. Internally, Kafka achieves EOS by combining an <strong>idempotent producer</strong> (assigning a Producer ID + monotonic sequence number per partition to deduplicate broker retries), a <strong>Transaction Coordinator</strong> (atomic multi-partition writes and offset commits), and consumers configured with <code>isolation.level=read_committed</code>. Note the crucial limit: <strong>EOS only spans Kafka-to-Kafka pipelines</strong> (e.g., Kafka Streams). When writing to an external database, email API, or payment gateway, you cannot enlist the external system in Kafka's transaction—so you must pair <em>at-least-once</em> delivery with <strong>idempotent consumers</strong> or the <a href="#/chapter/distributed-systems/distributed-transactions">Transactional Outbox pattern</a>.</li>
+  </ul>
+
+  <h3>Message Ordering &amp; Partition Keys</h3>
+  <p>Global total ordering across millions of events per second is fundamentally unscalable because it forces a single writer bottleneck. Instead, distributed logs provide <strong>partial ordering by partition key</strong>. All events sharing the same key (for example, <code>orderId</code> or <code>accountId</code>) hash via Murmur2 (<code>hash(key) % numPartitions</code>) to the same partition, guaranteeing that <code>OrderCreated → OrderPaid → OrderShipped</code> are stored and consumed in strict FIFO order. Two pitfalls to watch:</p>
+  <ul>
+    <li><strong>Hot Partitions:</strong> Using a low-cardinality or skewed key (e.g., a celebrity merchant ID or <code>region="US"</code>) floods a single partition and saturates one broker/consumer while siblings sit idle. Mitigate with salted composite keys (only if strict ordering isn't needed across the whole key) or isolated high-throughput topics.</li>
+    <li><strong>Partition Repartitioning:</strong> Changing a topic's partition count changes <code>hash(key) % N</code>, temporarily breaking key-to-partition affinity for new events relative to older ones.</li>
+  </ul>
+
+  <h3>Idempotent Consumers &amp; Deduplication Strategies</h3>
+  <p>An operation <code>f</code> is <strong>idempotent</strong> if applying it multiple times produces the exact same outcome as applying it once: <code>f(f(x)) = f(x)</code>. Never assume a broker prevents duplicates. Implement idempotency at the consumer boundary using one of three battle-tested patterns:</p>
+  <ol>
+    <li><strong>Inbox / Processed-Events Table (Atomic DB Constraint):</strong> Store a unique <code>event_id</code> (or composite <code>(source, idempotency_key)</code>) in the <em>same ACID transaction</em> as the business state mutation. On duplicate redelivery, the unique constraint violation causes a clean no-op and offset commit.</li>
+    <li><strong>Natural State Transitions &amp; Conditional Updates:</strong> Guard updates with current state or version (<code>UPDATE orders SET status='PAID', version=version+1 WHERE id=? AND status='PENDING'</code>). Even a replayed command cannot transition an already-cancelled or already-refunded order twice.</li>
+    <li><strong>Redis Deduplication Cache:</strong> Fast TTL-bounded <code>SET processed:{eventId} 1 NX EX 86400</code> for high-volume non-financial pipelines like push notifications, acknowledging that cache eviction creates a tiny replay window.</li>
+  </ol>
+
+  <h3>Poison Pills, Retries with Backoff &amp; Dead-Letter Queues (DLQ/DLT)</h3>
+  <p>A <strong>poison pill</strong> is a message that fails deserialization or deterministically throws an unhandled exception (e.g., malformed JSON, missing mandatory field, violated domain invariant). In a partition-ordered log, blocking forever on offset <code>1042</code> stalls every subsequent valid message on that partition indefinitely—bringing an entire slice of your business to a halt.</p>
+  <p>The production antidote combines three layers:</p>
+  <ul>
+    <li><strong>Classify Transient vs. Permanent Errors:</strong> Network timeouts or HTTP <code>503</code> are transient and worth retrying. Deserialization errors, HTTP <code>400</code> validation errors, and schema mismatches are permanent—skip retries and route directly to the DLT.</li>
+    <li><strong>Non-Blocking Retry Topics with Exponential Backoff:</strong> Rather than sleeping inside the main consumer thread (which risks hitting <code>max.poll.interval.ms</code> and triggering rebalance storms!), publish failed events to tiered retry topics such as <code>orders.retry.10s</code>, <code>orders.retry.1m</code>, and <code>orders.retry.10m</code>.</li>
+    <li><strong>Dead-Letter Topic (DLT / DLQ) &amp; Replay Tooling:</strong> After exhausting max attempts, publish the original payload along with diagnostic headers (<code>exception-message</code>, <code>original-topic</code>, <code>original-partition</code>, <code>original-offset</code>, stack trace) to <code>orders.dlt</code>. Alert on DLT lag, fix the root cause, and run a controlled replay job.</li>
+  </ul>
+
+  <h3>Backpressure &amp; Flow Control</h3>
+  <p>If producers write 50,000 events/sec while a downstream SQL database only absorbs 8,000 writes/sec, naive push-based brokers overwhelm consumers with out-of-memory crashes and GC pauses. Kafka solves this naturally with <strong>pull-based backpressure</strong>: consumers only call <code>poll()</code> when ready and bound each fetch with <code>max.poll.records</code> and <code>fetch.max.bytes</code>. When a consumer needs more time (for example, during a slow external call), it calls <code>consumer.pause(partitions)</code> while still invoking <code>poll()</code> to send heartbeats and avoid being evicted from the group. On the producer side, backpressure propagates via <code>buffer.memory</code> and <code>max.block.ms</code>, forcing upstream services to apply rate limiting or shed load before memory runs dry.</p>
+</div>
+
+<h2 id="kafka-architecture"><span class="level-tag level-3">Level 3 – Deep Internals</span> Kafka Architecture, KRaft, Replication &amp; Durability</h2>
+
+<div class="deep-dive-only">
+  <p>Apache Kafka is engineered from the ground up as a distributed, fault-tolerant commit log. Understanding its physical storage layout and replication protocol is essential for diagnosing latency spikes, data loss risks, and rebalancing incidents in production.</p>
+
+  <svg viewBox="0 0 920 340" width="100%" role="img" aria-label="Kafka Architecture: Producers, Brokers, Topic Partitions, Leader/Follower Replication, ISR, KRaft Controller, and Consumer Groups" style="display:block; margin:20px 0; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="k-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="k-arrow-em" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)"/>
+      </marker>
+      <marker id="k-arrow-am" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber)"/>
+      </marker>
+      <marker id="k-arrow-pu" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-purple)"/>
+      </marker>
+    </defs>
+
+    <!-- Title -->
+    <text x="460" y="26" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Apache Kafka Cluster Architecture — Topic: "orders" (RF=3, 2 Partitions, ISR &amp; KRaft)</text>
+
+    <!-- Producers -->
+    <rect x="20" y="75" width="130" height="58" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="85" y="99" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Order Producer</text>
+    <text x="85" y="117" text-anchor="middle" fill="var(--text-muted)" font-size="10">acks=all | key=orderId</text>
+
+    <rect x="20" y="155" width="130" height="58" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="85" y="179" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Retry Producer</text>
+    <text x="85" y="197" text-anchor="middle" fill="var(--text-muted)" font-size="10">idempotence=true</text>
+
+    <!-- Broker Cluster box -->
+    <rect x="195" y="45" width="490" height="215" rx="10" fill="none" stroke="var(--border-strong)" stroke-dasharray="6,4" stroke-width="1.5"/>
+    <text x="440" y="64" text-anchor="middle" fill="var(--text-muted)" font-size="11" font-weight="600">Kafka Brokers (ISR = {B1, B2, B3} · min.insync.replicas = 2)</text>
+
+    <!-- Broker 1 -->
+    <rect x="215" y="78" width="135" height="162" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="282" y="97" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Broker 1</text>
+    <rect x="227" y="110" width="111" height="50" rx="5" fill="none" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="282" y="130" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">P0 · LEADER</text>
+    <text x="282" y="147" text-anchor="middle" fill="var(--text-muted)" font-size="9">0 | 1 | 2 | 3 (HW=3)</text>
+    <rect x="227" y="172" width="111" height="50" rx="5" fill="none" stroke="var(--accent-amber)" stroke-width="1.2" stroke-dasharray="4,2"/>
+    <text x="282" y="192" text-anchor="middle" fill="var(--text-primary)" font-size="11">P1 · Follower</text>
+    <text x="282" y="209" text-anchor="middle" fill="var(--text-muted)" font-size="9">0 | 1 | 2 (In-Sync)</text>
+
+    <!-- Broker 2 -->
+    <rect x="372" y="78" width="135" height="162" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="440" y="97" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Broker 2</text>
+    <rect x="384" y="110" width="111" height="50" rx="5" fill="none" stroke="var(--accent-amber)" stroke-width="1.2" stroke-dasharray="4,2"/>
+    <text x="440" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="11">P0 · Follower</text>
+    <text x="440" y="147" text-anchor="middle" fill="var(--text-muted)" font-size="9">0 | 1 | 2 | 3 (In-Sync)</text>
+    <rect x="384" y="172" width="111" height="50" rx="5" fill="none" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="440" y="192" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">P1 · LEADER</text>
+    <text x="440" y="209" text-anchor="middle" fill="var(--text-muted)" font-size="9">0 | 1 | 2 (HW=2)</text>
+
+    <!-- Broker 3 -->
+    <rect x="530" y="78" width="135" height="162" rx="8" fill="none" stroke="var(--accent-purple)" stroke-width="1.8"/>
+    <text x="597" y="97" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Broker 3</text>
+    <rect x="542" y="110" width="111" height="50" rx="5" fill="none" stroke="var(--accent-amber)" stroke-width="1.2" stroke-dasharray="4,2"/>
+    <text x="597" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="11">P0 · Follower</text>
+    <text x="597" y="147" text-anchor="middle" fill="var(--text-muted)" font-size="9">0 | 1 | 2 | 3 (In-Sync)</text>
+    <rect x="542" y="172" width="111" height="50" rx="5" fill="none" stroke="var(--accent-amber)" stroke-width="1.2" stroke-dasharray="4,2"/>
+    <text x="597" y="192" text-anchor="middle" fill="var(--text-primary)" font-size="11">P1 · Follower</text>
+    <text x="597" y="209" text-anchor="middle" fill="var(--text-muted)" font-size="9">0 | 1 | 2 (In-Sync)</text>
+
+    <!-- KRaft Controller Quorum -->
+    <rect x="270" y="278" width="340" height="44" rx="8" fill="none" stroke="var(--accent-purple)" stroke-width="1.8"/>
+    <text x="440" y="298" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">KRaft Metadata Quorum (__cluster_metadata topic)</text>
+    <text x="440" y="313" text-anchor="middle" fill="var(--text-muted)" font-size="10">Replaces ZooKeeper · Raft Consensus for Leader Elections &amp; Configs</text>
+
+    <!-- Consumer Group -->
+    <rect x="725" y="70" width="175" height="175" rx="10" fill="none" stroke="var(--accent-cyan)" stroke-width="1.6" stroke-dasharray="5,3"/>
+    <text x="812" y="90" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Consumer Group: billing</text>
+
+    <rect x="745" y="106" width="135" height="52" rx="7" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="812" y="128" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Consumer A</text>
+    <text x="812" y="145" text-anchor="middle" fill="var(--text-muted)" font-size="10">reads P0 · offset=3</text>
+
+    <rect x="745" y="172" width="135" height="52" rx="7" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="812" y="194" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Consumer B</text>
+    <text x="812" y="211" text-anchor="middle" fill="var(--text-muted)" font-size="10">reads P1 · offset=2</text>
+
+    <!-- Arrows -->
+    <line x1="150" y1="104" x2="225" y2="128" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#k-arrow-cyan)"/>
+    <line x1="150" y1="184" x2="382" y2="197" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#k-arrow-cyan)"/>
+
+    <!-- Replication arrows -->
+    <line x1="338" y1="135" x2="382" y2="135" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#k-arrow-am)"/>
+    <line x1="495" y1="135" x2="540" y2="135" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#k-arrow-am)"/>
+
+    <!-- Consumer pull arrows -->
+    <line x1="338" y1="120" x2="743" y2="128" stroke="var(--accent-emerald)" stroke-width="1.8" stroke-dasharray="4,2" marker-end="url(#k-arrow-em)"/>
+    <line x1="495" y1="197" x2="743" y2="197" stroke="var(--accent-emerald)" stroke-width="1.8" stroke-dasharray="4,2" marker-end="url(#k-arrow-em)"/>
+
+    <!-- KRaft arrow -->
+    <line x1="440" y1="278" x2="440" y2="260" stroke="var(--accent-purple)" stroke-width="1.8" marker-end="url(#k-arrow-pu)"/>
+  </svg>
+
+  <h3>Topics, Partitions, Segments &amp; Offsets</h3>
+  <p>A <strong>topic</strong> is a logical stream split into <code>N</code> ordered, immutable <strong>partitions</strong> distributed across brokers for horizontal scaling. On disk, each partition is a directory containing rolling <strong>log segment</strong> files (default max 1 GB via <code>segment.bytes</code>):</p>
+  <ul>
+    <li><code>00000000000000000000.log</code> — the raw append-only record batches.</li>
+    <li><code>00000000000000000000.index</code> — sparse offset-to-byte-position index enabling <code>O(log n)</code> binary search to any offset.</li>
+    <li><code>00000000000000000000.timeindex</code> — timestamp-to-offset index enabling replay from a wall-clock instant.</li>
+  </ul>
+  <p>Each record inside a partition receives a monotonically increasing 64-bit integer called an <strong>offset</strong>. Importantly, offsets are never reused even after retention deletes older segments. Consumers track their position by committing offsets to Kafka's internal compacted topic <code>__consumer_offsets</code>.</p>
+
+  <h3>KRaft vs. ZooKeeper</h3>
+  <p>Historically, Kafka depended on Apache ZooKeeper to elect the cluster controller, store broker membership, topic configs, and ISR metadata. This created a "split-brain metadata" operational burden: two separate distributed systems to scale, secure, and monitor, plus slow controller failovers when loading tens of thousands of partitions from ZooKeeper.</p>
+  <p>Modern Kafka (3.3+ production-ready, 4.0 ZooKeeper-free) uses <strong>KRaft (Kafka Raft Metadata Mode)</strong>. Dedicated controller nodes run an event-sourced Raft quorum writing cluster metadata to an internal topic <code>__cluster_metadata</code>. Standby controllers continuously tail this log, slashing controller failover from tens of seconds to milliseconds and enabling clusters to scale past hundreds of thousands of partitions with simpler operations.</p>
+
+  <h3>Leader/Follower Replication, ISR &amp; High Watermark</h3>
+  <p>Every partition has exactly <strong>one Leader</strong> replica and <code>RF - 1</code> <strong>Follower</strong> replicas. All writes and (by default) all reads go through the Leader. Followers continuously send fetch requests to pull new batches from the Leader. A follower is part of the <strong>In-Sync Replicas (ISR)</strong> set if it stays caught up within <code>replica.lag.time.max.ms</code> (default 30s). If a follower crashes or stalls on GC beyond this threshold, the Leader removes it from the ISR.</p>
+  <p>The <strong>High Watermark (HW)</strong> is the highest offset replicated across <em>every</em> member of the current ISR. Consumers are only permitted to read up to the High Watermark, ensuring a reader never observes an uncommitted record that could vanish if the Leader dies.</p>
+
+  <h3>Producer Durability: <code>acks=0/1/all</code> &amp; <code>min.insync.replicas</code></h3>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th><code>acks</code> Setting</th>
+        <th>When Broker Acknowledges</th>
+        <th>Data Loss Risk</th>
+        <th>Latency</th>
+        <th>Recommended Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>acks=0</code></td>
+        <td>Never waits (fire-and-forget)</td>
+        <td>High (packet drop or broker crash loses batch)</td>
+        <td>Lowest</td>
+        <td>Ephemeral metrics, debug logs</td>
+      </tr>
+      <tr>
+        <td><code>acks=1</code></td>
+        <td>After Leader writes to local log</td>
+        <td>Medium (Leader dies before followers replicate)</td>
+        <td>Low</td>
+        <td>Non-critical analytics, clickstreams</td>
+      </tr>
+      <tr>
+        <td><code>acks=all</code> (<code>-1</code>)</td>
+        <td>After Leader + <em>all</em> current ISR replicas write</td>
+        <td>None (when paired with <code>min.insync.replicas=2</code>, <code>RF=3</code>)</td>
+        <td>Highest (1 replication RTT)</td>
+        <td>Payments, orders, ledger events, core CDC</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <p><strong>Crucial Subtlety:</strong> Setting <code>acks=all</code> <em>alone</em> does not guarantee durability if the ISR has shrunk to just 1 broker (the Leader itself). You <strong>must</strong> pair it with <code>min.insync.replicas=2</code> and <code>replication.factor=3</code> (plus <code>unclean.leader.election.enable=false</code>). Then, if two brokers fail simultaneously, the Leader rejects new writes with <code>NotEnoughReplicasException</code> instead of silently accepting vulnerable writes—choosing Consistency over Availability for that partition (see <a href="#/chapter/distributed-systems/cap-pacelc-consistency">CAP &amp; PACELC</a>).</p>
+</div>
+
+<h2 id="interactive-kafka-sim"><span class="level-tag level-2">Interactive Lab</span> Kafka Partition, ISR &amp; Consumer Group Simulator</h2>
+<p>Experiment with partition keys, broker acknowledgments (<code>acks=0/1/all</code>), ISR lag, and consumer group rebalancing in the live simulator below.</p>
+<div data-widget="ds-kafka-sim"></div>
+
+<h2 id="consumers-storage-rabbitmq"><span class="level-tag level-3">Level 3 – Performance &amp; Ecosystem</span> Rebalancing, Log Compaction, Zero-Copy &amp; RabbitMQ</h2>
+
+<div class="deep-dive-only">
+  <h3>Consumer Group Rebalancing: Eager vs. Cooperative Sticky</h3>
+  <p>A <strong>rebalance</strong> occurs whenever a consumer joins, leaves, crashes (misses <code>session.timeout.ms</code>), stalls in processing (exceeds <code>max.poll.interval.ms</code>), or when partitions are added to a subscribed topic.</p>
+  <ul>
+    <li><strong>Eager Rebalance (Legacy <code>RangeAssignor</code> / <code>RoundRobinAssignor</code>):</strong> Uses a "stop-the-world" protocol. Every consumer revokes <em>all</em> its partitions, pauses processing completely, waits for the Group Coordinator to compute a brand-new assignment, and then re-acquires partitions. In a 100-pod fleet, one rolling restart triggers minutes of repeated global pauses.</li>
+    <li><strong>Cooperative Sticky Rebalance (<code>CooperativeStickyAssignor</code>):</strong> Uses an incremental two-phase handshake. Consumers keep processing all partitions that do <em>not</em> need to move, revoking only the small subset being reassigned to a new owner. Combined with <strong>Static Group Membership</strong> (<code>group.instance.id</code>), short restarts don't even trigger a rebalance until the session timeout expires.</li>
+  </ul>
+
+  <h3>Log Retention vs. Log Compaction</h3>
+  <p>Kafka bounds disk usage with two complementary cleanup policies:</p>
+  <ul>
+    <li><strong>Delete Retention (<code>cleanup.policy=delete</code>):</strong> Drops whole closed log segments older than <code>retention.ms</code> (default 7 days) or exceeding <code>retention.bytes</code>. Ideal for immutable event streams like clickstreams or audit logs.</li>
+    <li><strong>Log Compaction (<code>cleanup.policy=compact</code>):</strong> Retains at least the <em>latest known value for every unique key</em>, discarding superseded older records asynchronously. Deleting a key is expressed by publishing a <strong>tombstone record</strong> (<code>value = null</code>). Ideal for materialized state snapshots, user profile caches, CDC tables, and Kafka's own <code>__consumer_offsets</code> topic.</li>
+  </ul>
+
+  <h3>Zero-Copy (<code>sendfile</code>), Page Cache &amp; Sequential Disk I/O</h3>
+  <p>A common misconception is that Kafka is fast because it holds everything in JVM heap memory. In reality, putting gigabytes of messages on the JVM heap invites catastrophic garbage-collection pauses. Instead, Kafka relies on three OS-level engineering wins:</p>
+  <ol>
+    <li><strong>Sequential Disk I/O:</strong> Appending sequentially to the end of a file avoids random disk seeks. Modern SSDs and even spinning HDDs sustain hundreds of MB/s to GB/s on sequential writes—matching or beating random memory access under high concurrency.</li>
+    <li><strong>OS Page Cache:</strong> Kafka writes directly to the kernel's page cache and rarely calls synchronous <code>fsync()</code> per message (relying on replication across brokers for durability). Hot consumers reading near the tail are served straight from RAM without touching disk or polluting the JVM heap.</li>
+    <li><strong>Zero-Copy via <code>sendfile()</code>:</strong> Serving a traditional file over a socket copies bytes 4 times across user/kernel boundaries (Disk → Kernel Page Cache → JVM User Space → Kernel Socket Buffer → NIC). Linux <code>sendfile()</code> transfers bytes directly from the OS page cache to the Network Interface Card (NIC) via DMA, cutting CPU usage and context switches dramatically.</li>
+  </ol>
+
+  <svg viewBox="0 0 900 220" width="100%" role="img" aria-label="Traditional 4-copy I/O vs Kafka Zero-Copy sendfile transfer" style="display:block; margin:18px 0; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <text x="225" y="26" text-anchor="middle" fill="var(--accent-rose)" font-size="13" font-weight="700">Traditional Read + Send (4 Copies, 4 Context Switches)</text>
+    <text x="675" y="26" text-anchor="middle" fill="var(--accent-emerald)" font-size="13" font-weight="700">Kafka Zero-Copy sendfile() (2 Copies, 2 Switches)</text>
+
+    <line x1="450" y1="16" x2="450" y2="204" stroke="var(--border-strong)" stroke-dasharray="4,4"/>
+
+    <!-- Left side -->
+    <rect x="35" y="135" width="75" height="44" rx="6" fill="none" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="72" y="161" text-anchor="middle" fill="var(--text-primary)" font-size="11">Disk</text>
+
+    <rect x="135" y="135" width="90" height="44" rx="6" fill="none" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="180" y="161" text-anchor="middle" fill="var(--text-primary)" font-size="10">Page Cache</text>
+
+    <rect x="180" y="54" width="95" height="44" rx="6" fill="none" stroke="var(--accent-rose)" stroke-width="1.8"/>
+    <text x="227" y="74" text-anchor="middle" fill="var(--accent-rose)" font-size="10" font-weight="700">JVM Heap</text>
+    <text x="227" y="88" text-anchor="middle" fill="var(--text-muted)" font-size="9">(GC overhead)</text>
+
+    <rect x="255" y="135" width="90" height="44" rx="6" fill="none" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="300" y="161" text-anchor="middle" fill="var(--text-primary)" font-size="10">Socket Buf</text>
+
+    <rect x="370" y="135" width="60" height="44" rx="6" fill="none" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="400" y="161" text-anchor="middle" fill="var(--text-primary)" font-size="11">NIC</text>
+
+    <path d="M 110 157 L 135 157" stroke="var(--text-muted)" stroke-width="1.5"/>
+    <path d="M 180 135 L 205 98" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <path d="M 250 98 L 285 135" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <path d="M 345 157 L 370 157" stroke="var(--text-muted)" stroke-width="1.5"/>
+    <text x="225" y="200" text-anchor="middle" fill="var(--text-muted)" font-size="10">CPU copies data twice through User Space</text>
+
+    <!-- Right side -->
+    <rect x="485" y="135" width="80" height="44" rx="6" fill="none" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="525" y="161" text-anchor="middle" fill="var(--text-primary)" font-size="11">Disk</text>
+
+    <rect x="595" y="135" width="110" height="44" rx="6" fill="none" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="650" y="155" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">OS Page Cache</text>
+    <text x="650" y="169" text-anchor="middle" fill="var(--text-muted)" font-size="9">Kernel Space</text>
+
+    <rect x="735" y="135" width="130" height="44" rx="6" fill="none" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="800" y="155" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">NIC (DMA Transfer)</text>
+    <text x="800" y="169" text-anchor="middle" fill="var(--text-muted)" font-size="9">Zero User-Space Copy</text>
+
+    <path d="M 565 157 L 595 157" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <path d="M 705 157 L 735 157" stroke="var(--accent-emerald)" stroke-width="2.5"/>
+    <text x="675" y="90" text-anchor="middle" fill="var(--accent-emerald)" font-size="12" font-weight="700">JVM Heap Bypassed Completely</text>
+    <text x="675" y="200" text-anchor="middle" fill="var(--text-muted)" font-size="10">Note: TLS encryption disables pure kernel sendfile (falls back to user-space TLS)</text>
+  </svg>
+
+  <h3>RabbitMQ Internals &amp; When to Prefer It Over Kafka</h3>
+  <p><strong>RabbitMQ</strong> implements AMQP 0-9-1 and excels when you need <em>smart routing, per-message acknowledgments, priority queues, or sub-second delayed retries</em> rather than multi-day event replay:</p>
+  <ul>
+    <li><strong>Exchanges &amp; Bindings:</strong> Producers never publish directly to queues. They publish to an <strong>exchange</strong> (<code>direct</code>, <code>topic</code> with <code>*</code>/<code>#</code> wildcards, <code>fanout</code>, or <code>headers</code>), which matches each message's <strong>routing key</strong> against <strong>bindings</strong> to forward copies to bound queues.</li>
+    <li><strong>Prefetch Count (QoS):</strong> Caps how many unacknowledged messages the broker pushes to one consumer channel simultaneously, preventing fast memory bloat and evening out work across heterogeneous workers.</li>
+    <li><strong>Dead-Letter Exchanges (DLX):</strong> Messages that are negatively acknowledged (<code>NACK</code> with <code>requeue=false</code>), exceed their per-message TTL, or hit queue length limits are automatically routed to a configured DLX—making TTL-based delayed retries straightforward.</li>
+  </ul>
+</div>
+
+<h2 id="spring-kafka-implementation"><span class="level-tag level-3">Java 17 &amp; Spring Boot</span> Production Spring Kafka: Manual Ack, Retry &amp; DLT</h2>
+
+<p>The following Java 17 Spring Boot example demonstrates a durable producer configuration (<code>acks=all</code>, idempotence, LZ4 compression) and a manual-acknowledgment consumer paired with non-blocking exponential retry topics and a Dead-Letter Topic (DLT) handler.</p>
+
+<pre class="code-block"><code>// OrderEventProducer.java — Durable, Idempotent Kafka Producer (Java 17)
+package com.academy.orders.messaging;
+
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Service;
+import java.time.Instant;
+import java.util.UUID;
+
+@Service
+public class OrderEventProducer {
+
+    public record OrderCreatedEvent(
+            String eventId, String orderId, String customerId, long amountCents, Instant createdAt) {}
+
+    private final KafkaTemplate&lt;String, OrderCreatedEvent&gt; kafkaTemplate;
+
+    public OrderEventProducer(KafkaTemplate&lt;String, OrderCreatedEvent&gt; kafkaTemplate) {
+        this.kafkaTemplate = kafkaTemplate;
+    }
+
+    public void publishOrderCreated(String orderId, String customerId, long amountCents) {
+        var event = new OrderCreatedEvent(
+                UUID.randomUUID().toString(), orderId, customerId, amountCents, Instant.now());
+
+        // Partition key = orderId guarantees strict FIFO ordering per order
+        kafkaTemplate.send("orders.created", orderId, event)
+                .whenComplete((result, ex) -&gt; {
+                    if (ex != null) {
+                        // In production: alert / rely on Transactional Outbox poller to retry
+                        throw new IllegalStateException("Failed to publish orderId=" + orderId, ex);
+                    }
+                    var meta = result.getRecordMetadata();
+                    System.out.printf("Published event=%s topic=%s partition=%d offset=%d%n",
+                            event.eventId(), meta.topic(), meta.partition(), meta.offset());
+                });
+    }
+}</code></pre>
+
+<pre class="code-block"><code>// OrderEventConsumer.java — Manual Ack, Non-Blocking Retry &amp; DLT (Spring Kafka)
+package com.academy.orders.messaging;
+
+import com.academy.orders.messaging.OrderEventProducer.OrderCreatedEvent;
+import org.springframework.kafka.annotation.DltHandler;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.annotation.RetryableTopic;
+import org.springframework.kafka.retrytopic.TopicSuffixingStrategy;
+import org.springframework.kafka.support.Acknowledgment;
+import org.springframework.kafka.support.KafkaHeaders;
+import org.springframework.messaging.handler.annotation.Header;
+import org.springframework.retry.annotation.Backoff;
+import org.springframework.stereotype.Component;
+
+@Component
+public class OrderEventConsumer {
+
+    private final ProcessedEventRepository processedRepo; // Unique constraint on event_id
+    private final BillingService billingService;
+
+    public OrderEventConsumer(ProcessedEventRepository processedRepo, BillingService billingService) {
+        this.processedRepo = processedRepo;
+        this.billingService = billingService;
+    }
+
+    @RetryableTopic(
+            attempts = "4",
+            backoff = @Backoff(delay = 2000, multiplier = 3.0, maxDelay = 30000),
+            topicSuffixingStrategy = TopicSuffixingStrategy.SUFFIX_WITH_INDEX_VALUE,
+            exclude = { IllegalArgumentException.class } // Permanent errors jump straight to DLT
+    )
+    @KafkaListener(topics = "orders.created", groupId = "billing-service")
+    public void onOrderCreated(OrderCreatedEvent event, Acknowledgment ack) {
+        // 1. Idempotency guard (checked atomically with DB state change in real service)
+        if (processedRepo.existsById(event.eventId())) {
+            ack.acknowledge(); // Duplicate redelivery — safe no-op
+            return;
+        }
+
+        // 2. Execute domain logic (must commit processed event inside same DB transaction)
+        billingService.authorizePaymentAndMarkProcessed(event);
+
+        // 3. Commit Kafka offset ONLY AFTER DB transaction commits (at-least-once)
+        ack.acknowledge();
+    }
+
+    @DltHandler
+    public void handleDeadLetter(
+            OrderCreatedEvent event,
+            @Header(KafkaHeaders.RECEIVED_TOPIC) String failedTopic,
+            @Header(KafkaHeaders.EXCEPTION_MESSAGE) String errorMessage) {
+        // Persist for ops dashboard, trigger PagerDuty/Slack alert, enable safe manual replay
+        System.err.printf("DLT ALERT: topic=%s eventId=%s orderId=%s error=%s%n",
+                failedTopic, event.eventId(), event.orderId(), errorMessage);
+    }
+}</code></pre>
+
+<h2 id="interview-qa">Interview Q&amp;A (Deep Distributed Scenarios)</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does Kafka lose messages even when you set <code>acks=all</code>?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>acks=all</code> only waits for replicas currently in the <strong>ISR</strong>. If two of three brokers die and <code>min.insync.replicas</code> is left at its default of <code>1</code>, the ISR shrinks to just the Leader, so the Leader happily acknowledges writes written to only one disk. If that broker loses its disk before recovery, data is gone. Always combine <code>acks=all</code> + <code>replication.factor=3</code> + <code>min.insync.replicas=2</code> + <code>unclean.leader.election.enable=false</code>.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Can Kafka guarantee end-to-end Exactly-Once when writing to PostgreSQL?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>No—Kafka transactions (EOS) only atomically coordinate writes across Kafka topics and <code>__consumer_offsets</code>. You cannot execute a single atomic commit spanning both Kafka and PostgreSQL without fragile 2PC. Instead, use <strong>at-least-once consumption plus an idempotent consumer</strong>: store the Kafka <code>event_id</code> (or <code>(topic, partition, offset)</code>) in PostgreSQL inside the <em>same ACID transaction</em> as the business update so replays become harmless no-ops.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is one consumer pod suddenly lagging while the other 9 pods in the group sit idle?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Most commonly this is a <strong>hot partition</strong> (skewed partition key routing too many messages to one partition) or a <strong>partition count smaller than consumer count</strong> (if a topic has 6 partitions and 10 consumers, 4 consumers sit permanently idle). Check per-partition consumer lag metrics, inspect key cardinality, and either salt hot keys (if ordering across the key isn't required) or isolate high-volume tenants onto dedicated topics.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What causes a Kafka consumer rebalance storm and how do you eliminate it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A rebalance storm happens when processing a batch takes longer than <code>max.poll.interval.ms</code> (e.g., slow downstream DB call or long GC pause). The broker assumes the consumer is hung, kicks it out, and reassigns its partitions to another pod—which then stalls on the exact same heavy batch, creating a chain reaction. Fix by lowering <code>max.poll.records</code>, offloading slow retries to non-blocking retry topics, switching to <code>CooperativeStickyAssignor</code>, and enabling static membership (<code>group.instance.id</code>).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. When would you choose RabbitMQ over Apache Kafka?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Choose RabbitMQ for traditional <strong>task/work queues</strong> where messages are deleted after completion, when you need complex broker-side routing (topic wildcards, headers exchanges), per-message priority queues, flexible per-message TTL/DLX retries, or low-latency point-to-point RPC without managing partition-count planning. Choose Kafka when you need massive throughput, ordered durable logs, multi-consumer fan-out, and event replayability.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-messaging-kafka-internals">
+  <script type="application/json">
+    {
+      "title": "Messaging & Kafka Internals Check",
+      "questions": [
+        {
+          "type": "Scenario",
+          "question": "A Kafka topic has replication.factor=3, min.insync.replicas=2, and a producer sends with acks=all. Two of the three brokers go down simultaneously. What happens to new produce requests?",
+          "options": ["They succeed immediately on the surviving Leader", "They are queued in ZooKeeper until brokers return", "They fail with NotEnoughReplicasException to prevent vulnerable single-copy writes", "They silently fall back to acks=1"],
+          "answer": 2,
+          "explanation": "Because only 1 replica remains in the ISR and min.insync.replicas=2, the Leader refuses writes with NotEnoughReplicasException, favoring consistency/durability over availability."
+        },
+        {
+          "type": "MCQ",
+          "question": "What does Kafka's zero-copy optimization (Linux sendfile) actually eliminate?",
+          "options": ["Disk writes entirely by storing data only in RAM", "Copying bytes from the OS page cache into JVM user space and back into the socket buffer", "Replication traffic between leader and followers", "Network checksum verification"],
+          "answer": 1,
+          "explanation": "sendfile() lets the kernel DMA-transfer data directly from the OS page cache to the NIC buffer, avoiding user-space copies and JVM GC pressure."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which consumer assignment strategy minimizes stop-the-world pauses during rolling deployments?",
+          "options": ["RangeAssignor", "RoundRobinAssignor", "CooperativeStickyAssignor", "RandomPartitionAssignor"],
+          "answer": 2,
+          "explanation": "CooperativeStickyAssignor performs incremental rebalancing so consumers keep processing unaffected partitions while only moved partitions are revoked and reassigned."
+        },
+        {
+          "type": "Scenario",
+          "question": "A topic has 4 partitions and a single consumer group deploys 8 identical consumer instances. How many instances actively receive messages?",
+          "options": ["All 8 share each partition in parallel", "4 instances read 1 partition each; 4 remain idle", "Only 1 leader instance reads all 4 partitions", "Kafka automatically splits partitions to 8"],
+          "answer": 1,
+          "explanation": "Within a single consumer group, each partition can be assigned to at most one consumer instance to preserve per-partition ordering. Extra instances sit idle as hot standbys."
+        },
+        {
+          "type": "MCQ",
+          "question": "In a Kafka log-compacted topic (cleanup.policy=compact), how do you signal that a key has been deleted?",
+          "options": ["Send a SQL DELETE over JDBC", "Publish a record with that key and a null value (tombstone)", "Decrement the partition offset", "Reset min.insync.replicas to 0"],
+          "answer": 1,
+          "explanation": "A tombstone record (key with null value) tells consumers the key was deleted and allows log compaction to eventually purge the key after delete.retention.ms."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/distributed-systems/time-ordering-clocks" class="btn btn-outline">← Previous: Module 8 — Time, Ordering &amp; Clocks</a>
+  <a href="#/chapter/distributed-systems/reliability-fault-tolerance" class="btn btn-primary">Next: Module 10 — Reliability &amp; Fault Tolerance →</a>
+</div>

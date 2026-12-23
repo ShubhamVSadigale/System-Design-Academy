@@ -1,0 +1,339 @@
+<div class="revision-only">
+  <div class="callout callout-tip">
+    <div class="callout-title">Module 1 Cheat Sheet — Scalability Fundamentals</div>
+    <ul>
+      <li><strong>Scalability:</strong> Ability to absorb growing load gracefully by adding resources — without collapsing latency or availability.</li>
+      <li><strong>Vertical (Scale-Up):</strong> Bigger CPU/RAM/NVMe on 1 node. Simple, hard physical ceiling, single point of failure.</li>
+      <li><strong>Horizontal (Scale-Out):</strong> More commodity nodes behind a load balancer. Linear potential, requires statelessness &amp; distributed design.</li>
+      <li><strong>Little's Law:</strong> <code>L = λ × W</code> (Concurrency = Arrival Rate × Average Latency).</li>
+      <li><strong>Amdahl's Law:</strong> <code>S(N) = 1 / (s + (1 − s) / N)</code> — the serial fraction <code>s</code> caps maximum speedup regardless of node count.</li>
+      <li><strong>Throughput vs Latency:</strong> Throughput = work/sec (RPS/TPS); Latency = time per request (track <strong>p50, p95, p99</strong>, never just averages).</li>
+      <li><strong>Golden Rule:</strong> Measure → Find the single tightest bottleneck → Fix or decouple → Re-measure.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives</div>
+  <ul>
+    <li>Define scalability precisely and distinguish it from performance, elasticity, and availability.</li>
+    <li>Contrast vertical vs. horizontal scaling across cost, complexity, failure modes, and ceiling limits.</li>
+    <li>Apply <strong>Little's Law</strong> and <strong>Amdahl's Law</strong> to back-of-the-envelope capacity planning.</li>
+    <li>Differentiate throughput vs. latency, concurrent users vs. RPS, and CPU-bound vs. I/O-bound workloads.</li>
+    <li>Diagnose and resolve real Spring Boot traffic bottlenecks using structured load testing and resource profiling.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy: The Coffee Shop Rush</div>
+  <p>Imagine a café serving 100 coffees/hour. Buying a faster industrial espresso machine is <strong>vertical scaling</strong> — great until one machine physically cannot pull shots faster, and if it breaks, the café closes. Opening 4 identical service counters with shared order screens is <strong>horizontal scaling</strong> — higher capacity and fault tolerance, but only if the single cash register (your serial database lock!) doesn't become the bottleneck predicted by Amdahl's Law.</p>
+</div>
+
+<h2 id="what-and-why">1. What Is Scalability &amp; Why Do Systems Need to Scale?</h2>
+<p><strong>Scalability</strong> is a system's ability to handle increased load — more users, requests per second (RPS), data volume, or background jobs — by adding resources in a predictable, cost-effective manner while maintaining acceptable latency and error rates.</p>
+<p>Systems scale for five practical business reasons:</p>
+<ul>
+  <li><strong>Organic User Growth:</strong> Going from 5,000 daily active users (DAU) to 5 million DAU over 18 months without rewriting the platform.</li>
+  <li><strong>Burst &amp; Seasonal Traffic:</strong> Handling Black Friday checkout spikes, live sports finales, or breaking-news push notifications (10×–50× normal load for 20 minutes).</li>
+  <li><strong>Data Volume Explosion:</strong> Retaining years of audit logs, telemetry, and order histories without slowing down hot queries.</li>
+  <li><strong>Feature &amp; Payload Complexity:</strong> Adding personalization, real-time analytics, and richer API responses that consume more CPU and memory per call.</li>
+  <li><strong>Revenue &amp; SLA Protection:</strong> Every extra 100 ms of checkout latency measurably hurts conversion; prolonged saturation triggers outage penalties and churn.</li>
+</ul>
+
+<h2 id="vertical-vs-horizontal">2. Vertical vs. Horizontal Scaling</h2>
+<p>When demand outgrows a single server, architects choose between two fundamental levers — and in production, nearly every mature platform combines both.</p>
+
+<svg viewBox="0 0 800 250" width="100%" role="img" aria-label="Vertical vs Horizontal Scaling Architecture" style="background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: 12px; margin: 16px 0;">
+  <!-- Vertical Panel -->
+  <rect x="24" y="20" width="350" height="210" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="2"/>
+  <text x="199" y="46" text-anchor="middle" fill="var(--accent-purple)" font-size="13" font-weight="700">VERTICAL SCALING (SCALE UP)</text>
+  <rect x="65" y="128" width="60" height="58" rx="6" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.5"/>
+  <text x="95" y="154" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="600">4 vCPU</text>
+  <text x="95" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="9">16 GB</text>
+
+  <text x="150" y="160" text-anchor="middle" fill="var(--accent-purple)" font-size="18" font-weight="700">→</text>
+
+  <rect x="176" y="76" width="150" height="110" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="2.5"/>
+  <text x="251" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">128 vCPU</text>
+  <text x="251" y="135" text-anchor="middle" fill="var(--text-primary)" font-size="12">1 TB RAM</text>
+  <text x="251" y="162" text-anchor="middle" fill="var(--accent-rose)" font-size="10" font-weight="600">Single Point of Failure</text>
+  <text x="199" y="212" text-anchor="middle" fill="var(--text-muted)" font-size="10">Simple ops • Hard hardware ceiling • Downtime to resize</text>
+
+  <!-- Horizontal Panel -->
+  <rect x="426" y="20" width="350" height="210" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="601" y="46" text-anchor="middle" fill="var(--accent-cyan)" font-size="13" font-weight="700">HORIZONTAL SCALING (SCALE OUT)</text>
+  <rect x="536" y="68" width="130" height="34" rx="6" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2"/>
+  <text x="601" y="90" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">Load Balancer</text>
+
+  <line x1="560" y1="102" x2="486" y2="128" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+  <line x1="601" y1="102" x2="601" y2="128" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+  <line x1="642" y1="102" x2="716" y2="128" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+
+  <rect x="448" y="128" width="76" height="58" rx="6" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="486" y="153" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="600">Node A</text>
+  <text x="486" y="169" text-anchor="middle" fill="var(--text-muted)" font-size="9">8 vCPU / 16G</text>
+
+  <rect x="563" y="128" width="76" height="58" rx="6" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="601" y="153" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="600">Node B</text>
+  <text x="601" y="169" text-anchor="middle" fill="var(--text-muted)" font-size="9">8 vCPU / 16G</text>
+
+  <rect x="678" y="128" width="76" height="58" rx="6" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="716" y="153" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="600">Node N</text>
+  <text x="716" y="169" text-anchor="middle" fill="var(--text-muted)" font-size="9">8 vCPU / 16G</text>
+
+  <text x="601" y="212" text-anchor="middle" fill="var(--text-muted)" font-size="10">High availability • Elastic • Needs stateless design</text>
+</svg>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Vertical Scaling (Scale-Up)</th>
+        <th>Horizontal Scaling (Scale-Out)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Mechanism</strong></td><td>Upgrade CPU, RAM, or disk on a single machine</td><td>Add more identical commodity instances behind an LB</td></tr>
+      <tr><td><strong>Scaling Ceiling</strong></td><td>Hard physical/cloud instance limit (e.g., 192 vCPU)</td><td>Virtually unbounded for stateless compute tiers</td></tr>
+      <tr><td><strong>Fault Tolerance</strong></td><td>Low — single point of failure (SPOF)</td><td>High — traffic drains away from failed nodes</td></tr>
+      <tr><td><strong>Downtime to Scale</strong></td><td>Often requires restart or failover</td><td>Zero-downtime elastic scale-out / scale-in</td></tr>
+      <tr><td><strong>Software Complexity</strong></td><td>Minimal — local memory, locks, and ACID work natively</td><td>Higher — stateless sessions, idempotency, distributed locks</td></tr>
+      <tr><td><strong>Cost Curve</strong></td><td>Super-linear at the top end (huge boxes cost disproportionately more)</td><td>Roughly linear with commodity instances + spot pricing</td></tr>
+      <tr><td><strong>Best Fit</strong></td><td>Early-stage monoliths, primary OLTP databases before sharding</td><td>Web/API tiers, workers, read replicas, Kafka consumers</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="core-distinctions">3. Scalability vs. Performance vs. Elasticity vs. Availability</h2>
+<p>Interviews love testing whether you conflate these four distinct engineering properties:</p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Property</th><th>Core Question It Answers</th><th>Example Symptom When Missing</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Performance</strong></td><td>How fast is the system for a <em>single</em> user / light load?</td><td>One API call takes 1.8 s due to an N+1 SQL query</td></tr>
+      <tr><td><strong>Scalability</strong></td><td>Does latency stay acceptable as load grows 10×–100× by adding resources?</td><td>Fast for 50 users, collapses at 5,000 concurrent users</td></tr>
+      <tr><td><strong>Elasticity</strong></td><td>Does capacity automatically expand <em>and shrink</em> with real-time demand?</td><td>Paying for 40 idle EC2 nodes at 3:00 AM every night</td></tr>
+      <tr><td><strong>Availability</strong></td><td>What percentage of time is the system reachable and responding correctly?</td><td>A single AZ outage brings down checkout for 45 minutes</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="throughput-latency-concurrency">4. Throughput, Latency, Concurrent Users &amp; RPS</h2>
+<ul>
+  <li><strong>Latency:</strong> Elapsed time to process one request (ms). Always measure percentiles: <strong>p50</strong> (median), <strong>p95</strong>, and <strong>p99</strong> (tail latency). An "average" of 80 ms can easily hide 1% of users waiting 4 seconds!</li>
+  <li><strong>Throughput:</strong> Rate of completed work — typically requests per second (<strong>RPS</strong>), transactions per second (<strong>TPS</strong>), or MB/s.</li>
+  <li><strong>Concurrent Users vs. RPS:</strong> <em>They are not the same number.</em> A user browsing an e-commerce site sends a burst of requests, then pauses ("think time") for 5–20 seconds to read. If 10,000 concurrent users average 1 request every 10 seconds, your backend only sees <code>10,000 / 10 = 1,000 RPS</code>.</li>
+  <li><strong>Stateful vs. Stateless Scaling:</strong> <strong>Stateless</strong> services store no request-specific user state in JVM heap — any node can serve any request, unlocking trivial horizontal scaling. <strong>Stateful</strong> services (primary DBs, Kafka brokers, sticky WebSocket nodes) require partitioning, replication, and careful rebalancing to scale out.</li>
+</ul>
+
+<h2 id="bottlenecks-and-bound">5. Bottlenecks, Resource Utilization &amp; CPU-Bound vs. I/O-Bound</h2>
+<p>Every system's throughput is capped by its <strong>single tightest bottleneck</strong> (Theory of Constraints). Adding 10 more Spring Boot pods does zero good if your PostgreSQL primary sits at 100% CPU or your HikariCP pool is maxed out. Monitor the four core resources (USE Method: Utilization, Saturation, Errors):</p>
+<ul>
+  <li><strong>CPU-Bound Workloads:</strong> Heavy JSON serialization, bcrypt hashing, video transcoding, ML inference, or tight GC loops. Fix with more CPU cores, faster algorithms, caching computed output, or async offloading.</li>
+  <li><strong>I/O-Bound Workloads:</strong> Waiting on database queries, Redis, downstream HTTP calls, or disk fsyncs. CPU may sit at only 15% while threads are all blocked waiting on sockets! Fix with non-blocking I/O, connection pooling, parallel fan-out, caching, and read replicas.</li>
+  <li><strong>Memory-Bound &amp; Network-Bound:</strong> Unbounded caches causing OOMKilled pods or high GC pause times; giant JSON payloads saturating NIC bandwidth.</li>
+</ul>
+<p><strong>Target Utilization Sweet Spot:</strong> Running at 95% steady-state CPU leaves zero headroom for GC pauses, traffic jitter, or single-node failover. Most production teams target <strong>50%–70% CPU utilization</strong> during normal peak traffic so a sudden 30% surge or loss of one AZ stays healthy.</p>
+
+<h2 id="laws">6. Quantitative Laws: Amdahl's Law &amp; Little's Law</h2>
+<h3>Amdahl's Law (The Serial Bottleneck Ceiling)</h3>
+<p>If a fraction <code>s</code> of your workload is strictly sequential (e.g., acquiring a global DB row lock or writing to a single-leader WAL), adding <code>N</code> servers yields a maximum theoretical speedup of:</p>
+<p style="font-size: 1.05rem; padding: 10px 16px; background: var(--bg-surface-2); border-left: 3px solid var(--accent-cyan); border-radius: 6px;"><code>S(N) = 1 / (s + (1 − s) / N)</code> &nbsp;&nbsp;→&nbsp;&nbsp; As <code>N → ∞</code>, <code>S<sub>max</sub> = 1 / s</code></p>
+<p>Example: If only <strong>5%</strong> (<code>s = 0.05</code>) of a checkout request is serialized behind one database lock, even <strong>10,000 servers</strong> can never deliver more than <code>1 / 0.05 = 20×</code> speedup! This is why eliminating shared locks and hot rows matters far more than throwing hardware at a problem.</p>
+
+<h3>Little's Law (Concurrency &amp; Queue Sizing)</h3>
+<p>For any stable system in steady state:</p>
+<p style="font-size: 1.05rem; padding: 10px 16px; background: var(--bg-surface-2); border-left: 3px solid var(--accent-emerald); border-radius: 6px;"><code>L = λ × W</code> &nbsp;&nbsp;(In-Flight Requests = Arrival Rate × Average Latency)</p>
+<p>Example: Your Spring Boot order service receives <code>λ = 500 RPS</code> and averages <code>W = 0.2 s</code> (200 ms) per request. At any instant, you have <code>L = 500 × 0.2 = 100</code> concurrent in-flight requests. If a downstream payment gateway slows down to <code>W = 2.0 s</code>, in-flight concurrency explodes to <strong>1,000 requests</strong> — exhausting a default 200-thread Tomcat pool in under a second!</p>
+
+<h2 id="interactive-scaling-sim">7. Interactive Lab: Scalability &amp; Amdahl's Law Simulator</h2>
+<p>Use the simulator below to adjust traffic load, serial fraction (<code>s</code>), and horizontal node count. Watch where adding more instances stops helping and cost per RPS begins to spike:</p>
+<div data-widget="p8-scaling-sim"></div>
+
+<h2 id="spring-boot-bottleneck">8. Practical Spring Boot Traffic Bottleneck Example</h2>
+<p>Consider a real-world Spring Boot 3 / Java 17 endpoint that suddenly stalls at only 180 RPS despite running on 4 pods with low CPU (18%). Here is the anti-pattern vs. the scalable fix:</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>BEFORE — Hidden Bottleneck: N+1 Queries + Unbounded Serial Lock</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>@RestController
+@RequestMapping("/api/v1/orders")
+public class OrderController {
+
+    private final OrderRepository orderRepo;
+    private final RestTemplate restTemplate; // Default blocking client, no timeouts!
+
+    // ANTI-PATTERN 1: synchronized serializes ALL threads on one JVM lock (Amdahl's s!)
+    // ANTI-PATTERN 2: Slow external shipping API held inside @Transactional DB connection!
+    @GetMapping("/{userId}")
+    @Transactional(readOnly = true)
+    public synchronized List&lt;OrderDto&gt; getUserOrders(@PathVariable Long userId) {
+        List&lt;Order&gt; orders = orderRepo.findByUserId(userId);
+        // ANTI-PATTERN 3: N+1 query / per-order HTTP call multiplies latency W in Little's Law
+        return orders.stream()
+            .map(o -&gt; new OrderDto(o, restTemplate.getForObject(
+                "https://shipping/api/" + o.getId(), String.class)))
+            .toList();
+    }
+}</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>AFTER — Decoupled I/O, Batch Fetch, No Lock, Timeouts + Pool Tuning</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>@Service
+public class OrderQueryService {
+
+    private final OrderRepository orderRepo;
+    private final ShippingCacheClient shippingCacheClient; // Redis-backed + 150ms timeout
+
+    // No synchronized lock, DB transaction released immediately after batch fetch
+    public List&lt;OrderDto&gt; getUserOrders(Long userId, Pageable pageable) {
+        List&lt;Order&gt; orders = orderRepo.findPageWithItemsByUserId(userId, pageable);
+        List&lt;Long&gt; orderIds = orders.stream().map(Order::getId).toList();
+        Map&lt;Long, String&gt; statuses = shippingCacheClient.batchGetStatuses(orderIds);
+
+        return orders.stream()
+            .map(o -&gt; new OrderDto(o, statuses.getOrDefault(o.getId(), "PENDING")))
+            .toList();
+    }
+}
+
+/* application.yml (Java 17 / Spring Boot 3.x baseline)
+spring:
+  datasource:
+    hikari:
+      maximum-pool-size: 20       # Match DB capacity; bigger pools often hurt via context switching
+      connection-timeout: 1500    # Fail fast instead of piling up Tomcat threads
+server:
+  tomcat:
+    threads:
+      max: 200
+*/</code></pre>
+</div>
+
+<h2 id="load-testing-capacity-cost">9. Load Testing, Capacity Planning &amp; Cost vs. Scalability</h2>
+<p>Never guess your breaking point during a launch. Combine four load-testing shapes (using tools like <strong>k6</strong>, <strong>Gatling</strong>, or <strong>JMeter</strong>):</p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Test Type</th><th>Traffic Shape</th><th>What It Reveals</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Load Test</strong></td><td>Expected peak RPS sustained for 30–60 min</td><td>Baseline p95/p99 latency, CPU/RAM headroom, DB IOPS</td></tr>
+      <tr><td><strong>Stress Test</strong></td><td>Ramp steadily past peak until SLOs break</td><td>True breaking point, first failing dependency, recovery behavior</td></tr>
+      <tr><td><strong>Spike Test</strong></td><td>Instant 10× jump for 2–5 minutes</td><td>Autoscaler lag, cold-start latency, HikariCP/Tomcat saturation</td></tr>
+      <tr><td><strong>Soak (Endurance) Test</strong></td><td>70% peak sustained for 12–24 hours</td><td>Memory leaks, unclosed connections, GC drift, disk log fill</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Quick Capacity Planning Workflow</h3>
+<ol>
+  <li><strong>Estimate Peak RPS:</strong> Take average daily RPS and multiply by a peak factor (typically <code>3×</code>–<code>5×</code> for organic apps, <code>10×+</code> for flash events).</li>
+  <li><strong>Measure Single-Node Capacity:</strong> Benchmark one instance realistically (e.g., 1 pod sustains 400 RPS at 60% CPU and p99 &lt; 120 ms).</li>
+  <li><strong>Apply Safety Margin:</strong> <code>Required Pods = ceil(Peak RPS / Safe Pod RPS) + N_failover</code> (always keep enough headroom to survive losing 1 full Availability Zone).</li>
+  <li><strong>Verify Downstream Limits:</strong> Check DB connections, Redis memory/ops, NAT gateway ports, and third-party API rate quotas.</li>
+  <li><strong>Track Cost vs. Scalability (Unit Economics):</strong> Measure <strong>cost per 1 million requests</strong> (or cost per active user). Over-provisioning 10× "just in case" destroys margin; smart caching, right-sized instances, and autoscaling keep both p99 latency and cloud bills healthy.</li>
+</ol>
+
+<h2 id="interview-qa">10. Interview Questions &amp; Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is p99 latency more important than average latency at scale?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Averages mask slow outliers — and in microservices, fan-out amplifies tail latency. If one user page makes 20 parallel backend calls and each call has a 1% chance of stalling (p99 = 1 s), the probability that the <em>user</em> sees a slow page is <code>1 − 0.99<sup>20</sup> ≈ 18.2%</code>! Tracking p95 and p99 protects real user experience.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Your service gets 1,000 RPS with 150 ms average latency. How many in-flight requests are active, and what happens if DB latency spikes to 1.5 s?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>By Little's Law (<code>L = λ × W</code>), normal concurrency is <code>1,000 × 0.15 = 150</code> in-flight requests. If DB latency jumps 10× to 1.5 s, concurrency surges to <strong>1,500 requests</strong>. Any blocking pool sized below 1,500 (like a 200-thread Tomcat pool or 30-connection HikariCP pool) saturates immediately, causing queueing delays, timeouts, and retry storms.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why can adding more Tomcat pods actually make a struggling database perform worse?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Every new pod multiplies open HikariCP connections (e.g., 50 pods × 20 connections = 1,000 concurrent DB connections). Once connections far exceed DB CPU cores, PostgreSQL/MySQL spends massive effort on context switching and lock contention, pushing throughput <em>down</em> while latency explodes.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Using Amdahl's Law, what is the max speedup if 10% of your request path is strictly serial?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>S<sub>max</sub> = 1 / s = 1 / 0.10 = 10×</code>. Even with infinite servers, the 10% serial portion caps overall speedup at 10×. To scale further, you must shrink <code>s</code> — for example by removing locks, sharding hot keys, or moving serial writes onto an async queue.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. When would you choose vertical scaling over horizontal scaling?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Early in a product's life or for write-heavy primary OLTP databases where moving to horizontal sharding introduces huge operational and transactional complexity. Scaling a primary DB vertically buys massive runway with zero application rewrites — while you scale stateless API pods horizontally alongside read replicas and Redis caches.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="p8-m1-scalability-fundamentals">
+  <script type="application/json">
+    {
+      "title": "Scalability Fundamentals Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A Spring Boot API handles 800 RPS with an average latency of 250 ms. According to Little's Law, how many concurrent requests are in flight on average?",
+          "options": ["80", "200", "400", "3,200"],
+          "answer": 1,
+          "explanation": "Little's Law states L = λ × W = 800 RPS × 0.25 s = 200 concurrent in-flight requests."
+        },
+        {
+          "type": "MCQ",
+          "question": "If 4% of a request path must execute sequentially (e.g., global lock), what is the absolute theoretical speedup ceiling per Amdahl's Law?",
+          "options": ["4×", "12.5×", "25×", "Unlimited"],
+          "answer": 2,
+          "explanation": "As N approaches infinity, S(N) approaches 1 / s = 1 / 0.04 = 25× maximum speedup."
+        },
+        {
+          "type": "True / False",
+          "question": "10,000 concurrent logged-in users automatically generate 10,000 requests per second on the backend.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Concurrent users include think time between clicks. If each user sends 1 request every 10 seconds, RPS is 1,000, not 10,000."
+        },
+        {
+          "type": "Scenario",
+          "question": "Your pods are sitting at 12% CPU utilization, yet requests are timing out and queue depth is climbing rapidly. What is the most likely workload type?",
+          "options": ["CPU-bound JSON compression", "I/O-bound waiting on DB/downstream sockets or exhausted thread/connection pools", "L1 CPU cache thrashing", "DNS TTL too short"],
+          "answer": 1,
+          "explanation": "Low CPU paired with high latency and timeouts is the classic signature of I/O-bound blocking (slow DB, external API timeouts, or exhausted HikariCP/Tomcat pools)."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which property describes a system's ability to automatically shrink capacity back down during off-peak hours to save money?",
+          "options": ["Performance", "Availability", "Elasticity", "Durability"],
+          "answer": 2,
+          "explanation": "Elasticity specifically refers to automatically scaling resources both up during demand spikes and back down during troughs."
+        }
+      ]
+    }
+  </script>
+</div>

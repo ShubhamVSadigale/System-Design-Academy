@@ -1,0 +1,592 @@
+<!-- Phase 7 Distributed Systems — Module 6: Distributed Transactions, 2PC, Saga, Outbox & Idempotency -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Distributed Transactions, 2PC &amp; Saga — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Hard:</strong> No shared memory or single WAL across microservices/shards. Partial failures leave systems in limbo: Payment succeeded, Inventory failed, Shipment never scheduled.</li>
+      <li><strong>2PC (Two-Phase Commit):</strong> Coordinator runs <em>Prepare (Vote)</em> → <em>Commit/Abort</em>. Strong atomicity, <strong>blocking protocol</strong> — if Coordinator crashes after participants vote YES, locks are held indefinitely until recovery.</li>
+      <li><strong>3PC (Three-Phase Commit):</strong> Adds <em>PreCommit</em> phase + timeouts to theoretically reduce blocking, but fails under arbitrary network partitions (can cause split-brain inconsistent commits). Rarely used in production.</li>
+      <li><strong>Saga Pattern:</strong> Replaces one distributed ACID lock with a sequence of <strong>local ACID transactions</strong> chained by events/commands. On failure, execute <strong>compensating transactions</strong> in reverse order (semantic undo, <em>not</em> DB rollback).</li>
+      <li><strong>Choreography vs Orchestration:</strong> Choreography = decentralized events (simple for 2–3 steps, hard to trace at 6+); Orchestration = central state machine coordinator (explicit flow, easy retries &amp; observability).</li>
+      <li><strong>Transactional Outbox + CDC (Debezium):</strong> Never do "DB commit + Kafka publish" dual writes! Insert domain row AND event row into an <code>outbox</code> table in the <em>same local DB transaction</em>, then stream commits to Kafka via Debezium CDC.</li>
+      <li><strong>Idempotency:</strong> Because messaging guarantees <em>at-least-once</em> delivery, consumers <strong>must</strong> tolerate duplicate events using a unique <code>idempotency_key</code> (stored transactionally with unique constraint) so processing twice produces the exact same state.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Explain why <strong>local ACID transactions</strong> break down across independent databases and microservices.</li>
+    <li>Trace <strong>Two-Phase Commit (2PC)</strong> and <strong>Three-Phase Commit (3PC)</strong> phase by phase, including every failure scenario and the <strong>blocking problem</strong>.</li>
+    <li>Architect an end-to-end <strong>e-commerce Saga</strong> (Create Order → Reserve Inventory → Process Payment → Arrange Shipment → Confirm Order) using both <strong>Choreography</strong> and <strong>Orchestration</strong>, plus compensating transactions.</li>
+    <li>Eliminate the dual-write bug permanently using the <strong>Transactional Outbox pattern</strong> and <strong>Change Data Capture (CDC / Debezium)</strong>.</li>
+    <li>Design <strong>idempotent</strong> consumers and APIs, handle duplicate delivery, and explain the realistic limits of <em>exactly-once</em> processing in production microservices.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">✈️ Real-World Analogy — Booking a Multi-Leg Vacation</div>
+  <p>When you book a trip, you reserve a flight, a hotel room, and a rental car across three completely separate companies. No global "undo lock" freezes all three companies while you click Pay. Instead, you book each step locally; if the car rental fails after your flight and hotel are already booked, you don't magically erase history — you issue <strong>compensating actions</strong> (cancel the hotel and refund the flight). Notice that the original charge and the refund both remain visible in your bank statement. That is a Saga.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE TRANSACTION / SAGA SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="txn-simulator"><span class="level-tag level-1">Interactive Lab</span> 2PC &amp; E-Commerce Saga Simulator</h2>
+<p>Switch between Two-Phase Commit (watch the blocking window when the Coordinator crashes) and the E-Commerce Order Saga (inject failures at Inventory, Payment, or Shipment to trigger reverse compensations).</p>
+
+<div data-widget="ds-txn-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: LOCAL VS DISTRIBUTED TRANSACTIONS & ACID -->
+<!-- ====================================================================== -->
+<h2 id="distributed-acid"><span class="level-tag level-1">Foundations</span> 1. Why Distributed Transactions Are Difficult &amp; ACID Across Services</h2>
+
+<p>Inside a single PostgreSQL or MySQL instance, a <strong>local transaction</strong> guarantees full ACID semantics cheaply and reliably because one database engine controls the write-ahead log (WAL), buffer pool, and lock table. If power dies mid-transaction, crash recovery replays or rolls back the WAL so nobody ever sees a half-applied state.</p>
+
+<p>In a microservices or sharded database architecture, each service owns its own private database. Now a single business workflow — placing an e-commerce order — spans four independent engines: <code>order_db</code>, <code>inventory_db</code>, <code>payment_db</code>, and <code>shipping_db</code>. Calling four services in sequence without a distributed protocol creates catastrophic <strong>partial failure</strong> bugs:</p>
+
+<ul>
+  <li><strong>Timeout ambiguity:</strong> The Payment service times out after 2 seconds. Did the customer's card get charged or did the TCP packet drop before reaching the payment engine?</li>
+  <li><strong>No shared lock table:</strong> You cannot hold a row lock in MySQL while waiting for an external Stripe HTTP call to complete without exhausting database connection pools.</li>
+  <li><strong>Dual-write hazard:</strong> Committing a row to Postgres and then calling <code>kafkaTemplate.send()</code> are two separate network I/O operations. If the JVM crashes between them, the database has the order while downstream services never hear about it.</li>
+</ul>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>ACID Property</th>
+        <th>Single Local DB</th>
+        <th>Distributed Microservices</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Atomicity</strong></td>
+        <td>All-or-nothing via local WAL rollback.</td>
+        <td>Requires 2PC (blocking locks) or Saga (eventual semantic compensation).</td>
+      </tr>
+      <tr>
+        <td><strong>Consistency</strong></td>
+        <td>Foreign keys &amp; constraints enforced instantaneously.</td>
+        <td>Eventual consistency across service boundaries; invariants reconciled asynchronously.</td>
+      </tr>
+      <tr>
+        <td><strong>Isolation</strong></td>
+        <td>MVCC / 2PL prevents dirty reads and lost updates.</td>
+        <td><strong>No native global isolation!</strong> Concurrent Sagas can see intermediate states (requires semantic locks / <code>PENDING</code> status).</td>
+      </tr>
+      <tr>
+        <td><strong>Durability</strong></td>
+        <td>Single WAL <code>fsync()</code>.</td>
+        <td>Each service persists locally; cross-service events persisted via Outbox + replicated broker.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: TWO-PHASE COMMIT (2PC) & THREE-PHASE COMMIT (3PC) -->
+<!-- ====================================================================== -->
+<h2 id="two-phase-commit"><span class="level-tag level-2">Atomic Commit</span> 2. Two-Phase Commit (2PC), Failure Scenarios &amp; Three-Phase Commit (3PC)</h2>
+
+<p><strong>Two-Phase Commit (2PC)</strong> is the classic atomic commit protocol (standardized in XA transactions across databases like PostgreSQL, MySQL, and Oracle). It introduces a single <strong>Coordinator</strong> process that drives all <strong>Participants</strong> (resource managers) through two distinct phases:</p>
+
+<ol>
+  <li><strong>Phase 1 — Prepare (Voting Phase):</strong> The Coordinator writes <code>BEGIN_PREPARE</code> to its durable log and sends <code>PREPARE(txnId)</code> to every Participant. Each Participant executes the transaction work locally, acquires exclusive row/intent locks, writes an undo/redo record to its own WAL, and replies <code>VOTE_COMMIT</code> (yes, I promise I can commit later) or <code>VOTE_ABORT</code> (no, I failed or hit a constraint error).</li>
+  <li><strong>Phase 2 — Commit / Abort (Decision Phase):</strong>
+    <ul>
+      <li>If <strong>every</strong> Participant voted <code>VOTE_COMMIT</code>, the Coordinator durably logs <code>COMMIT</code> and broadcasts <code>GLOBAL_COMMIT</code>. Participants release locks, finalize the write, and reply <code>ACK</code>.</li>
+      <li>If <strong>any</strong> Participant voted <code>VOTE_ABORT</code> (or timed out), the Coordinator logs <code>ABORT</code> and broadcasts <code>GLOBAL_ABORT</code>. Participants roll back and release locks.</li>
+    </ul>
+  </li>
+</ol>
+
+<h3>Inline Diagram: 2PC Happy Path vs Coordinator Crash (Blocking Problem)</h3>
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 760 270" width="100%" style="max-width:760px; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="tpc-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="tpc-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-emerald)"/>
+      </marker>
+    </defs>
+    <!-- Column Headers -->
+    <rect x="60" y="18" width="140" height="36" rx="8" fill="none" stroke="var(--accent-purple)" stroke-width="2"/>
+    <text x="130" y="41" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Coordinator</text>
+    <line x1="130" y1="54" x2="130" y2="250" stroke="var(--border-strong)" stroke-dasharray="4,4"/>
+
+    <rect x="310" y="18" width="140" height="36" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="380" y="41" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Inventory DB</text>
+    <line x1="380" y1="54" x2="380" y2="250" stroke="var(--border-strong)" stroke-dasharray="4,4"/>
+
+    <rect x="560" y="18" width="140" height="36" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="630" y="41" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Payment DB</text>
+    <line x1="630" y1="54" x2="630" y2="250" stroke="var(--border-strong)" stroke-dasharray="4,4"/>
+
+    <!-- Phase 1 -->
+    <line x1="130" y1="84" x2="374" y2="92" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#tpc-arr)"/>
+    <line x1="130" y1="84" x2="624" y2="92" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#tpc-arr)"/>
+    <text x="255" y="79" text-anchor="middle" fill="var(--text-primary)" font-size="11">Phase 1: PREPARE</text>
+
+    <line x1="380" y1="124" x2="136" y2="132" stroke="var(--accent-emerald)" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#tpc-em)"/>
+    <line x1="630" y1="124" x2="136" y2="132" stroke="var(--accent-emerald)" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#tpc-em)"/>
+    <text x="505" y="119" text-anchor="middle" fill="var(--accent-emerald)" font-size="11">VOTE_COMMIT (locks held!)</text>
+
+    <!-- Blocking Window -->
+    <rect x="330" y="150" width="350" height="44" rx="8" fill="var(--accent-rose)" fill-opacity="0.16" stroke="var(--accent-rose)" stroke-width="1.5"/>
+    <text x="505" y="169" text-anchor="middle" fill="var(--accent-rose)" font-size="12" font-weight="700">⚠ BLOCKING WINDOW if Coordinator Crashes Here</text>
+    <text x="505" y="185" text-anchor="middle" fill="var(--text-muted)" font-size="10">Participants cannot safely commit OR abort — locks remain held!</text>
+
+    <!-- Crash X on Coordinator -->
+    <text x="130" y="177" text-anchor="middle" fill="var(--accent-rose)" font-size="22" font-weight="800">✕</text>
+    <text x="130" y="196" text-anchor="middle" fill="var(--accent-rose)" font-size="10">Crash / Partition</text>
+
+    <!-- Recovery Phase 2 -->
+    <line x1="130" y1="224" x2="374" y2="232" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#tpc-em)"/>
+    <line x1="130" y1="224" x2="624" y2="232" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#tpc-em)"/>
+    <text x="255" y="219" text-anchor="middle" fill="var(--text-primary)" font-size="11">Phase 2 (after recovery): GLOBAL_COMMIT</text>
+  </svg>
+</div>
+
+<h3>2PC Failure Scenarios &amp; The Blocking Problem</h3>
+<ul>
+  <li><strong>Participant crashes before voting:</strong> Coordinator times out and safely sends <code>GLOBAL_ABORT</code> to all survivors.</li>
+  <li><strong>Participant crashes after voting <code>VOTE_COMMIT</code>:</strong> Once recovered, it checks its WAL, sees an <em>in-doubt</em> prepared transaction, and asks the Coordinator for the final decision.</li>
+  <li><strong>Coordinator crashes after Participants vote <code>VOTE_COMMIT</code> (the fatal blocking problem):</strong> Because a Participant has already promised it can commit, it is forbidden from unilaterally aborting (another node may have received <code>COMMIT</code>) and forbidden from unilaterally committing (another node may have voted <code>ABORT</code>). <strong>All prepared locks remain held indefinitely</strong> until the Coordinator recovers — bringing hot tables like <code>inventory</code> to a screeching halt.</li>
+</ul>
+
+<h3>Three-Phase Commit (3PC) &amp; Its Limitations</h3>
+<p><strong>Three-Phase Commit (3PC)</strong> attempts to make 2PC non-blocking by splitting Phase 2 into <strong>PreCommit</strong> (everyone knows all participants voted YES, though nothing is finalized yet) and <strong>DoCommit</strong>, coupled with strict timeouts. If the Coordinator disappears after <code>PreCommit</code>, surviving nodes assume all peers were ready and commit after a timeout.</p>
+
+<p><strong>Why 3PC is rarely used in production:</strong> 3PC assumes a bounded, synchronous network where timeouts accurately distinguish crashes from slowness. Under a real <em>asynchronous network partition</em>, one partition can time out and <strong>commit</strong> while the other partition <strong>aborts</strong> — violating atomicity and permanently corrupting data. Modern systems needing strict atomic commits instead replicate the 2PC Coordinator itself over Raft/Paxos (e.g., Google Spanner, CockroachDB), or switch to the <strong>Saga pattern</strong> across microservices.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: THE SAGA PATTERN (E-COMMERCE EXAMPLE) -->
+<!-- ====================================================================== -->
+<h2 id="saga-pattern"><span class="level-tag level-3">Microservices</span> 3. The Saga Pattern: Choreography, Orchestration &amp; Compensations</h2>
+
+<p>Introduced by Hector Garcia-Molina and Kenneth Salem (1987), a <strong>Saga</strong> breaks one long-lived distributed transaction into a sequence of independent <strong>local ACID transactions</strong> (<code>T₁, T₂, …, Tₙ</code>). Each step updates its own database and triggers the next step via a message or command. If step <code>Tₖ</code> fails, the Saga executes <strong>compensating transactions</strong> (<code>Cₖ₋₁, …, C₁</code>) in reverse order to semantically undo all prior committed steps.</p>
+
+<h3>E-Commerce Order Saga Flow</h3>
+<p>Consider our flagship workflow: <strong>Create Order → Reserve Inventory → Process Payment → Arrange Shipment → Confirm Order</strong>.</p>
+
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 760 220" width="100%" style="max-width:760px; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="saga-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-emerald)"/>
+      </marker>
+      <marker id="saga-rose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-rose)"/>
+      </marker>
+    </defs>
+    <!-- Forward Steps -->
+    <text x="380" y="26" text-anchor="middle" fill="var(--accent-emerald)" font-size="12" font-weight="700">Forward Execution (Local ACID Transactions)</text>
+
+    <rect x="20" y="42" width="125" height="48" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="82" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">1. Create Order</text>
+    <text x="82" y="80" text-anchor="middle" fill="var(--text-muted)" font-size="9">PENDING</text>
+
+    <line x1="145" y1="66" x2="167" y2="66" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#saga-em)"/>
+
+    <rect x="171" y="42" width="128" height="48" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="235" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">2. Reserve Stock</text>
+    <text x="235" y="80" text-anchor="middle" fill="var(--text-muted)" font-size="9">qty -= n</text>
+
+    <line x1="299" y1="66" x2="321" y2="66" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#saga-em)"/>
+
+    <rect x="325" y="42" width="128" height="48" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="389" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">3. Charge Card</text>
+    <text x="389" y="80" text-anchor="middle" fill="var(--text-muted)" font-size="9">Payment OK</text>
+
+    <line x1="453" y1="66" x2="475" y2="66" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#saga-em)"/>
+
+    <rect x="479" y="42" width="128" height="48" rx="8" fill="none" stroke="var(--accent-rose)" stroke-width="2"/>
+    <text x="543" y="64" text-anchor="middle" fill="var(--accent-rose)" font-size="11" font-weight="700">4. Book Courier ✕</text>
+    <text x="543" y="80" text-anchor="middle" fill="var(--accent-rose)" font-size="9">FAILED (no slots)</text>
+
+    <line x1="607" y1="66" x2="629" y2="66" stroke="var(--border-strong)" stroke-width="2" stroke-dasharray="4,3"/>
+
+    <rect x="633" y="42" width="110" height="48" rx="8" fill="none" stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="4,3"/>
+    <text x="688" y="64" text-anchor="middle" fill="var(--text-muted)" font-size="11">5. Confirm</text>
+    <text x="688" y="80" text-anchor="middle" fill="var(--text-muted)" font-size="9">skipped</text>
+
+    <!-- Compensation Arrows -->
+    <text x="380" y="128" text-anchor="middle" fill="var(--accent-rose)" font-size="12" font-weight="700">Reverse Compensating Transactions (Semantic Undo)</text>
+
+    <path d="M 543 90 L 543 162 L 457 162" fill="none" stroke="var(--accent-rose)" stroke-width="2" marker-end="url(#saga-rose)"/>
+
+    <rect x="325" y="140" width="128" height="44" rx="8" fill="var(--accent-rose)" fill-opacity="0.1" stroke="var(--accent-rose)" stroke-width="1.8"/>
+    <text x="389" y="160" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">C3: Refund Payment</text>
+    <text x="389" y="175" text-anchor="middle" fill="var(--text-muted)" font-size="9">idempotent</text>
+
+    <line x1="325" y1="162" x2="303" y2="162" stroke="var(--accent-rose)" stroke-width="2" marker-end="url(#saga-rose)"/>
+
+    <rect x="171" y="140" width="128" height="44" rx="8" fill="var(--accent-rose)" fill-opacity="0.1" stroke="var(--accent-rose)" stroke-width="1.8"/>
+    <text x="235" y="160" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">C2: Release Stock</text>
+    <text x="235" y="175" text-anchor="middle" fill="var(--text-muted)" font-size="9">qty += n</text>
+
+    <line x1="171" y1="162" x2="149" y2="162" stroke="var(--accent-rose)" stroke-width="2" marker-end="url(#saga-rose)"/>
+
+    <rect x="20" y="140" width="125" height="44" rx="8" fill="var(--accent-rose)" fill-opacity="0.1" stroke="var(--accent-rose)" stroke-width="1.8"/>
+    <text x="82" y="160" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">C1: Cancel Order</text>
+    <text x="82" y="175" text-anchor="middle" fill="var(--text-muted)" font-size="9">status = CANCELLED</text>
+  </svg>
+</div>
+
+<h3>Choreography vs. Orchestration</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Choreography-Based Saga</th>
+        <th>Orchestration-Based Saga</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Coordination style</strong></td>
+        <td>Event-driven; each service reacts to domain events on Kafka/RabbitMQ and emits the next event.</td>
+        <td>A central Saga Orchestrator (e.g. Temporal, Spring state machine) sends commands and tracks workflow state.</td>
+      </tr>
+      <tr>
+        <td><strong>Coupling</strong></td>
+        <td>No central brain; services are loosely coupled to event contracts.</td>
+        <td>Orchestrator knows the step sequence; worker services stay simple and ignorant of the overall flow.</td>
+      </tr>
+      <tr>
+        <td><strong>Cyclic dependency risk</strong></td>
+        <td>High when workflows grow beyond 3–4 steps ("event spaghetti").</td>
+        <td>None — dependency graph is a clean hub-and-spoke.</td>
+      </tr>
+      <tr>
+        <td><strong>Best for</strong></td>
+        <td>Simple 2–3 step flows (Order Created → Send Email).</td>
+        <td>Complex business flows with retries, timeouts, branching, and compensations (Checkout, Payments).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Critical Saga Failure Handling Rule</h3>
+<p>Every Saga contains three categories of transactions: <strong>Compensatable</strong> (can be undone cleanly, e.g., Reserve Stock), <strong>Pivot</strong> (the point of no return, e.g., Capture Payment), and <strong>Retriable</strong> (guaranteed to eventually succeed via retries, e.g., Send Confirmation Email). Crucially, <strong>compensating transactions must be both idempotent and retriable</strong> — if <code>ReleaseStock</code> fails transiently, the orchestrator keeps retrying with backoff and alerts a Dead-Letter Queue (DLQ) if exhausted, because you cannot "compensate a compensation" cleanly.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: JAVA 17 & SPRING BOOT IMPLEMENTATIONS -->
+<!-- ====================================================================== -->
+<h2 id="spring-boot-code"><span class="level-tag level-3">Implementation</span> 4. Java 17 &amp; Spring Boot: Transactional Outbox, Saga Orchestrator &amp; Idempotency</h2>
+
+<h3>4.1 Transactional Service + Outbox Event Publishing</h3>
+<p>Never write to PostgreSQL and publish to Kafka in separate calls. Instead, write both the <code>orders</code> row and an <code>outbox_events</code> row inside a <strong>single local <code>@Transactional</code> boundary</strong>. A relay process (or <strong>Debezium CDC</strong> reading the Postgres WAL) streams committed outbox rows into Kafka reliably.</p>
+
+<pre class="code-block"><code class="language-java">import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import java.time.Instant;
+import java.util.UUID;
+
+@Service
+public class OrderTransactionalService {
+
+    private final OrderRepository orderRepo;
+    private final OutboxEventRepository outboxRepo;
+    private final ObjectMapper objectMapper;
+
+    public OrderTransactionalService(
+            OrderRepository orderRepo,
+            OutboxEventRepository outboxRepo,
+            ObjectMapper objectMapper) {
+        this.orderRepo = orderRepo;
+        this.outboxRepo = outboxRepo;
+        this.objectMapper = objectMapper;
+    }
+
+    @Transactional
+    public OrderEntity createOrderWithOutbox(CreateOrderCommand cmd) throws Exception {
+        OrderEntity order = new OrderEntity(
+                UUID.randomUUID(),
+                cmd.customerId(),
+                cmd.sku(),
+                cmd.quantity(),
+                cmd.amountCents(),
+                OrderStatus.PENDING,
+                Instant.now()
+        );
+        orderRepo.save(order);
+
+        OutboxEventEntity event = new OutboxEventEntity(
+                UUID.randomUUID(),
+                "Order",
+                order.getId().toString(),
+                "OrderCreated",
+                objectMapper.writeValueAsString(order),
+                Instant.now(),
+                false
+        );
+        // Atomic commit: either BOTH order + outbox persist, or NEITHER does!
+        outboxRepo.save(event);
+        return order;
+    }
+}</code></pre>
+
+<h3>4.2 Saga Orchestrator with Reverse Compensation Logic</h3>
+<pre class="code-block"><code class="language-java">import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.stereotype.Service;
+import java.util.ArrayDeque;
+import java.util.Deque;
+
+@Service
+public class OrderSagaOrchestrator {
+
+    private static final Logger log = LoggerFactory.getLogger(OrderSagaOrchestrator.class);
+
+    private final OrderClient orders;
+    private final InventoryClient inventory;
+    private final PaymentClient payments;
+    private final ShippingClient shipping;
+
+    public OrderSagaOrchestrator(
+            OrderClient orders, InventoryClient inventory,
+            PaymentClient payments, ShippingClient shipping) {
+        this.orders = orders;
+        this.inventory = inventory;
+        this.payments = payments;
+        this.shipping = shipping;
+    }
+
+    public SagaResult executeCheckout(CheckoutRequest req) {
+        // LIFO stack guarantees compensations run in strict reverse order.
+        Deque&lt;Runnable&gt; compensations = new ArrayDeque&lt;&gt;();
+
+        try {
+            orders.markPending(req.orderId());
+            compensations.push(() -&gt; orders.cancelOrder(req.orderId()));
+
+            inventory.reserve(req.orderId(), req.sku(), req.quantity());
+            compensations.push(() -&gt; inventory.release(req.orderId(), req.sku(), req.quantity()));
+
+            String chargeId = payments.charge(req.orderId(), req.amountCents(), req.idempotencyKey());
+            compensations.push(() -&gt; payments.refund(req.orderId(), chargeId, "refund-" + req.orderId()));
+
+            shipping.arrangeShipment(req.orderId(), req.address());
+            orders.confirmOrder(req.orderId());
+            return SagaResult.confirmed(req.orderId(), chargeId);
+
+        } catch (Exception ex) {
+            log.warn("Saga failed for order {}; executing {} compensations",
+                    req.orderId(), compensations.size(), ex);
+            while (!compensations.isEmpty()) {
+                try {
+                    compensations.pop().run();
+                } catch (Exception compEx) {
+                    // Production: enqueue to durable retry table / DLQ for guaranteed convergence.
+                    log.error("Compensation failed for order {} — escalate to DLQ", req.orderId(), compEx);
+                }
+            }
+            return SagaResult.failed(req.orderId(), ex.getMessage());
+        }
+    }
+}</code></pre>
+
+<h3>4.3 Idempotency Key Store (Defeating Duplicate Message Processing)</h3>
+<p>Every message broker (Kafka, SQS, RabbitMQ) delivers events <strong>at least once</strong> in failure scenarios. Storing the incoming <code>idempotency_key</code> in a table with a SQL <code>UNIQUE</code> constraint inside the <em>same</em> local transaction as the business mutation guarantees that a duplicate message is safely ignored instead of double-charging a customer.</p>
+
+<pre class="code-block"><code class="language-java">import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import java.time.Instant;
+
+@Service
+public class IdempotentPaymentHandler {
+
+    private final ProcessedKeyRepository keyRepo;
+    private final LedgerRepository ledgerRepo;
+
+    public IdempotentPaymentHandler(ProcessedKeyRepository keyRepo, LedgerRepository ledgerRepo) {
+        this.keyRepo = keyRepo;
+        this.ledgerRepo = ledgerRepo;
+    }
+
+    @Transactional
+    public void handlePaymentCommand(String idempotencyKey, String orderId, long amountCents) {
+        try {
+            // Unique constraint on idempotency_key acts as the atomic dedup guard.
+            keyRepo.saveAndFlush(new ProcessedKeyEntity(idempotencyKey, "PAYMENT", Instant.now()));
+        } catch (DataIntegrityViolationException duplicate) {
+            // Already processed earlier — ACK the message safely and return!
+            return;
+        }
+        ledgerRepo.debitCustomer(orderId, amountCents);
+    }
+}</code></pre>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: OUTBOX, CDC, EXACTLY-ONCE & DESIGN GUIDE -->
+<!-- ====================================================================== -->
+<h2 id="outbox-cdc-eos"><span class="level-tag level-3">Reliability</span> 5. Change Data Capture (CDC / Debezium), Exactly-Once &amp; Microservice Design</h2>
+
+<h3>How Debezium CDC Completes the Transactional Outbox</h3>
+<p>Polling the <code>outbox_events</code> table every 500 ms works for small traffic, but creates unnecessary read load and polling latency at scale. <strong>Change Data Capture (CDC)</strong> with <strong>Debezium</strong> attaches directly to PostgreSQL's Write-Ahead Log (logical replication slot) or MySQL's binlog. Every time a transaction commits an insert into <code>outbox_events</code>, Debezium streams the committed change directly to a Kafka topic with near-zero latency — never losing an event and never touching your hot tables with polling queries.</p>
+
+<h3>The Truth About "Exactly-Once" Processing</h3>
+<p>In distributed systems, networks can always drop the ACK of a successfully completed request. Therefore, <em>true</em> exactly-once message transmission across independent services is mathematically impossible over unreliable networks. What systems like Kafka Streams call <strong>Exactly-Once Semantics (EOS)</strong> actually means:</p>
+<p style="text-align:center; font-weight:700; color:var(--accent-cyan);">Effectively-Once Processing = At-Least-Once Delivery + Idempotent Consumer (or Transactional Dedup)</p>
+
+<h3>Distributed Transaction Design Checklist for Microservices</h3>
+<ol>
+  <li><strong>Keep aggregates small:</strong> If two operations constantly require strong atomic locking together, consider whether they belong inside the <em>same</em> service and database first before reaching for a distributed transaction.</li>
+  <li><strong>Ban dual writes:</strong> Always pair state mutations with the <strong>Transactional Outbox + CDC (Debezium)</strong> pattern.</li>
+  <li><strong>Default to Orchestration Sagas</strong> for multi-step workflows with money, inventory, or external partners — keep state durable and observable.</li>
+  <li><strong>Design every mutating endpoint &amp; consumer to be idempotent</strong> via a caller-supplied <code>Idempotency-Key</code> backed by a unique constraint.</li>
+  <li><strong>Build reconciliation jobs:</strong> Even well-engineered Sagas encounter edge cases (e.g., third-party PSP webhook delays). Run scheduled ledger reconciliation jobs to detect and heal drift automatically.</li>
+</ol>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&A -->
+<!-- ====================================================================== -->
+<h2 id="interview-qa">Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is Two-Phase Commit (2PC) avoided across microservices?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Three reasons: (1) <strong>Blocking protocol</strong> — if the Coordinator crashes after participants vote YES, locks remain held indefinitely; (2) <strong>Latency &amp; throughput collapse</strong> — holding DB row locks across HTTP/RPC hops kills concurrency; (3) <strong>Heterogeneous dependencies</strong> — external APIs (Stripe, FedEx) do not expose XA <code>PREPARE</code>/<code>COMMIT</code> endpoints.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do Sagas handle the lack of Isolation (the "I" in ACID)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Sagas provide ACD (no global Isolation), which exposes intermediate states to concurrent requests. Engineers mitigate anomalies using <strong>semantic locks</strong> (e.g., marking an order <code>PENDING</code> and inventory <code>RESERVED</code> until confirmed), <strong>commutative updates</strong>, and <strong>pessimistic reordering</strong> (running high-risk steps like charging a card or checking stock before irreversible steps).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why not simply wrap <code>repo.save()</code> and <code>kafka.send()</code> inside Spring's <code>@Transactional</code>?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Kafka and PostgreSQL do not share a transaction manager. If Kafka succeeds and the DB commit subsequently rolls back, downstream services process a phantom order that never existed. If the DB commits first and the JVM crashes before <code>kafka.send()</code> completes, the event is silently lost forever. The <strong>Transactional Outbox</strong> solves both failure modes atomically.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What makes a Debezium CDC relay better than a naive polling worker on the outbox table?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Polling introduces constant DB query load, replication lag/delay, and multi-instance lock contention. Debezium reads the database's append-only WAL/binlog sequentially — delivering sub-second event latency, preserving commit order, and adding negligible overhead to OLTP queries.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. When would you choose Choreography over Orchestration for a Saga?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Choreography shines for simple, loosely coupled 2–3 step reactions (e.g., <code>OrderConfirmed</code> → send email, update analytics). Once a workflow has 4+ steps, conditional branches, timers, or multi-step compensations like checkout/payments, switch to an <strong>Orchestrator</strong> so the entire state machine lives in one testable, observable place.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-distributed-transactions">
+  <script type="application/json">
+    {
+      "title": "Distributed Transactions, 2PC, Saga, Outbox & Idempotency",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What is the primary weakness of Two-Phase Commit (2PC) when the Coordinator crashes right after receiving VOTE_COMMIT from all participants?",
+          "options": [
+            "Participants silently drop the data without logging.",
+            "Participants hold locks indefinitely in an in-doubt state (blocking problem).",
+            "Participants automatically promote the lowest-ID node to commit.",
+            "2PC switches automatically to Three-Phase Commit."
+          ],
+          "answer": 1,
+          "explanation": "Once a participant votes YES, it cannot unilaterally commit or abort until it learns the Coordinator's durable decision — blocking locks until recovery."
+        },
+        {
+          "type": "MCQ",
+          "question": "In an e-commerce Saga, Step 4 (Arrange Shipment) fails after Step 2 (Reserve Inventory) and Step 3 (Process Payment) have already committed locally. What must happen next?",
+          "options": [
+            "Run a SQL ROLLBACK across both Inventory and Payment databases.",
+            "Execute compensating transactions in reverse order: Refund Payment, Release Inventory, Cancel Order.",
+            "Leave Payment charged and retry Arrange Shipment once.",
+            "Acquire a global 2PC lock retroactively."
+          ],
+          "answer": 1,
+          "explanation": "Committed local transactions cannot be rolled back with SQL; Sagas execute idempotent compensating transactions in reverse LIFO order."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which pattern eliminates the dual-write inconsistency between PostgreSQL and Kafka?",
+          "options": [
+            "Calling kafka.send() inside a try/catch block after repo.save().",
+            "Transactional Outbox pattern paired with CDC (e.g., Debezium).",
+            "Increasing the Kafka producer retry timeout.",
+            "Enabling auto-commit on Kafka consumers."
+          ],
+          "answer": 1,
+          "explanation": "Writing the domain entity and the outbox event row in the same local DB transaction guarantees atomic persistence; CDC publishes it reliably."
+        },
+        {
+          "type": "True / False",
+          "question": "Compensating transactions in a Saga only need to run at most once, so they do not need to be idempotent.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Networks fail and brokers redeliver messages, so every compensating transaction MUST be both idempotent and retriable."
+        },
+        {
+          "type": "Scenario",
+          "question": "A Kafka consumer processes PaymentCharged events with at-least-once delivery. What is the safest way to prevent double-debiting a customer's ledger?",
+          "options": [
+            "Keep a HashSet of seen event IDs in JVM heap memory.",
+            "Insert the event's idempotency_key into a DB table with a UNIQUE constraint inside the same transaction as the ledger debit.",
+            "Disable Kafka consumer group rebalancing.",
+            "Switch from JSON to Protobuf serialization."
+          ],
+          "answer": 1,
+          "explanation": "In-memory sets vanish on restart and fail across pods. A transactional UNIQUE constraint on idempotency_key ensures atomic deduplication."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SUMMARY & NAVIGATION -->
+<!-- ====================================================================== -->
+<h2 id="summary">Key Takeaways &amp; Next Chapter</h2>
+<div class="card">
+  <ul>
+    <li><strong>2PC vs Saga:</strong> Use 2PC only inside tightly coupled databases; use <strong>Sagas</strong> across microservices and external APIs to avoid blocking locks.</li>
+    <li><strong>Orchestration + Outbox + CDC:</strong> Centralize complex checkout flows in an Orchestrator, eliminate dual writes with the <strong>Transactional Outbox + Debezium</strong>, and make every consumer <strong>idempotent</strong>.</li>
+    <li><strong>See It in Practice:</strong> Explore the <a href="#/chapter/distributed-systems/case-distributed-payment">Distributed Payment Case Study</a>, <a href="#/chapter/distributed-systems/case-distributed-inventory">Distributed Inventory Case Study</a>, and <a href="#/chapter/distributed-systems/project-distributed-order">Project 1: Distributed Order Management (Spring Boot)</a>.</li>
+    <li><strong>Previous Module:</strong> <a href="#/chapter/distributed-systems/consensus-leader-election">← Module 5: Consensus, Raft, Paxos &amp; Leader Election</a></li>
+    <li><strong>Next Module →</strong> <a href="#/chapter/distributed-systems/coordination-locking">Module 7: Distributed Coordination &amp; Locking</a></li>
+  </ul>
+</div>

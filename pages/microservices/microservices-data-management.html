@@ -1,0 +1,482 @@
+<!-- Phase 8 Module 7: Microservices Data Management (All 22 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M7: Microservices Data Management — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Database-per-Service:</strong> Every microservice privately owns its schema/tables. <strong>Zero cross-service SQL joins or direct DB reads</strong>—other services interact strictly through APIs or domain events.</li>
+      <li><strong>Cross-Service Queries:</strong> Choose between <em>API Composition</em> (simple real-time reads, parallel fan-out) and <em>CQRS Materialized Views</em> (high-throughput joins, search, analytics, eventual consistency).</li>
+      <li><strong>Distributed Transactions:</strong> Avoid 2PC/XA across microservices (locks, latency, availability loss). Use <strong>Sagas</strong> (local TX + compensating actions) via Choreography (events) or Orchestration (central state machine).</li>
+      <li><strong>Transactional Outbox + CDC:</strong> Guarantee <em>atomic DB write + Kafka publish</em> by writing the event to an <code>outbox</code> table in the same local DB transaction. A relay or <strong>Debezium CDC</strong> publishes it reliably (at-least-once → idempotent consumers!).</li>
+      <li><strong>Event Sourcing:</strong> Store immutable domain events as the source of truth in an append-only <em>Event Store</em>. Use <strong>snapshots</strong> to speed up reconstruction and <strong>event replay</strong> to rebuild read models or fix projection bugs.</li>
+      <li><strong>Safe Migrations:</strong> Always use <strong>expand-and-contract</strong> (dual-write → backfill → switch reads → drop legacy) for zero-downtime schema evolution and cross-service data migrations.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 7, you will be able to:</p>
+  <ul>
+    <li>Enforce <strong>database-per-service ownership</strong> and explain why direct cross-service DB reads create a distributed monolith.</li>
+    <li>Solve cross-service queries cleanly using <strong>API Composition</strong> and <strong>CQRS materialized views</strong>.</li>
+    <li>Eliminate the dual-write bug using the <strong>Transactional Outbox pattern</strong> and <strong>Change Data Capture (CDC)</strong> in Java 17 / Spring Boot.</li>
+    <li>Evaluate when to apply <strong>Sagas</strong>, <strong>Event Sourcing</strong> (with snapshots &amp; replay), and safe <strong>expand-and-contract migrations</strong>.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="interactive-db-sim"><span class="level-tag level-1">Interactive Lab</span> Live Database-per-Service &amp; Outbox Flow Simulator</h2>
+<p>Experiment with isolated service databases below: compare direct DB coupling against event-driven Outbox publishing, trigger broker outages, and watch eventual consistency converge across CQRS read views.</p>
+
+<div data-widget="p8-db-per-service-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-4: DB-PER-SERVICE, OWNERSHIP, ISOLATION, NO CROSS-SERVICE READS -->
+<!-- ====================================================================== -->
+<h2 id="db-per-service"><span class="level-tag level-1">Topics 1–4</span> Database-per-Service, Data Ownership &amp; Isolation</h2>
+
+<h3>1. The Database-per-Service Pattern</h3>
+<p>In a monolith, every feature shares a single relational database—making foreign keys, ACID transactions, and 5-table joins effortless. In microservices, however, <strong>each service owns its own private persistent store</strong> (which can be a separate physical database, a separate logical database/schema on a shared cluster, or even a different engine entirely—polyglot persistence: PostgreSQL for Orders, Redis for Cart, Elasticsearch for Search).</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏦 Real-World Analogy — Independent Departments With Locked Filing Cabinets</div>
+  <p>Imagine an HR department and a Payroll department in a large company. Payroll never sneaks into HR's locked cabinet at midnight to read or edit raw spreadsheets—because if HR reorganizes a column tomorrow, Payroll crashes. Instead, HR owns the source of truth and exposes an official form (<strong>API</strong>) or sends a signed memo whenever someone is hired or promoted (<strong>domain event</strong>). Payroll keeps its own tidy summary sheet (<strong>read model / materialized view</strong>) containing just the fields it needs.</p>
+</div>
+
+<h3>2. Data Ownership</h3>
+<p>Every piece of mutable business state must have <strong>exactly one owning bounded context</strong> (see <a href="#/chapter/microservices/microservices-fundamentals">Microservices Fundamentals &amp; DDD</a>). The owning service is the sole authority for validating invariants, enforcing schema constraints, and emitting lifecycle events whenever that state changes.</p>
+
+<h3>3. Isolation</h3>
+<p>Separate databases provide two crucial forms of isolation:</p>
+<ul>
+  <li><strong>Failure &amp; Performance Isolation:</strong> A runaway analytics query or connection-pool exhaustion in <em>Reporting Service</em> cannot take down <em>Checkout Service</em>.</li>
+  <li><strong>Independent Scaling &amp; Storage Fit:</strong> Read-heavy Catalog can scale read replicas or move to Elasticsearch/MongoDB while write-strict Payments tunes PostgreSQL WAL durability and serializable isolation.</li>
+</ul>
+
+<h3>4. Why Cross-Service Database Reads Are Forbidden</h3>
+<p>Allowing <code>OrderService</code> to run <code>SELECT email FROM user_db.users</code> feels harmless during week one—but destroys every benefit of microservices:</p>
+<ul>
+  <li><strong>Hidden Schema Coupling:</strong> The User team can no longer rename columns, normalize tables, or migrate engines without breaking unknown external SQL queries.</li>
+  <li><strong>Bypassed Domain Rules:</strong> Direct table reads ignore caching, access control, soft-delete filters, and PII masking logic enforced by the owning service's API.</li>
+  <li><strong>Distributed Monolith:</strong> Teams end up coordinating lockstep deployments and database maintenance windows—all the operational pain of microservices with none of the agility.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 5-10: QUERIES, API COMPOSITION, CQRS, MATERIALIZED VIEWS, EC -->
+<!-- ====================================================================== -->
+<h2 id="queries-and-cqrs"><span class="level-tag level-2">Topics 5–10</span> Cross-Service Queries, API Composition, CQRS &amp; Eventual Consistency</h2>
+
+<h3>5. The Cross-Service Query Challenge</h3>
+<p>Once you lose SQL joins across tables, how do you render an "Order History" page that needs fields from <code>Order</code>, <code>Product</code>, <code>Payment</code>, and <code>Shipment</code>? Two primary patterns solve this: <strong>API Composition</strong> and <strong>CQRS</strong>.</p>
+
+<h3>6. API Composition</h3>
+<p>A composer service (often the API Gateway, BFF, or dedicated read endpoint) fans out concurrent HTTP/gRPC calls to each owning service and joins the JSON results in memory:</p>
+<ul>
+  <li><strong>Best for:</strong> Simple lookups joining 2–3 services by primary key with modest traffic and strict freshness needs.</li>
+  <li><strong>Limits:</strong> Poor fit for pagination/sorting across huge datasets, high-fan-out latency amplification (tail latency follows the slowest dependency), and cascading availability risk.</li>
+</ul>
+
+<h3>7. CQRS (Command Query Responsibility Segregation)</h3>
+<p><strong>CQRS</strong> separates the write path (<strong>Commands</strong> that validate invariants and mutate normalized state) from the read path (<strong>Queries</strong> served from denormalized, pre-joined read stores tuned specifically for UI screens and search).</p>
+
+<h3>8. Command &amp; Query Models</h3>
+<ul>
+  <li><strong>Command Model (Write Side):</strong> Normalized relational tables, strong ACID guarantees, domain validations (e.g., <code>PlaceOrderCommand</code>). Optimizes for integrity and low write contention.</li>
+  <li><strong>Query Model (Read Side):</strong> Flat, denormalized documents or materialized SQL views (e.g., <code>OrderSummaryView</code> with customer name, total, latest status, shipping ETA). Optimizes for sub-10ms single-lookup reads with zero runtime joins.</li>
+</ul>
+
+<h3>9. Materialized Views</h3>
+<p>Read models are kept up to date asynchronously by subscribing to domain events (<code>OrderPlaced</code>, <code>PaymentCaptured</code>, <code>ShipmentDispatched</code>) over Kafka/RabbitMQ and upserting into a <strong>materialized view</strong> (PostgreSQL view table, Elasticsearch index, Redis hash, or MongoDB collection).</p>
+
+<h3>10. Eventual Consistency</h3>
+<p>Because the read model updates milliseconds after the write commits, clients can experience brief <strong>replication lag</strong>—for example, placing an order and not seeing it on the history page for 150ms. Handle this gracefully in UX:</p>
+<ul>
+  <li>Return the newly created resource directly in the <code>201 Created</code> response body so the UI renders immediately (optimistic/session update).</li>
+  <li>Include a <code>version</code> or timestamp so the UI can distinguish a stale read from a missing record.</li>
+  <li>For strong guarantees, read directly from the owning write service when strictly necessary (e.g., payment status confirmation).</li>
+</ul>
+
+<!-- Theme-aware SVG: CQRS + Outbox + CDC Flow -->
+<div class="diagram-container" style="margin:24px 0; text-align:center;">
+  <svg viewBox="0 0 820 260" style="max-width:100%; height:auto; background:var(--surface, #0f172a); border:1px solid var(--border, #334155); border-radius:12px;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Transactional Outbox, CDC, and CQRS Read Model Flow">
+    <defs>
+      <marker id="dm-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+        <path d="M0,0 L8,4 L0,8 Z" fill="var(--primary, #38bdf8)"/>
+      </marker>
+      <marker id="dm-arrow-amber" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+        <path d="M0,0 L8,4 L0,8 Z" fill="var(--warning, #f59e0b)"/>
+      </marker>
+    </defs>
+
+    <!-- Write side -->
+    <rect x="20" y="34" width="120" height="58" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="80" y="59" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">Command API</text>
+    <text x="80" y="76" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">POST /orders</text>
+
+    <!-- Local DB TX Box -->
+    <rect x="180" y="20" width="180" height="128" rx="10" fill="var(--surface-alt, #1e293b)" stroke="var(--success, #22c55e)" stroke-width="2" stroke-dasharray="5 3"/>
+    <text x="270" y="38" text-anchor="middle" fill="var(--success, #22c55e)" font-size="10" font-weight="700">ONE LOCAL ACID TX</text>
+    <rect x="196" y="48" width="148" height="36" rx="6" fill="var(--surface, #0f172a)" stroke="var(--border, #334155)"/>
+    <text x="270" y="70" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="11">orders table</text>
+    <rect x="196" y="96" width="148" height="36" rx="6" fill="var(--surface, #0f172a)" stroke="var(--warning, #f59e0b)"/>
+    <text x="270" y="118" text-anchor="middle" fill="var(--warning, #f59e0b)" font-size="11">outbox_events table</text>
+
+    <!-- CDC / Relay -->
+    <rect x="405" y="84" width="120" height="58" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--warning, #f59e0b)" stroke-width="1.5"/>
+    <text x="465" y="109" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">CDC / Relay</text>
+    <text x="465" y="126" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">Debezium (WAL)</text>
+
+    <!-- Kafka -->
+    <rect x="565" y="84" width="105" height="58" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="617" y="109" text-anchor="middle" fill="var(--primary, #38bdf8)" font-size="12" font-weight="700">Kafka</text>
+    <text x="617" y="126" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">order.events</text>
+
+    <!-- Read Side Projector & View -->
+    <rect x="565" y="180" width="230" height="58" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--success, #22c55e)" stroke-width="1.5"/>
+    <text x="680" y="205" text-anchor="middle" fill="var(--success, #22c55e)" font-size="12" font-weight="600">CQRS Materialized View</text>
+    <text x="680" y="222" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">Denormalized OrderSummary (ES / PG)</text>
+
+    <!-- Query Client -->
+    <rect x="20" y="180" width="120" height="58" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="80" y="205" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">Query API</text>
+    <text x="80" y="222" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">GET /order-summary</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="63" x2="192" y2="66" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#dm-arrow)"/>
+    <line x1="140" y1="63" x2="192" y2="112" stroke="var(--warning, #f59e0b)" stroke-width="1.5" marker-end="url(#dm-arrow-amber)"/>
+    <line x1="344" y1="114" x2="401" y2="114" stroke="var(--warning, #f59e0b)" stroke-width="1.5" marker-end="url(#dm-arrow-amber)"/>
+    <line x1="525" y1="114" x2="561" y2="114" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#dm-arrow)"/>
+    <line x1="617" y1="142" x2="617" y2="176" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#dm-arrow)"/>
+    <line x1="140" y1="209" x2="561" y2="209" stroke="var(--primary, #38bdf8)" stroke-width="1.5" stroke-dasharray="5 3" marker-end="url(#dm-arrow)"/>
+    <text x="348" y="202" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">Fast single-lookup read (eventual consistency)</text>
+  </svg>
+  <p style="font-size:0.85rem; color:var(--text-muted, #94a3b8); margin-top:8px;">Figure 1: Combining Transactional Outbox, Debezium CDC, Kafka, and a CQRS materialized view guarantees atomic writes and fast denormalized reads.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 11-14: SAGA, DISTRIBUTED TXNS, OUTBOX, CDC -->
+<!-- ====================================================================== -->
+<h2 id="sagas-and-outbox"><span class="level-tag level-2">Topics 11–14</span> Sagas, Distributed Transactions, Transactional Outbox &amp; CDC</h2>
+
+<h3>11. Saga Pattern Review</h3>
+<p>A <strong>Saga</strong> breaks a cross-service business workflow (e.g., <em>Create Order → Reserve Inventory → Charge Payment → Schedule Shipment</em>) into a sequence of local ACID transactions. If step 3 fails, the Saga executes <strong>compensating transactions</strong> in reverse order (<code>ReleaseInventory</code>, <code>CancelOrder</code>). Choose between:</p>
+<ul>
+  <li><strong>Choreography:</strong> Services react to each other's events (simple for 2–3 steps, harder to debug cyclic flows).</li>
+  <li><strong>Orchestration:</strong> A central Saga state machine explicitly commands each participant and manages retries/compensation (preferred for complex money-moving flows).</li>
+</ul>
+
+<h3>12. Distributed Transactions (Why 2PC / XA Fails at Scale)</h3>
+<p>Two-Phase Commit (2PC) holds database row locks across multiple microservices while waiting on network round trips to every participant. It destroys throughput, turns the coordinator into a single point of failure, and is unsupported by most modern message brokers (Kafka) and NoSQL databases. Prefer Sagas + idempotent retries instead.</p>
+
+<h3>13. The Transactional Outbox Pattern</h3>
+<p>Never write to PostgreSQL and call <code>kafkaTemplate.send()</code> inside the same request hoping both succeed—this is the classic <strong>dual-write bug</strong>. If the app crashes after DB commit but before Kafka ack, downstream services never hear about the order. The <strong>Transactional Outbox</strong> fixes this cleanly: insert the domain entity <em>and</em> the serialized event row into an <code>outbox_events</code> table inside the <strong>same local ACID database transaction</strong>. Either both commit or neither does.</p>
+
+<h3>14. Change Data Capture (CDC)</h3>
+<p>Once rows sit safely in <code>outbox_events</code>, you can publish them to Kafka in two ways:</p>
+<ul>
+  <li><strong>Polling Publisher:</strong> A scheduled worker queries <code>WHERE published = false ORDER BY created_at LIMIT 100</code>, publishes to Kafka, and marks rows published. Simple, zero extra infra, slight polling latency.</li>
+  <li><strong>Transaction Log Tailing / CDC (Debezium):</strong> Debezium reads PostgreSQL's Write-Ahead Log (WAL) or MySQL's binlog directly with near-zero latency and minimal load on primary tables, streaming every new outbox row to Kafka with <strong>at-least-once delivery</strong> (so consumers <em>must</em> be idempotent using <code>event_id</code> deduplication!).</li>
+</ul>
+
+<h3>Java 17 Spring Boot: Transactional Outbox + CQRS Example</h3>
+<div class="code-block">
+  <div class="code-header"><span>OrderOutboxAndCqrs.java — Atomic Outbox Write &amp; CQRS Projector</span><span class="lang-tag">Java 17</span></div>
+  <pre><code>package com.academy.orders;
+
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.UUID;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+// --- 1. COMMAND SIDE: Atomic Order + Outbox Write ---
+@Service
+public class OrderCommandService {
+
+    private final OrderRepository orderRepo;
+    private final OutboxEventRepository outboxRepo;
+    private final JsonSerializer json;
+
+    public OrderCommandService(OrderRepository orderRepo,
+                               OutboxEventRepository outboxRepo,
+                               JsonSerializer json) {
+        this.orderRepo = orderRepo;
+        this.outboxRepo = outboxRepo;
+        this.json = json;
+    }
+
+    @Transactional
+    public OrderResponse placeOrder(PlaceOrderCommand cmd) {
+        Order order = new Order(
+            UUID.randomUUID(),
+            cmd.customerId(),
+            cmd.totalAmount(),
+            OrderStatus.PENDING,
+            Instant.now()
+        );
+        orderRepo.save(order);
+
+        OrderPlacedEvent event = new OrderPlacedEvent(
+            UUID.randomUUID(),
+            order.getId(),
+            order.getCustomerId(),
+            order.getTotalAmount(),
+            order.getCreatedAt()
+        );
+
+        // Written in the exact SAME local PostgreSQL transaction!
+        // Debezium CDC tails this table and publishes to Kafka topic "order.events"
+        outboxRepo.save(new OutboxEvent(
+            event.eventId(),
+            "Order",
+            order.getId().toString(),
+            "OrderPlaced",
+            json.write(event),
+            Instant.now()
+        ));
+
+        return OrderResponse.from(order);
+    }
+}
+
+// --- 2. QUERY SIDE: Idempotent CQRS Materialized View Projector ---
+@Service
+public class OrderSummaryProjector {
+
+    private final OrderSummaryRepository viewRepo;
+    private final ProcessedEventRepository processedRepo;
+
+    public OrderSummaryProjector(OrderSummaryRepository viewRepo,
+                                 ProcessedEventRepository processedRepo) {
+        this.viewRepo = viewRepo;
+        this.processedRepo = processedRepo;
+    }
+
+    @KafkaListener(topics = "order.events", groupId = "order-summary-projector")
+    @Transactional
+    public void onOrderPlaced(OrderPlacedEvent event) {
+        // Guard against at-least-once duplicates from CDC / Kafka retries
+        if (!processedRepo.tryMarkProcessed(event.eventId())) {
+            return;
+        }
+        OrderSummaryView view = new OrderSummaryView(
+            event.orderId(),
+            event.customerId(),
+            event.totalAmount(),
+            "PENDING",
+            event.occurredAt()
+        );
+        viewRepo.upsert(view);
+    }
+}
+
+record PlaceOrderCommand(UUID customerId, BigDecimal totalAmount) {}
+record OrderPlacedEvent(UUID eventId, UUID orderId, UUID customerId,
+                        BigDecimal totalAmount, Instant occurredAt) {}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 15-18: EVENT SOURCING, EVENT STORE, SNAPSHOTS, REPLAY -->
+<!-- ====================================================================== -->
+<h2 id="event-sourcing"><span class="level-tag level-3">Topics 15–18</span> Event Sourcing, Event Store, Snapshots &amp; Event Replay</h2>
+
+<h3>15. Event Sourcing</h3>
+<p>Instead of overwriting a mutable row (<code>UPDATE accounts SET balance = 80</code>), <strong>Event Sourcing</strong> stores the complete ordered log of immutable facts that produced the current state (<code>AccountOpened(+100)</code>, <code>FundsWithdrawn(-20)</code>). Current state is computed by folding those events from left to right. It shines in financial ledgers, audit-heavy healthcare/compliance domains, and collaborative editing—but adds substantial complexity compared to standard CRUD + Outbox.</p>
+
+<h3>16. The Event Store</h3>
+<p>An <strong>Event Store</strong> (e.g., EventStoreDB, PostgreSQL append-only table with optimistic concurrency on <code>(aggregate_id, version)</code>) guarantees strict per-aggregate ordering and rejects concurrent conflicting appends with a version mismatch error.</p>
+
+<h3>17. Snapshots</h3>
+<p>If an account accumulates 50,000 events over five years, loading all 50,000 events on every write is slow. <strong>Snapshots</strong> periodically persist the materialized aggregate state at version <em>N</em> (e.g., every 100 events). To hydrate the aggregate, load the latest snapshot at version <em>N</em> and replay only events <em>N+1..latest</em>.</p>
+
+<h3>18. Event Replay</h3>
+<p>Because historical facts are never deleted, you can <strong>replay events from offset 0</strong> to: (a) fix a bug in a CQRS projection table, (b) spin up a brand-new analytics or Elasticsearch read model retroactively, or (c) perform temporal debugging ("what did this order look like last Tuesday at 14:00?"). <strong>Caution:</strong> Suppress external side effects (emails, credit card charges) while replaying!</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 19-22: SCHEMA EVOLUTION, MIGRATIONS, TRADE-OFFS, DUPLICATION -->
+<!-- ====================================================================== -->
+<h2 id="evolution-and-tradeoffs"><span class="level-tag level-3">Topics 19–22</span> Schema Evolution, Data Migration, Trade-offs &amp; Handling Duplication</h2>
+
+<h3>19. Schema Evolution</h3>
+<p>In production, old and new service pods coexist during rolling deploys. Apply the <strong>Expand-and-Contract</strong> pattern (and Avro/Protobuf/JSON Schema compatibility rules):</p>
+<ol>
+  <li><strong>Expand:</strong> Add new nullable column/field; keep old field intact.</li>
+  <li><strong>Migrate &amp; Dual-Write:</strong> Deploy writers populating both old and new fields; backfill historical rows in throttled batches.</li>
+  <li><strong>Switch Reads:</strong> Move consumers to the new field once verified.</li>
+  <li><strong>Contract:</strong> Remove old column/field only after zero readers reference it.</li>
+</ol>
+
+<h3>20. Data Migration Across Services</h3>
+<p>When splitting a monolith table into a new microservice's private DB: (1) stand up the target DB schema, (2) enable dual-write or CDC streaming from the monolith into the new service, (3) backfill historical records idempotently, (4) run shadow reads comparing old vs. new responses until diff rate is 0%, (5) flip read/write traffic via feature flag, and (6) keep rollback path ready before decommissioning legacy tables.</p>
+
+<h3>21. Pattern Trade-offs Comparison</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Consistency</th>
+        <th>Complexity</th>
+        <th>Best Use Case</th>
+        <th>Main Pitfall</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>API Composition</strong></td>
+        <td>Real-time (point-in-time)</td>
+        <td>Low</td>
+        <td>Simple 2–3 service read joins</td>
+        <td>High fan-out latency &amp; cascading failures</td>
+      </tr>
+      <tr>
+        <td><strong>CQRS + Materialized View</strong></td>
+        <td>Eventual</td>
+        <td>Medium</td>
+        <td>Heavy reads, cross-service search/pagination</td>
+        <td>Replication lag &amp; duplicate data sync</td>
+      </tr>
+      <tr>
+        <td><strong>Transactional Outbox + CDC</strong></td>
+        <td>Eventual (atomic write)</td>
+        <td>Medium</td>
+        <td>Reliable DB + Kafka event publishing</td>
+        <td>At-least-once delivery needs idempotency</td>
+      </tr>
+      <tr>
+        <td><strong>Saga (Orchestrated)</strong></td>
+        <td>Eventual (compensated)</td>
+        <td>Medium–High</td>
+        <td>Multi-service workflows (checkout, booking)</td>
+        <td>No isolation (dirty reads during flight)</td>
+      </tr>
+      <tr>
+        <td><strong>Event Sourcing</strong></td>
+        <td>Strong per aggregate</td>
+        <td>High</td>
+        <td>Double-entry ledgers, strict audit logs</td>
+        <td>Event versioning &amp; GDPR right-to-be-forgotten</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>22. Handling Controlled Data Duplication</h3>
+<p>Unlike textbook database normalization, <strong>bounded data duplication is normal and healthy in microservices</strong> (e.g., storing a snapshot of <code>unitPrice</code> and <code>productTitle</code> inside <code>OrderLineItem</code>). Keep duplication disciplined:</p>
+<ul>
+  <li><strong>Duplicate Immutable Facts Freely:</strong> Price paid at checkout should <em>never</em> change when the catalog updates tomorrow.</li>
+  <li><strong>Replicate Mutable Copies Read-Only:</strong> Clearly tag which service is the <em>System of Record</em> and update replicas strictly via events—never accept direct edits on duplicated copies.</li>
+  <li><strong>Handle GDPR Erasure:</strong> For Event Sourcing or duplicated PII, use <em>crypto-shredding</em> (encrypt PII per user key; delete the key to render old events unreadable).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="data-mgmt-interview-qa"><span class="level-tag level-3">Interview Prep</span> Top 5 Microservices Data Management Q&amp;As</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button class="accordion-trigger">1. Why not just share one PostgreSQL database between microservices to keep SQL joins easy?</button>
+    <div class="accordion-content">
+      <p>Shared tables create invisible schema coupling: one team's column rename or migration can silently break another service. You lose independent scaling, failure isolation, and polyglot storage choice—ending up with a <strong>distributed monolith</strong> that combines the deployment complexity of microservices with the coupling of a monolith.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">2. What is the dual-write problem, and how does the Transactional Outbox solve it?</button>
+    <div class="accordion-content">
+      <p>Dual-writing updates two independent systems (e.g., PostgreSQL and Kafka) without a shared atomic transaction. A crash between the two calls leaves data silently out of sync. The <strong>Transactional Outbox</strong> writes both the domain row and an event row into the same PostgreSQL database inside one local ACID transaction, then a CDC tool (Debezium) or poller relays committed rows to Kafka reliably.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">3. Why do consumers of a Debezium CDC Outbox stream still need to be idempotent?</button>
+    <div class="accordion-content">
+      <p>CDC relays and Kafka producers deliver messages with <strong>at-least-once</strong> semantics. If Debezium crashes right after publishing to Kafka but before advancing its WAL offset, it will replay the same event upon restart. Consumers must track processed <code>event_id</code>s (or use natural idempotent upserts) so duplicates have zero side effect.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">4. When should you pick Event Sourcing over normal CRUD + Outbox?</button>
+    <div class="accordion-content">
+      <p>Use <strong>CRUD + Outbox</strong> for 85–90% of microservices—it is far simpler to query, migrate, and comply with GDPR. Reserve <strong>Event Sourcing</strong> for domains where the ordered history of facts is itself the primary business asset: double-entry financial ledgers, regulatory audit trails, or time-travel replay requirements.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">5. How do you handle the "missing order right after checkout" issue in CQRS?</button>
+    <div class="accordion-content">
+      <p>Because CQRS read views update asynchronously, briefly lagging reads are normal. Mitigate this by returning the authoritative order object inside the <code>201 Created</code> response so the UI renders immediately, displaying a "processing" state if polling, or directing the immediate confirmation screen to the owning write service.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="data-mgmt-quiz"><span class="level-tag level-1">Self-Check</span> Module 7 Quiz</h2>
+
+<div data-quiz-id="p8-data-mgmt-quiz">
+  <script type="application/json">
+  {
+    "title": "Microservices Data Management Assessment",
+    "questions": [
+      {
+        "question": "Which scenario best eliminates the dual-write inconsistency between PostgreSQL and Kafka?",
+        "options": [
+          "Calling kafkaTemplate.send() right before repository.save()",
+          "Writing both the domain entity and an outbox_events row in the same local DB transaction, then relaying via CDC",
+          "Wrapping both PostgreSQL and Kafka inside a Java synchronized block",
+          "Running a cron job once a day to restart failed consumers"
+        ],
+        "correct": 1,
+        "explanation": "The Transactional Outbox leverages local ACID atomicity so the business record and event commit or roll back together, and CDC publishes committed rows reliably to Kafka."
+      },
+      {
+        "question": "You need a paginated, full-text searchable Order History view joining data from 4 microservices under heavy read load. Which pattern fits best?",
+        "options": [
+          "Direct cross-service SQL JOINs across all 4 databases",
+          "Two-Phase Commit (2PC) on every GET request",
+          "CQRS with an asynchronously updated materialized view (e.g., Elasticsearch)",
+          "Increasing JVM heap size on the Order API"
+        ],
+        "correct": 2,
+        "explanation": "API Composition struggles with pagination/search across large cross-service datasets. A CQRS materialized view updated via domain events delivers fast single-lookup queries and full-text search."
+      },
+      {
+        "question": "In Event Sourcing, what is the purpose of a Snapshot?",
+        "options": [
+          "To permanently delete all previous domain events for compliance",
+          "To persist aggregate state periodically so hydration doesn't replay tens of thousands of historical events",
+          "To lock all microservices during a schema migration",
+          "To replace the API Gateway rate limiter"
+        ],
+        "correct": 1,
+        "explanation": "Snapshots checkpoint an aggregate at version N so loading requires only the snapshot plus events after version N, keeping read/write latency bounded."
+      },
+      {
+        "question": "Which migration sequence allows zero-downtime column renaming across rolling microservice deployments?",
+        "options": [
+          "Drop old column, add new column, deploy new pods",
+          "Expand (add new field) → Dual-write & backfill → Switch reads → Contract (drop old field)",
+          "Stop all traffic for 2 hours and run ALTER TABLE",
+          "Share the database credentials with downstream teams"
+        ],
+        "correct": 1,
+        "explanation": "Expand-and-contract guarantees both old and new pod versions stay compatible throughout a rolling deployment."
+      },
+      {
+        "question": "Why should an Order microservice duplicate `unitPrice` inside its `order_items` table instead of always joining the Catalog service?",
+        "options": [
+          "Because HTTP requests cannot transfer numbers",
+          "Because the price paid at checkout is an immutable historical fact that must not change when Catalog prices update later",
+          "Because duplicating mutable passwords improves security",
+          "To bypass database-per-service ownership rules"
+        ],
+        "correct": 1,
+        "explanation": "Duplicating immutable point-in-time facts preserves historical accuracy and removes unnecessary runtime coupling between Orders and Catalog."
+      }
+    ]
+  }
+  </script>
+</div>

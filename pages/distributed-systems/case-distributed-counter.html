@@ -1,0 +1,435 @@
+<!-- Phase 7 Case Study: Distributed Counter & Metrics Aggregation -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Distributed Counter — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Naive Fails:</strong> A single row (<code>UPDATE likes SET count = count + 1</code>) or single Redis key creates massive lock/CPU contention on viral content ("celebrity hot key").</li>
+      <li><strong>Sharded (Striped) Counters:</strong> Split one logical counter into <code>S</code> physical shards (e.g., <code>post:42:shard:0..63</code>). Writes hit a random shard; reads sum all <code>S</code> shards (or read a pre-aggregated cache).</li>
+      <li><strong>Multi-Region Convergence:</strong> Use a <strong>State-Based CRDT PN-Counter</strong> (<code>P</code> increments map + <code>N</code> decrements map keyed by region/node). Merge is simply component-wise <code>max()</code>—commutative, associative, and idempotent!</li>
+      <li><strong>Write-Behind Batching:</strong> Edge collectors buffer deltas in memory (100 ms–1 s), emit idempotent events to Kafka (keyed by <code>counterId:bucket</code>), and flush batched <code>INCRBY</code> updates to Redis/OLAP.</li>
+      <li><strong>CAP / PACELC Profile:</strong> Pure <strong>AP / PA/EL</strong> for likes/views/metrics (accepting slight staleness beats dropping writes). Billing/inventory counters are strictly <strong>CP</strong> (do not use AP counters for money!).</li>
+      <li><strong>Idempotency Trap:</strong> Never retry raw <code>+1</code> deltas without an event ID or monotonic checkpoint—at-least-once retries cause double counting.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Eliminate hot-key contention using <strong>dynamically sharded (striped) counters</strong> and explain how read/write ratios drive shard count <code>S</code>.</li>
+    <li>Design conflict-free multi-region counters using <strong>CRDT PN-Counters</strong> with mathematically guaranteed eventual convergence.</li>
+    <li>Combine <strong>edge micro-batching, Kafka partitioning, and Redis <code>INCRBY</code></strong> while preventing double-counting under at-least-once retries.</li>
+    <li>Implement a thread-safe <strong>Java 17 CRDT PN-Counter &amp; striped counter</strong> ready for multi-region merge testing.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 1. PROBLEM STATEMENT -->
+<!-- ====================================================================== -->
+<h2 id="problem-statement">1. Problem Statement</h2>
+<p>Incrementing a number looks trivial—until 50,000 users click "Like" on the same viral post in a single second across four continents. A single database row serializes every write behind a row lock and collapses; a single Redis shard saturates one CPU core; naive cross-region retries either lose updates or double-count them.</p>
+<p>This case study dissects how production distributed counters scale writes horizontally, merge concurrent updates across disconnected regions with zero locks, and avoid double-counting. Related core modules: <a href="#/chapter/distributed-systems/replication-sync">Replication &amp; Data Synchronization</a>, <a href="#/chapter/distributed-systems/messaging-kafka-internals">Messaging &amp; Kafka Internals</a>, and <a href="#/chapter/distributed-systems/cap-pacelc-consistency">CAP, PACELC &amp; Consistency Models</a>.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#128203; Real-World Analogy — Stadium Turnstiles</div>
+  <p>A stadium holding 80,000 fans does not force everyone through a single gate with one clicker. It opens 64 turnstiles (<strong>sharded counter buckets</strong>), each with its own independent clicker. No gate ever waits on another gate. Every minute, a steward sums all 64 readings to update the scoreboard (<strong>read aggregation</strong>). Even if two stadiums compare regional tally sheets after losing phone contact (<strong>CRDT merge</strong>), each region only ever updates its <em>own</em> column and takes the <code>max</code> of the other's—so no count is ever lost or double-added.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 2. FUNCTIONAL REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="functional-requirements">2. Functional Requirements</h2>
+<ul>
+  <li><strong>Increment / Decrement:</strong> Support high-throughput <code>increment(counterId, delta, eventId)</code> and <code>decrement(counterId, delta, eventId)</code> operations (likes/unlikes, views, active sessions).</li>
+  <li><strong>Read Total:</strong> Return the current aggregate count for a single <code>counterId</code> or batch of IDs (e.g., 20 posts on a social feed page).</li>
+  <li><strong>Windowed / Time-Series Support:</strong> Optional rollups per minute/hour/day for analytics dashboards (trending metrics).</li>
+  <li><strong>Optional Exactness vs. Approximate Mode:</strong> Support exact-ish sharded/CRDT counters for engagement totals, and clearly separate strict CP ledgers for financial/inventory counts.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 3. NON-FUNCTIONAL REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="non-functional-requirements">3. Non-Functional Requirements</h2>
+<ul>
+  <li><strong>Write Scalability:</strong> Absorb 100K+ increments/s on a <em>single hot key</em> without lock contention or shard saturation.</li>
+  <li><strong>Availability:</strong> 99.99% write and read availability; continue accepting increments in isolated regions during WAN partitions.</li>
+  <li><strong>Latency:</strong> p99 write ACK &lt; 10 ms (async buffered/local); p99 read latency &lt; 15 ms (cached aggregate or parallel bucket read).</li>
+  <li><strong>Convergence:</strong> Multi-region replicas converge to the identical exact value within seconds of partition healing (zero lost updates).</li>
+  <li><strong>Idempotency:</strong> Handle duplicate client/broker retries without inflating counts beyond configured tolerances.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 4. CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="capacity-estimation">4. Capacity Estimation <em>(Illustrative Estimates)</em></h2>
+<p>These <strong>illustrative estimates</strong> illustrate the skew and memory footprint of a global engagement counter system:</p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Illustrative Estimate</th><th>Distributed Systems Implication</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Total Counter Keys</td><td>1B entities (posts/videos/metrics)</td><td>99.9% are cold (1 shard suffices); 0.1% viral keys need 16–128 shards.</td></tr>
+      <tr><td>Global Write Rate</td><td>500K increments/s avg, <strong>2M/s peak</strong></td><td>Edge micro-batching (10×–50× collapse) cuts Kafka/Redis ops dramatically.</td></tr>
+      <tr><td>Hot-Key Peak</td><td>100K likes/s on <em>one</em> viral video</td><td>128 striped buckets → only ~780 ops/s per bucket (effortless for Redis/SQL).</td></tr>
+      <tr><td>Read Rate</td><td>5M counter reads/s (feed fan-out)</td><td>Serve reads from cached rollup (1–2 s TTL); never sum 128 shards per page view.</td></tr>
+      <tr><td>CRDT State Size (4 Regions)</td><td>2 maps × 4 regions × 8 B = <strong>64 B/key</strong></td><td>Tiny footprint; delta-state gossip sends only changed region entries.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 5. HIGH-LEVEL ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="high-level-architecture">5. High-Level Architecture</h2>
+<p>The system layers three complementary techniques: (1) <strong>edge micro-batching</strong> in stateless ingest collectors, (2) <strong>Kafka durable partitioning</strong> for burst smoothing and replayability, and (3) <strong>Redis striped/CRDT buckets</strong> paired with an asynchronous <strong>durable DB/OLAP rollup</strong> and multi-region CRDT gossip sync.</p>
+
+<svg viewBox="0 0 820 350" style="width:100%;height:auto;display:block;margin:16px 0;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Distributed Counter Architecture with Batching, Kafka, Sharded Redis, and CRDT Sync">
+  <defs>
+    <marker id="cnt-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--border-strong)"/>
+    </marker>
+    <marker id="cnt-arrow-cy" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="820" height="350" rx="12" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1"/>
+
+  <!-- Write Clients -->
+  <rect x="20" y="64" width="110" height="62" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+  <text x="75" y="90" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Write Traffic</text>
+  <text x="75" y="108" text-anchor="middle" fill="var(--text-muted)" font-size="10">+1 / -1 + eventId</text>
+
+  <!-- Ingest Batcher -->
+  <rect x="164" y="60" width="136" height="70" rx="8" fill="none" stroke="var(--accent-purple)" stroke-width="1.8"/>
+  <text x="232" y="86" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Edge Aggregator</text>
+  <text x="232" y="103" text-anchor="middle" fill="var(--text-muted)" font-size="10">Local Map Batch (500ms)</text>
+  <text x="232" y="118" text-anchor="middle" fill="var(--accent-purple)" font-size="9">Random Shard Salt</text>
+
+  <!-- Kafka -->
+  <rect x="336" y="60" width="142" height="70" rx="8" fill="none" stroke="var(--accent-amber)" stroke-width="1.8"/>
+  <text x="407" y="86" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Kafka Topic</text>
+  <text x="407" y="103" text-anchor="middle" fill="var(--text-muted)" font-size="10">Key: counterId:bucket</text>
+  <text x="407" y="118" text-anchor="middle" fill="var(--accent-amber)" font-size="9">Batched Delta Stream</text>
+
+  <!-- Sharded Redis -->
+  <rect x="514" y="42" width="146" height="106" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="587" y="68" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Redis Cluster</text>
+  <text x="587" y="86" text-anchor="middle" fill="var(--text-muted)" font-size="10">Striped Buckets 0..S-1</text>
+  <text x="587" y="103" text-anchor="middle" fill="var(--text-muted)" font-size="10">PN-Counter (P/N Maps)</text>
+  <text x="587" y="121" text-anchor="middle" fill="var(--accent-emerald)" font-size="9">Atomic INCRBY + Lua</text>
+
+  <!-- Multi-Region CRDT Sync -->
+  <rect x="692" y="48" width="110" height="94" rx="8" fill="none" stroke="var(--accent-rose)" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <text x="747" y="78" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Remote Region</text>
+  <text x="747" y="96" text-anchor="middle" fill="var(--text-muted)" font-size="9">PN-Counter</text>
+  <text x="747" y="113" text-anchor="middle" fill="var(--accent-rose)" font-size="9">merge: max(v1,v2)</text>
+
+  <!-- Read Path & Durable Store -->
+  <rect x="164" y="218" width="142" height="72" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+  <text x="235" y="246" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Read API / CDN</text>
+  <text x="235" y="264" text-anchor="middle" fill="var(--text-muted)" font-size="10">Cached Rollup (1–2s)</text>
+
+  <rect x="364" y="218" width="150" height="72" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+  <text x="439" y="246" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Rollup Worker</text>
+  <text x="439" y="264" text-anchor="middle" fill="var(--text-muted)" font-size="10">Sum 0..S-1 Periodic</text>
+
+  <rect x="556" y="218" width="160" height="72" rx="8" fill="none" stroke="var(--border-strong)" stroke-width="1.8"/>
+  <text x="636" y="246" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Durable DB / OLAP</text>
+  <text x="636" y="264" text-anchor="middle" fill="var(--text-muted)" font-size="10">Checkpointed Totals</text>
+
+  <!-- Arrows -->
+  <line x1="130" y1="95" x2="162" y2="95" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#cnt-arrow-cy)"/>
+  <line x1="300" y1="95" x2="334" y2="95" stroke="var(--border-strong)" stroke-width="1.5" marker-end="url(#cnt-arrow)"/>
+  <line x1="478" y1="95" x2="512" y2="95" stroke="var(--border-strong)" stroke-width="1.5" marker-end="url(#cnt-arrow)"/>
+  <line x1="660" y1="95" x2="690" y2="95" stroke="var(--accent-rose)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#cnt-arrow)"/>
+  <line x1="587" y1="148" x2="470" y2="216" stroke="var(--border-strong)" stroke-width="1.4" marker-end="url(#cnt-arrow)"/>
+  <line x1="364" y1="254" x2="308" y2="254" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#cnt-arrow-cy)"/>
+  <line x1="514" y1="254" x2="554" y2="254" stroke="var(--border-strong)" stroke-width="1.5" marker-end="url(#cnt-arrow)"/>
+
+  <text x="675" y="84" text-anchor="middle" fill="var(--accent-rose)" font-size="9">Δ sync</text>
+  <text x="410" y="328" text-anchor="middle" fill="var(--text-muted)" font-size="10">Write path collapses hot bursts via batching + striping · Read path serves pre-summed rollups</text>
+</svg>
+
+<!-- ====================================================================== -->
+<!-- 6. CORE SERVICES -->
+<!-- ====================================================================== -->
+<h2 id="core-services">6. Core Services</h2>
+<ul>
+  <li><strong>Edge Aggregator / Collector:</strong> Maintains a bounded in-memory <code>ConcurrentHashMap</code> accumulating deltas per <code>counterId</code> over a 250–1,000 ms flush window (like Java's <code>LongAdder</code>), dramatically shrinking downstream write amplification.</li>
+  <li><strong>Stream Ingestion (Kafka):</strong> Partitions counter deltas by <code>counterId:bucket</code> so a viral counter fans out evenly across multiple Kafka brokers and consumer threads.</li>
+  <li><strong>Counter Consumer &amp; Dedup Filter:</strong> Applies micro-batched <code>INCRBY</code> updates (or CRDT <code>P/N</code> updates) to Redis Cluster, optionally checking a short-window dedup key/Bloom filter for strict event IDs.</li>
+  <li><strong>Rollup &amp; Snapshot Worker:</strong> Periodically sums all <code>S</code> striped shards for hot counters, writes the rolled-up total to the read cache and durable DB checkpoint, and exchanges delta-CRDT state with peer regions.</li>
+  <li><strong>Read Service:</strong> Fetches pre-aggregated totals in batch (<code>MGET</code>), keeping feed page rendering at single-digit milliseconds.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 7. STORAGE DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="storage-design">7. Storage Design (Striped Buckets &amp; CRDT PN-Counter)</h2>
+<p>Instead of one row/key per entity, we pair <strong>horizontal striping</strong> (for single-region hot-key throughput) with a <strong>State-Based CRDT PN-Counter</strong> (for lock-free multi-region convergence). A PN-Counter consists of two G-Counters (grow-only maps indexed by <code>regionId</code>):</p>
+<ul>
+  <li><strong><code>P</code> map:</strong> tracks total cumulative increments per region (<code>P[region] += delta</code>).</li>
+  <li><strong><code>N</code> map:</strong> tracks total cumulative decrements per region (<code>N[region] += delta</code>).</li>
+  <li><strong>Value:</strong> <code>sum(P.values()) - sum(N.values())</code>.</li>
+  <li><strong>Merge(A, B):</strong> take component-wise <code>max</code> for every region key in both <code>P</code> and <code>N</code>. Because <code>max</code> is <em>commutative, associative, and idempotent</em>, replaying duplicate or out-of-order sync messages never corrupts the total!</li>
+</ul>
+<p><strong>Why NOT just store a raw delta and send <code>+5</code> to remote regions?</strong> Because replaying a duplicate <code>+5</code> message double-counts it! Sending the monotonically increasing <em>per-region cumulative state</em> (<code>us-east: 105</code>) makes sync completely idempotent.</p>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <span>DistributedPNCounter.java — Multi-Region CRDT PN-Counter (Java 17)</span>
+    <button class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>package com.academy.ds.counter;
+
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.LongAdder;
+
+public final class DistributedPNCounter {
+
+    private final String localRegionId;
+    private final Map&lt;String, LongAdder&gt; positives = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, LongAdder&gt; negatives = new ConcurrentHashMap&lt;&gt;();
+
+    public record Snapshot(Map&lt;String, Long&gt; p, Map&lt;String, Long&gt; n) {
+        public Snapshot {
+            p = Map.copyOf(p);
+            n = Map.copyOf(n);
+        }
+    }
+
+    public DistributedPNCounter(String localRegionId) {
+        this.localRegionId = Objects.requireNonNull(localRegionId);
+    }
+
+    /** Local increment — wait-free under contention thanks to LongAdder cell striping. */
+    public void increment(long delta) {
+        if (delta &lt; 0) throw new IllegalArgumentException("Use decrement() for negative delta");
+        positives.computeIfAbsent(localRegionId, k -&gt; new LongAdder()).add(delta);
+    }
+
+    /** Local decrement — tracked in separate N map so counters stay monotonic. */
+    public void decrement(long delta) {
+        if (delta &lt; 0) throw new IllegalArgumentException("delta must be positive");
+        negatives.computeIfAbsent(localRegionId, k -&gt; new LongAdder()).add(delta);
+    }
+
+    /** Global value = sum(P) - sum(N). */
+    public long value() {
+        long pSum = positives.values().stream().mapToLong(LongAdder::sum).sum();
+        long nSum = negatives.values().stream().mapToLong(LongAdder::sum).sum();
+        return pSum - nSum;
+    }
+
+    public Snapshot snapshot() {
+        Map&lt;String, Long&gt; pCopy = new HashMap&lt;&gt;();
+        Map&lt;String, Long&gt; nCopy = new HashMap&lt;&gt;();
+        positives.forEach((r, adder) -&gt; pCopy.put(r, adder.sum()));
+        negatives.forEach((r, adder) -&gt; nCopy.put(r, adder.sum()));
+        return new Snapshot(pCopy, nCopy);
+    }
+
+    /**
+     * Commutative, associative, idempotent CRDT merge:
+     * for every region key, advance local state to max(local, remote).
+     */
+    public void merge(Snapshot remote) {
+        mergeMap(positives, remote.p());
+        mergeMap(negatives, remote.n());
+    }
+
+    private void mergeMap(Map&lt;String, LongAdder&gt; target, Map&lt;String, Long&gt; incoming) {
+        incoming.forEach((region, remoteVal) -&gt; {
+            LongAdder local = target.computeIfAbsent(region, k -&gt; new LongAdder());
+            long current = local.sum();
+            if (remoteVal &gt; current) {
+                local.add(remoteVal - current);
+            }
+        });
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 8. REPLICATION STRATEGY -->
+<!-- ====================================================================== -->
+<h2 id="replication-strategy">8. Replication Strategy</h2>
+<ul>
+  <li><strong>Intra-Region:</strong> Each striped Redis bucket lives on a primary with async replica + AOF persistence for rapid failover.</li>
+  <li><strong>Cross-Region (Delta-CRDT Gossip):</strong> Every 1–5 seconds, regions broadcast only the <code>(counterId, regionId, latestValue)</code> entries that changed since the last sync window ("delta-state CRDTs"). Even if messages arrive out of order or duplicate twice over a flaky WAN, the <code>max()</code> merge converges deterministically.</li>
+  <li><strong>Durable Checkpointing:</strong> Periodically snapshot rolled-up totals and per-region <code>P/N</code> vectors into PostgreSQL/Cassandra so a complete Redis flush recovers cleanly from the latest Kafka offset.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 9. PARTITIONING / SHARDING -->
+<!-- ====================================================================== -->
+<h2 id="partitioning-sharding">9. Partitioning / Sharding</h2>
+<p>Static sharding (giving every single key 64 buckets) wastes 64× memory and read overhead on cold posts that only ever get 3 likes. Production systems use <strong>adaptive (dynamic) sharding</strong>:</p>
+<ul>
+  <li><strong>Tier 0 (Cold, &lt; 100 writes/s):</strong> 1 bucket (<code>counterId:0</code>). Covers 99.9% of keys.</li>
+  <li><strong>Tier 1 (Warm, 100–2,000 writes/s):</strong> Dynamically expands to 16 buckets when write telemetry crosses threshold; writes salt uniformly across <code>0..15</code>.</li>
+  <li><strong>Tier 2 (Viral, &gt; 2,000 writes/s):</strong> Expands to 64–128 buckets. Metadata records current shard count <code>S</code> (or uses a Redis Hash/Set scan on rollup so old buckets are never orphaned).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 10. CONSISTENCY MODEL -->
+<!-- ====================================================================== -->
+<h2 id="consistency-model">10. Consistency Model (CAP / PACELC)</h2>
+<p>A social/metrics distributed counter is a textbook <strong>AP / PA/EL</strong> system:</p>
+<ul>
+  <li><strong>During Partition (P):</strong> Every region keeps accepting likes/views locally into its own <code>P[region]</code> / <code>N[region]</code> slot with zero cross-region blocking.</li>
+  <li><strong>Normal Operation (E):</strong> Trade strict linearizability for ultra-low latency (<code>EL</code>). Showing 1,042 vs. 1,045 likes for 2 seconds is invisible to users.</li>
+  <li><strong>Read-Your-Writes UX Trick:</strong> When a user clicks Like, optimistically update the client UI immediately (+1) and cache a short-lived user-action flag so a quick page refresh never flashes back to unliked.</li>
+  <li><strong>Boundary Warning:</strong> Never use an AP PN-Counter to enforce a hard zero bound (e.g., bank balance or concert ticket stock). Two partitioned regions could both decrement from 1 to 0, merging to <code>-1</code> (oversell). Hard invariants require <strong>CP coordination</strong>.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 11. COMMUNICATION & PROTOCOLS -->
+<!-- ====================================================================== -->
+<h2 id="communication-protocols">11. Communication &amp; Protocols</h2>
+<ul>
+  <li><strong>Client → Edge API:</strong> HTTPS POST with batching/debounce on rapid view pings.</li>
+  <li><strong>Edge → Kafka:</strong> Asynchronous compressed producer batches (<code>linger.ms=50</code>, <code>acks=1</code> for replaceable view metrics, <code>acks=all</code> for higher-value engagement events).</li>
+  <li><strong>Consumer → Redis:</strong> Pipelined <code>INCRBY</code> or atomic Lua script executing CRDT <code>max(old, incoming)</code> update in a single round-trip.</li>
+  <li><strong>Region ↔ Region Sync:</strong> Compressed gRPC streaming of delta-CRDT maps on a 1–5 s cadence.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 12. FAILURE SCENARIOS -->
+<!-- ====================================================================== -->
+<h2 id="failure-scenarios">12. Failure Scenarios</h2>
+<ul>
+  <li><strong>Edge Aggregator Crash Before Flush:</strong> In-memory buffered deltas (up to 500 ms) are lost. Acceptable for best-effort view counts; for stricter durability, skip volatile buffering or write directly to Kafka with small linger windows.</li>
+  <li><strong>Kafka Consumer Rebalance / Redelivery:</strong> Replaying raw <code>+delta</code> messages after a crash before offset commit double-counts likes. Fix by either (a) committing offset + checkpointing delta idempotently with a dedup window (e.g., Redis Set / RocksDB), or (b) emitting cumulative region counters when applicable.</li>
+  <li><strong>Hot-Key Surprise Spike:</strong> A new post goes viral before dynamic sharding promotes it. Mitigated by edge aggregator batching (which absorbs spikes locally immediately) and fast 10-second autoscaling detection.</li>
+  <li><strong>Redis Primary Crash:</strong> Replica promotes via Sentinel/Cluster; minor un-replicated tail writes are replayed from Kafka offsets during recovery.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 13. RECOVERY & FAILOVER -->
+<!-- ====================================================================== -->
+<h2 id="recovery-failover">13. Recovery &amp; Failover</h2>
+<ul>
+  <li><strong>Kafka Replay:</strong> Because Redis counters are paired with durable DB snapshots + Kafka offsets, a wiped Redis cluster can rebuild exact totals by loading the last snapshot and replaying subsequent Kafka partitions.</li>
+  <li><strong>Region Partition Healing:</strong> Once WAN links restore, delta-CRDT sync exchanges each region's latest <code>P</code> and <code>N</code> vector entries; totals converge mathematically to the exact global sum within seconds.</li>
+  <li><strong>Backpressure &amp; Shedding:</strong> During extreme DDoS spikes, dynamically widen the edge aggregator batch window (e.g., 500 ms → 2 s) so downstream Kafka/Redis throughput stays flat.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 14. OBSERVABILITY & SLOS -->
+<!-- ====================================================================== -->
+<h2 id="observability-slos">14. Observability &amp; SLOs</h2>
+<ul>
+  <li><strong>SLOs:</strong> Write acceptance ≥ 99.99%; read p99 latency &lt; 15 ms; cross-region convergence lag &lt; 5 s (p99); accuracy within ±0.1% for best-effort views, exact (excluding lost volatile edge buffer) for engagement likes.</li>
+  <li><strong>Key Metrics:</strong> Edge batch compression ratio (events in / flushes out), hot-key top-K write rate per bucket, Kafka consumer lag (s), Redis CPU skew across slots, CRDT delta-sync backlog &amp; divergence age, and read-cache hit rate.</li>
+  <li><strong>Synthetic Reconciliation:</strong> Periodic shadow job compares summed durable event logs against served counter totals to catch silent drift or double-counting bugs early.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 15. KEY TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="key-trade-offs">15. Key Trade-offs</h2>
+<ul>
+  <li><strong>Exactness vs. Throughput:</strong> Synchronous row-locked SQL gives exact counts up to ~500–1,000 writes/s per row. Striping + batching + CRDTs scales past 100K writes/s per key with tiny eventual staleness.</li>
+  <li><strong>Dynamic vs. Fixed Sharding:</strong> Fixed sharding is simpler to code but wastes memory and read fan-out on cold keys. Dynamic sharding adds bucket-metadata complexity but keeps 99.9% of counters cheap.</li>
+  <li><strong>PN-Counter vs. HyperLogLog (HLL):</strong> PN-Counters count <em>total events</em> (likes/views). If you need <em>unique users</em> (distinct reach), use HyperLogLog—which is also a mergeable CRDT-like structure using only ~12 KB per key at ~0.81% standard error!</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 16. INTERVIEW DISCUSSION -->
+<!-- ====================================================================== -->
+<h2 id="interview-discussion">16. Interview Discussion</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why does a PN-Counter keep two separate maps (P and N) instead of a single signed counter per region?</button>
+    <div class="accordion-content">
+      <p>The CRDT merge rule takes the <code>max()</code> of each region's entry. If a single signed number decreased from 10 to 9 due to an unlike, merging <code>max(10, 9)</code> would pick <code>10</code> and silently discard the unlike! Splitting increments (<code>P</code>) and decrements (<code>N</code>) keeps both maps strictly monotonically non-decreasing so <code>max()</code> never loses an operation.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you choose the right number of shards S for a striped counter?</button>
+    <div class="accordion-content">
+      <p>Size <code>S</code> from peak write rate per hot key divided by the safe single-bucket throughput (e.g., 100K writes/s ÷ 2,000 safe ops/s = 50 → round up to 64 shards). Keep <code>S</code> as small as possible for cold keys so reads stay cheap, and expand dynamically only when write rate crosses a threshold.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Can you use a CRDT PN-Counter to track inventory stock or account balances?</button>
+    <div class="accordion-content">
+      <p>No. A PN-Counter guarantees eventual convergence, not non-negative invariants. If stock is 1 and two partitioned regions both decrement by 1, each region sees 0 locally—and after healing they merge to <code>-1</code> (an oversell). Hard invariants require CP consensus, leases, or single-shard strong consistency.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you prevent a viral counter from causing double-counting when a Kafka consumer retries?</button>
+    <div class="accordion-content">
+      <p>Pair each event/batch with a unique <code>batchId</code> or monotonic producer sequence. Track recently applied IDs in a bounded dedup table (or apply idempotent checkpointed writes in a single DB transaction) and commit Kafka offsets only <em>after</em> the sink durably records both the delta and the processed batch ID.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 17. FOLLOW-UP QUESTIONS & QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="follow-up-questions">17. Follow-up Questions &amp; Self-Check</h2>
+<ul>
+  <li>How would you build a <strong>"Who liked this?" list + count</strong> while keeping counts fast and preventing the same user from liking twice? (Hint: user-scoped idempotency set keyed by <code>postId:userId</code> emitting +1 only on first insert.)</li>
+  <li>How would you extend this design to compute <strong>Top-K trending counters</strong> over a sliding 5-minute window using Count-Min Sketch + Min-Heap?</li>
+  <li>When scaling from 4 regions to 200 edge PoPs, how do you prevent the CRDT <code>P/N</code> map from bloating memory across 1B keys? (Hint: hierarchical regional aggregation instead of per-PoP keys.)</li>
+</ul>
+
+<div data-quiz-id="ds-case-distributed-counter-quiz">
+  <script type="application/json">
+  {
+    "title": "Distributed Counter — Self-Check Quiz",
+    "questions": [
+      {
+        "question": "Why does a sharded (striped) counter solve hot-key contention on a viral post?",
+        "options": [
+          "It disables replication for popular keys",
+          "It spreads concurrent increments across S independent buckets so no single row lock or Redis slot serializes all writes",
+          "It switches the system from TCP to UDP",
+          "It stores all counts in a single global ZooKeeper ZNode"
+        ],
+        "correct": 1,
+        "explanation": "Hashing or salting writes across S buckets (e.g., 64) multiplies write parallelism by S while reads sum the buckets or serve a cached rollup."
+      },
+      {
+        "question": "What mathematical properties make the CRDT PN-Counter merge (component-wise max) safe across unreliable networks?",
+        "options": [
+          "Strict ordering and global wall-clock sync",
+          "Commutativity, associativity, and idempotency",
+          "Linearizability and two-phase locking",
+          "Random jitter and exponential backoff"
+        ],
+        "correct": 1,
+        "explanation": "Because max() is commutative, associative, and idempotent, messages can arrive duplicated, reordered, or delayed and every replica still converges to the exact same value."
+      },
+      {
+        "question": "Why must a PN-Counter maintain separate P (positive) and N (negative) maps instead of one signed value per region?",
+        "options": [
+          "Negative numbers cannot be serialized in JSON",
+          "A single signed number could decrease, causing max() during merge to erase decrements",
+          "Redis does not support negative integers",
+          "To double the memory usage for better cache alignment"
+        ],
+        "correct": 1,
+        "explanation": "Both P and N maps must grow monotonically so taking max() never rolls back a decrement."
+      },
+      {
+        "question": "When is an AP distributed counter (striped + CRDT) the WRONG tool?",
+        "options": [
+          "YouTube video view counts",
+          "Social media like counts",
+          "Enforcing a hard zero bound on flash-sale concert tickets or bank account balances",
+          "Real-time API telemetry metrics"
+        ],
+        "correct": 2,
+        "explanation": "AP counters cannot enforce non-negative invariants across partitioned regions; two concurrent decrements can oversell below zero."
+      }
+    ]
+  }
+  </script>
+</div>

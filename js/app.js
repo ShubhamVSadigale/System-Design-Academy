@@ -67,7 +67,7 @@ async function renderRoute(route, anchor = null) {
     renderDashboard(main, navigate);
   } else if (route === 'roadmap') {
     hideToc();
-    renderRoadmap(main, navigate);
+    renderRoadmap(main, navigate, anchor);
   } else if (route === 'simulations') {
     hideToc();
     renderSimulationsHub(main, navigate);

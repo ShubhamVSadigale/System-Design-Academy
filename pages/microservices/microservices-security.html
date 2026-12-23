@@ -1,0 +1,439 @@
+<!-- Phase 8 Module 13: Microservices Security (All 22 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M13: Microservices Security — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>AuthN vs. AuthZ:</strong> <strong>AuthN</strong> = who you are (OIDC/OAuth2/JWT). <strong>AuthZ</strong> = what you may do (RBAC roles + ABAC attributes/ownership checks).</li>
+      <li><strong>OAuth 2.0 + OIDC + JWT:</strong> <strong>OAuth 2.0</strong> delegates authorization (Access Token). <strong>OIDC</strong> adds identity (ID Token). <strong>JWT</strong> is a signed (JWS) stateless token—<em>never put secrets inside the Base64 payload!</em></li>
+      <li><strong>Token Lifecycle:</strong> Short-lived <strong>Access Tokens</strong> (5–15 min) + rotated, revocable <strong>Refresh Tokens</strong> stored in <code>HttpOnly; Secure; SameSite</code> cookies (or OAuth BFF pattern).</li>
+      <li><strong>Defense in Depth:</strong> API Gateway validates JWT &amp; rate-limits externally; <em>each microservice re-validates</em> JWT + object-level ownership (preventing BOLA/IDOR!).</li>
+      <li><strong>Service-to-Service (mTLS):</strong> Mutual TLS authenticates <em>both</em> client and server Pods using short-lived X.509 SPIFFE identities (Istio/Linkerd/cert-manager).</li>
+      <li><strong>Zero Trust Principle:</strong> <em>"Never trust, always verify"</em>—even inside the VPC/cluster. Combine mTLS, NetworkPolicies, least-privilege IAM, Vault secrets, and tamper-evident audit logs.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 13, you will be able to:</p>
+  <ul>
+    <li>Design end-to-end authentication &amp; authorization flows using <strong>OAuth 2.0 (Authorization Code + PKCE), OIDC, JWTs, access/refresh tokens, RBAC, and ABAC</strong>.</li>
+    <li>Secure edge and internal traffic across the <a href="#/chapter/microservices/api-gateway-discovery">API Gateway</a>, service-to-service calls via <strong>mTLS</strong>, and hardened CORS/CSRF policies.</li>
+    <li>Mitigate the <strong>OWASP API Security Top 10</strong> (especially BOLA/IDOR, broken auth, mass assignment, and rate-limiting abuse) plus manage secrets and audit logs properly.</li>
+    <li>Implement a production-grade <strong>Spring Security 6 / Java 17 OAuth 2.0 Resource Server</strong> configuration with JWT role conversion and method-level security.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-3: CHALLENGES & AUTHN VS AUTHZ -->
+<!-- ====================================================================== -->
+<h2 id="security-fundamentals"><span class="level-tag level-1">Topics 1–3</span> Security Challenges, AuthN vs. AuthZ &amp; Zero Trust Mindset</h2>
+
+<h3>1. Why Microservices Security Is Harder Than a Monolith</h3>
+<p>In a monolith, a single process holds an in-memory session and calls other modules via trusted Java method invocations. Breaking it into 25 microservices replaces method calls with <strong>network calls</strong>—expanding the attack surface dramatically:</p>
+<ul>
+  <li><strong>More network hops:</strong> Every east-west HTTP/gRPC call can be sniffed, spoofed, or replayed without encryption and mutual authentication.</li>
+  <li><strong>Distributed secrets &amp; configs:</strong> Database passwords, JWT signing keys, and third-party API keys multiply across 25 deployments.</li>
+  <li><strong>Token propagation &amp; confused deputy:</strong> Service A calls Service B on behalf of User X—Service B must verify <em>both</em> who Service A is and what User X is permitted to access.</li>
+</ul>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏢 Real-World Analogy — The Secure Office Campus</div>
+  <p><strong>Authentication (AuthN)</strong> is checking your government ID at the lobby to print a signed visitor badge (<strong>JWT</strong>). <strong>Authorization (AuthZ)</strong> is the keycard reader on the 12th-floor Server Room checking whether your badge includes the <code>SRE_ADMIN</code> role (<strong>RBAC</strong>) <em>and</em> only during your scheduled shift (<strong>ABAC</strong>). In a <strong>Zero Trust</strong> campus, having passed the front gate does not let you walk into every room unlocked—every door verifies your badge independently.</p>
+</div>
+
+<h3>2. Authentication (AuthN) vs. Authorization (AuthZ)</h3>
+<ul>
+  <li><strong>Authentication (AuthN — HTTP <code>401 Unauthorized</code>):</strong> Verifies identity (password + MFA, passkey, OIDC login, or X.509 client certificate). Answers: <em>"Who are you?"</em></li>
+  <li><strong>Authorization (AuthZ — HTTP <code>403 Forbidden</code>):</strong> Verifies permission to perform a specific action on a specific resource. Answers: <em>"Are you allowed to delete Order #9012?"</em></li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 4-7: OAUTH 2.0, OIDC, JWT & TOKEN LIFECYCLE -->
+<!-- ====================================================================== -->
+<h2 id="oauth-oidc-jwt"><span class="level-tag level-1">Topics 4–7</span> OAuth 2.0, OpenID Connect (OIDC), JWT &amp; Token Validation</h2>
+
+<h3>3. OAuth 2.0 &amp; 4. OpenID Connect (OIDC)</h3>
+<p><strong>OAuth 2.0</strong> is an <em>authorization delegation framework</em>—it issues an <strong>Access Token</strong> granting scoped access to an API (e.g., <code>orders:read orders:write</code>). Modern SPAs and mobile apps must use <strong>Authorization Code Flow with PKCE</strong> (Proof Key for Code Exchange), never the deprecated Implicit Flow.</p>
+<p><strong>OpenID Connect (OIDC)</strong> is a thin identity layer built on top of OAuth 2.0 (Keycloak, Auth0, Okta, Cognito). It adds the <code>openid</code> scope, a signed <strong>ID Token</strong> containing user identity claims (<code>sub</code>, <code>email</code>, <code>name</code>), and a standard <code>/userinfo</code> + <code>/.well-known/jwks.json</code> discovery endpoint.</p>
+
+<!-- INLINE SVG: OAUTH2/OIDC + JWT + mTLS SEQUENCE DIAGRAM -->
+<div class="card" style="margin:20px 0; padding:16px; overflow-x:auto;">
+  <svg viewBox="0 0 860 365" width="100%" style="max-width:860px; display:block; margin:0 auto;" role="img" aria-label="OAuth 2.0 OIDC JWT Login and mTLS Microservice Request Sequence Diagram">
+    <defs>
+      <marker id="sec-arrow" markerWidth="9" markerHeight="9" refX="8" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L9,3 z" fill="var(--accent-primary, #6366f1)"/>
+      </marker>
+      <marker id="sec-arrow-ok" markerWidth="9" markerHeight="9" refX="8" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L9,3 z" fill="var(--accent-success, #10b981)"/>
+      </marker>
+    </defs>
+
+    <!-- Lifelines Headers -->
+    <rect x="20" y="14" width="120" height="40" rx="8" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-primary, #6366f1)" stroke-width="2"/>
+    <text x="80" y="39" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">Browser / App</text>
+
+    <rect x="200" y="14" width="130" height="40" rx="8" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-warning, #f59e0b)" stroke-width="2"/>
+    <text x="265" y="39" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">IdP (Keycloak/Auth0)</text>
+
+    <rect x="390" y="14" width="120" height="40" rx="8" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-primary, #6366f1)" stroke-width="2"/>
+    <text x="450" y="39" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">API Gateway</text>
+
+    <rect x="570" y="14" width="120" height="40" rx="8" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-success, #10b981)" stroke-width="2"/>
+    <text x="630" y="39" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">Order Service</text>
+
+    <rect x="730" y="14" width="115" height="40" rx="8" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-success, #10b981)" stroke-width="2"/>
+    <text x="787" y="39" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">Payment Svc</text>
+
+    <!-- Vertical Dashed Lifelines -->
+    <line x1="80" y1="54" x2="80" y2="345" stroke="var(--border-color, #475569)" stroke-dasharray="4,4"/>
+    <line x1="265" y1="54" x2="265" y2="345" stroke="var(--border-color, #475569)" stroke-dasharray="4,4"/>
+    <line x1="450" y1="54" x2="450" y2="345" stroke="var(--border-color, #475569)" stroke-dasharray="4,4"/>
+    <line x1="630" y1="54" x2="630" y2="345" stroke="var(--border-color, #475569)" stroke-dasharray="4,4"/>
+    <line x1="787" y1="54" x2="787" y2="345" stroke="var(--border-color, #475569)" stroke-dasharray="4,4"/>
+
+    <!-- Step 1 -->
+    <line x1="80" y1="88" x2="263" y2="88" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#sec-arrow)"/>
+    <text x="172" y="80" text-anchor="middle" font-size="10.5" fill="var(--text-primary, #f8fafc)">1. Login + PKCE code_challenge</text>
+
+    <!-- Step 2 -->
+    <line x1="265" y1="126" x2="82" y2="126" stroke="var(--accent-primary, #6366f1)" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#sec-arrow)"/>
+    <text x="172" y="118" text-anchor="middle" font-size="10.5" fill="var(--text-primary, #f8fafc)">2. Auth Code → Exchange for JWT (15m)</text>
+
+    <!-- Step 3 -->
+    <line x1="80" y1="168" x2="448" y2="168" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#sec-arrow)"/>
+    <text x="265" y="160" text-anchor="middle" font-size="10.5" fill="var(--text-primary, #f8fafc)">3. HTTPS POST /api/v1/orders + Bearer JWT</text>
+
+    <!-- Step 4 -->
+    <line x1="450" y1="202" x2="267" y2="202" stroke="var(--accent-warning, #f59e0b)" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#sec-arrow)"/>
+    <text x="358" y="194" text-anchor="middle" font-size="10" fill="var(--accent-warning, #f59e0b)">4. Cached JWKS public key check</text>
+
+    <!-- Step 5 -->
+    <line x1="450" y1="242" x2="628" y2="242" stroke="var(--accent-success, #10b981)" stroke-width="2" marker-end="url(#sec-arrow-ok)"/>
+    <text x="539" y="234" text-anchor="middle" font-size="10.5" fill="var(--accent-success, #10b981)">5. mTLS + forwarded JWT</text>
+
+    <!-- Step 6 -->
+    <line x1="630" y1="280" x2="785" y2="280" stroke="var(--accent-success, #10b981)" stroke-width="2" marker-end="url(#sec-arrow-ok)"/>
+    <text x="708" y="272" text-anchor="middle" font-size="10.5" fill="var(--accent-success, #10b981)">6. mTLS (SPIFFE) + JWT</text>
+
+    <!-- Step 7 -->
+    <line x1="787" y1="316" x2="82" y2="316" stroke="var(--accent-primary, #6366f1)" stroke-width="2" stroke-dasharray="6,3" marker-end="url(#sec-arrow)"/>
+    <text x="434" y="308" text-anchor="middle" font-size="10.5" fill="var(--text-primary, #f8fafc)">7. 201 Created (after AuthZ + ownership check + audit log)</text>
+  </svg>
+</div>
+
+<h3>5. JWT Structure, 6. Access vs. Refresh Tokens &amp; 7. Strict Validation</h3>
+<p>A <strong>JSON Web Token (JWT)</strong> has three Base64URL-encoded segments: <code>header.payload.signature</code>. Remember: signed JWTs (JWS) are <strong>tamper-evident, NOT encrypted</strong>—anyone can decode the payload, so never store passwords, SSNs, or card numbers in claims.</p>
+<ul>
+  <li><strong>Access Token (5–15 min TTL):</strong> Stateless JWT attached as <code>Authorization: Bearer &lt;token&gt;</code>. Short TTL limits damage if intercepted because stateless JWTs cannot be cheaply revoked globally without a denylist.</li>
+  <li><strong>Refresh Token (days–weeks TTL):</strong> Opaque or JWT credential used solely against the IdP's <code>/token</code> endpoint to mint fresh access tokens. Use <strong>Refresh Token Rotation</strong> (single-use; replay revokes the whole session family) and store in <code>HttpOnly; Secure; SameSite=Strict</code> cookies—never <code>localStorage</code> (XSS-readable!).</li>
+  <li><strong>Validation Checklist (Every Resource Server):</strong> (1) Verify RS256/ES256 signature via cached JWKS (reject <code>alg: none</code>!), (2) check <code>iss</code> (issuer), (3) check <code>aud</code> (audience), (4) check <code>exp</code> &amp; <code>nbf</code> with tiny clock skew (≤ 30s), and (5) verify required scopes/roles.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 8-13: RBAC, ABAC, GATEWAY, S2S, mTLS & SECRETS -->
+<!-- ====================================================================== -->
+<h2 id="authz-mtls-secrets"><span class="level-tag level-2">Topics 8–13</span> RBAC, ABAC, API Gateway, mTLS &amp; Secrets Management</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Model / Control</th>
+        <th>Decision Basis</th>
+        <th>Example Policy</th>
+        <th>Trade-Off</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>RBAC</strong></td>
+        <td>User role memberships</td>
+        <td><code>ROLE_ADMIN</code> may refund any order</td>
+        <td>Simple &amp; fast, but role explosion at scale</td>
+      </tr>
+      <tr>
+        <td><strong>ABAC</strong></td>
+        <td>User + resource + context attributes</td>
+        <td><code>order.tenantId == jwt.tenant</code> AND <code>amount &lt; 500</code></td>
+        <td>Fine-grained &amp; stops IDOR; richer policy engine (OPA)</td>
+      </tr>
+      <tr>
+        <td><strong>mTLS (S2S)</strong></td>
+        <td>Mutual X.509 client/server certs</td>
+        <td>Only <code>spiffe://prod/order-svc</code> may call <code>payment-svc</code></td>
+        <td>Strong workload identity; automate rotation via mesh</td>
+      </tr>
+      <tr>
+        <td><strong>Vault / KMS</strong></td>
+        <td>Short-lived dynamic secrets + audit</td>
+        <td>Generate Postgres creds valid for 1 hour per Pod</td>
+        <td>No static leaked keys; extra infra component</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>10. API Gateway Security, 11. Service-to-Service Auth &amp; 12. mTLS</h3>
+<p>Terminate TLS at the edge, validate external JWTs, strip untrusted inbound headers (like client-spoofed <code>X-User-Id</code>), apply IP/user rate limits, and enforce CORS at the API Gateway. Inside the cluster, rely on <strong>mTLS</strong> (automatically injected by Istio/Linkerd sidecars or Cilium) so both ends cryptographically prove their identity using short-lived certificates rotated every few hours—defeating lateral movement even if an attacker compromises a Pod.</p>
+
+<h3>13. Secrets Management &amp; 14. Secure Configuration</h3>
+<p>Never commit API keys or private keys into Git or bake them into Docker images. Store secrets in <strong>HashiCorp Vault, AWS Secrets Manager, or GCP Secret Manager</strong> and inject them at runtime via External Secrets Operator or CSI Drivers. Rotate credentials automatically and enforce secret scanning (Gitleaks/GitHub Push Protection) in CI.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 15-21: CORS, CSRF, OWASP API TOP 10, RATE LIMIT, AUDIT & ZERO TRUST -->
+<!-- ====================================================================== -->
+<h2 id="owasp-and-hardening"><span class="level-tag level-2">Topics 15–21</span> CORS, CSRF, OWASP API Top 10, Rate Limiting, Audit Logging &amp; Zero Trust</h2>
+
+<h3>15. CORS vs. 16. CSRF</h3>
+<ul>
+  <li><strong>CORS (Cross-Origin Resource Sharing):</strong> A browser safeguard governing which front-end origins may read API responses. Configure an <strong>explicit allowlist</strong> (e.g., <code>https://app.example.com</code>)—never pair <code>Access-Control-Allow-Origin: *</code> with <code>Allow-Credentials: true</code>.</li>
+  <li><strong>CSRF (Cross-Site Request Forgery):</strong> Exploits browsers automatically attaching cookies to cross-site requests. Stateless APIs authenticated strictly via <code>Authorization: Bearer</code> headers are immune to classic CSRF. If you use cookies (e.g., BFF/refresh cookies), enforce <code>SameSite=Lax/Strict</code> plus CSRF tokens (double-submit cookie).</li>
+</ul>
+
+<h3>17. OWASP API Security Top 10 (Highest-Impact Microservice Risks)</h3>
+<ul>
+  <li><strong>API1 — Broken Object Level Authorization (BOLA / IDOR):</strong> The #1 API breach! A user requests <code>GET /api/v1/orders/9002</code> (someone else's order). Checking <code>ROLE_USER</code> alone is NOT enough—always verify <code>order.getOwnerId().equals(jwt.getSubject())</code>!</li>
+  <li><strong>API2 — Broken Authentication:</strong> Weak JWT validation, missing expiration checks, credential stuffing, or unrotated secrets.</li>
+  <li><strong>API3 — Broken Object Property Level Authorization:</strong> Mass assignment (user sends <code>{"role":"ADMIN"}</code> in profile PATCH JSON). Always bind requests to strict immutable Java <code>record</code> DTOs—never expose JPA entities directly.</li>
+  <li><strong>API4 — Unrestricted Resource Consumption:</strong> Missing rate limits, unbounded pagination (<code>?size=1000000</code>), or oversized payloads. Cap page sizes and enforce token-bucket rate limits per user/IP/tenant.</li>
+  <li><strong>API7 — SSRF (Server-Side Request Forgery):</strong> Blindly fetching user-supplied URLs allowing attackers to hit cloud metadata (<code>169.254.169.254</code>). Use strict outbound domain allowlists and IMDSv2.</li>
+</ul>
+
+<h3>18. Rate Limiting, 19. Audit Logging &amp; 20–21. Zero Trust &amp; Secure Deployment</h3>
+<p>Record <strong>immutable audit logs</strong> for sensitive events (logins, role changes, refunds, PII exports, failed auth spikes) with <code>actorId</code>, <code>tenantId</code>, <code>traceId</code>, <code>action</code>, <code>targetResource</code>, and <code>outcome</code>—never logging raw tokens, passwords, or credit card PANs. Pair with <a href="#/chapter/microservices/kubernetes-orchestration">Kubernetes non-root Pod Security &amp; NetworkPolicies</a> and <a href="#/chapter/microservices/cicd-deployment-strategies">signed CI/CD images</a> for full Zero Trust deployment hygiene.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPIC 22: SPRING SECURITY 6 / JAVA 17 RESOURCE SERVER -->
+<!-- ====================================================================== -->
+<h2 id="spring-security-jwt"><span class="level-tag level-3">Topic 22</span> Spring Security 6 / Java 17 OAuth 2.0 Resource Server (JWT)</h2>
+<p>Below is a production-ready Spring Security 6 configuration validating RS256 JWTs against an IdP JWKS endpoint, mapping nested Keycloak/OIDC roles, enforcing stateless sessions, tightening CORS, and applying method-level ownership checks to defeat BOLA/IDOR.</p>
+
+<pre class="code-block"><code>package com.acme.orders.security;
+
+import java.util.Collection;
+import java.util.List;
+import java.util.Map;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.http.HttpMethod;
+import org.springframework.security.config.annotation.method.configuration.EnableMethodSecurity;
+import org.springframework.security.config.annotation.web.builders.HttpSecurity;
+import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
+import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.core.GrantedAuthority;
+import org.springframework.security.core.authority.SimpleGrantedAuthority;
+import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2Error;
+import org.springframework.security.oauth2.core.OAuth2TokenValidator;
+import org.springframework.security.oauth2.core.OAuth2TokenValidatorResult;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtValidators;
+import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
+import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
+import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
+
+@Configuration
+@EnableWebSecurity
+@EnableMethodSecurity   // Enables @PreAuthorize for ABAC / ownership checks
+public class SecurityConfig {
+
+    @Value("${spring.security.oauth2.resourceserver.jwt.issuer-uri}")
+    private String issuerUri;
+
+    @Value("${security.jwt.expected-audience}")
+    private String expectedAudience;
+
+    @Bean
+    SecurityFilterChain securityFilterChain(HttpSecurity http) throws Exception {
+        return http
+            // Stateless Bearer JWT API — immune to classic cookie CSRF
+            .csrf(csrf -&gt; csrf.disable())
+            .cors(cors -&gt; cors.configurationSource(corsConfigurationSource()))
+            .sessionManagement(sm -&gt; sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(auth -&gt; auth
+                .requestMatchers("/actuator/health/**").permitAll()
+                .requestMatchers(HttpMethod.GET, "/api/v1/orders/**")
+                    .hasAnyRole("USER", "ADMIN")
+                .requestMatchers(HttpMethod.DELETE, "/api/v1/orders/**")
+                    .hasRole("ADMIN")
+                .anyRequest().authenticated()
+            )
+            .oauth2ResourceServer(oauth2 -&gt; oauth2
+                .jwt(jwt -&gt; jwt
+                    .decoder(jwtDecoder())
+                    .jwtAuthenticationConverter(jwtAuthenticationConverter())
+                )
+            )
+            .build();
+    }
+
+    @Bean
+    JwtDecoder jwtDecoder() {
+        NimbusJwtDecoder decoder = NimbusJwtDecoder.withIssuerLocation(issuerUri).build();
+        OAuth2TokenValidator&lt;Jwt&gt; withIssuer = JwtValidators.createDefaultWithIssuer(issuerUri);
+        // Validate 'aud' claim so tokens issued for another API are rejected
+        OAuth2TokenValidator&lt;Jwt&gt; withAudience = jwt -&gt;
+            jwt.getAudience().contains(expectedAudience)
+                ? OAuth2TokenValidatorResult.success()
+                : OAuth2TokenValidatorResult.failure(
+                    new OAuth2Error("invalid_token", "Missing required audience", null));
+        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator&lt;&gt;(withIssuer, withAudience));
+        return decoder;
+    }
+
+    @Bean
+    JwtAuthenticationConverter jwtAuthenticationConverter() {
+        JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
+        converter.setJwtGrantedAuthoritiesConverter(this::extractRoles);
+        return converter;
+    }
+
+    @SuppressWarnings("unchecked")
+    private Collection&lt;GrantedAuthority&gt; extractRoles(Jwt jwt) {
+        Map&lt;String, Object&gt; realmAccess = jwt.getClaim("realm_access");
+        if (realmAccess == null || !(realmAccess.get("roles") instanceof List&lt;?&gt; roles)) {
+            return List.of();
+        }
+        return roles.stream()
+            .filter(String.class::isInstance)
+            .map(role -&gt; (GrantedAuthority) new SimpleGrantedAuthority("ROLE_" + role))
+            .toList();
+    }
+
+    @Bean
+    CorsConfigurationSource corsConfigurationSource() {
+        CorsConfiguration config = new CorsConfiguration();
+        config.setAllowedOrigins(List.of("https://app.ecommerce.example.com"));
+        config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE"));
+        config.setAllowedHeaders(List.of("Authorization", "Content-Type", "X-Trace-Id"));
+        config.setAllowCredentials(false);
+        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
+        source.registerCorsConfiguration("/api/**", config);
+        return source;
+    }
+}</code></pre>
+
+<p><strong>Defeating BOLA/IDOR in the Controller/Service Layer:</strong> Pair the filter chain above with explicit object ownership checks using <code>@PreAuthorize</code> or domain predicates:</p>
+
+<pre class="code-block"><code>@GetMapping("/api/v1/orders/{orderId}")
+@PreAuthorize("hasRole('ADMIN') or @orderAuthz.isOwner(#orderId, authentication.name)")
+public OrderResponse getOrder(@PathVariable UUID orderId) {
+    return orderService.findById(orderId);
+}</code></pre>
+
+<p><strong>Next Step:</strong> Feed security and audit telemetry into unified dashboards and alerts in <a href="#/chapter/microservices/observability-production-ops">Module 14: Observability &amp; Prod Operations</a>.</p>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="security-interview-qas"><span class="level-tag level-3">Interview Check</span> Microservices Security Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">If the API Gateway already validates the JWT, why should downstream microservices re-validate it?</button>
+    <div class="accordion-content">
+      <p>Defense in depth and Zero Trust. If an attacker compromises a Pod inside the cluster or bypasses the Gateway via a misconfigured internal route, trusting unverified headers like <code>X-User-Id</code> allows full impersonation. Re-validating the signed JWT (cached locally via JWKS in microseconds) and checking object-level ownership ensures every service protects itself independently.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why should access tokens be short-lived (5–15 min) rather than valid for 30 days?</button>
+    <div class="accordion-content">
+      <p>Because stateless JWTs are self-contained and verified locally without hitting a database on every request, revoking a stolen 30-day JWT requires building a centralized denylist (re-introducing state and latency). Short 5–15 minute TTLs cap the blast window while rotated, revocable <strong>refresh tokens</strong> preserve a smooth user session.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">What is BOLA (IDOR) and why is it the #1 OWASP API Security vulnerability?</button>
+    <div class="accordion-content">
+      <p><strong>Broken Object Level Authorization</strong> occurs when an authenticated user accesses or modifies another user's resource simply by changing an ID in the URL (e.g., <code>/orders/1042</code> → <code>/orders/1043</code>). Gateways and RBAC checks often miss it because the user <em>is</em> logged in with <code>ROLE_USER</code>; stopping BOLA requires verifying ownership/tenant predicates against the actual database record on every request.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How does mTLS differ from standard TLS?</button>
+    <div class="accordion-content">
+      <p>In standard one-way TLS (like HTTPS in a browser), only the <em>server</em> presents a certificate to prove its identity. In <strong>mutual TLS (mTLS)</strong>, <em>both</em> the client Pod and server Pod present X.509 certificates signed by an internal CA (e.g., Istio/SPIFFE) and verify each other—providing encrypted transport <em>plus</em> cryptographic service-to-service authentication.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why is storing JWTs in browser <code>localStorage</code> discouraged?</button>
+    <div class="accordion-content">
+      <p>Any JavaScript executing on the page—including a single XSS vulnerability or compromised npm package—can read <code>localStorage</code> and exfiltrate the token. Prefer keeping refresh tokens (or the session via a Backend-for-Frontend pattern) in <code>HttpOnly; Secure; SameSite=Strict</code> cookies inaccessible to JavaScript.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="security-quiz"><span class="level-tag level-1">Self-Check</span> Module 13 Quiz</h2>
+
+<div data-quiz-id="p8-security-quiz">
+  <script type="application/json">
+  {
+    "title": "Microservices Security Assessment",
+    "questions": [
+      {
+        "question": "A user authenticated with ROLE_USER modifies the URL from /api/orders/100 to /api/orders/101 and reads another customer's receipt. Which vulnerability is this?",
+        "options": [
+          "Cross-Site Request Forgery (CSRF)",
+          "Broken Object Level Authorization (BOLA / IDOR)",
+          "Server-Side Request Forgery (SSRF)",
+          "DNS Cache Poisoning"
+        ],
+        "correct": 1,
+        "explanation": "BOLA/IDOR occurs when an API verifies authentication and role but fails to check whether the caller actually owns the requested object ID."
+      },
+      {
+        "question": "Why should you never store sensitive secrets (like SSNs or passwords) inside a standard signed JWT (JWS) payload?",
+        "options": [
+          "JWT payloads are limited to 16 bytes",
+          "JWS payloads are only Base64URL-encoded and readable by anyone, not encrypted",
+          "Browsers reject any claim longer than 8 characters",
+          "Spring Security strips all claims automatically"
+        ],
+        "correct": 1,
+        "explanation": "Standard JWT signatures guarantee integrity (tamper detection), not confidentiality; anyone holding the token can decode the payload trivially."
+      },
+      {
+        "question": "Which JWT claim ensures a token minted for 'billing-api' cannot be replayed against 'order-api'?",
+        "options": [
+          "iat (issued at)",
+          "jti (JWT ID)",
+          "aud (audience)",
+          "typ (type)"
+        ],
+        "correct": 2,
+        "explanation": "Checking the aud (audience) claim ensures each resource server accepts only tokens explicitly intended for it."
+      },
+      {
+        "question": "Which protocol provides mutual cryptographic authentication between two microservices inside a Kubernetes cluster?",
+        "options": [
+          "HTTP Basic Auth over port 80",
+          "mTLS (Mutual TLS) with short-lived workload certificates",
+          "CORS wildcard headers",
+          "Base64 Kubernetes ConfigMaps"
+        ],
+        "correct": 1,
+        "explanation": "mTLS requires both client and server Pods to present valid X.509 certificates during the TLS handshake, encrypting traffic and verifying workload identity."
+      },
+      {
+        "question": "Which combination best protects a cookie-based refresh token or BFF session in a browser?",
+        "options": [
+          "localStorage + Access-Control-Allow-Origin: *",
+          "HttpOnly; Secure; SameSite=Strict cookie + CSRF protection where needed",
+          "URL query parameter ?refresh_token=...",
+          "Hardcoded browser header in main.js"
+        ],
+        "correct": 1,
+        "explanation": "HttpOnly blocks JavaScript/XSS access, Secure restricts transport to HTTPS, and SameSite=Strict helps prevent cross-site request forgery."
+      }
+    ]
+  }
+  </script>
+</div>

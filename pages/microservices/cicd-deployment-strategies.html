@@ -1,0 +1,472 @@
+<!-- Phase 8 Module 12: CI/CD & Deployment Strategies (All 22 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M12: CI/CD &amp; Deployment Strategies — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>CI vs. CD vs. CD:</strong> <strong>CI</strong> = auto-build + test + scan on every commit. <strong>Continuous Delivery</strong> = always releasable (manual prod gate). <strong>Continuous Deployment</strong> = every green commit auto-deploys to production.</li>
+      <li><strong>Test Pyramid:</strong> Fast unit tests (70%) → integration/Testcontainers (20%) → API/contract/E2E tests (10%) → SAST/SCA/container scan (Trivy).</li>
+      <li><strong>Deployment Strategies:</strong> <strong>Rolling</strong> (low extra cost, gradual swap), <strong>Blue-Green</strong> (instant switch &amp; rollback, 2x compute), <strong>Canary</strong> (progressive 1%→10%→50%→100% with SLO gate), <strong>Feature Flags</strong> (decouple <em>deploy</em> from <em>release</em>).</li>
+      <li><strong>DB Migrations (Expand-Contract):</strong> Never run destructive column renames/drops in one release. <strong>Expand</strong> (add nullable col) → <strong>Dual-write/backfill</strong> → <strong>Switch reads</strong> → <strong>Contract</strong> (drop old col in next release).</li>
+      <li><strong>Rollback Rule:</strong> Application rollback takes seconds; <strong>database schema changes must remain backward-compatible</strong> with the previous app version (N-1) so instant rollbacks never crash.</li>
+      <li><strong>Pipeline Security:</strong> Pin action SHAs, use OIDC short-lived cloud tokens (no static AWS keys), sign container images (Cosign), generate SBOMs, and require branch protection + environment approvals.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 12, you will be able to:</p>
+  <ul>
+    <li>Distinguish <strong>Continuous Integration, Continuous Delivery, and Continuous Deployment</strong> and design reproducible build/test/artifact/Docker pipelines.</li>
+    <li>Choose between <strong>Rolling, Blue-Green, Canary, and Feature-Flagged</strong> deployments based on risk, cost, and rollback speed.</li>
+    <li>Execute zero-downtime <strong>Flyway / Liquibase database migrations</strong> using the <strong>Expand-and-Contract</strong> pattern.</li>
+    <li>Author a hardened <strong>GitHub Actions CI/CD YAML</strong> pipeline for a Java 17 Spring Boot microservice (build → test → scan → Docker → Kubernetes deploy) and secure supply-chain secrets.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="interactive-deploy-sim"><span class="level-tag level-1">Interactive Lab</span> Live Deployment Strategy Simulator</h2>
+<p>Compare <strong>Rolling Update</strong>, <strong>Blue-Green</strong>, and <strong>Canary</strong> releases under simulated error spikes—observe how traffic shifting, SLO gates, and instant rollbacks protect user traffic.</p>
+
+<div data-widget="p8-deploy-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-4: CI/CD FUNDAMENTALS -->
+<!-- ====================================================================== -->
+<h2 id="cicd-fundamentals"><span class="level-tag level-1">Topics 1–4</span> What Is CI/CD, CI vs. CD vs. CD, Build Pipelines &amp; Automated Testing</h2>
+
+<h3>1. What Is CI/CD?</h3>
+<p><strong>CI/CD</strong> automates the software delivery path from a developer's <code>git push</code> to running production containers. Without CI/CD, teams batch risky changes into painful monthly "release weekends," rely on manual checklists ("works on my machine"), and spend hours hunting down which commit broke checkout.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🚗 Real-World Analogy — The Automated Car Assembly Line</div>
+  <p>Manual deployment is building a car in a driveway by hand. <strong>CI/CD is a robotic factory line:</strong> every weld (commit) immediately goes through laser inspection (unit &amp; integration tests), crash testing (security scans &amp; contract tests), painting and sealing (immutable Docker image), and a short test track drive (staging/canary) before the keys reach a customer.</p>
+</div>
+
+<h3>2. Continuous Integration vs. Continuous Delivery vs. Continuous Deployment</h3>
+<ul>
+  <li><strong>Continuous Integration (CI):</strong> Developers merge small changes into <code>main</code> daily. Every PR automatically compiles, runs unit/integration tests, checks static analysis, and builds an immutable artifact.</li>
+  <li><strong>Continuous Delivery (CD):</strong> Extends CI by automatically deploying verified artifacts through dev/staging environments and keeping <code>main</code> <em>permanently ready to release</em>. A human clicks <strong>Approve</strong> to release to production.</li>
+  <li><strong>Continuous Deployment (CD):</strong> Removes the manual gate—every commit that passes all automated tests, security scans, and canary SLO checks deploys straight to production automatically.</li>
+</ul>
+
+<h3>3. Build Pipelines &amp; 4. Automated Testing</h3>
+<p>A healthy Spring Boot build pipeline fails fast—running cheap checks first and expensive checks in parallel:</p>
+<ol>
+  <li><strong>Static checks (seconds):</strong> Formatting (Spotless), Checkstyle/PMD, secret scanning (Gitleaks).</li>
+  <li><strong>Unit tests (seconds):</strong> JUnit 5 + Mockito verifying pure domain logic (~70% of suite).</li>
+  <li><strong>Integration tests (1–3 min):</strong> <code>@SpringBootTest</code> + <strong>Testcontainers</strong> spinning real PostgreSQL, Redis, and Kafka containers (~20%).</li>
+  <li><strong>Contract &amp; API tests (1–2 min):</strong> OpenAPI schema validation, Spring Cloud Contract / Pact so a service never silently breaks downstream consumers (~10%).</li>
+  <li><strong>Security &amp; Supply Chain (1 min):</strong> SCA dependency check (OWASP / Trivy) and container image vulnerability scan.</li>
+</ol>
+
+<!-- INLINE SVG: CI/CD PIPELINE + DEPLOYMENT STRATEGIES -->
+<div class="card" style="margin:20px 0; padding:16px; overflow-x:auto;">
+  <svg viewBox="0 0 860 220" width="100%" style="max-width:860px; display:block; margin:0 auto;" role="img" aria-label="CI/CD Pipeline Flow from Commit to Production Canary">
+    <defs>
+      <marker id="cicd-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L9,3 z" fill="var(--accent-primary, #6366f1)"/>
+      </marker>
+    </defs>
+    <!-- Stage 1 -->
+    <rect x="16" y="40" width="118" height="72" rx="10" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-primary, #6366f1)" stroke-width="2"/>
+    <text x="75" y="70" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">1. Git Push / PR</text>
+    <text x="75" y="90" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">Branch rules</text>
+
+    <!-- Stage 2 -->
+    <rect x="158" y="40" width="124" height="72" rx="10" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-primary, #6366f1)" stroke-width="2"/>
+    <text x="220" y="70" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">2. Build &amp; Test</text>
+    <text x="220" y="90" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">JDK 17 + Testcontainers</text>
+
+    <!-- Stage 3 -->
+    <rect x="306" y="40" width="124" height="72" rx="10" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-warning, #f59e0b)" stroke-width="2"/>
+    <text x="368" y="70" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">3. Scan &amp; SBOM</text>
+    <text x="368" y="90" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">Trivy + Cosign</text>
+
+    <!-- Stage 4 -->
+    <rect x="454" y="40" width="124" height="72" rx="10" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-primary, #6366f1)" stroke-width="2"/>
+    <text x="516" y="70" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">4. Push Image</text>
+    <text x="516" y="90" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">GHCR / ECR @sha256</text>
+
+    <!-- Stage 5 -->
+    <rect x="602" y="40" width="114" height="72" rx="10" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-success, #10b981)" stroke-width="2"/>
+    <text x="659" y="70" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">5. Staging</text>
+    <text x="659" y="90" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">Smoke + Flyway</text>
+
+    <!-- Stage 6 -->
+    <rect x="740" y="40" width="104" height="72" rx="10" fill="rgba(16,185,129,0.18)" stroke="var(--accent-success, #10b981)" stroke-width="2"/>
+    <text x="792" y="70" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">6. Prod</text>
+    <text x="792" y="90" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">Canary 5%→100%</text>
+
+    <!-- Arrows -->
+    <line x1="134" y1="76" x2="156" y2="76" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#cicd-arrow)"/>
+    <line x1="282" y1="76" x2="304" y2="76" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#cicd-arrow)"/>
+    <line x1="430" y1="76" x2="452" y2="76" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#cicd-arrow)"/>
+    <line x1="578" y1="76" x2="600" y2="76" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#cicd-arrow)"/>
+    <line x1="716" y1="76" x2="738" y2="76" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#cicd-arrow)"/>
+
+    <!-- Feedback loop -->
+    <path d="M 792 112 L 792 175 L 220 175 L 220 116" fill="none" stroke="var(--accent-warning, #f59e0b)" stroke-width="2" stroke-dasharray="6,4" marker-end="url(#cicd-arrow)"/>
+    <rect x="370" y="158" width="276" height="30" rx="15" fill="var(--bg-card, #0f172a)" stroke="var(--accent-warning, #f59e0b)"/>
+    <text x="508" y="177" text-anchor="middle" font-size="11" font-weight="600" fill="var(--accent-warning, #f59e0b)">SLO Error-Rate Gate → Auto-Rollback</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 5-9: ARTIFACTS, DOCKER, GITHUB ACTIONS & JENKINS -->
+<!-- ====================================================================== -->
+<h2 id="cicd-tooling"><span class="level-tag level-1">Topics 5–9</span> Artifact Management, Docker Pipelines, GitHub Actions, Jenkins &amp; Deployment Pipelines</h2>
+
+<h3>5. Artifact Management &amp; 6. Docker Build Pipelines</h3>
+<p><strong>Golden Rule: Build Once, Promote Everywhere.</strong> Never rebuild a JAR or Docker image separately for staging and production—rebuild drift hides subtle bugs. Store immutable artifacts tagged with the Git commit SHA (<code>order-service:7f3a9c2</code>) and reference them by digest (<code>@sha256:...</code>) in Maven registries (Nexus, Artifactory) and OCI registries (GHCR, AWS ECR, Harbor). Enable BuildKit layer caching so Spring Boot multi-stage Docker builds stay under 45 seconds.</p>
+
+<h3>7. GitHub Actions vs. 8. Jenkins</h3>
+<ul>
+  <li><strong>GitHub Actions:</strong> Cloud-native YAML pipelines stored in <code>.github/workflows/</code>, tight PR/OIDC/Environment integration, massive reusable action marketplace, zero server maintenance. Default choice for modern teams.</li>
+  <li><strong>Jenkins:</strong> Self-hosted, Groovy <code>Jenkinsfile</code> pipelines with unmatched plugin flexibility for complex air-gapped enterprise or hybrid on-prem builds—at the cost of maintaining controllers, agents, plugins, and security patches.</li>
+</ul>
+
+<h3>9. Deployment Pipelines (GitOps vs. Push-Based)</h3>
+<p>A <strong>push-based</strong> pipeline runs <code>kubectl set image</code> or <code>helm upgrade</code> directly from CI into the cluster. A <strong>GitOps pull-based</strong> pipeline (Argo CD / Flux) updates an image tag inside a separate Git config repo; an in-cluster controller detects the commit, syncs Kubernetes state continuously, and self-heals manual drift.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 10-14: DEPLOYMENT STRATEGIES -->
+<!-- ====================================================================== -->
+<h2 id="deployment-strategies"><span class="level-tag level-2">Topics 10–14</span> Blue-Green, Canary, Rolling &amp; Feature Flags</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>How Traffic Moves</th>
+        <th>Compute Cost</th>
+        <th>Rollback Speed</th>
+        <th>Best For</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Rolling Update</strong></td>
+        <td>Gradually replaces old Pods with new Pods</td>
+        <td>Low (1x + surge)</td>
+        <td>Moderate (re-roll)</td>
+        <td>Routine low-risk stateless releases</td>
+      </tr>
+      <tr>
+        <td><strong>Blue-Green</strong></td>
+        <td>Full idle Green stack spun up; LB flips 100% instantly</td>
+        <td>High (2x during deploy)</td>
+        <td>Instant (flip LB back)</td>
+        <td>Major releases needing instant cutover</td>
+      </tr>
+      <tr>
+        <td><strong>Canary</strong></td>
+        <td>1% → 5% → 25% → 50% → 100% gated by error/latency SLOs</td>
+        <td>Low–Medium</td>
+        <td>Instant (set weight 0%)</td>
+        <td>High-traffic checkout, payments, search</td>
+      </tr>
+      <tr>
+        <td><strong>Feature Flags</strong></td>
+        <td>Code ships dark; toggled per user/tenant/percentage at runtime</td>
+        <td>None extra</td>
+        <td>Milliseconds (flip flag)</td>
+        <td>Decoupling <em>deploy</em> from <em>release</em>, A/B tests</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>14. Feature Flags (Dark Launches &amp; Kill Switches)</h3>
+<p><strong>Feature flags</strong> (LaunchDarkly, Unleash, OpenFeature) wrap new behavior behind a runtime toggle: <code>if (flags.isEnabled("new-checkout-v2", userId))</code>. Teams merge incomplete work safely to <code>main</code> (avoiding painful long-lived branches), test in production with 1% of internal staff, and kill a misbehaving feature in milliseconds with zero redeploy. Always set a <em>flag expiration ticket</em> so stale branches are deleted promptly.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 15-18: DB MIGRATIONS, ROLLBACKS & ZERO-DOWNTIME -->
+<!-- ====================================================================== -->
+<h2 id="db-migrations-rollbacks"><span class="level-tag level-2">Topics 15–18</span> Zero-Downtime Database Migrations (Expand-Contract &amp; Flyway), Rollbacks &amp; Release Management</h2>
+
+<h3>15. Database Migrations: Expand-and-Contract (Parallel Change)</h3>
+<p>App deployments can roll back in 5 seconds; destructive SQL statements (<code>DROP COLUMN</code>, <code>ALTER COLUMN RENAME</code>) cannot. During a rolling or canary deploy, <strong>both v1 and v2 app Pods run simultaneously</strong> against the exact same database. Use the four-step <strong>Expand-and-Contract</strong> pattern with <strong>Flyway</strong> or Liquibase:</p>
+<ol>
+  <li><strong>Expand (Release N):</strong> Add the new column as <em>nullable</em> (e.g., <code>full_name</code> alongside <code>name</code>). v1 ignores it; v1 keeps working.</li>
+  <li><strong>Dual-Write &amp; Backfill (Release N+1):</strong> App writes to <em>both</em> old and new columns; run a batched background backfill job for existing rows.</li>
+  <li><strong>Switch Reads (Release N+2):</strong> Update app to read from <code>full_name</code>. Verify error rates and checksums.</li>
+  <li><strong>Contract (Release N+3):</strong> Once zero Pods read <code>name</code>, add <code>NOT NULL</code> if needed and drop the old column.</li>
+</ol>
+
+<pre class="code-block"><code>-- Flyway migration V12__expand_customer_name.sql
+-- Safe for N-1 app Pods running concurrently during rolling/canary deploy
+ALTER TABLE customers
+  ADD COLUMN IF NOT EXISTS full_name VARCHAR(200);
+
+-- Note: For large PostgreSQL tables, create indexes CONCURRENTLY outside a transaction!
+-- V13__idx_customers_full_name.sql (spring.flyway.mixed=true / non-transactional)
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_customers_full_name
+  ON customers (full_name);</code></pre>
+
+<h3>16. Rollback Strategies &amp; 17. Zero-Downtime Checklist</h3>
+<p>True zero-downtime deployment requires five coordinated guarantees: (1) backward-compatible DB schemas, (2) graceful HTTP draining (<code>server.shutdown=graceful</code> + K8s <code>preStop</code> sleep), (3) backward-compatible API/event payloads (additive changes only), (4) readiness probes verified before traffic shifts, and (5) automated rollback triggers on 5xx spike or p99 regression.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 19-22: ENV MGMT, SECURITY, MICROSERVICES CI/CD & YAML -->
+<!-- ====================================================================== -->
+<h2 id="github-actions-yaml"><span class="level-tag level-3">Topics 19–22</span> Deployment Security, Microservices CI/CD &amp; Complete GitHub Actions Pipeline</h2>
+
+<h3>19–21. Environment Management, Deployment Security &amp; Microservices CI/CD</h3>
+<ul>
+  <li><strong>Environment Promotion:</strong> Promote the <em>same</em> signed image digest through <code>dev → staging → prod</code>, changing only environment-specific ConfigMaps and Secrets.</li>
+  <li><strong>Deployment Security:</strong> Never store static AWS access keys in GitHub Secrets—use <strong>OIDC federation</strong> for short-lived 15-minute tokens. Pin third-party GitHub Actions to commit SHAs, enforce least-privilege <code>permissions:</code> blocks, and protect production environments with required reviewers.</li>
+  <li><strong>Microservices CI/CD (Monorepo vs. Polyrepo):</strong> Each microservice must deploy <em>independently</em>! In a monorepo, use path filters (<code>paths: ['services/order-service/**']</code>) so editing <code>order-service</code> only builds, tests, and deploys <code>order-service</code>—never rebuilding all 20 services.</li>
+</ul>
+
+<h3>22. Complete Annotated GitHub Actions YAML (Spring Boot 17 Build → Test → Docker → K8s Deploy)</h3>
+
+<pre class="code-block"><code>name: Order Service CI/CD
+
+on:
+  push:
+    branches: [main]
+    paths: ["services/order-service/**"]
+  pull_request:
+    branches: [main]
+    paths: ["services/order-service/**"]
+
+permissions:
+  contents: read           # Least-privilege default
+
+concurrency:
+  group: order-service-${{ github.ref }}
+  cancel-in-progress: true # Save minutes on rapid PR pushes
+
+env:
+  SERVICE_DIR: services/order-service
+  IMAGE_NAME: ghcr.io/${{ github.repository_owner }}/order-service
+
+jobs:
+  build-and-test:
+    name: Build, Test &amp; Verify (Java 17)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ${{ env.SERVICE_DIR }}
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17 with Maven cache
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+          cache-dependency-path: services/order-service/pom.xml
+
+      - name: Run unit &amp; Testcontainers integration tests
+        run: ./mvnw -B verify
+
+      - name: Upload packaged JAR artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: order-service-jar
+          path: services/order-service/target/*.jar
+          retention-days: 3
+
+  build-scan-push:
+    name: Build, Scan &amp; Push Docker Image
+    needs: build-and-test
+    if: github.event_name == 'push' &amp;&amp; github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write      # Needed for keyless Cosign signing
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image_ref }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download verified JAR
+        uses: actions/download-artifact@v4
+        with:
+          name: order-service-jar
+          path: services/order-service/target
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build &amp; push immutable image (tagged with commit SHA)
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: ${{ env.SERVICE_DIR }}
+          push: true
+          tags: ${{ env.IMAGE_NAME }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Fail pipeline on CRITICAL/HIGH CVEs with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}@${{ steps.build.outputs.digest }}
+          severity: CRITICAL,HIGH
+          exit-code: "1"
+          ignore-unfixed: true
+
+      - name: Export immutable digest reference
+        id: meta
+        run: echo "image_ref=${IMAGE_NAME}@${{ steps.build.outputs.digest }}" &gt;&gt; "$GITHUB_OUTPUT"
+
+  deploy-production:
+    name: Canary Deploy to Kubernetes (Production)
+    needs: build-scan-push
+    runs-on: ubuntu-latest
+    environment:
+      name: production     # Protected by required reviewer &amp; branch policy
+      url: https://api.ecommerce.example.com/api/v1/orders
+    permissions:
+      contents: read
+      id-token: write      # Short-lived OIDC cloud auth (no static keys!)
+    steps:
+      - name: Configure cloud credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Update kubeconfig for EKS cluster
+        run: aws eks update-kubeconfig --name ecommerce-prod --region us-east-1
+
+      - name: Roll out immutable image digest &amp; wait for readiness
+        run: |
+          kubectl set image deployment/order-service \
+            order-service=${{ needs.build-scan-push.outputs.image_ref }} \
+            -n ecommerce-prod
+          kubectl rollout status deployment/order-service \
+            -n ecommerce-prod --timeout=180s
+
+      - name: Auto-rollback on failed rollout
+        if: failure()
+        run: |
+          kubectl rollout undo deployment/order-service -n ecommerce-prod
+          exit 1</code></pre>
+
+<p><strong>Continue Learning:</strong> Combine safe delivery pipelines with zero-trust authentication and mTLS in <a href="#/chapter/microservices/microservices-security">Module 13: Microservices Security</a>, and watch every rollout in real time via <a href="#/chapter/microservices/observability-production-ops">Module 14: Observability &amp; Prod Operations</a>.</p>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="cicd-interview-qas"><span class="level-tag level-3">Interview Check</span> CI/CD &amp; Deployment Strategy Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">What is the difference between Continuous Delivery and Continuous Deployment?</button>
+    <div class="accordion-content">
+      <p>Both automate building, testing, scanning, and staging every commit so <code>main</code> is always releasable. <strong>Continuous Delivery</strong> pauses before production for a manual approval click (common in regulated finance/healthcare). <strong>Continuous Deployment</strong> removes that human gate—every green commit automatically rolls out to production via automated SLO/canary checks.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">When would you choose Canary over Blue-Green deployment?</button>
+    <div class="accordion-content">
+      <p>Use <strong>Canary</strong> for high-traffic services when you want to test real production traffic on a tiny blast radius (1–5% of users) and avoid paying for a full 2x idle Green fleet. Use <strong>Blue-Green</strong> when you need an instantaneous 100% atomic cutover (e.g., incompatible session protocol or strict compliance verification on the full standby environment before flipping DNS/LB).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you rename a database column in production with zero downtime?</button>
+    <div class="accordion-content">
+      <p>Apply the <strong>Expand-and-Contract</strong> pattern across multiple releases: (1) add the new nullable column, (2) update the app to dual-write both columns and backfill historical rows in batches, (3) switch reads to the new column once verified, and (4) drop the old column in a subsequent cleanup release when no running Pod references it.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why should CI/CD pipelines promote container images by SHA digest instead of rebuilding for production?</button>
+    <div class="accordion-content">
+      <p>Rebuilding can silently pull newer OS patches, transitive Maven dependencies, or base image layers—meaning the artifact running in production is <em>not</em> the one tested in staging. Promoting an immutable digest (<code>@sha256:...</code>) guarantees byte-for-byte parity across environments and enables deterministic rollbacks.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do Feature Flags reduce risk compared to long-lived feature branches?</button>
+    <div class="accordion-content">
+      <p>Feature flags let developers integrate small changes into <code>main</code> continuously (avoiding painful merge conflicts) while keeping incomplete features switched off in production. They also decouple <em>deployment</em> (shipping code) from <em>release</em> (exposing behavior to users), enabling instant kill-switches without rolling back an entire release.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="cicd-quiz"><span class="level-tag level-1">Self-Check</span> Module 12 Quiz</h2>
+
+<div data-quiz-id="p8-cicd-quiz">
+  <script type="application/json">
+  {
+    "title": "CI/CD & Deployment Strategies Assessment",
+    "questions": [
+      {
+        "question": "Which deployment strategy shifts 1% → 5% → 25% → 100% of live traffic to the new version while monitoring error-rate SLOs?",
+        "options": [
+          "Big-bang recreate",
+          "Canary deployment",
+          "Cold standby failover",
+          "Offline maintenance window"
+        ],
+        "correct": 1,
+        "explanation": "Canary deployments minimize blast radius by exposing a small fraction of real traffic first and halting or rolling back automatically if SLOs degrade."
+      },
+      {
+        "question": "Why must database schema migrations remain backward-compatible with version N-1 during a rolling deployment?",
+        "options": [
+          "Flyway refuses to execute SQL otherwise",
+          "Both v1 and v2 Pods run concurrently during rollout, and instant app rollback requires v1 to still work",
+          "Docker Compose cannot mount read-only SQL files",
+          "Kubernetes automatically drops tables during rollbacks"
+        ],
+        "correct": 1,
+        "explanation": "During rolling/canary releases and rollbacks, older application Pods share the same database as newer ones; destructive changes cause immediate runtime SQL errors."
+      },
+      {
+        "question": "In GitHub Actions, what is the recommended replacement for storing long-lived static AWS access keys in repository secrets?",
+        "options": [
+          "Hardcoding keys inside application.yml",
+          "OIDC federation issuing short-lived temporary IAM role credentials",
+          "Committing an encrypted .env file to main",
+          "Emailing keys to the build runner at startup"
+        ],
+        "correct": 1,
+        "explanation": "OIDC lets GitHub Actions exchange a short-lived signed token for temporary cloud credentials, eliminating static leaked secrets."
+      },
+      {
+        "question": "What does 'decoupling deployment from release' refer to?",
+        "options": [
+          "Running Maven build twice for safety",
+          "Shipping new code safely behind a feature flag and enabling it for users separately at runtime",
+          "Deploying frontend and backend in different years",
+          "Disabling Kubernetes readiness probes during launch"
+        ],
+        "correct": 1,
+        "explanation": "Feature flags allow engineers to merge and deploy code continuously while controlling user exposure independently—turning rollouts and kill-switches into instant config flips."
+      },
+      {
+        "question": "In a monorepo housing 15 microservices, how do you avoid rebuilding every service on a single-file change?",
+        "options": [
+          "Delete unit tests from the pipeline",
+          "Use CI path filters so only modified services build, test, and deploy",
+          "Merge all microservices back into a single JAR",
+          "Run deployments only once a quarter"
+        ],
+        "correct": 1,
+        "explanation": "Path filters trigger builds exclusively for the microservice directories changed in a commit or PR, keeping independent deployability and fast feedback loops."
+      }
+    ]
+  }
+  </script>
+</div>

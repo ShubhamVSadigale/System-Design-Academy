@@ -1,0 +1,595 @@
+<!-- Phase 7 Distributed Systems — Module 5: Consensus, Raft, Paxos & Leader Election -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(6,182,212,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Consensus, Raft, Paxos &amp; Leader Election — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Consensus Problem:</strong> Get a cluster of <code>N</code> potentially faulty nodes to agree on a <em>single</em> value (or sequence of log entries) while satisfying <strong>Agreement</strong>, <strong>Validity</strong>, <strong>Integrity</strong>, and (when possible) <strong>Termination</strong>.</li>
+      <li><strong>FLP Impossibility (1985):</strong> In a purely <em>asynchronous</em> network with even <em>one</em> unannounced crash failure, no deterministic consensus protocol can guarantee both safety and liveness. Practical systems (Raft, Paxos, ZAB) bypass FLP using <strong>randomized timeouts</strong> and partial synchrony — preserving <em>safety always</em>, and <em>liveness eventually</em>.</li>
+      <li><strong>Leader Election Classics:</strong> <strong>Bully</strong> (highest live ID wins; O(N²) messages on crash) vs <strong>Ring</strong> (token passes around logical ring; O(N) messages). Neither tolerates network partitions safely without a quorum!</li>
+      <li><strong>Quorum Math:</strong> Tolerate <code>f</code> crash failures with <code>N = 2f + 1</code> nodes (e.g. 3 nodes tolerate 1 failure; 5 nodes tolerate 2). Majority quorum size = <code>⌊N/2⌋ + 1</code>. Any two majorities overlap in at least <strong>one</strong> node.</li>
+      <li><strong>Paxos Roles:</strong> <strong>Proposers</strong> propose values, <strong>Acceptors</strong> vote &amp; persist highest promised ballot, <strong>Learners</strong> discover the chosen value. <strong>Multi-Paxos</strong> elects a stable leader to skip Phase 1 (Prepare/Promise) on steady-state writes.</li>
+      <li><strong>Raft Pillars:</strong> (1) <strong>Leader Election</strong> (term, randomized 150–300 ms election timeout, RequestVote), (2) <strong>Log Replication</strong> (AppendEntries, majority commit), (3) <strong>Safety</strong> (Election Restriction: candidate's log must be at least as up-to-date as voter's).</li>
+      <li><strong>Term vs Index:</strong> <code>term</code> is Raft's monotonic logical clock (increments on every election); <code>index</code> is the 1-based slot position in the replicated log. Together, <code>(term, index)</code> uniquely identifies a log entry across the entire cluster.</li>
+      <li><strong>Production Systems:</strong> <strong>etcd</strong> (Raft, Kubernetes control plane), <strong>ZooKeeper</strong> (ZAB — primary-backup atomic broadcast with zxid), <strong>CockroachDB / TiKV / Spanner</strong> (Multi-Raft / Multi-Paxos per shard).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of this chapter, you will be able to:</p>
+  <ul>
+    <li>Define <strong>distributed consensus</strong> formally, explain the <strong>FLP impossibility result</strong> intuitively, and distinguish <em>leader election</em> from full <em>replicated state machine consensus</em>.</li>
+    <li>Trace classical leader election algorithms (<strong>Bully</strong> and <strong>Ring</strong>) and explain why production systems replace them with quorum-backed protocols.</li>
+    <li>Walk through <strong>Single-Decree Paxos</strong> (Proposer, Acceptor, Learner), <strong>Multi-Paxos</strong>, and why <strong>Raft</strong> decomposed consensus for understandability.</li>
+    <li>Explain every <strong>Raft</strong> mechanism: terms, log indices, randomized election timeouts, <code>RequestVote</code>, <code>AppendEntries</code>, leader failure recovery, log matching, and safety properties.</li>
+    <li>Compare <strong>Raft vs Paxos vs ZAB</strong> and explain how <strong>etcd</strong> and <strong>ZooKeeper</strong> power real-world distributed coordination in production.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏛️ Real-World Analogy — A Jury Voting Under Unreliable Postal Mail</div>
+  <p>Imagine five judges sitting in separate cities trying to agree on a single court verdict using postal mail that can be delayed, duplicated, or lost — and any judge might suddenly fall asleep without warning. If a judge waits forever for a slow letter, the verdict stalls; if three judges agree without waiting for the other two, any future majority of three judges will <em>always</em> include at least one judge who already knows the verdict. That overlapping majority (quorum) is the heart of Paxos, Raft, and ZAB.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE RAFT SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="raft-simulator"><span class="level-tag level-1">Interactive Lab</span> 5-Node Raft Consensus Simulator</h2>
+<p>Trigger leader crashes, append client commands, partition nodes, and watch terms, randomized elections, majority quorums, and log replication commit live in the cluster below.</p>
+
+<div data-widget="ds-raft-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: CONSENSUS FUNDAMENTALS & FLP -->
+<!-- ====================================================================== -->
+<h2 id="consensus-fundamentals"><span class="level-tag level-1">Core Theory</span> 1. What Is Consensus, Distributed Agreement &amp; FLP Impossibility</h2>
+
+<p>In a single-machine database, deciding the order of two concurrent transactions is trivial: a mutex or CPU atomic instruction in shared memory acts as the single source of truth. In a distributed system, nodes share no memory and no perfectly synchronized clock. They communicate exclusively through asynchronous network messages that can be delayed, dropped, reordered, or duplicated — and machines can crash or hang at any instant.</p>
+
+<p><strong>Distributed consensus</strong> is the fundamental problem of getting a group of <code>N</code> independent processes (some of which may crash or become unreachable) to agree on a <strong>single value</strong> — or, in practical infrastructure, an ordered <strong>sequence of values</strong> (a replicated log). A correct consensus algorithm satisfies four properties:</p>
+
+<ul>
+  <li><strong>Agreement:</strong> No two non-faulty nodes ever decide on different values. (Safety — nothing bad ever happens.)</li>
+  <li><strong>Validity:</strong> The decided value must have been proposed by one of the nodes (a protocol cannot trivially hardcode "always pick 42").</li>
+  <li><strong>Integrity:</strong> Each node decides at most once and never changes its mind after committing.</li>
+  <li><strong>Termination:</strong> Every non-faulty node eventually decides a value. (Liveness — something good eventually happens.)</li>
+</ul>
+
+<p>When we extend single-value agreement to an append-only log, we obtain <strong>Replicated State Machine (RSM) consensus</strong> (also called <em>distributed agreement</em> over a log). If every replica starts in the same initial state and applies the exact same sequence of deterministic commands in the exact same order, every replica arrives at the exact same state — even if a minority of servers die permanently.</p>
+
+<h3>Why Consensus Is So Difficult: FLP Impossibility Intuition</h3>
+<p>In 1985, Fischer, Lynch, and Paterson proved the famous <strong>FLP Impossibility Result</strong>: <em>in a purely asynchronous network (no upper bound on message delivery delay), no deterministic consensus protocol can guarantee Termination (liveness) if even a single node is allowed to fail by crashing.</em></p>
+
+<p>The intuition is devastatingly simple: from outside the network, a <strong>crashed node</strong> is completely indistinguishable from a <strong>very slow node</strong> whose message is merely delayed. If a protocol waits for the missing node to guarantee agreement, it blocks forever when that node has actually crashed. If it moves on without waiting, an adversary delaying messages at the worst possible moment can trap the system oscillating between two undecided configurations forever.</p>
+
+<div class="callout callout-info">
+  <div class="callout-title">💡 How Production Systems Sidestep FLP</div>
+  <p>Production systems like Raft, Paxos, and ZAB never claim to "violate" FLP. Instead, they relax two assumptions of the FLP model: (1) they assume <strong>partial synchrony</strong> — networks are occasionally slow during partitions, but eventually deliver messages within some bounded time; and (2) they inject <strong>randomness</strong> (randomized election timeouts) to break symmetry. The result is an ironclad engineering guarantee: <strong>Safety (no split-brain, no divergent commits) is preserved under all asynchronous conditions</strong>, and <strong>Liveness (progress) is restored as soon as the network stabilizes</strong>.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: LEADER ELECTION & CLASSICAL ALGORITHMS -->
+<!-- ====================================================================== -->
+<h2 id="leader-election"><span class="level-tag level-2">Coordination</span> 2. Leader Election, Bully &amp; Ring Algorithms</h2>
+
+<p>Many distributed tasks become vastly simpler when a single node is temporarily designated as the <strong>leader</strong> (coordinator): serializing writes, scheduling cron jobs, running database compaction, or orchestrating distributed locks. <strong>Leader election</strong> is the process by which a cluster selects one active node as coordinator and agrees on its identity — replacing it when the current leader crashes.</p>
+
+<h3>Consensus vs. Leader Election</h3>
+<p>Learners often confuse leader election with consensus because Raft and Multi-Paxos both elect leaders. They are closely related, yet distinct:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Pure Leader Election</th>
+        <th>Full Consensus (Paxos / Raft / ZAB)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Goal</strong></td>
+        <td>Pick one alive node as coordinator (unique ID / role).</td>
+        <td>Agree on an ordered, durable sequence of state transitions across a quorum.</td>
+      </tr>
+      <tr>
+        <td><strong>Data durability</strong></td>
+        <td>Does not by itself guarantee committed writes survive failover.</td>
+        <td>Guarantees every committed log entry survives up to <code>f</code> failures (<code>N = 2f + 1</code>).</td>
+      </tr>
+      <tr>
+        <td><strong>Partition safety</strong></td>
+        <td>Naive algorithms (Bully/Ring) can elect <em>two leaders</em> during a network split!</td>
+        <td>Majority quorum guarantees at most one leader can commit in any term/ballot.</td>
+      </tr>
+      <tr>
+        <td><strong>Typical use</strong></td>
+        <td>Soft-state coordination (best-effort job scheduler, cache warmer).</td>
+        <td>Source-of-truth metadata, distributed locks, replicated KV stores (etcd, ZooKeeper).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Classical Leader Election Algorithms</h3>
+<p>Before quorum consensus became ubiquitous, distributed systems textbooks introduced two foundational leader election algorithms. Understanding them clarifies <em>why</em> modern systems demand epochs/terms and majority quorums.</p>
+
+<ul>
+  <li><strong>Bully Algorithm:</strong> Every node has a unique numeric ID, and the <em>highest-ID live node</em> always wins ("bullies" lower-ID nodes into accepting it). When node <code>i</code> detects the leader has failed, it sends an <code>ELECTION</code> message to all nodes with ID <code>&gt; i</code>. If no higher node responds within a timeout, node <code>i</code> declares itself leader and broadcasts <code>COORDINATOR</code>. If a higher node replies <code>OK</code>, node <code>i</code> backs off and lets the higher node take over.
+    <ul>
+      <li><em>Complexity:</em> Best case <code>O(N)</code> when the second-highest node starts the election; worst case <code>O(N²)</code> when the lowest-ID node triggers a cascade.</li>
+      <li><em>Weakness:</em> If a flapping high-ID node keeps restarting, it triggers repeated election storms. Under a network partition, both sides elect their own highest-ID node (split-brain).</li>
+    </ul>
+  </li>
+  <li><strong>Ring Election Algorithm:</strong> Nodes are arranged in a logical ring where each node knows only its clockwise successor (skipping dead nodes). When a node notices the leader is dead, it creates an <code>ELECTION</code> message containing its own ID and forwards it clockwise. Each node appends its ID and passes it along. When the message returns to the initiator, the node with the <strong>highest ID in the list</strong> is selected, and a <code>COORDINATOR</code> message circulates the ring to announce the winner.
+    <ul>
+      <li><em>Complexity:</em> Deterministic <code>O(N)</code> messages per election (up to <code>2N</code> for both passes).</li>
+      <li><em>Weakness:</em> Higher election latency than Bully (sequential hop-by-hop traversal), fragile against concurrent node failures, and still vulnerable to split-brain without quorum checks.</li>
+    </ul>
+  </li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: PAXOS & MULTI-PAXOS -->
+<!-- ====================================================================== -->
+<h2 id="paxos"><span class="level-tag level-2">Protocols</span> 3. Paxos, Roles &amp; Multi-Paxos</h2>
+
+<p>Published by Leslie Lamport in 1989 (and formalized as <em>Paxos Made Simple</em> in 2001), <strong>Single-Decree Paxos</strong> is the foundational fault-tolerant consensus protocol. Its core insight is that you never need every node to agree — you only need a <strong>majority quorum</strong>, combined with strictly increasing <strong>proposal (ballot) numbers</strong> so newer proposers always discover and respect any value that might already have been chosen.</p>
+
+<h3>Paxos Roles and Terminology</h3>
+<ul>
+  <li><strong>Proposer:</strong> Advocates a client's proposed value <code>v</code> using a globally unique, monotonically increasing ballot number <code>n</code> (e.g., <code>(sequence, nodeId)</code>).</li>
+  <li><strong>Acceptor:</strong> The fault-tolerant voting memory of the cluster. Each acceptor persists two fields on durable storage: <code>n_promised</code> (highest ballot number it promised to ignore older ballots for) and <code>(n_accepted, v_accepted)</code> (the highest-ballot value it has actually accepted).</li>
+  <li><strong>Learner:</strong> Discovers which value has been chosen once a majority of Acceptors accept the same proposal, and executes it on the state machine. (In practice, every server usually plays all three roles simultaneously.)</li>
+</ul>
+
+<h3>Two Phases of Single-Decree Paxos</h3>
+<ol>
+  <li><strong>Phase 1 — Prepare / Promise:</strong> A Proposer picks a fresh ballot number <code>n</code> higher than any it has seen and broadcasts <code>Prepare(n)</code> to a quorum of Acceptors. Each Acceptor checks: if <code>n &gt; n_promised</code>, it persists <code>n_promised = n</code> and replies <code>Promise(n, n_accepted, v_accepted)</code>, promising never to accept any ballot lower than <code>n</code>.</li>
+  <li><strong>Phase 2 — Accept / Accepted:</strong> Once the Proposer receives Promises from a majority, it inspects the returned values. If <em>any</em> Acceptor already accepted a value, the Proposer <strong>must adopt the value associated with the highest <code>n_accepted</code></strong> (this rule guarantees Safety!). Only if no Acceptor reported a prior value may the Proposer propose its own value <code>v</code>. It then sends <code>Accept(n, v)</code>. Acceptors accept it unless they have since promised a ballot <code>&gt; n</code>. Once a majority replies <code>Accepted</code>, value <code>v</code> is <strong>chosen</strong> and Learners are notified.</li>
+</ol>
+
+<h3>Inline Diagram: Single-Decree Paxos Message Flow</h3>
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 760 280" width="100%" style="max-width:760px; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="paxos-arrow-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="paxos-arrow-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-emerald)"/>
+      </marker>
+      <marker id="paxos-arrow-pur" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-purple)"/>
+      </marker>
+    </defs>
+    <!-- Lifelines -->
+    <rect x="65" y="18" width="120" height="36" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="125" y="41" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Proposer</text>
+    <line x1="125" y1="54" x2="125" y2="262" stroke="var(--border-strong)" stroke-dasharray="4,4"/>
+
+    <rect x="295" y="18" width="170" height="36" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="380" y="41" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Acceptors (Quorum)</text>
+    <line x1="380" y1="54" x2="380" y2="262" stroke="var(--border-strong)" stroke-dasharray="4,4"/>
+
+    <rect x="575" y="18" width="120" height="36" rx="8" fill="none" stroke="var(--accent-purple)" stroke-width="2"/>
+    <text x="635" y="41" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Learner</text>
+    <line x1="635" y1="54" x2="635" y2="262" stroke="var(--border-strong)" stroke-dasharray="4,4"/>
+
+    <!-- Phase 1 -->
+    <rect x="18" y="72" width="76" height="22" rx="4" fill="var(--accent-cyan)" fill-opacity="0.18"/>
+    <text x="56" y="87" text-anchor="middle" fill="var(--accent-cyan)" font-size="11" font-weight="700">PHASE 1</text>
+    <line x1="125" y1="88" x2="374" y2="100" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#paxos-arrow-cyan)"/>
+    <text x="252" y="84" text-anchor="middle" fill="var(--text-primary)" font-size="12">Prepare(ballot = n)</text>
+
+    <line x1="380" y1="128" x2="131" y2="140" stroke="var(--accent-emerald)" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#paxos-arrow-em)"/>
+    <text x="255" y="124" text-anchor="middle" fill="var(--text-muted)" font-size="11">Promise(n, lastN, lastVal)</text>
+
+    <!-- Phase 2 -->
+    <rect x="18" y="168" width="76" height="22" rx="4" fill="var(--accent-purple)" fill-opacity="0.18"/>
+    <text x="56" y="183" text-anchor="middle" fill="var(--accent-purple)" font-size="11" font-weight="700">PHASE 2</text>
+    <line x1="125" y1="184" x2="374" y2="196" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#paxos-arrow-cyan)"/>
+    <text x="252" y="179" text-anchor="middle" fill="var(--text-primary)" font-size="12">Accept(n, chosenOrOwnVal)</text>
+
+    <line x1="380" y1="224" x2="131" y2="236" stroke="var(--accent-emerald)" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#paxos-arrow-em)"/>
+    <text x="255" y="220" text-anchor="middle" fill="var(--text-muted)" font-size="11">Accepted(n, val)</text>
+
+    <line x1="380" y1="234" x2="629" y2="246" stroke="var(--accent-purple)" stroke-width="2" marker-end="url(#paxos-arrow-pur)"/>
+    <text x="508" y="229" text-anchor="middle" fill="var(--text-primary)" font-size="11">Commit / Learn(val)</text>
+  </svg>
+</div>
+
+<h3>Multi-Paxos: Skipping Phase 1 for Throughput</h3>
+<p>Single-Decree Paxos agrees on <em>one</em> value in <strong>2 network round-trips (RTTs)</strong>. If a database had to run both phases for every single SQL write, throughput would collapse and two competing proposers could trigger a <strong>dueling proposers livelock</strong> (each continually preempting the other's ballot).</p>
+
+<p><strong>Multi-Paxos</strong> solves both issues by electing a <strong>distinguished Proposer (leader)</strong> that runs Phase 1 (<code>Prepare</code>) <em>once</em> for an entire infinite sequence of log slots. As long as the leader stays healthy, every client write requires only <strong>Phase 2 (1 RTT)</strong>: send <code>Accept(ballot, slot, command)</code> to Acceptors, wait for a majority <code>Accepted</code>, and commit. Phase 1 is only re-run when a new leader takes over after a failure.</p>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: RAFT CONSENSUS ALGORITHM -->
+<!-- ====================================================================== -->
+<h2 id="raft-architecture"><span class="level-tag level-3">Deep Dive</span> 4. Raft Architecture, Terms, Indices &amp; Leader Election</h2>
+
+<p>In 2014, Diego Ongaro and John Ousterhout created <strong>Raft</strong> with an explicit engineering goal: <em>understandability without sacrificing fault tolerance or performance</em>. While Multi-Paxos leaves leader election, log compaction, and membership changes as loosely specified extensions, Raft cleanly decomposes consensus into three orthogonal subproblems:</p>
+
+<ol>
+  <li><strong>Leader Election:</strong> Exactly one leader is chosen per term, and a new leader is elected when the existing leader crashes or stops heartbeating.</li>
+  <li><strong>Log Replication:</strong> All writes flow through the leader, which appends entries to its log and replicates them to followers via <code>AppendEntries</code> RPCs.</li>
+  <li><strong>Safety:</strong> Guarantees that if any server applies log entry <code>(term, index)</code> to its state machine, no other server will ever apply a different command at the same index.</li>
+</ol>
+
+<h3>Raft State Machine &amp; Node States</h3>
+<p>Every server in a Raft cluster is in one of exactly three states at any moment:</p>
+<ul>
+  <li><strong>Follower (passive):</strong> Responds to RPCs from leaders and candidates. Does not initiate requests. If it hears no valid heartbeat before its randomized <strong>election timeout</strong> expires (typically <code>150–300 ms</code>), it promotes itself to Candidate.</li>
+  <li><strong>Candidate (transitional):</strong> Increments <code>currentTerm</code>, votes for itself, resets its election timeout, and sends <code>RequestVote</code> RPCs to all peers. It becomes Leader upon winning a majority, steps down to Follower if it discovers a valid leader with <code>term &gt;= currentTerm</code>, or starts a new term if the election times out (split vote).</li>
+  <li><strong>Leader (active):</strong> Handles <em>all</em> client writes (followers redirect clients to the leader) and sends periodic empty <code>AppendEntries</code> heartbeats (e.g., every <code>50 ms</code>) to preserve authority and prevent unnecessary elections.</li>
+</ul>
+
+<h3>Inline Diagram: Raft State Transitions &amp; Replicated Log</h3>
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 760 250" width="100%" style="max-width:760px; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="raft-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--text-primary)"/>
+      </marker>
+    </defs>
+    <!-- States -->
+    <rect x="45" y="75" width="150" height="58" rx="12" fill="none" stroke="var(--accent-cyan)" stroke-width="2.5"/>
+    <text x="120" y="102" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Follower</text>
+    <text x="120" y="120" text-anchor="middle" fill="var(--text-muted)" font-size="10">passive · listens</text>
+
+    <rect x="305" y="75" width="150" height="58" rx="12" fill="none" stroke="var(--accent-amber)" stroke-width="2.5"/>
+    <text x="380" y="102" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Candidate</text>
+    <text x="380" y="120" text-anchor="middle" fill="var(--text-muted)" font-size="10">term++ · RequestVote</text>
+
+    <rect x="565" y="75" width="150" height="58" rx="12" fill="none" stroke="var(--accent-emerald)" stroke-width="2.5"/>
+    <text x="640" y="102" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Leader</text>
+    <text x="640" y="120" text-anchor="middle" fill="var(--text-muted)" font-size="10">writes · heartbeats</text>
+
+    <!-- Arrows -->
+    <line x1="195" y1="95" x2="299" y2="95" stroke="var(--accent-amber)" stroke-width="2" marker-end="url(#raft-arr)"/>
+    <text x="248" y="84" text-anchor="middle" fill="var(--text-muted)" font-size="10">election timeout</text>
+
+    <line x1="455" y1="95" x2="559" y2="95" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#raft-arr)"/>
+    <text x="508" y="84" text-anchor="middle" fill="var(--text-muted)" font-size="10">majority votes</text>
+
+    <!-- Split vote self loop -->
+    <path d="M 355 75 C 355 28, 405 28, 405 70" fill="none" stroke="var(--accent-rose)" stroke-width="1.8" marker-end="url(#raft-arr)"/>
+    <text x="380" y="24" text-anchor="middle" fill="var(--accent-rose)" font-size="10">split vote → timeout (term++)</text>
+
+    <!-- Step down Candidate -> Follower -->
+    <path d="M 320 133 Q 250 170 178 136" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8" stroke-dasharray="4,3" marker-end="url(#raft-arr)"/>
+    <text x="250" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="10">discovers leader / higher term</text>
+
+    <!-- Step down Leader -> Follower -->
+    <path d="M 640 133 Q 380 228 120 138" fill="none" stroke="var(--accent-rose)" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#raft-arr)"/>
+    <text x="380" y="206" text-anchor="middle" fill="var(--accent-rose)" font-size="11">discovers server with higher term → step down immediately</text>
+  </svg>
+</div>
+
+<h3>Raft Term and Index: Two Coordinates That Rule Everything</h3>
+<p>Time in Raft is divided into <strong>terms</strong> of arbitrary length, numbered with monotonically increasing integers (<code>term 1, term 2, ...</code>). Each term begins with an election. If a candidate wins, it acts as leader for the rest of that term; if a split vote occurs, the term ends with no leader and a new term immediately begins. Every RPC carries the sender's term — if a node ever sees a higher term, it immediately updates <code>currentTerm</code> and reverts to Follower.</p>
+
+<p>Inside each node's write-ahead log, entries are assigned a sequential 1-based <strong>log index</strong>. Each entry stores <code>(term, index, command)</code>. Notice that two servers in different failure histories might temporarily have conflicting uncommitted entries at the same index, but the <strong>Log Matching Property</strong> guarantees: <em>if two logs contain an entry with the same index and term, then (a) they store the same command, and (b) their logs are identical in all preceding entries.</em></p>
+
+<!-- ====================================================================== -->
+<!-- SECTION 5: LOG REPLICATION, LEADER FAILURE & SAFETY -->
+<!-- ====================================================================== -->
+<h2 id="raft-replication"><span class="level-tag level-3">Correctness</span> 5. Raft Log Replication, Leader Failure &amp; Safety Properties</h2>
+
+<h3>Log Replication &amp; Commit Lifecycle</h3>
+<ol>
+  <li>A client sends a command (e.g., <code>SET x = 42</code>) to the Leader.</li>
+  <li>The Leader appends <code>(currentTerm, nextIndex, "SET x = 42")</code> to its local durable log.</li>
+  <li>In parallel, the Leader sends <code>AppendEntries</code> RPCs to all Followers containing <code>prevLogIndex</code> and <code>prevLogTerm</code> (the entry immediately preceding the new entries).</li>
+  <li>Each Follower verifies that its log matches <code>(prevLogIndex, prevLogTerm)</code>. If it matches, the Follower appends the new entries (truncating any conflicting uncommitted tail) and replies <code>success = true</code>. If it does <em>not</em> match, it replies <code>false</code>, and the Leader decrements <code>nextIndex</code> for that Follower and retries until a matching prefix is found and overwritten cleanly.</li>
+  <li>Once a <strong>majority of servers</strong> (including the Leader itself) have persisted the entry — and the entry belongs to the Leader's <code>currentTerm</code> — the Leader marks the entry <strong>committed</strong>, applies it to its local state machine, responds to the client, and piggybacks the updated <code>leaderCommit</code> index on future heartbeats so Followers apply it too.</li>
+</ol>
+
+<h3>Raft Leader Failure &amp; Log Consistency Subtlety</h3>
+<p>When a Leader crashes, uncommitted entries sitting only on a minority of nodes are safely discarded when the next Leader overwrites them with its own log. Wait: <em>what stops a node with a stale log from winning an election and overwriting committed entries?</em></p>
+
+<p>Raft's <strong>Election Restriction</strong> prevents this completely. In a <code>RequestVote</code> RPC, a Candidate includes its <code>lastLogTerm</code> and <code>lastLogIndex</code>. A Follower grants its vote <em>only if</em>:</p>
+<ol>
+  <li>The Candidate's <code>term &gt;= follower.currentTerm</code>,</li>
+  <li>The Follower has not already voted for someone else in that term, AND</li>
+  <li>The Candidate's log is <strong>at least as up-to-date</strong> as the Follower's log (higher <code>lastLogTerm</code>, or equal <code>lastLogTerm</code> and <code>lastLogIndex &gt;= follower.lastLogIndex</code>).</li>
+</ol>
+
+<p>Because every committed entry lives on a majority quorum, and any Candidate must also win a majority quorum, the two majorities overlap in at least one node that holds the committed entry — so an out-of-date Candidate can <em>never</em> win an election. Additionally, Raft enforces the <strong>Figure 8 rule</strong>: a Leader never commits entries from a <em>previous</em> term solely by counting replicas; it only commits an entry from its <em>current</em> term, which indirectly commits all earlier entries via Log Matching.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Raft Safety Property</th>
+        <th>Guarantee</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Election Safety</strong></td>
+        <td>At most one Leader can be elected in a given term.</td>
+      </tr>
+      <tr>
+        <td><strong>Leader Append-Only</strong></td>
+        <td>A Leader never overwrites or deletes entries in its own log; it only appends.</td>
+      </tr>
+      <tr>
+        <td><strong>Log Matching</strong></td>
+        <td>Two logs sharing an entry with the same index and term are identical up to that index.</td>
+      </tr>
+      <tr>
+        <td><strong>Leader Completeness</strong></td>
+        <td>If a log entry is committed in a term, it is present in the logs of all Leaders for higher terms.</td>
+      </tr>
+      <tr>
+        <td><strong>State Machine Safety</strong></td>
+        <td>If a server applies log entry <code>(index, cmd)</code>, no other server ever applies a different command at <code>index</code>.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Java 17 Implementation Sketch: Raft Term &amp; Vote-Eligibility Logic</h3>
+<p>The clean, thread-safe Java 17 class below captures the exact core state transitions for handling a Raft <code>RequestVote</code> RPC — term progression, single vote per term, and the Election Restriction up-to-date check.</p>
+
+<pre class="code-block"><code class="language-java">import java.util.List;
+
+public final class RaftVoteEngine {
+
+    public record LogEntry(long term, long index, String command) {}
+
+    public record RequestVoteArgs(
+            long term,
+            String candidateId,
+            long lastLogIndex,
+            long lastLogTerm
+    ) {}
+
+    public record RequestVoteReply(long term, boolean voteGranted) {}
+
+    private long currentTerm = 0;
+    private String votedFor = null;
+    private final List&lt;LogEntry&gt; log;
+
+    public RaftVoteEngine(List&lt;LogEntry&gt; log) {
+        this.log = log;
+    }
+
+    public synchronized RequestVoteReply handleRequestVote(RequestVoteArgs req) {
+        // Rule 1: Reject stale candidates immediately.
+        if (req.term() &lt; currentTerm) {
+            return new RequestVoteReply(currentTerm, false);
+        }
+
+        // Rule 2: Seeing a higher term forces step-down &amp; resets vote.
+        if (req.term() &gt; currentTerm) {
+            currentTerm = req.term();
+            votedFor = null;
+        }
+
+        boolean canVote = (votedFor == null || votedFor.equals(req.candidateId()));
+        boolean candidateUpToDate = isAtLeastAsUpToDate(
+                req.lastLogTerm(), req.lastLogIndex()
+        );
+
+        if (canVote &amp;&amp; candidateUpToDate) {
+            votedFor = req.candidateId();
+            return new RequestVoteReply(currentTerm, true);
+        }
+
+        return new RequestVoteReply(currentTerm, false);
+    }
+
+    private boolean isAtLeastAsUpToDate(long candLastTerm, long candLastIndex) {
+        long myLastTerm = log.isEmpty() ? 0 : log.get(log.size() - 1).term();
+        long myLastIndex = log.isEmpty() ? 0 : log.get(log.size() - 1).index();
+
+        if (candLastTerm != myLastTerm) {
+            return candLastTerm &gt; myLastTerm;
+        }
+        return candLastIndex &gt;= myLastIndex;
+    }
+}</code></pre>
+
+<!-- ====================================================================== -->
+<!-- SECTION 6: RAFT VS PAXOS, ETCD, ZOOKEEPER & PRODUCTION -->
+<!-- ====================================================================== -->
+<h2 id="raft-vs-paxos-prod"><span class="level-tag level-3">Production</span> 6. Raft vs Paxos, etcd, ZooKeeper (ZAB) &amp; Real-World Coordination</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Feature</th>
+        <th>Multi-Paxos</th>
+        <th>Raft</th>
+        <th>ZAB (ZooKeeper Atomic Broadcast)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Primary design goal</strong></td>
+        <td>Minimal theoretical constraints &amp; optimal flexibility.</td>
+        <td>Decomposed clarity &amp; straightforward implementation.</td>
+        <td>High-throughput primary-backup FIFO atomic broadcast.</td>
+      </tr>
+      <tr>
+        <td><strong>Log ordering / holes</strong></td>
+        <td>Allows out-of-order commits &amp; temporary log holes.</td>
+        <td>Strictly contiguous in-order log (no holes).</td>
+        <td>Strictly ordered 64-bit <code>zxid = (epoch, counter)</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>Leader election rule</strong></td>
+        <td>Any node can propose; catches up missing slots after winning.</td>
+        <td>Only a node with an at-least-as-up-to-date log may win.</td>
+        <td>Elects the node with the highest <code>(epoch, zxid)</code>; syncs followers before serving.</td>
+      </tr>
+      <tr>
+        <td><strong>Representative systems</strong></td>
+        <td>Google Chubby, Spanner, Azure Cosmos DB, Cassandra LWT.</td>
+        <td>etcd (Kubernetes), CockroachDB, TiKV, Consul, HashiCorp Nomad.</td>
+        <td>Apache ZooKeeper (used historically by Kafka, HBase, Hadoop).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Consensus in etcd</h3>
+<p><strong>etcd</strong> is the strongly consistent distributed key-value store backing every Kubernetes cluster. All cluster state (Pods, Services, ConfigMaps, Secrets, leader leases) lives in etcd, replicated via a mature Go Raft library. Reads can be served with <strong>Linearizable Read</strong> (ReadIndex protocol: leader confirms it still holds majority authority before returning without writing a log entry) or <strong>Serializable Read</strong> (local read, faster but potentially stale). etcd also supports <strong>MVCC (Multi-Version Concurrency Control)</strong> revisions and prefix <strong>Watches</strong>, enabling Kubernetes controllers to react instantaneously to state changes without polling.</p>
+
+<h3>Consensus in ZooKeeper (ZAB)</h3>
+<p><strong>Apache ZooKeeper</strong> uses <strong>ZAB (ZooKeeper Atomic Broadcast)</strong>, developed independently of Raft to provide a primary-backup protocol optimized for metadata coordination. Every write is stamped with a 64-bit transaction ID called <code>zxid</code>: the upper 32 bits store the <strong>epoch</strong> (analogous to Raft's term) and the lower 32 bits store a monotonic <strong>counter</strong>. While writes always go through the Leader in strict two-phase broadcast (<code>PROPOSAL → ACK → COMMIT</code>), reads can be served directly from Followers for high read throughput — meaning reads are sequentially consistent unless the client explicitly calls <code>sync()</code>.</p>
+
+<h3>Distributed Coordination in Production: Operational Rules of Thumb</h3>
+<ul>
+  <li><strong>Keep consensus clusters small (3 or 5 nodes):</strong> Adding nodes increases write quorum latency and message fan-out without boosting write throughput. To scale reads or data volume, <em>shard</em> into many small Raft groups (Multi-Raft, as in TiKV and CockroachDB) rather than building a 50-node Raft group.</li>
+  <li><strong>Put Raft WAL on dedicated fast NVMe SSDs:</strong> Every commit requires an <code>fsync()</code> on a majority of nodes. Slow disk flushes stall heartbeats and trigger cascading false leader elections.</li>
+  <li><strong>Isolate across failure domains:</strong> Place 3 nodes in 3 different Availability Zones (or 5 nodes across 3 AZs / regions carefully) so a single rack or AZ outage never removes quorum.</li>
+  <li><strong>Never rely on wall-clock timeouts alone for mutual exclusion:</strong> Even after a Raft-backed lock is acquired, a paused client can wake up stale. Pair coordination services with <strong>monotonic fencing tokens</strong> (covered in <a href="#/chapter/distributed-systems/coordination-locking">Module 7: Distributed Coordination &amp; Locking</a>).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&A -->
+<!-- ====================================================================== -->
+<h2 id="interview-qa">Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why do Raft and Paxos deployments almost always use an odd number of nodes (3, 5, 7) instead of an even number (4, 6)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Fault tolerance is <code>f = ⌊(N - 1) / 2⌋</code>. A <strong>3-node</strong> cluster tolerates <code>1</code> failure (quorum = 2). A <strong>4-node</strong> cluster still tolerates only <code>1</code> failure (quorum = 3), while <em>increasing</em> write cost, network traffic, and the chance that a clean 2–2 network split prevents either side from reaching quorum. An even node count adds cost and split-vote risk with zero extra fault tolerance.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does FLP Impossibility affect real-world systems like etcd or ZooKeeper?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>FLP proves that in a <em>strictly asynchronous</em> system with even one crash, no deterministic algorithm guarantees both safety and termination. Real systems bypass it by assuming <strong>partial synchrony</strong> and using <strong>randomized election timeouts</strong>. During chaotic partitions, safety (no split-brain) always holds; once the network settles, a leader is elected with overwhelming probability and progress resumes.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. In Raft, what prevents an old, partitioned Leader from accepting stale writes or committing conflicting data?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The isolated old Leader cannot reach a <strong>majority quorum</strong>, so any write it appends remains uncommitted and times out. Meanwhile, the majority partition elects a new Leader with a strictly higher <code>term</code>. When the network heals, the old Leader receives an RPC with the higher term, immediately steps down to Follower, and overwrites its uncommitted tail with the new Leader's log.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why does Raft forbid a Leader from committing an entry from a previous term purely by counting replicas?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>This is Raft's famous <em>Figure 8</em> edge case: a Leader in term 4 can replicate an entry from term 2 to a majority, then crash before committing any term-4 entry — allowing another candidate with a higher-term entry (term 3) to win and overwrite that term-2 entry. By only explicitly committing entries from its <strong>current term</strong>, the Leader guarantees that no future Leader can overwrite either that entry or any earlier entry preceding it.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. What is the key architectural difference between Raft and ZAB when serving reads?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>By default, Raft serves linearizable reads through the <strong>Leader</strong> (via ReadIndex or leader lease) so clients always see the latest committed state. ZooKeeper (ZAB) allows clients to read directly from <strong>Followers</strong> for massive read scalability, providing sequential consistency — meaning a follower can return slightly stale data unless the client issues an explicit <code>sync()</code> barrier first.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-consensus-leader-election">
+  <script type="application/json">
+    {
+      "title": "Consensus, Raft, Paxos & Leader Election",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A 5-node Raft cluster loses 2 nodes during a rack failure. Can it still elect a new leader and commit writes?",
+          "options": [
+            "No, because fewer than 4 nodes remain.",
+            "Yes, because 3 nodes form a majority quorum (⌊5/2⌋ + 1 = 3).",
+            "Only reads are allowed until all 5 nodes recover.",
+            "No, because Raft requires all odd-numbered nodes to be online."
+          ],
+          "answer": 1,
+          "explanation": "A 5-node cluster has a quorum of 3 and tolerates up to f = 2 simultaneous crash failures."
+        },
+        {
+          "type": "MCQ",
+          "question": "In Single-Decree Paxos Phase 2 (Accept), if a Proposer receives Promises containing previously accepted values from Acceptors, which value MUST it propose?",
+          "options": [
+            "Always its own newly requested client value.",
+            "The value with the lowest ballot number.",
+            "The value associated with the highest accepted ballot number.",
+            "A random value chosen among the Promises."
+          ],
+          "answer": 2,
+          "explanation": "Adopting the value from the highest accepted ballot number guarantees that any value already chosen by a previous majority quorum is preserved."
+        },
+        {
+          "type": "MCQ",
+          "question": "What mechanism does Raft use to minimize split votes during leader elections?",
+          "options": [
+            "A deterministic ring token passed clockwise.",
+            "Randomized election timeouts (e.g. 150–300 ms).",
+            "Always choosing the server with the highest IP address.",
+            "Running NTP clock synchronization before every vote."
+          ],
+          "answer": 1,
+          "explanation": "Randomized election timeouts ensure one Follower typically times out first, gathers votes, and establishes authority before peers start competing elections."
+        },
+        {
+          "type": "True / False",
+          "question": "The Bully algorithm prevents split-brain during a symmetric network partition because the node with the highest ID always wins.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! During a partition, both sides elect their own highest reachable ID as leader because Bully lacks a majority quorum check."
+        },
+        {
+          "type": "Scenario",
+          "question": "In Raft, Follower B has lastLog = (term: 3, index: 10). Candidate A asks for a vote with term: 4 and lastLog = (term: 2, index: 15). Should Follower B grant its vote?",
+          "options": [
+            "Yes, because Candidate A has a longer log (index 15 > 10).",
+            "Yes, because Candidate A has a higher request term (4 > 3).",
+            "No, because Follower B's lastLogTerm (3) is strictly higher than Candidate A's lastLogTerm (2).",
+            "Only if no other candidate replies within 50 ms."
+          ],
+          "answer": 2,
+          "explanation": "Raft compares lastLogTerm first, and only uses lastLogIndex to break ties. Since 3 > 2, Candidate A's log is NOT at least as up-to-date."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SUMMARY & NAVIGATION -->
+<!-- ====================================================================== -->
+<h2 id="summary">Key Takeaways &amp; Next Chapter</h2>
+<div class="card">
+  <ul>
+    <li><strong>Safety first:</strong> FLP tells us async consensus cannot guarantee deterministic termination under failures; Paxos, Raft, and ZAB always protect safety via majority quorums and recover liveness with randomized timeouts and partial synchrony.</li>
+    <li><strong>Raft clarity:</strong> Terms act as logical epochs, <code>(term, index)</code> uniquely identifies entries, randomized timeouts avoid split votes, and Election Restriction guarantees committed entries survive every failover.</li>
+    <li><strong>Production discipline:</strong> Use 3- or 5-node Raft/ZAB groups for metadata &amp; coordination (etcd, ZooKeeper), shard into Multi-Raft groups for scale, and back WALs with fast NVMe SSDs.</li>
+    <li><strong>Previous Module:</strong> <a href="#/chapter/distributed-systems/partitioning-sharding-hashing">← Module 4: Partitioning, Sharding &amp; Consistent Hashing</a></li>
+    <li><strong>Next Module →</strong> <a href="#/chapter/distributed-systems/distributed-transactions">Module 6: Distributed Transactions, 2PC, Saga, Outbox &amp; Idempotency</a></li>
+  </ul>
+</div>

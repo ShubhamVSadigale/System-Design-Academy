@@ -1,0 +1,420 @@
+<!-- Phase 7 Case Study: Distributed Key-Value Store (Dynamo-Style) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Distributed Key-Value Store — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Leaderless Quorum:</strong> Replicate every key to <code>N</code> preference-list nodes on a consistent hash ring. Strong overlap holds when <strong><code>R + W &gt; N</code></strong> (e.g., <code>N=3, W=2, R=2</code>), subject to sloppy-quorum &amp; concurrency caveats.</li>
+      <li><strong>CAP / PACELC Profile:</strong> Dynamo/Cassandra-style stores are <strong>AP / PA/EL</strong> by default with <em>tunable consistency</em> per request (<code>ONE</code>, <code>LOCAL_QUORUM</code>, <code>ALL</code>).</li>
+      <li><strong>Availability During Outages:</strong> <strong>Sloppy Quorums</strong> + <strong>Hinted Handoff</strong> accept writes on temporary fallback nodes when primary replicas are unreachable, then replay hints once peers recover.</li>
+      <li><strong>Conflict Resolution:</strong> Wall-clock LWW silently drops concurrent writes under NTP skew. Use <strong>Vector Clocks</strong> / Dotted Version Vectors (DVVs) to detect true concurrency and return siblings for app/CRDT resolution.</li>
+      <li><strong>Anti-Entropy &amp; Repair:</strong> Synchronous <strong>Read Repair</strong> fixes stale replicas on the read path; background <strong>Merkle Trees</strong> compare key-range hashes to repair cold divergent keys efficiently.</li>
+      <li><strong>Storage Engine:</strong> Append-only <strong>WAL + LSM-Tree</strong> (MemTable → immutable SSTables + Bloom filters + background compaction) turns random writes into sequential disk I/O.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Explain the complete <strong>Dynamo-style leaderless architecture</strong>: consistent hash rings with virtual nodes, SWIM gossip membership, and tunable quorums (<code>N, R, W</code>).</li>
+    <li>Reason precisely about <strong>when <code>R + W &gt; N</code> still allows stale reads</strong> (sloppy quorums, concurrent writes, coordinator crashes, and read-before-repair).</li>
+    <li>Design background reconciliation using <strong>Merkle trees</strong>, <strong>read repair</strong>, <strong>hinted handoff</strong>, and <strong>vector clocks</strong>.</li>
+    <li>Implement a <strong>Java 17 leaderless quorum coordinator &amp; vector-clock merge engine</strong> illustrating causal dominance vs. sibling conflicts.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 1. PROBLEM STATEMENT -->
+<!-- ====================================================================== -->
+<h2 id="problem-statement">1. Problem Statement</h2>
+<p>Traditional leader-follower databases stall writes during leader elections and create single-node bottlenecks. A <strong>Dynamo-style distributed key-value store</strong> (like Amazon Dynamo, Apache Cassandra, and Riak) eliminates the single leader entirely so any node can coordinate reads and writes—staying writable even across network partitions and multi-node failures.</p>
+<p>The core engineering problem is trading off <strong>write availability</strong>, <strong>tail latency</strong>, and <strong>causal correctness</strong> while keeping replicas eventually converged. Related fundamentals: <a href="#/chapter/distributed-systems/replication-sync">Replication &amp; Data Synchronization</a>, <a href="#/chapter/distributed-systems/partitioning-sharding-hashing">Partitioning &amp; Consistent Hashing</a>, and <a href="#/chapter/distributed-systems/time-ordering-clocks">Time, Ordering &amp; Logical Clocks</a>.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#128218; Real-World Analogy — Three Librarians Sharing a Card Catalog</div>
+  <p>Instead of funneling every update through one Head Librarian, three librarians (<code>N=3</code>) all keep copies of every card. When updating a card, you hand it to any two librarians (<code>W=2</code>). When checking it, you ask any two (<code>R=2</code>)—by the pigeonhole principle, at least one librarian you ask saw the latest update! If one librarian goes home sick, a neighboring librarian holds a sticky note (<strong>hinted handoff</strong>) and slips it back on her desk when she returns. Every night, librarians compare summary checksums of each drawer (<strong>Merkle trees</strong>) to catch any card they missed.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 2. FUNCTIONAL REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="functional-requirements">2. Functional Requirements</h2>
+<ul>
+  <li><strong><code>put(key, value, context)</code>:</strong> Store a value for <code>key</code> along with its opaque causal <code>context</code> (vector clock) and tunable write consistency <code>W</code>.</li>
+  <li><strong><code>get(key)</code>:</strong> Return the latest value(s) plus causal context; if concurrent writes diverged, return all conflicting siblings so the caller or merge policy can reconcile them.</li>
+  <li><strong><code>delete(key, context)</code>:</strong> Write a causal <strong>tombstone</strong> marker (never immediately erase in-place) so deleted keys do not resurrect from offline replicas during anti-entropy.</li>
+  <li><strong>Tunable Quorum:</strong> Allow per-request overrides of <code>W</code> and <code>R</code> (e.g., <code>W=1, R=3</code> for ultra-fast writes vs. <code>W=2, R=2</code> for balanced overlap).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 3. NON-FUNCTIONAL REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="non-functional-requirements">3. Non-Functional Requirements</h2>
+<ul>
+  <li><strong>High Write Availability:</strong> Never reject writes due to a single failed replica or leader election pause ("always-writable" posture).</li>
+  <li><strong>Incremental Horizontal Scalability:</strong> Adding/removing nodes reshuffles only <code>~K/N</code> keys via virtual nodes, with zero cluster downtime.</li>
+  <li><strong>Low Tail Latency:</strong> p99 <code>get</code>/<code>put</code> latency &lt; 15 ms within a region for small payloads (&lt; 4 KB).</li>
+  <li><strong>Zero Single Points of Failure:</strong> Symmetric peer-to-peer nodes; cluster membership spreads via gossip without a central registry.</li>
+  <li><strong>Configurable Durability:</strong> Local WAL fsync options (immediate vs. group commit) plus multi-AZ replica placement across failure domains.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 4. CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="capacity-estimation">4. Capacity Estimation <em>(Illustrative Estimates)</em></h2>
+<p>These <strong>illustrative estimates</strong> ground the storage engine, ring sizing, and repair bandwidth:</p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Illustrative Estimate</th><th>Distributed Systems Implication</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Key Count &amp; Value Size</td><td>10B keys × 1 KB avg ≈ <strong>10 TB logical</strong></td><td>With RF (<code>N=3</code>): <strong>30 TB physical</strong> + ~25% compaction overhead ≈ 38 TB.</td></tr>
+      <tr><td>Cluster Size</td><td>12 storage nodes × ~4 TB NVMe each</td><td>128–256 vnodes/node → 1,536–3,072 ring tokens for smooth load balancing.</td></tr>
+      <tr><td>Throughput</td><td>100K writes/s + 200K reads/s peak</td><td>~8.3K writes/s &amp; ~16.7K reads/s local per node (plus 3× replication fanout).</td></tr>
+      <tr><td>Gossip Traffic</td><td>12–200 nodes, 1 heartbeat/s</td><td>SWIM gossip piggybacks membership in &lt; 2 KB/s per node (negligible).</td></tr>
+      <tr><td>Anti-Entropy Merkle Tree</td><td>Depth-10 tree = 1,024 leaves × 32 B SHA-256</td><td>Only <strong>32 KB</strong> exchanged per key range to pinpoint exact divergent buckets.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 5. HIGH-LEVEL ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="high-level-architecture">5. High-Level Architecture</h2>
+<p>Every node in the ring is identical: it can act as a <strong>coordinator</strong> for any client request, hash the key to determine its <strong>preference list</strong> of <code>N</code> distinct physical nodes (skipping same-AZ duplicates), fan out parallel RPCs, and satisfy the requested <code>W</code> or <code>R</code> quorum.</p>
+
+<svg viewBox="0 0 820 350" style="width:100%;height:auto;display:block;margin:16px 0;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Dynamo-Style Distributed Key-Value Store Architecture">
+  <defs>
+    <marker id="kv-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--border-strong)"/>
+    </marker>
+    <marker id="kv-arrow-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-emerald)"/>
+    </marker>
+  </defs>
+  <rect x="0" y="0" width="820" height="350" rx="12" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1"/>
+
+  <!-- Client -->
+  <rect x="24" y="138" width="110" height="68" rx="8" fill="none" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+  <text x="79" y="166" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Client SDK</text>
+  <text x="79" y="184" text-anchor="middle" fill="var(--text-muted)" font-size="10">get / put (W, R)</text>
+
+  <!-- Coordinator Node -->
+  <rect x="172" y="116" width="160" height="112" rx="8" fill="none" stroke="var(--accent-purple)" stroke-width="1.8"/>
+  <text x="252" y="142" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="600">Coordinator Node</text>
+  <text x="252" y="160" text-anchor="middle" fill="var(--text-muted)" font-size="10">Consistent Hash Ring</text>
+  <text x="252" y="176" text-anchor="middle" fill="var(--text-muted)" font-size="10">Preference List (N=3)</text>
+  <text x="252" y="194" text-anchor="middle" fill="var(--accent-purple)" font-size="9">Vector Clock + Read Repair</text>
+  <text x="252" y="210" text-anchor="middle" fill="var(--text-muted)" font-size="9">SWIM Gossip Membership</text>
+
+  <!-- Hash Ring Replicas -->
+  <circle cx="520" cy="172" r="108" fill="none" stroke="var(--border-strong)" stroke-width="1.5" stroke-dasharray="6 4"/>
+  <text x="520" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="10" font-weight="600">Token Ring</text>
+  <text x="520" y="186" text-anchor="middle" fill="var(--text-muted)" font-size="9">vnodes + Merkle</text>
+
+  <!-- Replica A -->
+  <rect x="462" y="34" width="116" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="520" y="57" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Node A (AZ-1)</text>
+  <text x="520" y="73" text-anchor="middle" fill="var(--accent-emerald)" font-size="9">WAL + LSM (ACK)</text>
+
+  <!-- Replica B -->
+  <rect x="588" y="146" width="116" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="646" y="169" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Node B (AZ-2)</text>
+  <text x="646" y="185" text-anchor="middle" fill="var(--accent-emerald)" font-size="9">WAL + LSM (ACK)</text>
+
+  <!-- Replica C (Down) -->
+  <rect x="462" y="258" width="116" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <text x="520" y="281" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Node C (AZ-3)</text>
+  <text x="520" y="297" text-anchor="middle" fill="var(--accent-rose)" font-size="9">Unreachable</text>
+
+  <!-- Hinted Handoff Fallback -->
+  <rect x="650" y="258" width="146" height="52" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.8"/>
+  <text x="723" y="281" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">Node D (Fallback)</text>
+  <text x="723" y="297" text-anchor="middle" fill="var(--accent-amber)" font-size="9">Hinted Handoff Queue</text>
+
+  <!-- Connections -->
+  <line x1="134" y1="172" x2="170" y2="172" stroke="var(--accent-cyan)" stroke-width="1.7" marker-end="url(#kv-arrow)"/>
+  <line x1="332" y1="140" x2="460" y2="66" stroke="var(--accent-emerald)" stroke-width="1.6" marker-end="url(#kv-arrow-em)"/>
+  <line x1="332" y1="172" x2="586" y2="172" stroke="var(--accent-emerald)" stroke-width="1.6" marker-end="url(#kv-arrow-em)"/>
+  <line x1="332" y1="204" x2="460" y2="278" stroke="var(--accent-rose)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#kv-arrow)"/>
+  <line x1="578" y1="284" x2="648" y2="284" stroke="var(--accent-amber)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#kv-arrow)"/>
+
+  <text x="396" y="88" text-anchor="middle" fill="var(--accent-emerald)" font-size="9">put #1</text>
+  <text x="415" y="164" text-anchor="middle" fill="var(--accent-emerald)" font-size="9">put #2 (W=2 ok)</text>
+  <text x="614" y="274" text-anchor="middle" fill="var(--accent-amber)" font-size="9">hint replay</text>
+  <text x="410" y="335" text-anchor="middle" fill="var(--text-muted)" font-size="10">Quorum W=2 succeeds via Nodes A &amp; B while Node D stores a hint for unavailable Node C</text>
+</svg>
+
+<!-- ====================================================================== -->
+<!-- 6. CORE SERVICES -->
+<!-- ====================================================================== -->
+<h2 id="core-services">6. Core Services (Symmetric Node Subsystems)</h2>
+<ul>
+  <li><strong>Request Coordinator:</strong> Resolves the preference list, attaches/increments the key's vector clock entry for the coordinator node, dispatches parallel RPCs, and collects at least <code>W</code> or <code>R</code> acknowledgments before replying.</li>
+  <li><strong>Gossip &amp; Failure Detector (SWIM):</strong> Periodically pings random peers and gossips membership incarnations + suspicion states (<code>ALIVE</code> → <code>SUSPECT</code> → <code>DEAD</code>). Avoids <code>O(N<sup>2</sup>)</code> all-to-all heartbeat storms.</li>
+  <li><strong>Hinted Handoff Store:</strong> Holds temporary writes destined for an unreachable replica, indexed by target node ID, and replays them in throttled batches once gossip marks the target <code>ALIVE</code> again.</li>
+  <li><strong>Anti-Entropy Daemon:</strong> Periodically exchanges Merkle tree root hashes per token range with replica peers, descending only down mismatched subtrees to stream divergent keys.</li>
+  <li><strong>Local Storage Engine (LSM-Tree):</strong> Handles WAL durability, in-memory MemTable writes, SSTable flushes, per-SSTable Bloom filters, and leveled/size-tiered compaction.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 7. STORAGE DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="storage-design">7. Storage Design (WAL + LSM-Tree)</h2>
+<p>Key-value write workloads are dominated by random updates across millions of keys. B-Trees suffer random disk seeks and write amplification from page splits. An <strong>LSM-Tree</strong> (Log-Structured Merge Tree) converts every write into sequential I/O:</p>
+<ol>
+  <li><strong>Write-Ahead Log (WAL):</strong> Appended sequentially to disk first for crash recovery.</li>
+  <li><strong>MemTable:</strong> Sorted in-memory structure (skip list or red-black tree) absorbing writes at RAM speed.</li>
+  <li><strong>Immutable SSTables:</strong> When the MemTable crosses a threshold (e.g., 64 MB), it flushes sequentially to disk as a sorted immutable file paired with a sparse index and a <strong>Bloom filter</strong>.</li>
+  <li><strong>Compaction &amp; Tombstones:</strong> Background threads merge overlapping SSTables, keep only the newest causal version(s), and physically drop tombstones only after a <code>gc_grace_seconds</code> window (e.g., 10 days) longer than the maximum expected node outage—preventing <em>zombie key resurrection</em>.</li>
+</ol>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <span>QuorumVectorClockCoordinator.java — Vector Clocks &amp; Quorum Reads/Writes (Java 17)</span>
+    <button class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>package com.academy.ds.kvstore;
+
+import java.util.*;
+
+public final class QuorumVectorClockCoordinator {
+
+    public record VectorClock(Map&lt;String, Long&gt; counters) {
+        public VectorClock {
+            counters = Map.copyOf(counters);
+        }
+
+        public VectorClock increment(String nodeId) {
+            Map&lt;String, Long&gt; next = new HashMap&lt;&gt;(counters);
+            next.merge(nodeId, 1L, Long::sum);
+            return new VectorClock(next);
+        }
+
+        public boolean happensBefore(VectorClock other) {
+            boolean strictlyLess = false;
+            Set&lt;String&gt; keys = new HashSet&lt;&gt;(counters.keySet());
+            keys.addAll(other.counters.keySet());
+            for (String k : keys) {
+                long a = counters.getOrDefault(k, 0L);
+                long b = other.counters.getOrDefault(k, 0L);
+                if (a &gt; b) return false;
+                if (a &lt; b) strictlyLess = true;
+            }
+            return strictlyLess;
+        }
+    }
+
+    public record VersionedValue(String value, VectorClock clock) {}
+
+    /** Filters out causally dominated values; returns &gt;1 entry only for true concurrent conflicts. */
+    public List&lt;VersionedValue&gt; reconcileSiblings(List&lt;VersionedValue&gt; responses) {
+        List&lt;VersionedValue&gt; winners = new ArrayList&lt;&gt;();
+        for (VersionedValue candidate : responses) {
+            boolean dominated = false;
+            Iterator&lt;VersionedValue&gt; it = winners.iterator();
+            while (it.hasNext()) {
+                VersionedValue existing = it.next();
+                if (candidate.clock().equals(existing.clock())
+                        || candidate.clock().happensBefore(existing.clock())) {
+                    dominated = true;
+                    break;
+                }
+                if (existing.clock().happensBefore(candidate.clock())) {
+                    it.remove();
+                }
+            }
+            if (!dominated) {
+                winners.add(candidate);
+            }
+        }
+        return winners;
+    }
+
+    public static boolean hasStrongOverlap(int n, int r, int w) {
+        return r + w &gt; n &amp;&amp; r &gt; 0 &amp;&amp; w &gt; 0 &amp;&amp; r &lt;= n &amp;&amp; w &lt;= n;
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 8. REPLICATION STRATEGY -->
+<!-- ====================================================================== -->
+<h2 id="replication-strategy">8. Replication Strategy</h2>
+<ul>
+  <li><strong>Asynchronous Fan-Out With Quorum Wait:</strong> The coordinator sends writes to all <code>N</code> replicas simultaneously and returns success once <code>W</code> acknowledge. Slower replicas still apply the write in the background.</li>
+  <li><strong>Read Repair (Opportunistic):</strong> During a quorum read (<code>R=2</code> or <code>R=3</code>), if one replica returns a causally older version, the coordinator asynchronously pushes the newer value back to the stale replica so subsequent reads converge immediately.</li>
+  <li><strong>Anti-Entropy (Guaranteed):</strong> Read repair alone never fixes cold keys nobody reads. Periodic Merkle tree sync between replica pairs guarantees convergence even for dormant data.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 9. PARTITIONING / SHARDING -->
+<!-- ====================================================================== -->
+<h2 id="partitioning-sharding">9. Partitioning / Sharding</h2>
+<p>Keys are hashed using a fast, uniform hash (e.g., Murmur3 64-bit/128-bit) onto a circular ring of <strong>virtual nodes (vnodes)</strong>. Assigning 128–256 vnodes per physical machine yields three big wins:</p>
+<ul>
+  <li><strong>Uniform Load Balance:</strong> Smooths out random hash hotspots so disk usage and throughput vary by &lt; 10% across nodes.</li>
+  <li><strong>Heterogeneous Hardware:</strong> A beefy 8 TB node simply owns twice as many vnodes as a 4 TB node.</li>
+  <li><strong>Parallel Rebalancing:</strong> When a node fails or joins, streaming happens from many peer nodes simultaneously instead of saturating a single neighbor.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 10. CONSISTENCY MODEL -->
+<!-- ====================================================================== -->
+<h2 id="consistency-model">10. Consistency Model (CAP / PACELC)</h2>
+<p>This store is <strong>AP / PA/EL</strong> by default with tunable quorums. Crucially, even when <strong><code>R + W &gt; N</code></strong>, a Dynamo-style leaderless store is <em>not strictly linearizable</em> because of four real-world edge cases:</p>
+<ul>
+  <li><strong>Sloppy Quorums:</strong> A write accepted on a fallback node <code>D</code> does not overlap with a read hitting the original nodes <code>A, B, C</code> until hinted handoff replays.</li>
+  <li><strong>Concurrent Writes:</strong> Two coordinators write to different subsets of nodes concurrently; network reordering can leave different replicas observing different winners.</li>
+  <li><strong>Coordinator Failure Mid-Write:</strong> Only 1 of 3 replicas received the write before the coordinator crashed (client got an error), yet a later read may see it on that 1 replica while another read misses it.</li>
+  <li><strong>LWW Clock Skew:</strong> Relying on wall-clock timestamps to break ties silently discards writes from a slightly slower clock.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 11. COMMUNICATION & PROTOCOLS -->
+<!-- ====================================================================== -->
+<h2 id="communication-protocols">11. Communication &amp; Protocols</h2>
+<ul>
+  <li><strong>Client-to-Coordinator:</strong> Binary TCP/gRPC protocol with connection pooling and token-aware routing (smart client SDK hashes the key locally to pick a coordinator that is already one of the <code>N</code> replicas, saving 1 network hop).</li>
+  <li><strong>Inter-Node Replication:</strong> Multiplexed non-blocking RPCs with CRC32 checksums, strict timeouts, and backpressure queues.</li>
+  <li><strong>Gossip Protocol:</strong> UDP-based SWIM heartbeats with TCP fallback for large metadata payloads (schema updates, token ring changes).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 12. FAILURE SCENARIOS -->
+<!-- ====================================================================== -->
+<h2 id="failure-scenarios">12. Failure Scenarios</h2>
+<ul>
+  <li><strong>Temporary Replica Outage:</strong> Writes spill onto fallback nodes via hinted handoff; read latency barely budges when <code>N=3, W=2, R=2</code>.</li>
+  <li><strong>Network Partition (Split-Brain):</strong> Both sides accept writes independently (AP). After healing, vector clocks surface concurrent siblings instead of silently overwriting data.</li>
+  <li><strong>Tombstone Explosion:</strong> Mass deletes without compaction fill SSTable scans with dead markers, spiking read p99 latency. Mitigated by dedicated TTL compaction policies and monitoring tombstone-to-live-cell ratios.</li>
+  <li><strong>Node Down Longer Than <code>gc_grace_seconds</code>:</strong> If the offline node returns after tombstones were purged, deleted keys can <strong>resurrect</strong>. Prevented by refusing automatic rejoin and forcing a full bootstrap/repair stream.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 13. RECOVERY & FAILOVER -->
+<!-- ====================================================================== -->
+<h2 id="recovery-failover">13. Recovery &amp; Failover</h2>
+<ul>
+  <li><strong>Crash Recovery:</strong> On restart, a node replays its local WAL into a fresh MemTable, verifies SSTable checksums, rejoins the ring via gossip, and drains incoming hinted handoffs.</li>
+  <li><strong>Permanent Node Replacement:</strong> Operator marks the dead node replaced; a new node claims the exact same vnode tokens and streams SSTables from surviving replicas (throttled to protect foreground p99 latency).</li>
+  <li><strong>Merkle Tree Repair:</strong> Runs continuously on a low-priority I/O scheduler to fix silent bit rot or missed writes without causing compaction storms.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 14. OBSERVABILITY & SLOS -->
+<!-- ====================================================================== -->
+<h2 id="observability-slos">14. Observability &amp; SLOs</h2>
+<ul>
+  <li><strong>SLOs:</strong> Availability ≥ 99.99% for <code>put</code>/<code>get</code>; p99 read latency &lt; 15 ms (<code>LOCAL_QUORUM</code>); anti-entropy convergence lag &lt; 5 min for 99.9% of keys.</li>
+  <li><strong>Critical Metrics:</strong> Pending hinted-handoff count &amp; disk bytes, vector clock sibling conflict rate, read-repair trigger rate, SSTable count per level, compaction backlog bytes, and tombstones scanned per read.</li>
+  <li><strong>Tracing:</strong> Per-replica RPC fan-out spans expose whether slow p99s came from a single degraded replica (e.g., GC pause or failing NVMe).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 15. KEY TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="key-trade-offs">15. Key Trade-offs</h2>
+<ul>
+  <li><strong>Sloppy vs. Strict Quorums:</strong> Sloppy quorums maximize write uptime during outages but break strict <code>R + W &gt; N</code> read-after-write visibility until handoff finishes. Strict quorums preserve overlap at the cost of write failures when &lt; <code>W</code> primary replicas are reachable.</li>
+  <li><strong>Vector Clocks vs. LWW:</strong> Vector clocks never silently lose concurrent updates but grow metadata size with client/node count (requiring pruning or server-side DVVs) and force apps to handle sibling merges. LWW is simple and zero-sibling but risks silent data loss under NTP skew.</li>
+  <li><strong>Leaderless vs. Raft-Replicated KV (e.g., etcd):</strong> Raft gives true linearizability (CP) for locks and metadata at the cost of leader bottlenecks and blocking during minority partitions. Dynamo-style leaderless stores trade linearizability for always-on write throughput.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 16. INTERVIEW DISCUSSION -->
+<!-- ====================================================================== -->
+<h2 id="interview-discussion">16. Interview Discussion</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">Does setting R + W &gt; N guarantee linearizability in a Dynamo-style KV store?</button>
+    <div class="accordion-content">
+      <p>No. <code>R + W &gt; N</code> guarantees at least one overlapping node in a <em>strict, failure-free</em> quorum, not linearizability. Sloppy quorums (fallback nodes), concurrent writes arriving in different orders, partial writes from crashed coordinators, and reads happening before read-repair finishes can all return stale or non-linearizable results.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why must deletes be stored as tombstones instead of deleting the key immediately?</button>
+    <div class="accordion-content">
+      <p>If Replica A erased the key completely while Replica C was offline, Replica C would still hold the old value. When C reconnects during anti-entropy, Replica A would assume C has a "new" key it missed and copy the deleted key right back—causing <strong>zombie resurrection</strong>. A causally stamped tombstone suppresses the old value until compaction safely purges it after <code>gc_grace_seconds</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do Merkle trees reduce network bandwidth during anti-entropy sync?</button>
+    <div class="accordion-content">
+      <p>Instead of streaming gigabytes of keys across replicas to diff them, each replica builds a binary hash tree over its key range. Peers first compare the single root hash; if identical, they stop immediately. Only mismatched branches are traversed downward, transmitting only the tiny leaf buckets that actually diverged.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why do Dynamo-style stores use virtual nodes (vnodes) instead of one token per physical machine?</button>
+    <div class="accordion-content">
+      <p>One token per node produces uneven arc lengths (causing overloaded hot nodes), breaks when hardware sizes differ, and forces a single neighbor to absorb 100% of recovery traffic when a node dies. Giving each node 128–256 vnodes smooths load distribution and parallelizes failure recovery across the entire cluster.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 17. FOLLOW-UP QUESTIONS & QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="follow-up-questions">17. Follow-up Questions &amp; Self-Check</h2>
+<ul>
+  <li>How would you support <strong>atomic Compare-And-Swap (CAS)</strong> on a single key in a leaderless store? (Hint: Paxos-based lightweight transactions, as in Cassandra LWT.)</li>
+  <li>What happens if a key's <strong>vector clock grows unbounded</strong> because millions of ephemeral client IDs write to a popular shopping cart?</li>
+  <li>How would you design <strong>multi-region quorums</strong> so a regional write completes in &lt; 10 ms locally while still surviving an entire region outage?</li>
+</ul>
+
+<div data-quiz-id="ds-case-kv-store-quiz">
+  <script type="application/json">
+  {
+    "title": "Distributed Key-Value Store — Self-Check Quiz",
+    "questions": [
+      {
+        "question": "What is the purpose of Hinted Handoff in a Dynamo-style key-value store?",
+        "options": [
+          "To permanently replace failed nodes on the consistent hash ring",
+          "To temporarily store writes on fallback nodes for an unreachable replica and replay them once it recovers",
+          "To encrypt SSTables before flushing them to disk",
+          "To elect a single global leader during a network partition"
+        ],
+        "correct": 1,
+        "explanation": "Hinted handoff preserves write availability during temporary replica outages by buffering writes as hints on healthy neighbors until the target returns."
+      },
+      {
+        "question": "Two concurrent writes produce vector clocks {A:2, B:1} and {A:1, B:2}. What does the coordinator conclude?",
+        "options": [
+          "{A:2, B:1} wins because A is earlier alphabetically",
+          "The two writes are causally concurrent siblings and must be reconciled via app logic or CRDTs",
+          "{A:1, B:2} wins because B has a higher counter",
+          "Both writes are discarded as corrupted"
+        ],
+        "correct": 1,
+        "explanation": "Neither vector clock dominates the other component-wise (2>1 on A, 2>1 on B), so they represent a true concurrent conflict."
+      },
+      {
+        "question": "Why does an LSM-Tree write path outperform a traditional B-Tree on write-heavy key-value workloads?",
+        "options": [
+          "LSM-Trees never touch disk",
+          "LSM-Trees turn random key updates into sequential WAL appends and batched SSTable flushes",
+          "LSM-Trees store all keys inside ZooKeeper",
+          "LSM-Trees guarantee strict linearizability without quorums"
+        ],
+        "correct": 1,
+        "explanation": "Appending to a sequential WAL and flushing sorted MemTables avoids the random page seeks and splits inherent to B-Tree updates."
+      },
+      {
+        "question": "Which anti-entropy mechanism repairs divergent COLD keys that clients rarely read?",
+        "options": [
+          "Read repair only",
+          "Background Merkle tree synchronization between replica pairs",
+          "Client-side LRU caching",
+          "Shortening HTTP keep-alive timeouts"
+        ],
+        "correct": 1,
+        "explanation": "Read repair only triggers on reads; Merkle tree anti-entropy compares range hashes in the background to catch silent drift on cold data."
+      }
+    ]
+  }
+  </script>
+</div>

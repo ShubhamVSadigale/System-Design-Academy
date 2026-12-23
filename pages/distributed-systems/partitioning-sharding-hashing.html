@@ -1,0 +1,576 @@
+<!-- Chapter: Partitioning, Sharding & Consistent Hashing -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(168,85,247,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Partitioning, Sharding &amp; Consistent Hashing — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Partitioning vs Sharding:</strong> <em>Partitioning</em> is the general concept of splitting data into smaller pieces (vertical = by columns/domain, horizontal = by rows). <em>Sharding</em> specifically refers to <strong>horizontal partitioning across multiple independent machines/nodes</strong>.</li>
+      <li><strong>3 Sharding Strategies:</strong> <strong>Range-based</strong> (fast range scans, <em>high hotspot risk</em> for monotonic keys like timestamps), <strong>Hash-based</strong> (uniform spread, kills range scans), <strong>Directory-based</strong> (flexible lookup table, extra hop + SPOF risk unless replicated).</li>
+      <li><strong>Good Shard Key Criteria:</strong> High cardinality, uniform access distribution, matches dominant query filter (avoids scatter-gather), immutable (changing a key forces cross-shard move).</li>
+      <li><strong>Hot Partitions (Celebrity Problem):</strong> Fix with <strong>write salting / compound keys</strong> (<code>celebrityId_0..N</code>), dedicated shard isolation, edge caching (Redis/CDN), or read-fanout buffering.</li>
+      <li><strong>Cross-Shard Costs:</strong> <strong>Scatter-gather queries</strong> suffer tail latency (slowest shard dictates p99!). <strong>Cross-shard transactions</strong> require 2PC/Saga (see Distributed Transactions) — design shard keys to keep hot txns single-shard!</li>
+      <li><strong>Consistent Hashing:</strong> Maps both nodes and keys onto a <code>0 .. 2³² − 1</code> hash ring. Adding/removing 1 node moves only <strong>~K/N keys</strong> (vs <strong>~100% remapping</strong> under modulo <code>hash(key) % N</code>!).</li>
+      <li><strong>Virtual Nodes (vnodes):</strong> Assigns 100–200 points per physical node on the ring — slashes skew variance, balances heterogeneous hardware weights, and speeds parallel recovery.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Distinguish <strong>horizontal vs vertical partitioning</strong> and clarify <strong>sharding vs partitioning</strong> without ambiguity.</li>
+    <li>Compare <strong>range-based</strong>, <strong>hash-based</strong>, and <strong>directory-based</strong> sharding strategies across range queries, skew, and operational overhead.</li>
+    <li>Choose resilient <strong>shard keys</strong>, mitigate the <strong>hot partition / celebrity problem</strong>, and handle <strong>scatter-gather queries</strong> and <strong>cross-shard transactions</strong>.</li>
+    <li>Design zero-downtime <strong>resharding &amp; live migration</strong> workflows using dual writes, backfill, and shadow reads.</li>
+    <li>Master <strong>consistent hashing</strong>, <strong>hash rings</strong>, <strong>virtual nodes</strong>, and implement a thread-safe Java 17 <code>ConsistentHashRing</code> with <code>TreeMap</code>.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">💡 Real-World Analogy: The Multi-Volume Encyclopedia</div>
+  <p>When a library's reference book grows to 50,000 pages, no single binding can hold it and only one person can read it at a time. Splitting it into volumes <code>A–E</code>, <code>F–K</code>, <code>L–R</code>, <code>S–Z</code> lets 26 people read simultaneously — that's <strong>horizontal partitioning (sharding)</strong>. Notice the classic flaw: the <code>S</code> volume wears out twice as fast as <code>X–Z</code> (<strong>uneven distribution / hot partition</strong>)!</p>
+  <p>Now imagine separating the <em>text</em> into one book and bulky <em>high-resolution maps</em> into an atlas so readers checking definitions don't carry heavy maps — that's <strong>vertical partitioning</strong>.</p>
+</div>
+
+<h2 id="why-partition"><span class="level-tag level-1">Level 1 – Fundamentals</span> What Is Partitioning, Why Partition &amp; Sharding vs Partitioning</h2>
+
+<div class="deep-dive-only">
+  <p><a href="#/chapter/distributed-systems/replication-sync">Replication</a> copies the <em>same</em> data onto many nodes to survive failures and scale reads. <strong>Partitioning</strong> splits a large dataset into smaller, manageable subsets so no single machine has to hold all the data or absorb all the writes.</p>
+
+  <p>You partition when a single node hits one of four hard ceilings:</p>
+  <ol>
+    <li><strong>Storage Capacity:</strong> Your table outgrows a single NVMe volume or becomes prohibitively expensive to back up and vacuum.</li>
+    <li><strong>Write Throughput:</strong> Adding read replicas never scales <em>writes</em> because every replica must apply every write. Only partitioning distributes write IOPS across multiple leaders!</li>
+    <li><strong>Memory / Index Working Set:</strong> Keeping hot B-tree indexes inside RAM keeps lookups sub-millisecond. Splitting indexes across nodes multiplies total cache memory.</li>
+    <li><strong>Blast Radius Isolation:</strong> A runaway query or corruption on Shard 3 impacts ~1/16th of customers instead of 100% of your platform.</li>
+  </ol>
+
+  <h3>Horizontal vs Vertical Partitioning (and Sharding)</h3>
+  <ul>
+    <li><strong>Vertical Partitioning:</strong> Splits a table by <strong>columns</strong> (or splits a monolith database by <strong>business domain</strong> into separate service DBs). Example: keeping lightweight <code>users(id, email, name)</code> on fast SSDs while moving <code>user_media(id, avatar_blob, bio_html)</code> to object storage or a separate table. Vertical partitioning simplifies caching hot narrow rows, but eventually hits a ceiling when a single table has billions of rows.</li>
+    <li><strong>Horizontal Partitioning:</strong> Splits a table by <strong>rows</strong> — every partition shares the exact same schema, and each row lives in exactly one partition. Postgres declarative table partitioning (<code>PARTITION BY RANGE (created_at)</code>) splits rows across files <em>on the same server</em>.</li>
+    <li><strong>Database Sharding:</strong> Specifically means <strong>horizontal partitioning across multiple independent database servers (nodes)</strong>, typically using a shared-nothing architecture. Each shard owns its own CPU, RAM, disk, and replication group. In everyday interviews, "sharding" always implies <em>multi-machine</em> horizontal scaling.</li>
+  </ul>
+</div>
+
+<h2 id="sharding-strategies"><span class="level-tag level-2">Level 2 – Strategies</span> Range-Based, Hash-Based &amp; Directory-Based Sharding</h2>
+
+<div class="deep-dive-only">
+  <p>The single most consequential architectural decision in a sharded system is the <strong>routing rule</strong> that maps a record's key to its owning shard. Three canonical strategies cover nearly all real-world systems:</p>
+
+  <h3>1. Range-Based Sharding</h3>
+  <p>Keys are sorted lexicographically or numerically and divided into contiguous ranges: e.g., <code>user_id 1..1M → Shard 1</code>, <code>1M+1..2M → Shard 2</code>. Systems like HBase, CockroachDB, and TiKV use dynamic range splits automatically.</p>
+  <ul>
+    <li><strong>Pros:</strong> Blazingly fast <strong>range scans</strong> (<code>WHERE created_at BETWEEN t1 AND t2</code> hits 1–2 shards), intuitive archival (drop an old month's shard cleanly).</li>
+    <li><strong>Cons:</strong> Severe <strong>hotspot risk</strong>! If the shard key is monotonic (<code>timestamp</code>, auto-increment <code>id</code>), 100% of new writes hammer the <em>final</em> shard while older shards sit idle.</li>
+  </ul>
+
+  <h3>2. Hash-Based Sharding</h3>
+  <p>Apply a uniform hash function (e.g., MurmurHash3, xxHash, MD5) to the shard key and map the result to a shard slot: <code>shard = hash(key) % num_shards</code> (or via a consistent hash ring — covered below).</p>
+  <ul>
+    <li><strong>Pros:</strong> Near-uniform data and write distribution even for sequential keys like <code>order_id = 1001, 1002, 1003</code>.</li>
+    <li><strong>Cons:</strong> Destroys locality — adjacent keys scatter across all shards, so <strong>range queries become full scatter-gather scans</strong> across every shard.</li>
+  </ul>
+
+  <h3>3. Directory-Based (Lookup) Sharding</h3>
+  <p>A dedicated, highly replicated lookup service (stored in etcd, ZooKeeper, or a cached routing DB) maps every key/tenant explicitly to a shard ID: <code>tenant_acme → Shard 7</code>, <code>tenant_mega → Dedicated Shard 12</code>.</p>
+  <ul>
+    <li><strong>Pros:</strong> Ultimate flexibility — move a noisy enterprise tenant to its own hardware with a single metadata flip; zero rigid hash math.</li>
+    <li><strong>Cons:</strong> Adds a network hop (mitigated by local routing cache) and makes the lookup service a critical Tier-0 dependency (SPOF if un-replicated).</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Strategy</th>
+        <th>Data Distribution</th>
+        <th>Range Queries</th>
+        <th>Hotspot Risk</th>
+        <th>Resharding Ease</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Range-Based</strong></td>
+        <td>Uneven unless dynamically split</td>
+        <td>Excellent ✅ (1–2 shards)</td>
+        <td>High for monotonic keys ⚠️</td>
+        <td>Split hot range in half</td>
+      </tr>
+      <tr>
+        <td><strong>Hash-Based (Modulo)</strong></td>
+        <td>Uniform ✅</td>
+        <td>Poor ⚠️ (scatter-gather)</td>
+        <td>Low (except celebrity key)</td>
+        <td>Painful (nearly all keys move)</td>
+      </tr>
+      <tr>
+        <td><strong>Consistent Hashing</strong></td>
+        <td>Uniform with vnodes ✅</td>
+        <td>Poor ⚠️ (scatter-gather)</td>
+        <td>Low (except celebrity key)</td>
+        <td>Smooth (~K/N keys move) ✅</td>
+      </tr>
+      <tr>
+        <td><strong>Directory-Based</strong></td>
+        <td>Custom / manual control</td>
+        <td>Depends on mapping</td>
+        <td>Easy to isolate big tenants ✅</td>
+        <td>Update map + migrate subset</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- Theme-aware Inline SVG: Range vs Hash vs Directory Sharding -->
+<div class="card" style="padding:16px; margin:20px 0;">
+  <svg viewBox="0 0 840 215" width="100%" role="img" aria-label="Comparison of Range-based, Hash-based, and Directory-based sharding">
+    <defs>
+      <marker id="sh-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+
+    <!-- Panel 1: Range -->
+    <rect x="10" y="10" width="260" height="195" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="140" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Range-Based Sharding</text>
+    <rect x="34" y="54" width="60" height="90" rx="6" fill="none" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="64" y="96" text-anchor="middle" fill="var(--text-muted)" font-size="10">Shard 1</text>
+    <text x="64" y="112" text-anchor="middle" fill="var(--accent-cyan)" font-size="10" font-weight="600">A – H</text>
+    <rect x="110" y="54" width="60" height="90" rx="6" fill="none" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="140" y="96" text-anchor="middle" fill="var(--text-muted)" font-size="10">Shard 2</text>
+    <text x="140" y="112" text-anchor="middle" fill="var(--accent-cyan)" font-size="10" font-weight="600">I – P</text>
+    <rect x="186" y="54" width="60" height="90" rx="6" fill="rgba(244,63,94,0.12)" stroke="var(--accent-rose)" stroke-width="2"/>
+    <text x="216" y="94" text-anchor="middle" fill="var(--accent-rose)" font-size="10" font-weight="700">Shard 3 🔥</text>
+    <text x="216" y="112" text-anchor="middle" fill="var(--accent-rose)" font-size="10" font-weight="600">Q – Z</text>
+    <text x="140" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="10">Great range scans</text>
+    <text x="140" y="186" text-anchor="middle" fill="var(--accent-rose)" font-size="10">Hotspot risk on newest range</text>
+
+    <!-- Panel 2: Hash -->
+    <rect x="290" y="10" width="260" height="195" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="420" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Hash-Based Sharding</text>
+    <rect x="352" y="48" width="136" height="28" rx="6" fill="none" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="420" y="66" text-anchor="middle" fill="var(--accent-purple)" font-size="10" font-weight="600">hash(key) % 3</text>
+    <line x1="382" y1="76" x2="344" y2="104" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#sh-arrow)"/>
+    <line x1="420" y1="76" x2="420" y2="104" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#sh-arrow)"/>
+    <line x1="458" y1="76" x2="496" y2="104" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#sh-arrow)"/>
+    <rect x="314" y="108" width="60" height="44" rx="6" fill="none" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="344" y="134" text-anchor="middle" fill="var(--text-primary)" font-size="10">S0 (33%)</text>
+    <rect x="390" y="108" width="60" height="44" rx="6" fill="none" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="420" y="134" text-anchor="middle" fill="var(--text-primary)" font-size="10">S1 (33%)</text>
+    <rect x="466" y="108" width="60" height="44" rx="6" fill="none" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="496" y="134" text-anchor="middle" fill="var(--text-primary)" font-size="10">S2 (33%)</text>
+    <text x="420" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="10">Even write &amp; storage spread</text>
+    <text x="420" y="186" text-anchor="middle" fill="var(--accent-amber)" font-size="10">No contiguous range scans</text>
+
+    <!-- Panel 3: Directory -->
+    <rect x="570" y="10" width="260" height="195" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="700" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Directory-Based Sharding</text>
+    <rect x="615" y="48" width="170" height="38" rx="6" fill="none" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="700" y="64" text-anchor="middle" fill="var(--accent-amber)" font-size="10" font-weight="700">Lookup Map (etcd / Cache)</text>
+    <text x="700" y="78" text-anchor="middle" fill="var(--text-muted)" font-size="9">acme→S1 • mega→S3 • globex→S2</text>
+    <line x1="646" y1="86" x2="624" y2="112" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#sh-arrow)"/>
+    <line x1="700" y1="86" x2="700" y2="112" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#sh-arrow)"/>
+    <line x1="754" y1="86" x2="776" y2="112" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#sh-arrow)"/>
+    <rect x="594" y="114" width="60" height="40" rx="6" fill="none" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="624" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="10">Shard 1</text>
+    <rect x="670" y="114" width="60" height="40" rx="6" fill="none" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="700" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="10">Shard 2</text>
+    <rect x="746" y="114" width="60" height="40" rx="6" fill="none" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="776" y="138" text-anchor="middle" fill="var(--accent-emerald)" font-size="9" font-weight="700">VIP S3</text>
+    <text x="700" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="10">Flexible tenant isolation</text>
+    <text x="700" y="186" text-anchor="middle" fill="var(--text-muted)" font-size="10">Extra hop • replicate map!</text>
+  </svg>
+</div>
+
+<h2 id="shard-key-hotspots"><span class="level-tag level-3">Level 3 – Design</span> Choosing a Shard Key, Hot Partitions &amp; Uneven Distribution</h2>
+
+<div class="deep-dive-only">
+  <p>A bad shard key haunts a company for years. Evaluate every candidate shard key against four rules:</p>
+  <ol>
+    <li><strong>High Cardinality:</strong> Never shard by <code>country</code> or <code>boolean</code> — you'll get 2 shards or 1 giant US shard! Good keys have millions of distinct values (<code>user_id</code>, <code>tenant_id</code>, <code>order_id</code>).</li>
+    <li><strong>Uniform Access Distribution:</strong> Even cardinality is not enough if 1% of keys receive 80% of traffic (Zipfian skew).</li>
+    <li><strong>Query Alignment:</strong> Choose the column present in your hottest <code>WHERE</code> clauses. For a multi-tenant SaaS, sharding by <code>tenant_id</code> keeps 99% of dashboards, joins, and transactions inside a single shard.</li>
+    <li><strong>Immutability:</strong> Changing a record's shard key forces deleting it from Shard A and inserting it into Shard B inside a distributed transaction.</li>
+  </ol>
+
+  <h3>Hot Partitions &amp; The Celebrity Problem</h3>
+  <p>Suppose Instagram shards posts by <code>author_id</code>. Even with 1 billion users and a great hash function, when a celebrity with 300 million followers drops a photo, <em>every</em> write/comment/like on that post lands on the <strong>single shard owning that celebrity's ID</strong> — melting its CPU while the other 99 shards run at 12% utilization. This is <strong>skew / hot partition / the celebrity problem</strong>.</p>
+  <ul>
+    <li><strong>Write Salting (Compound Keys):</strong> Append a random suffix <code>0..K-1</code> to hot keys (e.g., <code>postId#0</code> through <code>postId#15</code>). Writes spread across 16 shards; reads query all 16 sub-keys and sum/merge them (worth it only for known hot keys!).</li>
+    <li><strong>Dedicated Caching / Tiered Read Shield:</strong> Put Redis clusters or CDN edge caches in front of hot read keys so the underlying shard never sees the traffic spike.</li>
+    <li><strong>Dedicated Shard Isolation:</strong> With directory-based sharding, move viral tenants or enterprise whales onto isolated larger hardware.</li>
+    <li><strong>Async Write Buffering:</strong> Buffer high-velocity counters (likes, live-stream views) in Kafka/in-memory aggregators and flush batched deltas every second instead of hammering one row lock.</li>
+  </ul>
+</div>
+
+<h2 id="cross-shard-and-resharding"><span class="level-tag level-4">Level 4 – Hard Problems</span> Cross-Shard Queries, Transactions &amp; Live Resharding</h2>
+
+<div class="deep-dive-only">
+  <h3>Cross-Shard Queries (Scatter-Gather)</h3>
+  <p>Whenever a query does <em>not</em> include the shard key (e.g., sharded by <code>user_id</code>, but querying <code>SELECT * FROM orders WHERE email = 'a@b.com'</code>), the router must broadcast the query to <strong>every shard in parallel</strong> (<em>scatter</em>), wait for all responses, and merge/sort/paginate results (<em>gather</em>). The killer drawback is <strong>tail-latency amplification</strong>: if 1 of 64 shards experiences a GC pause, the entire query stalls at the slowest shard's latency! Mitigate with <strong>global secondary indexes</strong> (async mapping tables like <code>email → user_id</code>), Elasticsearch/OpenSearch read projections, or pre-aggregated OLAP pipelines.</p>
+
+  <h3>Cross-Shard Transactions</h3>
+  <p>Transferring money from <code>user_101</code> (Shard 1) to <code>user_999</code> (Shard 4) breaks single-node ACID guarantees. Options: (1) <strong>Co-locate related entities</strong> by composite shard key (e.g., <code>account_id</code> rooted in <code>tenant_id</code>), (2) use <strong>Two-Phase Commit (2PC)</strong> when strict atomicity is mandatory (see <a href="#/chapter/distributed-systems/distributed-transactions">Distributed Transactions</a>), or (3) use the <strong>Saga pattern</strong> with compensating actions and idempotency keys for high-availability microservices.</p>
+
+  <h3>Resharding &amp; Live Migration (Zero Downtime)</h3>
+  <p>Eventually even your sharded cluster runs out of headroom and you must scale from 8 shards to 16 — <em>without taking the site offline</em>. Battle-tested <strong>expand-and-contract</strong> live migration proceeds in five steps:</p>
+  <ol>
+    <li><strong>Provision Target Shards &amp; Dual-Write:</strong> Deploy the new shards and update application writers to write every mutation to <em>both</em> old and new shard locations (keeping old shards as source of truth).</li>
+    <li><strong>Historical Backfill:</strong> Run throttled background workers (rate-limited so OLTP latency stays flat) copying existing rows from old shards to new shards using CDC or cursor pagination.</li>
+    <li><strong>Verify Parity (Shadow Reads / Diff):</strong> Compare checksums or async shadow reads between old and new shards until mismatch rate hits 0.00%.</li>
+    <li><strong>Cut Over Reads &amp; Writes:</strong> Flip a feature flag to serve reads from the new shards (keeping dual-writes momentarily for instant rollback safety).</li>
+    <li><strong>Cleanup:</strong> Disable writes to old shards, reclaim disk, and decommission retired nodes.</li>
+  </ol>
+</div>
+
+<h2 id="consistent-hashing"><span class="level-tag level-3">Level 3 – Algorithms</span> Consistent Hashing, Hash Rings &amp; Virtual Nodes</h2>
+
+<div class="deep-dive-only">
+  <p>Classic modulo hashing (<code>server = hash(key) % N</code>) works fine only when <code>N</code> <em>never changes</em>. The instant one cache server crashes (<code>N = 4 → 3</code>) or a new server joins (<code>N = 4 → 5</code>), <strong>nearly 75–80%+ of all keys hash to a different node!</strong> In a distributed cache, that triggers a catastrophic <strong>cache stampede</strong> directly into the primary database.</p>
+
+  <p><strong>Consistent hashing</strong> (Karger et al., 1997) solves this by mapping both <strong>keys</strong> and <strong>server nodes</strong> onto the same circular integer space — a <strong>hash ring</strong> from <code>0</code> to <code>2³² − 1</code> (wrapping around after the max value). To find which server owns key <em>K</em>, hash <em>K</em> to a position on the ring and <strong>walk clockwise until you hit the first server node</strong>.</p>
+
+  <h3>Node Addition &amp; Removal: Why Only K/N Keys Move</h3>
+  <ul>
+    <li><strong>Adding Node D:</strong> Place D between B and C on the ring. Only the keys lying in the arc immediately <em>before</em> D (previously owned by C) remap to D. Every key owned by A, B, and the rest of C stays untouched! On average, only <strong>K / (N + 1)</strong> keys move.</li>
+    <li><strong>Removing Node B:</strong> Only the keys previously landing on B's arc slide clockwise to the next node (C). A, D, and all other nodes suffer zero cache churn — only <strong>K / N</strong> keys move.</li>
+  </ul>
+
+  <h3>Virtual Nodes (vnodes)</h3>
+  <p>With only 1 point per physical server, random hash placement can give Server A 55% of the ring and Server B only 8%! Worse, when Server A dies, its <em>entire</em> 55% load dumps onto one single clockwise neighbor, causing a cascading collapse.</p>
+  <p><strong>Virtual nodes (vnodes)</strong> fix both problems: each physical server is hashed <code>V</code> times (typically <strong>100–200 vnodes</strong>, e.g., <code>"cache-a#0"</code>, <code>"cache-a#1"</code>, ...) and scattered all around the ring. Benefits:</p>
+  <ul>
+    <li><strong>Near-Perfect Uniformity:</strong> Standard deviation of shard sizes shrinks to ~5% with 150+ vnodes.</li>
+    <li><strong>Heterogeneous Hardware Weighting:</strong> Give a 64 GB RAM server 200 vnodes and a 32 GB server 100 vnodes to balance load proportionally!</li>
+    <li><strong>Parallel Failure Recovery:</strong> When one physical node fails, its 150 tiny arcs are inherited smoothly by <em>many</em> surviving neighbors instead of flattening one unlucky neighbor.</li>
+  </ul>
+
+  <p><strong>Consistent Hashing in Distributed Caches:</strong> Amazon DynamoDB, Apache Cassandra, Memcached clients (libketama), Redis Cluster (16,384 fixed hash slots — conceptually a discretized ring!), CDN edge networks (Akamai, Cloudflare), and Envoy/NGINX load balancers all rely on consistent hashing or bounded-load hash rings.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Modulo Hashing (<code>hash % N</code>)</th>
+        <th>Consistent Hashing (with Vnodes)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Keys moved when adding 1 node</strong></td>
+        <td>~<code>N / (N + 1)</code> (e.g. 90% at N=9!)</td>
+        <td>~<code>1 / (N + 1)</code> (only ~10% at N=9!) ✅</td>
+      </tr>
+      <tr>
+        <td><strong>Cache stampede risk on node crash</strong></td>
+        <td>Severe (cluster-wide thrashing) ⚠️</td>
+        <td>Minimal (only failed node's keys miss) ✅</td>
+      </tr>
+      <tr>
+        <td><strong>Lookup complexity</strong></td>
+        <td><code>O(1)</code></td>
+        <td><code>O(log (N · V))</code> via balanced BST / <code>TreeMap</code></td>
+      </tr>
+      <tr>
+        <td><strong>Hardware weighting</strong></td>
+        <td>Hard (manual hacks)</td>
+        <td>Native (more vnodes = more traffic) ✅</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- Theme-aware Inline SVG: Consistent Hash Ring with Vnodes -->
+<div class="card" style="padding:16px; margin:20px 0;">
+  <svg viewBox="0 0 820 260" width="100%" role="img" aria-label="Consistent hash ring diagram showing virtual nodes and clockwise key lookup">
+    <!-- Left: Ring -->
+    <circle cx="205" cy="132" r="96" fill="none" stroke="var(--border-strong)" stroke-width="4"/>
+    <text x="205" y="128" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Hash Ring</text>
+    <text x="205" y="145" text-anchor="middle" fill="var(--text-muted)" font-size="10">0 … 2³² − 1</text>
+
+    <!-- Clockwise arrow arc -->
+    <path d="M 278 68 A 96 96 0 0 1 300 120" fill="none" stroke="var(--accent-cyan)" stroke-width="2" stroke-dasharray="4,3"/>
+    <text x="315" y="72" fill="var(--accent-cyan)" font-size="10" font-weight="600">clockwise →</text>
+
+    <!-- Vnodes on ring -->
+    <circle cx="205" cy="36" r="10" fill="var(--accent-cyan)"/>
+    <text x="205" y="18" text-anchor="middle" fill="var(--accent-cyan)" font-size="10" font-weight="700">A#0</text>
+    <circle cx="288" cy="180" r="10" fill="var(--accent-cyan)"/>
+    <text x="312" y="184" fill="var(--accent-cyan)" font-size="10" font-weight="700">A#1</text>
+
+    <circle cx="295" cy="100" r="10" fill="var(--accent-emerald)"/>
+    <text x="320" y="104" fill="var(--accent-emerald)" font-size="10" font-weight="700">B#0</text>
+    <circle cx="122" cy="180" r="10" fill="var(--accent-emerald)"/>
+    <text x="95" y="184" fill="var(--accent-emerald)" font-size="10" font-weight="700">B#1</text>
+
+    <circle cx="205" cy="228" r="10" fill="var(--accent-purple)"/>
+    <text x="205" y="250" text-anchor="middle" fill="var(--accent-purple)" font-size="10" font-weight="700">C#0</text>
+    <circle cx="115" cy="100" r="10" fill="var(--accent-purple)"/>
+    <text x="90" y="104" fill="var(--accent-purple)" font-size="10" font-weight="700">C#1</text>
+
+    <!-- Key dot -->
+    <rect x="242" y="42" width="12" height="12" rx="2" fill="var(--accent-amber)"/>
+    <text x="260" y="42" fill="var(--accent-amber)" font-size="10" font-weight="700">Key K → B#0</text>
+
+    <!-- Right: Legend & math -->
+    <rect x="395" y="32" width="405" height="196" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="418" y="62" fill="var(--text-primary)" font-size="13" font-weight="700">How Lookup &amp; Rebalancing Work</text>
+    <text x="418" y="90" fill="var(--text-muted)" font-size="11">1. Hash key K → position on [0, 2³² − 1].</text>
+    <text x="418" y="114" fill="var(--text-muted)" font-size="11">2. Walk clockwise to the next vnode (ceilingEntry).</text>
+    <text x="418" y="138" fill="var(--text-muted)" font-size="11">3. If past max ring slot, wrap to firstEntry().</text>
+    <text x="418" y="168" fill="var(--accent-emerald)" font-size="11" font-weight="600">• Add Node D: only ~K / (N + 1) keys remap</text>
+    <text x="418" y="190" fill="var(--accent-cyan)" font-size="11" font-weight="600">• Remove Node B: load spreads across A and C</text>
+    <text x="418" y="212" fill="var(--accent-purple)" font-size="11" font-weight="600">• 150 vnodes/node → &lt;5% key skew variance</text>
+  </svg>
+</div>
+
+<div data-widget="hash-ring"></div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>ConsistentHashRing.java — Thread-Safe Ring with Virtual Nodes &amp; Replication Preference List</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+public class ConsistentHashRing {
+
+    private final TreeMap&lt;Long, String&gt; ring = new TreeMap&lt;&gt;();
+    private final ReadWriteLock lock = new ReentrantReadWriteLock();
+    private final int defaultVirtualNodes;
+
+    public ConsistentHashRing(int defaultVirtualNodes) {
+        if (defaultVirtualNodes &lt;= 0) {
+            throw new IllegalArgumentException("virtualNodes must be &gt; 0");
+        }
+        this.defaultVirtualNodes = defaultVirtualNodes;
+    }
+
+    public void addNode(String nodeId) {
+        addNode(nodeId, defaultVirtualNodes);
+    }
+
+    /** Weighted add: pass higher virtualNodes for larger-capacity hardware. */
+    public void addNode(String nodeId, int virtualNodes) {
+        lock.writeLock().lock();
+        try {
+            for (int i = 0; i &lt; virtualNodes; i++) {
+                long slot = hash(nodeId + "#" + i);
+                ring.put(slot, nodeId);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public void removeNode(String nodeId, int virtualNodes) {
+        lock.writeLock().lock();
+        try {
+            for (int i = 0; i &lt; virtualNodes; i++) {
+                ring.remove(hash(nodeId + "#" + i));
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    /** Primary owner lookup in O(log(N * V)). */
+    public String getNode(String key) {
+        lock.readLock().lock();
+        try {
+            if (ring.isEmpty()) {
+                return null;
+            }
+            long keyHash = hash(key);
+            Map.Entry&lt;Long, String&gt; entry = ring.ceilingEntry(keyHash);
+            return (entry != null ? entry : ring.firstEntry()).getValue();
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /** Return R distinct physical nodes clockwise (Dynamo-style replica preference list). */
+    public List&lt;String&gt; getPreferenceList(String key, int replicationFactor) {
+        lock.readLock().lock();
+        try {
+            if (ring.isEmpty() || replicationFactor &lt;= 0) {
+                return List.of();
+            }
+            Set&lt;String&gt; distinct = new LinkedHashSet&lt;&gt;();
+            long keyHash = hash(key);
+            NavigableMap&lt;Long, String&gt; tail = ring.tailMap(keyHash, true);
+
+            for (String node : tail.values()) {
+                distinct.add(node);
+                if (distinct.size() == replicationFactor) {
+                    return new ArrayList&lt;&gt;(distinct);
+                }
+            }
+            // Wrap around from beginning of ring
+            for (String node : ring.values()) {
+                distinct.add(node);
+                if (distinct.size() == replicationFactor) {
+                    break;
+                }
+            }
+            return new ArrayList&lt;&gt;(distinct);
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    /** Unsigned 32-bit hash extracted from MD5 (use MurmurHash3/xxHash in ultra-hot paths). */
+    private static long hash(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("MD5");
+            byte[] digest = md.digest(input.getBytes(StandardCharsets.UTF_8));
+            return ((long) (digest[0] &amp; 0xFF) &lt;&lt; 24)
+                 | ((long) (digest[1] &amp; 0xFF) &lt;&lt; 16)
+                 | ((long) (digest[2] &amp; 0xFF) &lt;&lt; 8)
+                 |  (long) (digest[3] &amp; 0xFF);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("MD5 unavailable", e);
+        }
+    }
+}</code></pre>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Explain the difference between vertical partitioning, horizontal partitioning, and sharding.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Vertical partitioning</strong> splits columns or business domains into separate tables/databases (e.g., user profiles vs user avatar blobs). <strong>Horizontal partitioning</strong> splits rows of one schema into separate partitions (potentially on the same machine). <strong>Sharding</strong> specifically means horizontal partitioning across <em>multiple independent servers</em> so CPU, RAM, disk, and write throughput scale horizontally.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why does modulo hashing (hash(key) % N) cause massive outages when a cache node fails?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Changing the divisor from <code>N</code> to <code>N − 1</code> alters the remainder for roughly <code>(N − 1) / N</code> of all keys (e.g., 90% of keys at <code>N = 10</code>). Nearly every cache lookup misses simultaneously and hits the primary database — creating a <strong>cache stampede</strong>. Consistent hashing keeps ~<code>(N − 1) / N</code> of keys on their exact existing nodes and moves only ~<code>1 / N</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why do production consistent hash rings always use virtual nodes (vnodes)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Three reasons: (1) <strong>uniform balance</strong> — scattering 100–200 vnodes per physical machine eliminates random clustering skew; (2) <strong>heterogeneous sizing</strong> — assign proportionally more vnodes to bigger RAM/CPU servers; and (3) <strong>safe failure recovery</strong> — when a node dies, its traffic splits evenly across dozens of surviving nodes rather than overwhelming a single clockwise neighbor.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. You sharded a social media app by user_id, and one celebrity post melts a shard. How do you solve it?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Combine multiple layers: (1) <strong>cache hot reads</strong> aggressively at CDN/Redis replicas, (2) apply <strong>key salting</strong> (<code>postId#0..15</code>) only for known celebrity hot keys to spread writes across 16 shards and merge on read, (3) <strong>async aggregate</strong> bursty counters (likes/views) in Kafka/memory before flushing to DB, and (4) isolate whale tenants onto dedicated shards if using directory-based routing.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. Walk through a zero-downtime live migration from 8 shards to 16 shards.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use an expand-and-contract workflow: (1) spin up the 16 target shards and enable <strong>dual writes</strong> from app services (old shards remain source of truth), (2) run throttled background <strong>backfill</strong> copying historical rows, (3) verify parity via checksums and <strong>shadow reads</strong>, (4) flip a feature flag to cut reads over to the new shards while keeping dual writes briefly for rollback safety, then (5) stop old writes and decommission retired shards.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-partitioning-sharding-hashing">
+  <script type="application/json">
+    {
+      "title": "Partitioning, Sharding & Consistent Hashing Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "A cluster uses modulo hashing (hash(key) % 10) for caching. When 1 node is removed (N = 9), roughly what fraction of keys remap to different nodes?",
+          "options": ["~10%", "~25%", "~50%", "~89–90%"],
+          "answer": 3,
+          "explanation": "Changing the modulus from 10 to 9 alters the remainder for almost every key (~90%), triggering a severe cache miss storm."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which sharding strategy excels at contiguous range queries (e.g., orders between Jan 1 and Jan 7) but risks write hotspots on monotonically increasing keys?",
+          "options": [
+            "Range-based sharding",
+            "Hash-based sharding",
+            "Consistent hashing with vnodes",
+            "Random round-robin placement"
+          ],
+          "answer": 0,
+          "explanation": "Range-based sharding keeps adjacent keys together for fast scans, but sequential inserts all target the highest active range."
+        },
+        {
+          "type": "True / False",
+          "question": "In Java's TreeMap-based consistent hash ring, if ring.ceilingEntry(keyHash) returns null, the lookup should throw an exception because the key is out of range.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Because the hash ring is circular, a null ceilingEntry means the key hashed past the largest node slot and must wrap around to ring.firstEntry()."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the primary operational danger of scatter-gather queries across 64 shards?",
+          "options": [
+            "They disable TLS encryption",
+            "Tail-latency amplification (the slowest single shard dictates overall p99 latency)",
+            "They violate ACID inside single-node caches",
+            "They force vertical partitioning"
+          ],
+          "answer": 1,
+          "explanation": "Waiting for all 64 shards means a single slow or GC-paused shard drags down the latency of the entire user request."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "How do you safely handle a viral 'celebrity' account whose writes saturate one shard under hash(user_id) sharding?",
+          "options": [
+            "Remove all indexes from the database",
+            "Apply write salting (compound key suffix) + edge caching / async aggregation for hot keys",
+            "Switch from SSDs to spinning HDDs",
+            "Reduce virtual nodes to 1 per server"
+          ],
+          "answer": 1,
+          "explanation": "Salting distributes hot writes across multiple shards while Redis/CDN caching absorbs hot reads without starving normal users."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li>Replicate to survive failures and scale reads; <strong>partition/shard</strong> to scale storage and <em>writes</em> beyond a single machine.</li>
+    <li>Choose <strong>range</strong> for scans, <strong>hash/consistent hashing</strong> for uniform spread, and <strong>directory</strong> for flexible tenant isolation.</li>
+    <li>Design shard keys to avoid <strong>scatter-gather</strong> and <strong>cross-shard transactions</strong>; fix celebrity hotspots with caching and selective salting.</li>
+    <li>Always add <strong>virtual nodes</strong> to consistent hash rings for balance, hardware weighting, and smooth failure recovery.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/distributed-systems/consensus-leader-election">Consensus &amp; Leader Election (Raft, Paxos, ZAB) →</a></li>
+  </ul>
+</div>

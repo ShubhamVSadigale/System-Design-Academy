@@ -1,0 +1,429 @@
+<!-- Phase 9 · Case Study 15: Shared Ride-Sharing & Delivery Platform (Parts A–L) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">🚗📦 Multi-Vertical Ride &amp; Delivery Platform — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>The Core Principle (Platform vs Verticals):</strong> Share <em>domain-agnostic primitives</em> (Location/H3, Dispatch Engine, Pricing Engine, Ledger/Payments, Routing) — never fork entire microservices per vertical, and never jam vertical-specific `if (isFood)` flags into core code!</li>
+      <li><strong>Plugin/SPI Contracts:</strong> Core Dispatch runs a universal <strong>Supply–Demand Task Matching</strong> loop parameterized by <code>VerticalProfile</code> (constraints, batching, SLA weights, timeout rules) and capability tags (<code>CAR</code>, <code>BIKE</code>, <code>INSULATED_BAG</code>).</li>
+      <li><strong>Universal Task Model:</strong> A Ride is a 1-stop pickup→dropoff task; Food/Grocery Delivery is a 1..N-stop task with prep-time readiness &amp; optional batching.</li>
+      <li><strong>Event-Driven Choreography:</strong> Domain events (<code>TASK_OFFERED</code>, <code>TASK_ASSIGNED</code>, <code>TASK_COMPLETED</code>) let Rides, Food, and Parcel verticals own their own UX/merchant/receipt workflows with zero tight coupling.</li>
+      <li><strong>Atomic Cross-Vertical Earnings:</strong> Shared double-entry payment ledger handles fare splits, merchant payouts, tips, surge bonuses, and driver wallets uniformly.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <p>By the end of this Staff/Principal-level case study, you will be able to:</p>
+  <ul>
+    <li>Decompose a multi-vertical super-app (Rides, Food, Grocery, Parcel) into <strong>shared platform primitives</strong> and <strong>thin vertical domains</strong> without tight coupling.</li>
+    <li>Design a unified <strong>Geo-Dispatch &amp; Capability Matching</strong> engine supporting H3 spatial indexing, single-trip rides, and multi-stop batched deliveries.</li>
+    <li>Model composable <strong>Pricing Strategy</strong> and <strong>Double-Entry Payment Ledger</strong> contracts cleanly in Java 17.</li>
+    <li>Prevent "distributed monolith" coupling across vertical teams using events, versioned SPIs, and bulkhead queues.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏗️ Real-World Analogy — A Shared Municipal Road &amp; Power Grid</div>
+  <p>A city doesn't build separate highways for ambulances, taxis, and grocery trucks. Everyone shares the road network, traffic lights, and billing tolls (<strong>Location, Routing, Dispatch, Payments</strong>). Each vertical runs its own specialized vehicles and dispatch rules (<strong>Rides, Food, Parcel</strong>) on top of standard interfaces — a food-truck strike or redesign never breaks the taxi dispatch office.</p>
+</div>
+
+<!-- PART A -->
+<h2 id="part-a">A. Problem Understanding</h2>
+<p>Imagine Uber + Uber Eats + Uber Connect running on a <strong>single shared fleet</strong> of drivers/couriers. Building three isolated stacks triples infrastructure cost, splits driver supply liquidity (lower utilization, higher ETAs), and forces drivers to juggle separate apps. Yet merging everything into one giant codebase creates tight coupling where a Food checkout deploy breaks Ride hailing.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Multi-Vertical Orchestration:</strong> Support <code>RIDE</code>, <code>FOOD</code>, and <code>PARCEL</code> verticals via one driver supply pool.</li>
+      <li><strong>Capability-Aware Dispatch:</strong> Match tasks to supply with matching capabilities (e.g., 4-seat sedan vs e-bike + thermal bag) and optional batching.</li>
+      <li><strong>Dynamic Pricing Engine:</strong> Compute transparent upfront quotes combining base fare, distance/ETA, vertical fees, and H3 surge multiplier.</li>
+      <li><strong>Unified Payments &amp; Ledger:</strong> Authorize rider/eater payment, split payouts (driver, merchant, platform fee, tax), and support tips/refunds.</li>
+      <li><strong>Real-Time Tracking:</strong> Stream live courier ETA and stop progression across all verticals.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Loose Coupling &amp; Blast-Radius Isolation:</strong> A spike or outage in Food promos must never degrade Ride matching.</li>
+      <li><strong>Dispatch Latency:</strong> Candidate lookup &amp; offer generation p95 &lt; 250ms; location ingestion p99 &lt; 50ms.</li>
+      <li><strong>Availability:</strong> 99.99% core Ride/Dispatch availability.</li>
+      <li><strong>Correctness:</strong> Exactly-one active driver accepted per task (atomic offer lease); balanced sum-to-zero financial ledger.</li>
+      <li><strong>Extensibility:</strong> Onboard a new vertical (e.g., Pharmacy Delivery) in weeks without rewriting core dispatch/ledger code.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- PART B -->
+<h2 id="part-b">B. Capacity Estimation</h2>
+<p>Assuming <strong>5M active drivers/couriers</strong> (1M concurrent online at peak), emitting GPS pings every <strong>4 seconds</strong>, plus <strong>20M daily completed tasks</strong> (12M Rides, 6M Food, 2M Parcel):</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Formula</th><th>Estimate</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Location Write QPS</td><td><code>1,000,000 online / 4 s</code></td><td>250,000 GPS pings / s</td></tr>
+      <tr><td>Location Ingestion Bandwidth</td><td><code>250,000 × 128 B × 8 / 1,024^2</code></td><td>~244 Mbps sustained</td></tr>
+      <tr><td>Daily Completed Tasks</td><td><code>12M + 6M + 2M</code></td><td>20M tasks / day</td></tr>
+      <tr><td>Peak Dispatch QPS (5× surge)</td><td><code>(20M / 86,400) × 5</code></td><td>~1,157 dispatches / s</td></tr>
+      <tr><td>Ledger Entries / Day (~5 rows/task)</td><td><code>20M × 5 double-entry rows</code></td><td>100M ledger rows / day</td></tr>
+      <tr><td>Daily Ledger Storage (250 B/row)</td><td><code>100M × 250 B</code></td><td>~25 GB / day (~9.1 TB / yr raw)</td></tr>
+      <tr><td>H3 Geo Index RAM (res 8/9)</td><td><code>1M active drivers × 200 B</code></td><td>~200 MB per region shard (easily in Redis/RAM)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- PART C -->
+<h2 id="part-c">C. API Design</h2>
+<p>External clients talk to <strong>vertical-specific BFFs/APIs</strong> (<code>/rides/*</code>, <code>/food/*</code>, <code>/parcel/*</code>). Those verticals call shared <strong>internal platform APIs</strong> using domain-agnostic <code>Task</code> and <code>Quote</code> contracts:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Internal Platform Endpoint</th><th>Method</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/internal/v1/quotes</code></td><td><code>POST</code></td><td>Calculate upfront price + ETA for a <code>vertical_type</code>, stops list, and Surge H3 cell. Returns signed <code>quote_id</code> (TTL 2m).</td></tr>
+      <tr><td><code>/internal/v1/tasks</code></td><td><code>POST</code></td><td>Create universal dispatch task with <code>required_capabilities[]</code>, <code>stops[]</code>, <code>ready_at</code>, and <code>Idempotency-Key</code>.</td></tr>
+      <tr><td><code>/internal/v1/offers/{id}/accept</code></td><td><code>POST</code></td><td>Atomic driver lease claim (compare-and-swap) preventing double-assignment.</td></tr>
+      <tr><td><code>/internal/v1/ledger/postings</code></td><td><code>POST</code></td><td>Post balanced multi-leg double-entry journal (rider debit, driver credit, merchant credit, fee credit).</td></tr>
+      <tr><td><code>/internal/v1/locations/batch</code></td><td><code>gRPC</code></td><td>High-throughput driver GPS updates into H3 spatial index &amp; tracking stream.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- PART D -->
+<h2 id="part-d">D. Database &amp; Storage Design</h2>
+<p><strong>Golden Rule:</strong> No cross-service SQL joins. Each platform service owns its own database and exposes APIs/events. Vertical-specific data (menus, passenger notes, parcel dimensions) stays inside each vertical's DB — referenced only by opaque <code>task_id</code>.</p>
+
+<div class="code-block">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">SQL</span><span>Shared Platform Schemas — Tasks, Offers &amp; Double-Entry Ledger</span></div></div>
+  <pre><code>-- Dispatch Platform DB (PostgreSQL, sharded by city_id)
+CREATE TABLE dispatch_tasks (
+  task_id               UUID PRIMARY KEY,
+  vertical              VARCHAR(24) NOT NULL, -- RIDE, FOOD, PARCEL
+  city_id               INT NOT NULL,
+  external_ref_id       UUID NOT NULL,        -- Opaque vertical order/trip ID
+  required_capabilities TEXT[] NOT NULL,      -- e.g. '{CAR,4_SEAT}' or '{BIKE,THERMAL_BAG}'
+  status                VARCHAR(24) NOT NULL, -- PENDING, OFFERING, ASSIGNED, IN_PROGRESS, COMPLETED, CANCELLED
+  assigned_driver_id    UUID NULL,
+  ready_at              TIMESTAMPTZ NOT NULL,
+  version               INT NOT NULL DEFAULT 1,
+  created_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (vertical, external_ref_id)
+);
+
+CREATE TABLE task_stops (
+  task_id      UUID NOT NULL REFERENCES dispatch_tasks(task_id),
+  seq          INT NOT NULL,
+  stop_type    VARCHAR(16) NOT NULL, -- PICKUP, DROPOFF
+  h3_cell      BIGINT NOT NULL,
+  lat          DOUBLE PRECISION NOT NULL,
+  lng          DOUBLE PRECISION NOT NULL,
+  PRIMARY KEY (task_id, seq)
+);
+
+-- Shared Double-Entry Payment Ledger (Append-Only, Sum-to-Zero Invariant)
+CREATE TABLE ledger_journals (
+  journal_id      UUID PRIMARY KEY,
+  idempotency_key VARCHAR(128) NOT NULL UNIQUE,
+  vertical        VARCHAR(24) NOT NULL,
+  task_id         UUID NOT NULL,
+  currency        CHAR(3) NOT NULL,
+  posted_at       TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE ledger_postings (
+  posting_id   UUID PRIMARY KEY,
+  journal_id   UUID NOT NULL REFERENCES ledger_journals(journal_id),
+  account_id   VARCHAR(96) NOT NULL, -- e.g. rider:u1, driver:d9, merchant:m4, platform:fee
+  direction    VARCHAR(6) NOT NULL CHECK (direction IN ('DEBIT', 'CREDIT')),
+  amount_minor BIGINT NOT NULL CHECK (amount_minor &gt; 0)
+);
+CREATE INDEX idx_ledger_account ON ledger_postings (account_id, journal_id);</code></pre>
+</div>
+
+<!-- PART E -->
+<h2 id="part-e">E. High-Level Design</h2>
+<p>Three thin <strong>Vertical Orchestrators</strong> (Rides, Food, Parcel) own business UX and communicate with the <strong>Shared Platform Layer</strong> via narrow versioned APIs and an event bus. Inside the platform layer, services are independent bounded contexts with strict bulkhead resource pools.</p>
+
+<div class="diagram-container" style="background:var(--bg-surface-2); border:1px solid var(--border-default); border-radius:12px; padding:16px; overflow-x:auto; margin:18px 0;">
+  <svg viewBox="0 0 920 350" width="100%" role="img" aria-label="Multi-Vertical Ride and Delivery Platform Architecture" style="max-width:920px; display:block; margin:0 auto; font-family:inherit;">
+    <defs>
+      <marker id="m-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+    <!-- Layer 1: Verticals -->
+    <text x="20" y="22" fill="var(--accent-purple)" font-size="11" font-weight="700">LAYER 1: THIN VERTICAL ORCHESTRATORS (INDEPENDENT TEAMS &amp; DEPLOYS)</text>
+    <rect x="20" y="34" width="276" height="60" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="158" y="59" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Rides Vertical</text>
+    <text x="158" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="10">Safety · Pooling · Ride Options · Trip UX</text>
+
+    <rect x="322" y="34" width="276" height="60" rx="8" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+    <text x="460" y="59" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Food / Grocery Vertical</text>
+    <text x="460" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="10">Catalog · Merchant Prep · Cart · Substitutions</text>
+
+    <rect x="624" y="34" width="276" height="60" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+    <text x="762" y="59" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Parcel / Connect Vertical</text>
+    <text x="762" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="10">Dimensions · Proof-of-Delivery · Labels</text>
+
+    <!-- Event Bus -->
+    <rect x="20" y="122" width="880" height="44" rx="8" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="1.5" stroke-dasharray="6 3"/>
+    <text x="460" y="148" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Anti-Corruption Contract Layer: Versioned gRPC/REST SPIs + Kafka Domain Events</text>
+
+    <!-- Layer 2: Shared Platform -->
+    <text x="20" y="192" fill="var(--accent-cyan)" font-size="11" font-weight="700">LAYER 2: SHARED DOMAIN-AGNOSTIC PLATFORM PRIMITIVES</text>
+    <rect x="20" y="206" width="164" height="72" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="102" y="236" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Unified Dispatch</text>
+    <text x="102" y="253" text-anchor="middle" fill="var(--text-muted)" font-size="9">Task Match · Capabilities</text>
+    <text x="102" y="266" text-anchor="middle" fill="var(--text-muted)" font-size="9">Batching · Offer Lease</text>
+
+    <rect x="199" y="206" width="164" height="72" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="281" y="236" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Location &amp; H3 Geo</text>
+    <text x="281" y="253" text-anchor="middle" fill="var(--text-muted)" font-size="9">250k GPS/s · K-Ring</text>
+    <text x="281" y="266" text-anchor="middle" fill="var(--text-muted)" font-size="9">Supply Availability</text>
+
+    <rect x="378" y="206" width="164" height="72" rx="8" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="460" y="236" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Pricing &amp; Surge</text>
+    <text x="460" y="253" text-anchor="middle" fill="var(--text-muted)" font-size="9">Strategy Plugins</text>
+    <text x="460" y="266" text-anchor="middle" fill="var(--text-muted)" font-size="9">Signed Quotes (TTL)</text>
+
+    <rect x="557" y="206" width="164" height="72" rx="8" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="639" y="236" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Routing &amp; ETA</text>
+    <text x="639" y="253" text-anchor="middle" fill="var(--text-muted)" font-size="9">Road Graph · Traffic</text>
+    <text x="639" y="266" text-anchor="middle" fill="var(--text-muted)" font-size="9">Multi-Stop TSP</text>
+
+    <rect x="736" y="206" width="164" height="72" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="818" y="236" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Payments &amp; Ledger</text>
+    <text x="818" y="253" text-anchor="middle" fill="var(--text-muted)" font-size="9">Double-Entry Journal</text>
+    <text x="818" y="266" text-anchor="middle" fill="var(--text-muted)" font-size="9">PSP · Splits · Payouts</text>
+
+    <!-- Bottom Shared Supply -->
+    <rect x="20" y="300" width="880" height="36" rx="8" fill="var(--bg-surface)" stroke="var(--border-default)" stroke-width="1.4"/>
+    <text x="460" y="322" text-anchor="middle" fill="var(--text-muted)" font-size="11" font-weight="600">Unified Driver / Courier Mobile App — Single Online Status, Capability Badges &amp; Wallet Across All Verticals</text>
+
+    <!-- Arrows -->
+    <line x1="158" y1="94" x2="158" y2="120" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#m-arr)"/>
+    <line x1="460" y1="94" x2="460" y2="120" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#m-arr)"/>
+    <line x1="762" y1="94" x2="762" y2="120" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#m-arr)"/>
+    <line x1="102" y1="166" x2="102" y2="204" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#m-arr)"/>
+    <line x1="281" y1="166" x2="281" y2="204" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#m-arr)"/>
+    <line x1="460" y1="166" x2="460" y2="204" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#m-arr)"/>
+    <line x1="639" y1="166" x2="639" y2="204" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#m-arr)"/>
+    <line x1="818" y1="166" x2="818" y2="204" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#m-arr)"/>
+    <line x1="460" y1="278" x2="460" y2="298" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#m-arr)"/>
+  </svg>
+</div>
+
+<!-- PART F -->
+<h2 id="part-f">F. Deep Technical Design</h2>
+
+<h3>How We Eliminate Tight Coupling</h3>
+<ul>
+  <li><strong>No Vertical Conditionals in Core:</strong> Never write <code>if (task.vertical == FOOD) waitForMerchant();</code> inside Dispatch. Instead, Food computes <code>ready_at = now + predictedPrepMinutes</code> and submits the generic task only when ready to dispatch (just-in-time).</li>
+  <li><strong>Capability Tags Instead of Hard-Coded Fleet Types:</strong> Drivers advertise capabilities (<code>SEDAN</code>, <code>BIKE</code>, <code>THERMAL_BAG</code>, <code>HEAVY_PARCEL</code>). Tasks declare <code>requiredCapabilities</code>. Core matching simply checks subset containment.</li>
+  <li><strong>Strategy Plugins for Pricing:</strong> Each vertical registers its own <code>PricingStrategy</code> producing standardized <code>PriceBreakdown</code> lines consumed identically by the Double-Entry Ledger.</li>
+</ul>
+
+<div class="code-block">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Java 17</span><span>UnifiedDispatchEngine.java — Decoupled Capability Matching &amp; Atomic Offer Lease</span></div></div>
+  <pre><code>package academy.phase9.platform;
+
+import java.time.Instant;
+import java.util.*;
+
+public final class UnifiedDispatchEngine {
+
+    public enum Vertical { RIDE, FOOD, PARCEL }
+
+    public record SupplyCandidate(
+            String driverId, long h3Cell, int etaToPickupSec,
+            Set&lt;String&gt; capabilities, int activeTaskCount, int maxBatchCapacity) {}
+
+    public record DispatchTask(
+            String taskId, Vertical vertical, long pickupH3,
+            Set&lt;String&gt; requiredCapabilities, boolean allowBatching,
+            Instant readyAt, double urgencyWeight) {}
+
+    public record PriceComponent(String accountId, String direction, long amountMinor) {}
+
+    public interface VerticalScoringPolicy {
+        /** Computes vertical-specific priority score without leaking domain rules into core. */
+        double score(DispatchTask task, SupplyCandidate candidate);
+    }
+
+    public interface LeaseStore {
+        boolean tryAcquireOfferLease(String taskId, String driverId, long ttlSeconds);
+    }
+
+    private final Map&lt;Vertical, VerticalScoringPolicy&gt; policies;
+    private final LeaseStore leases;
+
+    public UnifiedDispatchEngine(Map&lt;Vertical, VerticalScoringPolicy&gt; policies, LeaseStore leases) {
+        this.policies = Map.copyOf(policies);
+        this.leases = leases;
+    }
+
+    public Optional&lt;SupplyCandidate&gt; matchAndOffer(DispatchTask task, List&lt;SupplyCandidate&gt; nearby) {
+        if (Instant.now().isBefore(task.readyAt())) {
+            return Optional.empty(); // Respect JIT readiness (e.g., restaurant prep window)
+        }
+        VerticalScoringPolicy policy = policies.get(task.vertical());
+        if (policy == null) {
+            throw new IllegalStateException("No scoring policy registered for " + task.vertical());
+        }
+        List&lt;SupplyCandidate&gt; ranked = nearby.stream()
+                .filter(c -&gt; c.capabilities().containsAll(task.requiredCapabilities()))
+                .filter(c -&gt; task.allowBatching()
+                        ? c.activeTaskCount() &lt; c.maxBatchCapacity()
+                        : c.activeTaskCount() == 0)
+                .sorted(Comparator.comparingDouble(c -&gt; policy.score(task, c)))
+                .toList();
+
+        for (SupplyCandidate candidate : ranked) {
+            // Atomic CAS lease prevents offering the same task/slot to two drivers simultaneously
+            if (leases.tryAcquireOfferLease(task.taskId(), candidate.driverId(), 15L)) {
+                return Optional.of(candidate);
+            }
+        }
+        return Optional.empty();
+    }
+}</code></pre>
+</div>
+
+<!-- PART G -->
+<h2 id="part-g">G. Scalability Strategy</h2>
+<ul>
+  <li><strong>City-Based Cell Sharding:</strong> Ride/delivery demand is overwhelmingly local. Shard Dispatch, H3 Geo Index, and Surge Pricing by <code>city_id</code> (or metro region), eliminating cross-city locks and limiting blast radius.</li>
+  <li><strong>Bulkhead Worker Pools:</strong> Reserve separate thread pools, Kafka partitions, and rate-limit quotas for <code>RIDE</code> vs <code>FOOD</code> vs <code>PARCEL</code> inside shared services so a dinner-hour Food promo spike cannot starve Ride dispatches.</li>
+  <li><strong>Global Supply Liquidity:</strong> A shared H3 candidate pool lets an idle Ride driver toggle into Food/Parcel jobs during off-peak commuting hours, dramatically improving utilization and lowering ETAs.</li>
+</ul>
+
+<!-- PART H -->
+<h2 id="part-h">H. Reliability &amp; Fault Tolerance</h2>
+<ul>
+  <li><strong>Degraded Surge/Pricing Fallback:</strong> If dynamic Surge computation times out, fall back to cached 1-minute H3 multipliers or base fare (<code>1.0×</code>) rather than blocking ride bookings.</li>
+  <li><strong>Saga Compensation for Multi-Vertical Failures:</strong> On Food orders, if payment authorization succeeds but merchant rejects or no courier accepts, trigger compensating refunds and cancel the task automatically via outbox events.</li>
+  <li><strong>Regional Failover:</strong> Active-active cells across cloud regions; DNS routes users to their home city's primary cell with automated failover on health-check breach.</li>
+</ul>
+
+<!-- PART I -->
+<h2 id="part-i">I. Distributed Systems Challenges</h2>
+<ul>
+  <li><strong>Double-Assignment Race:</strong> Two nearby tasks can try to grab the same driver simultaneously. Protect driver slot reservation with atomic Redis/DB leases keyed by <code>driver_id</code> + <code>version</code> (fencing token).</li>
+  <li><strong>Cross-Vertical Starvation:</strong> Without fairness guards, high-margin Food batches could starve short Parcel deliveries. Apply weighted fair queuing (WFQ) across verticals during peak supply shortages.</li>
+  <li><strong>Schema Evolution Without Breakage:</strong> Use Protobuf/Avro with backward-compatible optional fields and enforce contract tests in CI so verticals can deploy independently multiple times a day.</li>
+</ul>
+
+<!-- PART J -->
+<h2 id="part-j">J. Security &amp; Observability</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Security Controls</h3>
+    <ul>
+      <li><strong>Zero-Trust Service Mesh:</strong> mTLS + SPIFFE identities ensure only authorized verticals can post ledger entries for their own namespace.</li>
+      <li><strong>GPS Spoofing &amp; Fraud Defense:</strong> Flag impossible speed jumps, mock-location flags, and fake-trip collusion graphs before driver payout.</li>
+      <li><strong>PII Minimization:</strong> Mask rider phone numbers via proxy relays; keep merchant/customer addresses scoped strictly to active task duration.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Observability (SLIs / SLOs)</h3>
+    <ul>
+      <li><strong>Per-Vertical SLOs:</strong> Measure dispatch p95 latency, offer-accept rate, and completion rate <em>segmented by vertical</em> — never hide Ride degradation behind blended averages!</li>
+      <li><strong>Ledger Reconciliation:</strong> Continuous job asserts <code>SUM(DEBIT) == SUM(CREDIT)</code> per journal and reconciles PSP settlements daily.</li>
+      <li><strong>Cross-Service Tracing:</strong> Propagate <code>task_id</code> + W3C <code>traceparent</code> through every vertical and shared platform hop.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- PART K -->
+<h2 id="part-k">K. Trade-Offs &amp; Scale Evolution</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-Off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Code Organization</td><td>3 separate full stacks</td><td>Shared platform + thin verticals</td><td>Higher upfront API contract discipline, massive supply liquidity &amp; velocity gains long-term.</td></tr>
+      <tr><td>Vertical Rules in Core</td><td><code>if/else</code> flags in Dispatch</td><td><code>ready_at</code> + Capability + Strategy SPI</td><td>Slightly more indirection, zero coupling &amp; independent deploys.</td></tr>
+      <tr><td>Pricing Consistency</td><td>Recompute at trip end</td><td>Signed upfront Quote + TTL</td><td>Locks minor risk during sudden traffic spikes, wins rider trust and conversion.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Evolution: MVP → 10× → 100×</h3>
+<ul>
+  <li><strong>MVP (1 vertical, 1 city):</strong> Modular monolith with clear package boundaries (<code>rides</code>, <code>dispatch</code>, <code>ledger</code>) and one PostgreSQL + Redis Geo instance.</li>
+  <li><strong>10× (2 verticals, 20 cities):</strong> Extract shared Location/H3, Dispatch, Pricing, and Double-Entry Ledger behind versioned APIs + Kafka events; introduce capability tags and bulkhead queues.</li>
+  <li><strong>100× (3+ verticals, global):</strong> City-cell sharding, ML-driven ETA &amp; batching optimization, automated cross-vertical fairness balancing, and dedicated fraud/reconciliation pipelines.</li>
+</ul>
+
+<!-- PART L -->
+<h2 id="part-l">L. Interview Prep</h2>
+<p><strong>30-Second Closing Pitch:</strong> <em>"I separate thin vertical orchestrators (Rides, Food, Parcel) from shared, domain-agnostic platform primitives (H3 Location, Unified Dispatch, Pricing Strategy, Routing, Double-Entry Ledger). Vertical-specific rules stay out of core via capability tags, JIT <code>ready_at</code> timestamps, and Strategy SPIs, while city-cell sharding and bulkhead queues isolate blast radius across verticals."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. How do you stop a Food vertical deploy or promo spike from breaking Ride hailing?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>Isolate on three axes: (1) independent vertical microservices and DBs, (2) per-vertical bulkhead thread pools, Kafka topics, and rate quotas inside shared platform services, and (3) separate per-vertical SLO dashboards and circuit breakers.</p></div>
+</div>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you onboard a restaurant's 20-minute cooking time without polluting core Dispatch with food logic?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>Keep prep-time prediction inside the Food vertical. Food submits a generic <code>DispatchTask</code> with a <code>ready_at</code> timestamp (or only dispatches when <code>prepRemaining &lt;= predictedDriverETA</code>). Core Dispatch treats every task uniformly.</p></div>
+</div>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. Why is a double-entry append-only ledger essential when sharing payments across Rides and Food?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>Rides split money between rider, driver, tax, and platform; Food adds merchants, delivery fees, and tips. An append-only double-entry ledger guarantees auditability, idempotent reversals/refunds, and a mathematical <code>SUM(DEBIT) == SUM(CREDIT)</code> invariant independent of vertical rules.</p></div>
+</div>
+
+<div data-quiz-id="p9-cs-ride-delivery-platform">
+  <script type="application/json">
+    {
+      "title": "Case Study 15 Quiz: Multi-Vertical Ride & Delivery Platform",
+      "questions": [
+        {
+          "type": "Architecture Decision",
+          "question": "How should core Dispatch handle differences like 'needs a thermal bag' or 'restaurant prep time'?",
+          "options": ["Add if (vertical == FOOD) branches throughout Dispatch", "Use generic capability tags and a ready_at timestamp supplied by the vertical", "Duplicate the entire Dispatch service per vertical", "Store menus inside the driver GPS cache"],
+          "answer": 1,
+          "explanation": "Domain-agnostic contracts (capabilities + ready_at + Strategy SPI) keep core Dispatch clean while supporting diverse verticals."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the primary business advantage of sharing a unified driver supply pool across Rides and Delivery?",
+          "options": ["Eliminating all databases", "Higher driver utilization and lower ETAs during off-peak hours for each vertical", "Avoiding TLS encryption", "Removing the need for pricing"],
+          "answer": 1,
+          "explanation": "Pooling liquidity lets drivers smoothly absorb demand across verticals instead of sitting idle in siloed fleets."
+        },
+        {
+          "type": "True / False",
+          "question": "Blending Ride and Food dispatch latencies into a single global p95 metric is a good observability practice.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Blended averages can mask a severe outage in one vertical; always slice SLOs per vertical and city."
+        },
+        {
+          "type": "Scenario",
+          "question": "Two concurrent tasks (one Ride, one Food) try to lease the same driver at the exact same millisecond. What prevents double-assignment?",
+          "options": ["Client-side retry delay", "Atomic compare-and-swap offer lease keyed by driver_id with TTL and version/fencing token", "Logging a warning", "Disabling batching globally"],
+          "answer": 1,
+          "explanation": "An atomic CAS lease guarantees at most one winner acquires the driver slot, eliminating race conditions."
+        }
+      ]
+    }
+  </script>
+</div>

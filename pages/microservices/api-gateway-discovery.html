@@ -1,0 +1,683 @@
+<!-- Phase 8 Module 6: API Gateway & Service Discovery (All 22 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M6: API Gateway &amp; Service Discovery — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>API Gateway:</strong> Single entry point for external clients into a microservices fleet—handles routing, JWT auth/authz, Redis rate limiting, header/body transformation, CORS, TLS termination, and optional response aggregation.</li>
+      <li><strong>Gateway vs. Reverse Proxy vs. LB:</strong> <em>Load Balancer</em> spreads traffic across replicas (L4/L7). <em>Reverse Proxy</em> hides origins, terminates TLS, caches/compresses (Nginx, HAProxy). <em>API Gateway</em> adds API-aware policies, auth, throttling, and dynamic service routing.</li>
+      <li><strong>Discovery Patterns:</strong> <em>Client-side</em> (client queries registry, picks healthy instance, e.g., Eureka + Spring Cloud LoadBalancer). <em>Server-side</em> (LB/VIP routes to healthy pods, e.g., Kubernetes Service + kube-proxy/CoreDNS).</li>
+      <li><strong>Registries Compared:</strong> <em>Eureka</em> (AP, self-preservation, JVM/Spring ecosystem), <em>Consul</em> (CP via Raft, DNS + KV + health checks + Connect mesh), <em>Kubernetes</em> (native Services, Endpoints/EndpointSlices, CoreDNS, liveness/readiness probes).</li>
+      <li><strong>Resilience &amp; Anti-Pattern:</strong> Always run multiple stateless gateway replicas across AZs with timeouts, circuit breakers, and fallbacks. <strong>Never</strong> put core domain business logic inside the gateway (creates a distributed bottleneck/SPOF).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 6, you will be able to:</p>
+  <ul>
+    <li>Explain why microservices need an <strong>API Gateway</strong> and cleanly distinguish it from a <strong>reverse proxy</strong> and a <strong>load balancer</strong>.</li>
+    <li>Design and configure production <strong>Spring Cloud Gateway</strong> routes in YAML with custom <strong>Java 17 reactive filters</strong> for auth, correlation IDs, and rate limiting.</li>
+    <li>Compare <strong>client-side vs. server-side service discovery</strong> and choose accurately between <strong>Eureka, Consul, and Kubernetes native discovery</strong>.</li>
+    <li>Protect your edge layer with <strong>health-based registration</strong>, <strong>dynamic discovery</strong>, <strong>circuit breakers</strong>, and multi-AZ high availability.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="interactive-gateway-sim"><span class="level-tag level-1">Interactive Lab</span> Live API Gateway &amp; Service Discovery Simulator</h2>
+<p>Route incoming client requests through the API Gateway, toggle service instance health, enforce rate limits, and watch dynamic discovery remove unhealthy nodes from the routing table in real time.</p>
+
+<div data-widget="p8-gateway-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-4: FUNDAMENTALS, WHY NEEDED, RESPONSIBILITIES, ROUTING -->
+<!-- ====================================================================== -->
+<h2 id="api-gateway-fundamentals"><span class="level-tag level-1">Topics 1–4</span> API Gateway Fundamentals, Responsibilities &amp; Routing</h2>
+
+<h3>1. API Gateway Fundamentals</h3>
+<p>An <strong>API Gateway</strong> is the architectural front door sitting between external clients (web SPAs, iOS/Android apps, third-party partners) and your internal microservices cluster. Instead of exposing dozens of internal hostnames, ports, and protocols to the public internet, clients talk to a single unified endpoint (e.g., <code>https://api.acme.com</code>) while the gateway translates, secures, throttles, and routes each request to the appropriate downstream service.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏢 Real-World Analogy — The Hotel Concierge &amp; Switchboard</div>
+  <p>Imagine calling a luxury hotel. As a guest, you dial <strong>one public number</strong>—you never memorize the kitchen's extension, housekeeping's pager, or the valet's radio channel. The front desk verifies your room key (<strong>authentication</strong>), ensures you don't spam room service with 500 calls a minute (<strong>rate limiting</strong>), routes your request to the right department (<strong>routing</strong>), and bundles your dinner order + spa booking into one tidy confirmation (<strong>response aggregation</strong>). Meanwhile, departments shift staff on and off duty without ever changing the hotel's main phone number (<strong>service discovery</strong>).</p>
+</div>
+
+<h3>2. Why Do Microservices Need an API Gateway?</h3>
+<p>Without a gateway, every client must directly address every backend microservice. That creates severe production failures:</p>
+<ul>
+  <li><strong>Chatty Client Round Trips:</strong> Rendering a mobile checkout screen might require 6–10 sequential HTTP calls over high-latency cellular networks (product, inventory, pricing, cart, loyalty, shipping).</li>
+  <li><strong>Duplicated Cross-Cutting Concerns:</strong> Every microservice team ends up re-implementing JWT parsing, CORS headers, rate limiting, TLS termination, and request logging—drifting out of sync and introducing security bugs.</li>
+  <li><strong>Expanded Attack Surface:</strong> Exposing internal service ports and IP topologies directly to the internet forces every service to withstand DDoS probes and malformed requests.</li>
+  <li><strong>Tight Client-to-Topology Coupling:</strong> Renaming a service or splitting a monolith into two bounded contexts breaks deployed mobile apps that cannot be force-upgraded overnight.</li>
+</ul>
+
+<h3>3. Core Responsibilities of an API Gateway</h3>
+<p>A well-scoped gateway owns <em>edge cross-cutting concerns</em>—and nothing else:</p>
+<ul>
+  <li><strong>Dynamic Request Routing:</strong> Matching path, method, host, header, or query predicates to downstream service URIs.</li>
+  <li><strong>Authentication &amp; Edge Authorization:</strong> Validating OAuth 2.0 / OIDC JWT signatures, API keys, or mTLS client certs before traffic enters the VPC.</li>
+  <li><strong>Rate Limiting &amp; Quotas:</strong> Enforcing token-bucket or sliding-window limits per IP, user ID, API key, or tenant.</li>
+  <li><strong>Protocol &amp; Payload Transformation:</strong> Terminating HTTPS/HTTP2 externally, speaking HTTP/1.1 or gRPC internally, rewriting paths, injecting trace headers.</li>
+  <li><strong>Response Aggregation (Composition):</strong> Fanning out to multiple internal services in parallel and returning a single combined JSON payload when appropriate (often paired with <a href="#/chapter/microservices/advanced-scalability-patterns">BFFs</a>).</li>
+  <li><strong>Observability &amp; Resilience:</strong> Generating <code>X-Correlation-Id</code> / W3C <code>traceparent</code> headers, collecting RED metrics (Rate, Errors, Duration), applying timeouts and circuit breakers.</li>
+</ul>
+
+<h3>4. Routing Strategies (Path, Host, Header &amp; Canary)</h3>
+<p>Modern gateways evaluate ordered <strong>route predicates</strong> on every incoming request:</p>
+<ul>
+  <li><strong>Path-based Routing:</strong> <code>/api/v1/orders/**</code> → <code>lb://order-service</code>; <code>/api/v1/catalog/**</code> → <code>lb://catalog-service</code>.</li>
+  <li><strong>Host-based Routing:</strong> <code>admin.acme.com</code> → admin gateway cluster; <code>partners.acme.com</code> → partner service.</li>
+  <li><strong>Header / Cookie Routing:</strong> <code>X-API-Version: 2</code> or <code>X-Canary: true</code> → <code>order-service-v2</code>.</li>
+  <li><strong>Weighted Canary Splits:</strong> Sending 95% of traffic to <code>v1</code> and 5% to <code>v2</code> during progressive rollouts (see <a href="#/chapter/scalability/load-balancing-traffic">Load Balancing &amp; Traffic Management</a>).</li>
+</ul>
+
+<!-- Theme-aware SVG: API Gateway Architecture -->
+<div class="diagram-container" style="margin:24px 0; text-align:center;">
+  <svg viewBox="0 0 820 300" style="max-width:100%; height:auto; background:var(--surface, #0f172a); border:1px solid var(--border, #334155); border-radius:12px;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="API Gateway and Service Discovery Architecture">
+    <defs>
+      <marker id="gw-arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+        <path d="M0,0 L8,4 L0,8 Z" fill="var(--primary, #38bdf8)"/>
+      </marker>
+      <marker id="gw-arrow-green" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+        <path d="M0,0 L8,4 L0,8 Z" fill="var(--success, #22c55e)"/>
+      </marker>
+    </defs>
+
+    <!-- Clients -->
+    <rect x="20" y="50" width="120" height="48" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="80" y="72" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">Web SPA</text>
+    <text x="80" y="88" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">HTTPS / REST</text>
+
+    <rect x="20" y="126" width="120" height="48" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="80" y="148" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">Mobile App</text>
+    <text x="80" y="164" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">iOS / Android</text>
+
+    <rect x="20" y="202" width="120" height="48" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="80" y="224" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">Partner API</text>
+    <text x="80" y="240" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">API Key + mTLS</text>
+
+    <!-- API Gateway -->
+    <rect x="210" y="40" width="210" height="175" rx="10" fill="var(--surface-alt, #1e293b)" stroke="var(--warning, #f59e0b)" stroke-width="2"/>
+    <text x="315" y="64" text-anchor="middle" fill="var(--warning, #f59e0b)" font-size="13" font-weight="700">API Gateway Cluster</text>
+    <rect x="228" y="78" width="174" height="24" rx="4" fill="var(--surface, #0f172a)" stroke="var(--border, #334155)"/>
+    <text x="315" y="94" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="11">1. TLS + JWT Auth / AuthZ</text>
+    <rect x="228" y="108" width="174" height="24" rx="4" fill="var(--surface, #0f172a)" stroke="var(--border, #334155)"/>
+    <text x="315" y="124" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="11">2. Redis Rate Limiter</text>
+    <rect x="228" y="138" width="174" height="24" rx="4" fill="var(--surface, #0f172a)" stroke="var(--border, #334155)"/>
+    <text x="315" y="154" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="11">3. Header / Path Transform</text>
+    <rect x="228" y="168" width="174" height="24" rx="4" fill="var(--surface, #0f172a)" stroke="var(--border, #334155)"/>
+    <text x="315" y="184" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="11">4. Circuit Breaker + Trace</text>
+
+    <!-- Service Registry -->
+    <rect x="210" y="238" width="210" height="44" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--success, #22c55e)" stroke-width="1.5"/>
+    <text x="315" y="257" text-anchor="middle" fill="var(--success, #22c55e)" font-size="12" font-weight="600">Service Registry</text>
+    <text x="315" y="272" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">Eureka / Consul / K8s DNS</text>
+
+    <!-- Microservices -->
+    <rect x="520" y="34" width="160" height="52" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="600" y="57" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">User Service</text>
+    <text x="600" y="73" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">10.0.1.12, 10.0.1.13</text>
+
+    <rect x="520" y="114" width="160" height="52" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="600" y="137" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">Order Service</text>
+    <text x="600" y="153" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">10.0.2.21, 10.0.2.22</text>
+
+    <rect x="520" y="194" width="160" height="52" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--primary, #38bdf8)" stroke-width="1.5"/>
+    <text x="600" y="217" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="12" font-weight="600">Catalog Service</text>
+    <text x="600" y="233" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">10.0.3.31, 10.0.3.32</text>
+
+    <!-- Redis side box -->
+    <rect x="705" y="114" width="95" height="52" rx="8" fill="var(--surface-alt, #1e293b)" stroke="var(--danger, #ef4444)" stroke-width="1.5"/>
+    <text x="752" y="137" text-anchor="middle" fill="var(--danger, #ef4444)" font-size="11" font-weight="600">Redis</text>
+    <text x="752" y="153" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="9">Token Bucket</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="74" x2="206" y2="100" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#gw-arrow)"/>
+    <line x1="140" y1="150" x2="206" y2="132" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#gw-arrow)"/>
+    <line x1="140" y1="226" x2="206" y2="165" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#gw-arrow)"/>
+
+    <line x1="420" y1="100" x2="516" y2="60" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#gw-arrow)"/>
+    <line x1="420" y1="132" x2="516" y2="140" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#gw-arrow)"/>
+    <line x1="420" y1="165" x2="516" y2="220" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#gw-arrow)"/>
+
+    <line x1="315" y1="238" x2="315" y2="219" stroke="var(--success, #22c55e)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#gw-arrow-green)"/>
+    <line x1="520" y1="236" x2="424" y2="258" stroke="var(--success, #22c55e)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#gw-arrow-green)"/>
+    <text x="480" y="274" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="10">heartbeats / health checks</text>
+  </svg>
+  <p style="font-size:0.85rem; color:var(--text-muted, #94a3b8); margin-top:8px;">Figure 1: External traffic flows through a stateless API Gateway cluster that pulls healthy service endpoints dynamically from the Service Registry.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 5-9: AUTH, RATE LIMITING, TRANSFORMATION, AGGREGATION, VS LB/RP -->
+<!-- ====================================================================== -->
+<h2 id="gateway-capabilities"><span class="level-tag level-2">Topics 5–9</span> Edge Security, Rate Limiting, Transformation &amp; Comparisons</h2>
+
+<h3>5. Authentication &amp; Authorization (Auth/AuthZ)</h3>
+<p>The gateway acts as the <strong>Policy Enforcement Point (PEP)</strong> at the network perimeter. Rather than validating tokens against the identity provider on every request, it verifies signed <strong>JWTs</strong> locally using cached <strong>JWKS (JSON Web Key Set)</strong> public keys:</p>
+<ul>
+  <li><strong>Edge Authentication:</strong> Reject expired, tampered, or missing tokens immediately with <code>401 Unauthorized</code> so bad traffic never consumes backend threads.</li>
+  <li><strong>Coarse-Grained Authorization:</strong> Enforce OAuth scopes or roles (e.g., <code>/api/admin/**</code> requires <code>ROLE_ADMIN</code>).</li>
+  <li><strong>Defense in Depth:</strong> Forward verified identity headers (<code>X-User-Id</code>, <code>X-Tenant-Id</code>) downstream—and strip any client-supplied versions of those headers first to prevent spoofing! Fine-grained object ownership checks (e.g., "can user 42 cancel order 99?") still belong inside the microservice (see <a href="#/chapter/microservices/microservices-security">Microservices Security</a>).</li>
+</ul>
+
+<h3>6. Rate Limiting</h3>
+<p>To prevent a single abusive client or runaway retry loop from exhausting downstream database pools, the gateway enforces distributed rate limiting backed by Redis Lua scripts (typically <strong>Token Bucket</strong> or <strong>Sliding Window</strong>):</p>
+<ul>
+  <li><strong>Key Resolution:</strong> Partition buckets by authenticated <code>user_id</code>, <code>tenant_id</code>, API key, or source IP for anonymous endpoints.</li>
+  <li><strong>Graceful Signaling:</strong> Return <code>429 Too Many Requests</code> with <code>Retry-After</code>, <code>X-RateLimit-Remaining</code>, and <code>X-RateLimit-Limit</code> headers so well-behaved clients back off properly.</li>
+</ul>
+
+<h3>7. Request Transformation</h3>
+<p>Gateways decouple external API contracts from internal service evolution by rewriting requests on the fly:</p>
+<ul>
+  <li><strong>Path Rewriting:</strong> Strip public prefix <code>/api/v1/orders/42</code> → internal <code>/orders/42</code>.</li>
+  <li><strong>Header Enrichment &amp; Sanitization:</strong> Inject <code>X-Correlation-Id</code>, remove <code>Server</code>/<code>X-Powered-By</code> leaks, enforce allowed CORS origins.</li>
+  <li><strong>Protocol Translation:</strong> Accept REST/JSON from browsers and translate into gRPC/Protobuf for internal high-throughput hops.</li>
+</ul>
+
+<h3>8. Response Aggregation</h3>
+<p>When a mobile client needs a single payload combining order details, shipping status, and product thumbnails, the gateway can fan out concurrently using non-blocking I/O (<code>WebClient</code> + <code>Mono.zip()</code>), apply per-call timeouts, and degrade gracefully if a non-critical sub-call (like recommendations) fails.</p>
+<p><strong>Rule of Thumb:</strong> Use gateway aggregation sparingly for thin read-only composition. If aggregation requires complex domain calculations or multi-step workflows, move it into a dedicated <strong>BFF (Backend for Frontend)</strong> or query service so the edge gateway stays fast and lean.</p>
+
+<h3>9. API Gateway vs. Reverse Proxy vs. Load Balancer</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Load Balancer (L4 / L7)</th>
+        <th>Reverse Proxy</th>
+        <th>API Gateway</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Primary Goal</strong></td>
+        <td>Distribute traffic evenly across healthy server instances</td>
+        <td>Shield origin servers, terminate TLS, cache static assets, compress</td>
+        <td>Manage, secure, throttle, transform &amp; route APIs across microservices</td>
+      </tr>
+      <tr>
+        <td><strong>OSI Layer</strong></td>
+        <td>L4 (TCP/UDP) or L7 (HTTP)</td>
+        <td>L7 (HTTP/HTTPS)</td>
+        <td>L7 (API / application aware)</td>
+      </tr>
+      <tr>
+        <td><strong>Auth / Rate Limiting</strong></td>
+        <td>Basic IP conn limits only</td>
+        <td>Basic IP limits / simple auth</td>
+        <td>JWT/OAuth2/OIDC, RBAC, Redis per-user/tenant quotas</td>
+      </tr>
+      <tr>
+        <td><strong>Discovery Integration</strong></td>
+        <td>Static pools or health-checked target groups</td>
+        <td>Usually static upstream configs</td>
+        <td>Dynamic registration (Eureka, Consul, K8s DNS)</td>
+      </tr>
+      <tr>
+        <td><strong>Typical Tools</strong></td>
+        <td>AWS NLB/ALB, HAProxy, F5</td>
+        <td>Nginx, Caddy, Apache, CloudFront</td>
+        <td>Spring Cloud Gateway, Kong, Envoy, AWS API Gateway, Apigee</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 10-11: SPRING CLOUD GATEWAY YAML + FILTER CODE -->
+<!-- ====================================================================== -->
+<h2 id="spring-cloud-gateway"><span class="level-tag level-2">Topics 10–11</span> Spring Cloud Gateway: Production YAML &amp; Java 17 Filter Code</h2>
+
+<h3>10. Declarative Route Configuration (application.yml)</h3>
+<p><strong>Spring Cloud Gateway</strong> is built on Project Reactor and Netty (non-blocking event loop), allowing a small gateway cluster to handle tens of thousands of concurrent connections without exhausting servlet thread pools. Below is a production-ready route definition combining service discovery (<code>lb://</code>), path rewriting, Redis token-bucket rate limiting, and Resilience4j circuit breaker fallbacks:</p>
+
+<div class="code-block">
+  <div class="code-header"><span>application.yml — Spring Cloud Gateway Routes</span><span class="lang-tag">YAML</span></div>
+  <pre><code>server:
+  port: 8080
+
+spring:
+  application:
+    name: api-gateway
+  data:
+    redis:
+      host: redis.internal
+      port: 6379
+  cloud:
+    gateway:
+      httpclient:
+        connect-timeout: 1000
+        response-timeout: 5s
+      discovery:
+        locator:
+          enabled: false  # Explicit routes only (safer than auto-exposing every service)
+      default-filters:
+        - DedupeResponseHeader=Access-Control-Allow-Credentials Access-Control-Allow-Origin
+        - RemoveRequestHeader=X-Internal-Role
+      routes:
+        - id: order-service-route
+          uri: lb://order-service
+          predicates:
+            - Path=/api/v1/orders/**
+            - Method=GET,POST,PUT,DELETE
+          filters:
+            - RewritePath=/api/v1/(?&lt;segment&gt;.*), /$\{segment}
+            - name: RequestRateLimiter
+              args:
+                redis-rate-limiter.replenishRate: 20
+                redis-rate-limiter.burstCapacity: 40
+                redis-rate-limiter.requestedTokens: 1
+                key-resolver: "#{@userKeyResolver}"
+            - name: CircuitBreaker
+              args:
+                name: orderServiceCB
+                fallbackUri: forward:/fallback/orders
+            - name: Retry
+              args:
+                retries: 2
+                methods: GET
+                series: SERVER_ERROR
+                backoff:
+                  firstBackoff: 50ms
+                  maxBackoff: 200ms
+                  factor: 2
+                  basedOnPreviousValue: true
+
+        - id: catalog-service-route
+          uri: lb://catalog-service
+          predicates:
+            - Path=/api/v1/catalog/**
+          filters:
+            - RewritePath=/api/v1/(?&lt;segment&gt;.*), /$\{segment}
+            - AddResponseHeader=X-Gateway-Service, catalog</code></pre>
+</div>
+
+<h3>11. Custom GlobalFilter &amp; KeyResolver (Java 17)</h3>
+<p>In Spring Cloud Gateway, every cross-cutting hook is a non-blocking <code>GlobalFilter</code> implementing <code>Mono&lt;Void&gt; filter(ServerWebExchange, GatewayFilterChain)</code>. Notice we <strong>never call blocking JDBC or Thread.sleep()</strong> inside a Netty event-loop filter—blocking even 50 ms collapses gateway throughput.</p>
+
+<div class="code-block">
+  <div class="code-header"><span>JwtAndCorrelationFilter.java — Non-Blocking GlobalFilter</span><span class="lang-tag">Java 17</span></div>
+  <pre><code>package com.academy.gateway.filter;
+
+import java.util.UUID;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.cloud.gateway.filter.GlobalFilter;
+import org.springframework.cloud.gateway.filter.ratelimit.KeyResolver;
+import org.springframework.context.annotation.Bean;
+import org.springframework.core.Ordered;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.server.reactive.ServerHttpRequest;
+import org.springframework.stereotype.Component;
+import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Mono;
+
+@Component
+public class JwtAndCorrelationFilter implements GlobalFilter, Ordered {
+
+    private static final Logger log = LoggerFactory.getLogger(JwtAndCorrelationFilter.class);
+    public static final String CORRELATION_HEADER = "X-Correlation-Id";
+
+    @Override
+    public Mono&lt;Void&gt; filter(ServerWebExchange exchange, GatewayFilterChain chain) {
+        ServerHttpRequest incoming = exchange.getRequest();
+        String path = incoming.getPath().value();
+
+        // 1. Ensure correlation ID exists for distributed tracing
+        String correlationId = incoming.getHeaders().getFirst(CORRELATION_HEADER);
+        if (correlationId == null || correlationId.isBlank()) {
+            correlationId = UUID.randomUUID().toString();
+        }
+
+        // 2. Skip auth check only for explicitly public routes
+        boolean isPublic = path.startsWith("/api/v1/auth/") || path.startsWith("/api/v1/catalog/");
+        String authHeader = incoming.getHeaders().getFirst("Authorization");
+        String userId = "anonymous";
+
+        if (!isPublic) {
+            if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+                exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+                return exchange.getResponse().setComplete();
+            }
+            // In production, Spring Security OAuth2 Resource Server validates signature via JWKS
+            userId = extractVerifiedSubject(authHeader.substring(7));
+            if (userId == null) {
+                exchange.getResponse().setStatusCode(HttpStatus.UNAUTHORIZED);
+                return exchange.getResponse().setComplete();
+            }
+        }
+
+        // 3. Strip spoofable headers and inject trusted identity + correlation ID
+        final String finalCorrId = correlationId;
+        final String finalUserId = userId;
+        ServerHttpRequest mutated = incoming.mutate()
+            .headers(h -&gt; {
+                h.remove("X-User-Id");
+                h.remove("X-Internal-Role");
+                h.set(CORRELATION_HEADER, finalCorrId);
+                h.set("X-User-Id", finalUserId);
+            })
+            .build();
+
+        long startNanos = System.nanoTime();
+        return chain.filter(exchange.mutate().request(mutated).build())
+            .doFinally(signal -&gt; {
+                long ms = (System.nanoTime() - startNanos) / 1_000_000;
+                log.info("gw path={} status={} corrId={} latencyMs={}",
+                    path, exchange.getResponse().getStatusCode(), finalCorrId, ms);
+            });
+    }
+
+    private String extractVerifiedSubject(String jwt) {
+        // Placeholder hook: delegate to NimbusJwtDecoder / ReactiveJwtDecoder in real apps
+        return jwt.split("\\.").length == 3 ? "usr_" + Math.abs(jwt.hashCode()) : null;
+    }
+
+    @Override
+    public int getOrder() {
+        return -100; // Run early before routing filters
+    }
+
+    @Bean
+    public KeyResolver userKeyResolver() {
+        return exchange -&gt; {
+            String user = exchange.getRequest().getHeaders().getFirst("X-User-Id");
+            if (user != null &amp;&amp; !user.equals("anonymous")) {
+                return Mono.just("user:" + user);
+            }
+            String ip = exchange.getRequest().getRemoteAddress() != null
+                ? exchange.getRequest().getRemoteAddress().getAddress().getHostAddress()
+                : "unknown";
+            return Mono.just("ip:" + ip);
+        };
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 12-17: DISCOVERY PATTERNS & REGISTRIES -->
+<!-- ====================================================================== -->
+<h2 id="service-discovery"><span class="level-tag level-2">Topics 12–17</span> Service Discovery: Client-Side, Server-Side, Eureka, Consul &amp; Kubernetes</h2>
+
+<h3>12. Client-Side Service Discovery</h3>
+<p>In <strong>client-side discovery</strong>, the caller (a microservice or API Gateway) queries the Service Registry directly, caches the list of healthy instance IP:port pairs locally, and runs its own load-balancing algorithm (e.g., round-robin, least-connections, zone-aware) to pick a target.</p>
+<ul>
+  <li><strong>Pros:</strong> One fewer network hop; caller can implement smart routing (canary headers, locality/AZ preference); works even if registry momentarily goes down (cached list).</li>
+  <li><strong>Cons:</strong> Couples every client language/runtime to a discovery SDK (Spring Cloud LoadBalancer, gRPC resolver).</li>
+</ul>
+
+<h3>13. Server-Side Service Discovery</h3>
+<p>In <strong>server-side discovery</strong>, callers simply send requests to a stable virtual IP (VIP) or DNS name. An external load balancer or platform proxy (AWS ALB, Envoy, Kubernetes <code>kube-proxy</code>) queries the registry and forwards the request to a healthy backend pod.</p>
+<ul>
+  <li><strong>Pros:</strong> Language-agnostic—clients just call <code>http://order-service</code>; zero discovery SDKs required in app code.</li>
+  <li><strong>Cons:</strong> Extra infrastructure component and network hop to manage and keep highly available.</li>
+</ul>
+
+<!-- Theme-aware SVG: Client-Side vs Server-Side Discovery -->
+<div class="diagram-container" style="margin:24px 0; text-align:center;">
+  <svg viewBox="0 0 820 220" style="max-width:100%; height:auto; background:var(--surface, #0f172a); border:1px solid var(--border, #334155); border-radius:12px;" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Client-Side vs Server-Side Service Discovery">
+    <defs>
+      <marker id="sd-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+        <path d="M0,0 L7,3.5 L0,7 Z" fill="var(--primary, #38bdf8)"/>
+      </marker>
+    </defs>
+
+    <!-- Left Panel: Client-Side -->
+    <rect x="16" y="16" width="380" height="188" rx="10" fill="var(--surface-alt, #1e293b)" stroke="var(--border, #334155)"/>
+    <text x="206" y="40" text-anchor="middle" fill="var(--warning, #f59e0b)" font-size="13" font-weight="700">Client-Side Discovery (e.g., Eureka)</text>
+
+    <rect x="34" y="88" width="110" height="52" rx="6" fill="var(--surface, #0f172a)" stroke="var(--primary, #38bdf8)"/>
+    <text x="89" y="110" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="11" font-weight="600">Client + LB</text>
+    <text x="89" y="126" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="9">Local Cache</text>
+
+    <rect x="158" y="144" width="106" height="44" rx="6" fill="var(--surface, #0f172a)" stroke="var(--success, #22c55e)"/>
+    <text x="211" y="164" text-anchor="middle" fill="var(--success, #22c55e)" font-size="10" font-weight="600">Registry</text>
+    <text x="211" y="178" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="9">Eureka / Consul</text>
+
+    <rect x="278" y="62" width="100" height="32" rx="6" fill="var(--surface, #0f172a)" stroke="var(--border, #475569)"/>
+    <text x="328" y="82" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="10">Order Pod A</text>
+    <rect x="278" y="102" width="100" height="32" rx="6" fill="var(--surface, #0f172a)" stroke="var(--border, #475569)"/>
+    <text x="328" y="122" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="10">Order Pod B</text>
+
+    <line x1="144" y1="106" x2="274" y2="78" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#sd-arrow)"/>
+    <line x1="144" y1="116" x2="274" y2="118" stroke="var(--primary, #38bdf8)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#sd-arrow)"/>
+    <line x1="115" y1="140" x2="155" y2="162" stroke="var(--success, #22c55e)" stroke-width="1.3" stroke-dasharray="3 3"/>
+    <text x="122" y="175" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="9">1. Query</text>
+    <text x="215" y="76" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="9">2. Direct call</text>
+
+    <!-- Right Panel: Server-Side -->
+    <rect x="424" y="16" width="380" height="188" rx="10" fill="var(--surface-alt, #1e293b)" stroke="var(--border, #334155)"/>
+    <text x="614" y="40" text-anchor="middle" fill="var(--primary, #38bdf8)" font-size="13" font-weight="700">Server-Side Discovery (e.g., Kubernetes)</text>
+
+    <rect x="442" y="88" width="90" height="52" rx="6" fill="var(--surface, #0f172a)" stroke="var(--primary, #38bdf8)"/>
+    <text x="487" y="110" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="11" font-weight="600">Client</text>
+    <text x="487" y="126" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="9">No SDK needed</text>
+
+    <rect x="562" y="82" width="102" height="58" rx="6" fill="var(--surface, #0f172a)" stroke="var(--warning, #f59e0b)"/>
+    <text x="613" y="106" text-anchor="middle" fill="var(--warning, #f59e0b)" font-size="10" font-weight="600">VIP / Router</text>
+    <text x="613" y="121" text-anchor="middle" fill="var(--text-muted, #94a3b8)" font-size="9">kube-proxy / ALB</text>
+
+    <rect x="562" y="152" width="102" height="36" rx="6" fill="var(--surface, #0f172a)" stroke="var(--success, #22c55e)"/>
+    <text x="613" y="174" text-anchor="middle" fill="var(--success, #22c55e)" font-size="10" font-weight="600">etcd / DNS</text>
+
+    <rect x="692" y="62" width="96" height="32" rx="6" fill="var(--surface, #0f172a)" stroke="var(--border, #475569)"/>
+    <text x="740" y="82" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="10">Order Pod A</text>
+    <rect x="692" y="102" width="96" height="32" rx="6" fill="var(--surface, #0f172a)" stroke="var(--border, #475569)"/>
+    <text x="740" y="122" text-anchor="middle" fill="var(--text, #f8fafc)" font-size="10">Order Pod B</text>
+
+    <line x1="532" y1="114" x2="558" y2="114" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#sd-arrow)"/>
+    <line x1="664" y1="100" x2="688" y2="78" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#sd-arrow)"/>
+    <line x1="664" y1="120" x2="688" y2="118" stroke="var(--primary, #38bdf8)" stroke-width="1.5" marker-end="url(#sd-arrow)"/>
+    <line x1="613" y1="140" x2="613" y2="152" stroke="var(--success, #22c55e)" stroke-width="1.3" stroke-dasharray="3 3"/>
+  </svg>
+  <p style="font-size:0.85rem; color:var(--text-muted, #94a3b8); margin-top:8px;">Figure 2: Client-side discovery eliminates a proxy hop at the cost of SDK coupling; server-side discovery is language-agnostic via a VIP/router.</p>
+</div>
+
+<h3>14. The Service Registry</h3>
+<p>A <strong>service registry</strong> is a highly available database mapping logical service names (e.g., <code>order-service</code>) to live network locations (<code>IP:port</code>), metadata (zone, version, weight), and health status. Registries must solve the CAP trade-off intentionally: should a partitioned registry stay available with possibly stale instances (<strong>AP</strong>) or freeze writes until quorum agrees (<strong>CP</strong>)?</p>
+
+<h3>15. Netflix Eureka</h3>
+<p><strong>Eureka</strong> is an <strong>AP-oriented</strong> registry widely used with Spring Cloud outside Kubernetes. Instances send periodic heartbeats (default every 30s). If a network blip prevents &gt;15% of instances from renewing, Eureka enters <strong>Self-Preservation Mode</strong>—refusing to evict registrations so a temporary network partition doesn't wipe out your entire healthy fleet.</p>
+
+<h3>16. HashiCorp Consul</h3>
+<p><strong>Consul</strong> is a <strong>CP-oriented</strong> service discovery, health-check, KV configuration, and service-mesh platform backed by the Raft consensus protocol. Unlike Eureka, Consul supports <strong>native DNS queries</strong> (<code>order-service.service.consul</code>), HTTP API lookups, active TCP/HTTP/gRPC health checks, and multi-datacenter federation—making it ideal for polyglot fleets spanning VMs and containers.</p>
+
+<h3>17. Kubernetes Service Discovery</h3>
+<p>When running on Kubernetes, <strong>do not deploy Eureka inside K8s</strong>—you already have a built-in control plane! A K8s <code>Service</code> assigns a stable ClusterIP and DNS entry (<code>order-service.prod.svc.cluster.local</code>). Behind the scenes, <strong>EndpointSlices</strong> track every pod passing its <code>readinessProbe</code>, and <code>kube-proxy</code> (iptables/IPVS) or Cilium eBPF load-balances traffic transparently.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Feature</th>
+        <th>Netflix Eureka</th>
+        <th>HashiCorp Consul</th>
+        <th>Kubernetes Native</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>CAP Profile</strong></td>
+        <td>AP (Self-preservation)</td>
+        <td>CP (Raft consensus)</td>
+        <td>CP (etcd backing store)</td>
+      </tr>
+      <tr>
+        <td><strong>Discovery Model</strong></td>
+        <td>Client-side (SDK + cache)</td>
+        <td>DNS or HTTP API (both)</td>
+        <td>Server-side (ClusterIP + CoreDNS)</td>
+      </tr>
+      <tr>
+        <td><strong>Health Check Style</strong></td>
+        <td>Passive heartbeats from client</td>
+        <td>Active probes (HTTP/TCP/gRPC/script)</td>
+        <td>Kubelet readiness &amp; liveness probes</td>
+      </tr>
+      <tr>
+        <td><strong>Polyglot Support</strong></td>
+        <td>JVM/Spring centric</td>
+        <td>Excellent (DNS + HTTP)</td>
+        <td>Universal (any container)</td>
+      </tr>
+      <tr>
+        <td><strong>Best Fit</strong></td>
+        <td>Legacy/VM Spring Cloud fleets</td>
+        <td>Hybrid VM + multi-cloud meshes</td>
+        <td>Any cloud-native K8s workload</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 18-22: HEALTH REGISTRATION, DYNAMIC DISCOVERY, FAILURE, HA -->
+<!-- ====================================================================== -->
+<h2 id="resilience-and-ha"><span class="level-tag level-3">Topics 18–22</span> Health-Based Registration, Dynamic Discovery &amp; Gateway Failure Handling</h2>
+
+<h3>18. Health-Based Registration</h3>
+<p>An instance being <em>running</em> does not mean it is <em>ready to serve traffic</em>. Distinguish two probes carefully:</p>
+<ul>
+  <li><strong>Liveness Probe:</strong> "Is the process deadlocked?" Failure triggers a container restart.</li>
+  <li><strong>Readiness Probe:</strong> "Are DB pools, Kafka connections, and caches warmed up?" Failure removes the instance from the service registry / load balancer <strong>without killing it</strong>—so traffic stops flowing immediately while it recovers.</li>
+</ul>
+
+<h3>19. Dynamic Discovery &amp; Graceful Shutdown</h3>
+<p>During autoscaling or rolling deploys, instance IPs churn constantly. Combine <strong>dynamic discovery</strong> with graceful draining:</p>
+<ol>
+  <li>Receive <code>SIGTERM</code> → immediately mark readiness probe <code>DOWN</code> and deregister from registry.</li>
+  <li>Wait briefly (e.g., 5–15 seconds <code>preStop</code> hook) so DNS/gateway caches propagate the removal.</li>
+  <li>Finish in-flight requests cleanly, then close DB/Kafka pools and exit <code>0</code>.</li>
+</ol>
+
+<h3>20. Gateway Failure Handling</h3>
+<p>If a downstream service stalls, a naive gateway exhausts its memory buffering waiting requests—cascading the outage to every healthy service. Defend every route with four layers:</p>
+<ul>
+  <li><strong>Strict Timeouts:</strong> Connect timeout (1s) + response timeout (3–5s). Fast failure protects event loops.</li>
+  <li><strong>Bounded Retries:</strong> Retry <em>idempotent</em> methods (<code>GET</code>, <code>PUT</code> with idempotency key) only, with exponential backoff + jitter. Never blindly retry non-idempotent <code>POST /payments</code>!</li>
+  <li><strong>Circuit Breakers:</strong> When failure rate exceeds threshold (e.g., 50% over 20 calls), open the circuit and immediately fail fast or invoke a cached fallback payload.</li>
+  <li><strong>Rate-Limiter Fail-Open vs. Fail-Closed:</strong> Decide explicitly what happens if Redis goes down. For public browse endpoints, <em>fail open</em> (allow traffic with local fallback cap). For expensive/sensitive login or payment endpoints, <em>fail closed</em> or use strict in-memory local quotas.</li>
+</ul>
+
+<h3>21. High Availability &amp; Eliminating the Gateway SPOF</h3>
+<p>An API Gateway is a <em>logical</em> single entry point—never a <em>single instance</em>. Run at least <strong>3+ stateless replicas</strong> across multiple Availability Zones behind a cloud L4/L7 load balancer, autoscale on CPU/event-loop lag/RPS, and keep zero sticky session state on gateway nodes.</p>
+
+<h3>22. Security, Observability &amp; Gateway Anti-Patterns</h3>
+<ul>
+  <li><strong>Anti-Pattern — The "Smart" Bloated Gateway:</strong> Putting pricing logic, database queries, or multi-service transactions inside the gateway turns every team's feature into a risky gateway deployment. Keep it strictly dumb and focused on edge policies.</li>
+  <li><strong>Observability Essentials:</strong> Alert on gateway 5xx rate, p95/p99 upstream latency vs. gateway overhead (&lt;5 ms target), 429 throttle spikes, and circuit-breaker state transitions (see <a href="#/chapter/microservices/observability-production-ops">Observability &amp; Production Ops</a>).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="gateway-interview-qa"><span class="level-tag level-3">Interview Prep</span> Top 5 API Gateway &amp; Service Discovery Q&amp;As</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button class="accordion-trigger">1. Isn't an API Gateway a single point of failure (SPOF)?</button>
+    <div class="accordion-content">
+      <p>It is a <strong>logical</strong> single entry point, not a single server. In production, you run a horizontally scaled, stateless cluster of gateway replicas distributed across multiple Availability Zones behind a highly available L4/L7 load balancer (e.g., AWS NLB/ALB) with health checks and autoscaling.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">2. When should you NOT use Netflix Eureka?</button>
+    <div class="accordion-content">
+      <p>When deploying on <strong>Kubernetes</strong>. Kubernetes already provides service registration, health-checked EndpointSlices, CoreDNS resolution, and ClusterIP load balancing natively. Running Eureka inside K8s duplicates control-plane state, adds operational overhead, and creates split-brain bugs between Eureka heartbeats and K8s readiness probes.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">3. What happens if Redis goes down while powering your API Gateway rate limiter?</button>
+    <div class="accordion-content">
+      <p>You must choose intentionally between <strong>fail-open</strong> (allow requests through, possibly falling back to a lightweight in-memory per-pod token bucket to protect backends) and <strong>fail-closed</strong> (reject with <code>503</code>). Most consumer platforms fail-open with local fallback caps for browsing while staying strict on auth/payment endpoints.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">4. Why is JWT verification done at the gateway if microservices still check permissions?</button>
+    <div class="accordion-content">
+      <p>Defense in depth. The gateway performs fast edge <strong>authentication</strong> (signature, expiry, issuer via cached JWKS) to drop invalid/malicious requests before they enter your internal cluster. Individual microservices still perform fine-grained <strong>authorization</strong> (e.g., verifying resource ownership or tenant isolation) because the gateway lacks domain context.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">5. How do Spring Cloud Gateway filters handle blocking JDBC calls?</button>
+    <div class="accordion-content">
+      <p>You should <strong>never</strong> make blocking JDBC or synchronous REST calls inside Spring Cloud Gateway filters because it runs on Netty's small non-blocking event-loop thread pool (typically 2× CPU cores). Blocking a thread starves thousands of concurrent requests. Always use reactive non-blocking clients (<code>WebClient</code>, Lettuce Redis) or offload unavoidable blocking work to a bounded <code>Schedulers.boundedElastic()</code> pool.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="gateway-quiz"><span class="level-tag level-1">Self-Check</span> Module 6 Quiz</h2>
+
+<div data-quiz-id="p8-api-gateway-quiz">
+  <script type="application/json">
+  {
+    "title": "API Gateway & Service Discovery Assessment",
+    "questions": [
+      {
+        "question": "Which responsibility should NOT live inside your central API Gateway?",
+        "options": [
+          "JWT signature validation and stripping spoofable headers",
+          "Distributed rate limiting via Redis token buckets",
+          "Core domain checkout tax calculation and inventory database writes",
+          "Path rewriting and correlation ID injection"
+        ],
+        "correct": 2,
+        "explanation": "Placing domain business logic or direct DB writes inside the gateway turns it into a bloated, tightly coupled bottleneck. Keep the gateway focused strictly on edge cross-cutting concerns."
+      },
+      {
+        "question": "What is the key architectural difference between client-side and server-side service discovery?",
+        "options": [
+          "Client-side discovery only works over HTTPS while server-side only works over TCP",
+          "In client-side discovery, the caller queries the registry and load-balances locally; in server-side discovery, a router/VIP queries the registry on the caller's behalf",
+          "Server-side discovery requires Eureka SDKs inside every microservice",
+          "Client-side discovery never caches service addresses"
+        ],
+        "correct": 1,
+        "explanation": "Client-side discovery removes a proxy hop but requires a discovery SDK in callers. Server-side discovery (e.g., Kubernetes Service + kube-proxy) is language-agnostic behind a stable VIP/DNS name."
+      },
+      {
+        "question": "Why does Netflix Eureka enter Self-Preservation Mode during a mass heartbeat drop?",
+        "options": [
+          "To permanently delete all services from DNS",
+          "To stop evicting instances so a temporary network partition doesn't wipe out a healthy fleet",
+          "To automatically restart all failing JVM containers",
+          "To switch from AP mode to strict Raft consensus"
+        ],
+        "correct": 1,
+        "explanation": "Eureka is AP-oriented. Self-preservation prevents a sudden network blip from causing catastrophic eviction of healthy instances."
+      },
+      {
+        "question": "You are rolling out a new pod version. Which probe stops traffic from routing to a pod that is still alive but hasn't finished warming up its caches?",
+        "options": [
+          "Startup DNS check",
+          "Liveness probe",
+          "Readiness probe",
+          "TCP keep-alive timeout"
+        ],
+        "correct": 2,
+        "explanation": "A failing readiness probe removes the pod from the service's EndpointSlice/routing pool without restarting it, while a failing liveness probe restarts a deadlocked container."
+      },
+      {
+        "question": "Which HTTP method should you avoid retrying blindly inside an API Gateway Retry filter?",
+        "options": [
+          "GET /api/v1/catalog/items",
+          "HEAD /api/v1/health",
+          "POST /api/v1/payments (without an idempotency key)",
+          "OPTIONS /api/v1/orders"
+        ],
+        "correct": 2,
+        "explanation": "Blindly retrying a non-idempotent POST like payment creation on timeout can double-charge customers if the first request actually succeeded downstream."
+      }
+    ]
+  }
+  </script>
+</div>

@@ -1,0 +1,369 @@
+<!-- Phase 8 Scalability & Microservices — Module 5: Inter-Service Communication -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Inter-Service Communication — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>REST vs gRPC vs GraphQL:</strong> <em>REST/JSON</em> = universal public APIs, cacheable, browser-native. <em>gRPC/Protobuf</em> = low-latency internal service-to-service, strict contracts, HTTP/2 streaming. <em>GraphQL</em> = client-driven aggregation (watch out for N+1 and caching complexity).</li>
+      <li><strong>Sync vs Async:</strong> Use <em>sync</em> when the caller needs an immediate answer (auth, balance check). Use <em>async events</em> (Kafka/RabbitMQ) to decouple writes, absorb bursts, and fan out side effects (emails, analytics, inventory).</li>
+      <li><strong>Event Patterns:</strong> <em>Event Notification</em> (tiny ID ping, receiver calls back for data) vs <em>Event-Carried State Transfer (ECST)</em> (event includes full snapshot so receivers stay autonomous and build local read views).</li>
+      <li><strong>Schema Evolution &amp; Backward Compatibility:</strong> Add only <em>optional</em> fields with defaults; never rename or reuse field tags/names; enforce compatibility rules via Schema Registry (Protobuf/Avro/OpenAPI). Use <strong>Expand-and-Contract</strong> for breaking changes.</li>
+      <li><strong>Zero-Trust S2S Auth:</strong> Never trust internal network IPs alone. Use <strong>mTLS</strong> (workload identity) and/or short-lived scoped <strong>OAuth2 Client Credentials JWTs</strong>.</li>
+      <li><strong>Resilience Stack:</strong> Connect/read timeouts + propagated deadlines → idempotent retries with <strong>exponential backoff + full jitter</strong> + retry budget → <strong>Circuit Breaker</strong> (Closed/Open/Half-Open) → <strong>Bulkhead</strong> isolation.</li>
+      <li><strong>Distributed Tracing:</strong> Propagate W3C <code>traceparent</code> headers across HTTP and Kafka so OpenTelemetry stitches every hop into one waterfall flame graph.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 5 (23 core topics), you will be able to:</p>
+  <ul>
+    <li>Compare <strong>REST, gRPC, and GraphQL</strong> and select between <strong>synchronous vs asynchronous</strong> inter-service communication.</li>
+    <li>Design decoupled architectures with <strong>message brokers, event-driven flows, request-response messaging, Pub/Sub, Event Notification, and Event-Carried State Transfer (ECST)</strong>.</li>
+    <li>Manage <strong>API contracts, schema evolution, backward compatibility, and API versioning</strong> without breaking downstream consumers.</li>
+    <li>Secure calls with <strong>service-to-service authentication (mTLS / OAuth2 JWT)</strong> and trace requests via <strong>distributed tracing (W3C Trace Context)</strong>.</li>
+    <li>Prevent cascading failures using <strong>timeouts, retries with jitter, circuit breakers, and bulkheads</strong> in Java 17 / Spring Boot (<code>RestClient</code>, <code>WebClient</code>, Kafka).</li>
+  </ul>
+</div>
+
+<h2 id="rest-grpc-graphql"><span class="level-tag level-1">Level 1 – Beginner</span> Inter-Service Protocols: REST vs gRPC vs GraphQL</h2>
+
+<div class="deep-dive-only">
+  <p>Inside a monolith, calling another module takes ~50 nanoseconds and cannot partially fail. Across microservices, every call traverses sockets, serialization, TLS, DNS, and routers—meaning <strong>protocol choice directly shapes latency, coupling, and debuggability</strong>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Phone Call vs Intercom vs Bulletin Board</div>
+    <p><strong>Synchronous REST/gRPC</strong> is a live phone call: fast back-and-forth, but if the other person doesn't pick up, you are stuck waiting on the line. <strong>Request-Response Messaging</strong> is leaving a numbered voicemail with a callback reference. <strong>Pub/Sub Events</strong> is a kitchen pass-through bell: the chef rings "Order #42 ready!" once, and waitstaff, billing, and the pickup screen each react independently without the chef knowing who is listening.</p>
+  </div>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>REST (HTTP/1.1 or HTTP/2 + JSON)</th>
+        <th>gRPC (HTTP/2 + Protobuf)</th>
+        <th>GraphQL (HTTP + Typed Query)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Payload Format</strong></td>
+        <td>Human-readable JSON (larger)</td>
+        <td>Compact binary Protobuf (3–10× smaller)</td>
+        <td>JSON response shaped by client query</td>
+      </tr>
+      <tr>
+        <td><strong>Contract &amp; Typing</strong></td>
+        <td>OpenAPI/Swagger (optional, often drifts)</td>
+        <td>Strict <code>.proto</code> IDL + generated stubs</td>
+        <td>Strongly typed GraphQL SDL schema</td>
+      </tr>
+      <tr>
+        <td><strong>Streaming</strong></td>
+        <td>Basic (SSE / WebSockets separately)</td>
+        <td>Native bidirectional HTTP/2 streaming</td>
+        <td>Subscriptions (typically over WebSocket)</td>
+      </tr>
+      <tr>
+        <td><strong>Caching &amp; Tooling</strong></td>
+        <td>First-class HTTP/CDN caching &amp; curl</td>
+        <td>Needs Envoy/gRPC-Web for browsers</td>
+        <td>Harder HTTP GET caching (POST queries)</td>
+      </tr>
+      <tr>
+        <td><strong>Sweet Spot</strong></td>
+        <td>Public APIs, partner webhooks, simple CRUD</td>
+        <td>Internal low-latency microservice mesh</td>
+        <td>BFF / mobile screens aggregating many services</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="sync-async-event-patterns"><span class="level-tag level-2">Level 2 – Technical</span> Sync vs Async, Brokers &amp; Event Patterns</h2>
+
+<div class="deep-dive-only">
+  <p>Asynchronous communication via message brokers (Kafka, RabbitMQ, SQS/SNS) breaks temporal coupling and smooths traffic spikes. Architects distinguish three classic patterns:</p>
+  <ul>
+    <li><strong>Request-Response Messaging:</strong> Caller publishes a command message with a <code>correlationId</code> and <code>replyTo</code> queue, then awaits a reply asynchronously (useful for long-running background jobs without blocking HTTP threads).</li>
+    <li><strong>Publish-Subscribe (Pub/Sub):</strong> Producer emits a domain event to a topic once; multiple independent consumer groups receive their own copy and evolve at their own pace.</li>
+    <li><strong>Event Notification vs Event-Carried State Transfer (ECST):</strong>
+      <ul>
+        <li><em>Event Notification</em> sends a minimal payload (e.g., <code>{"orderId": "ord_91"}</code>). Simple and tiny, but triggers a synchronous "callback storm" as 5 consumers all query <code>OrderService</code> simultaneously for details.</li>
+        <li><em>Event-Carried State Transfer (ECST)</em> embeds the relevant snapshot (<code>orderId, customerId, items, total, status</code>) right inside the event. Consumers persist local read views and remain <strong>available even if OrderService is down</strong>—trading extra payload bytes and eventual consistency for extreme autonomy.</li>
+      </ul>
+    </li>
+  </ul>
+</div>
+
+<div data-widget="p8-comm-sim"></div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot 3 — OrderCommunicationClients.java (RestClient + WebClient + Kafka)</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>import java.time.Duration;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
+import org.springframework.web.reactive.function.client.WebClient;
+import reactor.core.publisher.Mono;
+
+@Service
+public class OrderCommunicationClients {
+    public record InventoryResponse(String skuId, boolean available, int reservedQty) {}
+    public record OrderPlacedEvent(String orderId, String customerId, long totalCents, String currency) {}
+
+    private final RestClient restClient;
+    private final WebClient webClient;
+    private final KafkaTemplate&lt;String, OrderPlacedEvent&gt; kafkaTemplate;
+
+    public OrderCommunicationClients(
+            RestClient.Builder restClientBuilder,
+            WebClient.Builder webClientBuilder,
+            KafkaTemplate&lt;String, OrderPlacedEvent&gt; kafkaTemplate) {
+        this.restClient = restClientBuilder.baseUrl("http://inventory-service").build();
+        this.webClient = webClientBuilder.baseUrl("http://pricing-service").build();
+        this.kafkaTemplate = kafkaTemplate;
+    }
+
+    // 1. Synchronous HTTP call (Spring 6.1+ RestClient — clean imperative API)
+    public InventoryResponse checkStockSync(String skuId, String traceParent) {
+        return restClient.get()
+                .uri("/api/v1/inventory/{skuId}", skuId)
+                .header("traceparent", traceParent)
+                .retrieve()
+                .body(InventoryResponse.class);
+    }
+
+    // 2. Non-blocking reactive HTTP call with explicit timeout (WebClient)
+    public Mono&lt;Long&gt; fetchDynamicPriceAsync(String skuId) {
+        return webClient.get()
+                .uri("/api/v1/prices/{skuId}", skuId)
+                .retrieve()
+                .bodyToMono(Long.class)
+                .timeout(Duration.ofMillis(800))
+                .onErrorReturn(0L); // graceful fallback only for non-critical quotes
+    }
+
+    // 3. Asynchronous Event-Carried State Transfer via Kafka (keyed by orderId for ordering)
+    public void publishOrderPlaced(OrderPlacedEvent event) {
+        kafkaTemplate.send("orders.placed.v1", event.orderId(), event)
+                .whenComplete((result, ex) -&gt; {
+                    if (ex != null) {
+                        // In production: rely on Transactional Outbox so events are never lost!
+                        throw new IllegalStateException("Failed to publish event for " + event.orderId(), ex);
+                    }
+                });
+    }
+}</code></pre>
+</div>
+
+<h2 id="contracts-evolution-auth"><span class="level-tag level-2">Level 2 – Technical</span> API Contracts, Schema Evolution, Versioning &amp; S2S Auth</h2>
+
+<div class="deep-dive-only">
+  <h3>Schema Evolution &amp; Backward Compatibility</h3>
+  <p>In microservices, you can never deploy producer and all consumers at the exact same millisecond. Use <strong>consumer-driven contract testing</strong> (e.g., Pact) and a <strong>Schema Registry</strong> enforcing compatibility rules:</p>
+  <ul>
+    <li><strong>Safe (Backward-Compatible) Changes:</strong> Adding new <em>optional</em> fields with sensible defaults, adding new endpoints, relaxing validation rules.</li>
+    <li><strong>Breaking Changes:</strong> Renaming or deleting fields, changing a field's type (<code>int</code> → <code>string</code>), changing Protobuf field numbers, or making an optional field required.</li>
+    <li><strong>Expand-and-Contract Pattern:</strong> To rename <code>price</code> → <code>unitPriceCents</code>: (1) publish <em>both</em> fields, (2) migrate consumers to read the new field, (3) wait for telemetry confirming zero reads on <code>price</code>, (4) remove the old field.</li>
+  </ul>
+
+  <h3>API Versioning &amp; Service-to-Service Auth</h3>
+  <p>For public REST APIs, URL path versioning (<code>/api/v1/orders</code>, <code>/api/v2/orders</code>) is explicit and cache-friendly; header versioning (<code>Accept: application/vnd.shop.v2+json</code>) keeps URIs pure. Prefer evolving contracts compatibly so you rarely mint a <code>v2</code>.</p>
+  <p>For <strong>Service-to-Service Auth</strong>, adopt <strong>Zero Trust</strong>—never rely on "it's inside our VPC." Authenticate workloads using <strong>mTLS</strong> (both client and server verify X.509 certificates rotated automatically by SPIFFE/Istio) combined with short-lived, least-privilege <strong>OAuth 2.0 Client Credentials JWTs</strong> carrying fine-grained scopes (e.g., <code>orders:read</code>).</p>
+</div>
+
+<h2 id="resilience-tracing"><span class="level-tag level-3">Level 3 – Advanced</span> Resilience Stack &amp; Distributed Tracing</h2>
+
+<div class="deep-dive-only">
+  <p>A single slow downstream service can trigger a <strong>cascading failure</strong> across the whole platform as upstream thread pools fill up waiting for hung sockets. Stack four defenses in order on every outbound call:</p>
+  <ol>
+    <li><strong>Timeouts &amp; Deadline Propagation:</strong> Always set explicit connect and read timeouts (e.g., 200 ms connect, 800 ms read). Propagate the caller's remaining deadline budget so inner hops stop working once the user's request already timed out.</li>
+    <li><strong>Retries with Exponential Backoff + Full Jitter:</strong> Only retry <em>idempotent</em> transient failures (network resets, <code>502/503/504</code>). Randomize delays (<code>random(0, min(cap, base × 2^attempt))</code>) and enforce a <strong>retry budget</strong> (≤10%) so 10,000 clients never create a synchronized retry storm.</li>
+    <li><strong>Circuit Breaker:</strong> Tracks rolling failure/slow-call rates. Transitions <strong>Closed → Open</strong> (fail fast in &lt;1 ms) → <strong>Half-Open</strong> (send limited probe requests after cooldown) to protect recovering dependencies.</li>
+    <li><strong>Bulkhead Isolation:</strong> Assign separate thread pools or semaphores per downstream vendor so a stalled Email provider cannot consume the threads needed for Checkout.</li>
+  </ol>
+
+  <h3>Distributed Tracing (OpenTelemetry + W3C Trace Context)</h3>
+  <p>When a request bounces across 8 services and 2 Kafka topics, grep-ing isolated log files is hopeless. Inject a globally unique <code>traceparent</code> header (containing <code>trace-id</code> + <code>span-id</code>) at the API Gateway, propagate it through every HTTP/gRPC client and Kafka message header, and export spans via OpenTelemetry to Jaeger/Tempo/Datadog to pinpoint the exact slow hop instantly.</p>
+</div>
+
+<svg viewBox="0 0 820 205" width="100%" style="max-width:820px;display:block;margin:20px auto;" role="img" aria-label="Resilience pipeline and distributed trace propagation diagram">
+  <rect x="12" y="18" width="128" height="62" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.8"/>
+  <text x="76" y="45" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Order Service</text>
+  <text x="76" y="63" text-anchor="middle" fill="var(--text-secondary)" font-size="10">trace_id: 4bf9...</text>
+
+  <rect x="176" y="18" width="112" height="62" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-width="1.6"/>
+  <text x="232" y="45" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">1. Bulkhead</text>
+  <text x="232" y="62" text-anchor="middle" fill="var(--text-secondary)" font-size="10">max 20 concurrent</text>
+
+  <rect x="320" y="18" width="124" height="62" rx="8" fill="#f59e0b" fill-opacity="0.16" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="382" y="45" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">2. Circuit Breaker</text>
+  <text x="382" y="62" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Closed / Open / Half</text>
+
+  <rect x="476" y="18" width="136" height="62" rx="8" fill="var(--accent)" fill-opacity="0.16" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="544" y="45" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">3. Retry + Timeout</text>
+  <text x="544" y="62" text-anchor="middle" fill="var(--text-secondary)" font-size="10">800ms · exp + jitter</text>
+
+  <rect x="648" y="18" width="158" height="62" rx="8" fill="var(--bg-elevated)" stroke="#8b5cf6" stroke-width="1.8"/>
+  <text x="727" y="45" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Payment Service</text>
+  <text x="727" y="63" text-anchor="middle" fill="var(--text-secondary)" font-size="10">mTLS + JWT · child span</text>
+
+  <line x1="140" y1="49" x2="176" y2="49" stroke="var(--text-secondary)" stroke-width="2"/>
+  <line x1="288" y1="49" x2="320" y2="49" stroke="var(--text-secondary)" stroke-width="2"/>
+  <line x1="444" y1="49" x2="476" y2="49" stroke="var(--text-secondary)" stroke-width="2"/>
+  <line x1="612" y1="49" x2="648" y2="49" stroke="var(--text-secondary)" stroke-width="2"/>
+
+  <rect x="12" y="112" width="794" height="76" rx="10" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="28" y="134" fill="var(--text-primary)" font-size="11" font-weight="700">OpenTelemetry Distributed Trace Waterfall (traceparent: 00-4bf92f3577b34da6...)</text>
+  <rect x="28" y="146" width="758" height="12" rx="4" fill="var(--accent)" fill-opacity="0.7"/>
+  <text x="34" y="156" fill="#fff" font-size="9" font-weight="700">POST /orders (145 ms)</text>
+  <rect x="96" y="164" width="220" height="12" rx="4" fill="#10b981" fill-opacity="0.85"/>
+  <text x="102" y="174" fill="#fff" font-size="9">inventory.check (42 ms)</text>
+  <rect x="330" y="164" width="380" height="12" rx="4" fill="#8b5cf6" fill-opacity="0.85"/>
+  <text x="336" y="174" fill="#fff" font-size="9">payment.authorize (78 ms)</text>
+  <rect x="720" y="164" width="66" height="12" rx="4" fill="#f59e0b" fill-opacity="0.9"/>
+  <text x="724" y="174" fill="#fff" font-size="9">kafka</text>
+</svg>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Resilience4j — application.yml (Timeouts, Circuit Breaker, Retry &amp; Bulkhead)</span>
+    <span class="lang-tag">yaml</span>
+  </div>
+  <pre><code>resilience4j:
+  circuitbreaker:
+    instances:
+      paymentClient:
+        slidingWindowType: COUNT_BASED
+        slidingWindowSize: 20
+        failureRateThreshold: 50
+        waitDurationInOpenState: 15s
+        permittedNumberOfCallsInHalfOpenState: 3
+  retry:
+    instances:
+      paymentClient:
+        maxAttempts: 3
+        waitDuration: 150ms
+        enableExponentialBackoff: true
+        exponentialBackoffMultiplier: 2
+        enableRandomizedWait: true      # jitter prevents retry storms
+        randomizedWaitFactor: 0.5
+  bulkhead:
+    instances:
+      paymentClient:
+        maxConcurrentCalls: 20          # isolates Payment from other endpoints
+        maxWaitDuration: 100ms</code></pre>
+</div>
+
+<h2 id="interview-qas">Top Interview Questions &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is gRPC typically faster than REST/JSON for internal microservice calls?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Two main reasons: (1) <strong>Protobuf binary serialization</strong> avoids verbose JSON field names and string parsing, yielding much smaller payloads and faster CPU encode/decode; and (2) <strong>HTTP/2 multiplexing</strong> streams many concurrent RPCs over a single persistent TCP connection with header compression (HPACK), avoiding repeated handshakes and head-of-line blocking at the HTTP layer.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. When should you pick Event-Carried State Transfer (ECST) over Event Notification?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pick <strong>ECST</strong> when you want consumers to stay resilient and autonomous even while the producer is down—for example, sending order line details in <code>OrderPlaced</code> so Shipping and Analytics never have to call back into <code>OrderService</code>. Pick minimal <strong>Event Notification</strong> when the payload is huge, changes constantly, or contains sensitive data that shouldn't be fanned out to every subscriber.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you safely rename a field in a live Kafka event consumed by 6 microservices?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use <strong>Expand-and-Contract</strong>: (1) add the new optional field alongside the old field so producers emit both; (2) migrate all 6 consumer teams independently to read the new field; (3) verify via metrics/tracing that zero consumers read the old field; and (4) remove the old field in a later schema version. Never rename a field in place without dual-writing.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why do retries at multiple layers (Gateway + Service A + Service B) cause retry amplification?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If each of 3 layers retries 3 times, a single failing request turns into <code>3 × 3 × 3 = 27</code> calls hitting the struggling leaf service—turning a minor blip into a total outage. Best practice: retry at <strong>one clear layer</strong> (closest to the caller or leaf), use exponential backoff with jitter, enforce a retry budget (≤10%), and trip a Circuit Breaker before amplification snowballs.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. What is the difference between mTLS and OAuth2 JWT for service-to-service security?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>mTLS</strong> operates at the transport layer, proving <em>workload identity</em> (that the caller pod holds a valid short-lived certificate) and encrypting traffic in transit. <strong>OAuth2 JWTs</strong> operate at the application layer, carrying fine-grained authorization <em>scopes and user context</em> (e.g., <code>tenantId</code>, <code>payments:refund</code>) across multiple hops. High-security Zero Trust platforms combine both.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-microservices-communication">
+  <script type="application/json">
+    {
+      "title": "Inter-Service Communication Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which event pattern prevents a 'callback storm' by embedding the relevant entity snapshot inside the Kafka event payload?",
+          "options": ["Event Notification", "Event-Carried State Transfer (ECST)", "Synchronous REST polling", "Sticky Session Routing"],
+          "answer": 1,
+          "explanation": "ECST carries the state consumers need inside the event itself, removing the need to call back to the producer."
+        },
+        {
+          "type": "Scenario",
+          "question": "Three nested services each configure maxAttempts=4 retries. Under a downstream outage, how many total calls can ONE user request trigger at the bottom service?",
+          "options": ["4 calls", "12 calls", "16 calls", "64 calls"],
+          "answer": 3,
+          "explanation": "Retry amplification multiplies across layers: 4 × 4 × 4 = 64 requests from a single user click."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which change to a Protobuf/JSON event schema is backward-compatible for existing consumers?",
+          "options": ["Renaming an existing required field", "Changing an integer field to a string", "Adding a new optional field with a default value", "Reusing a deleted Protobuf field tag number"],
+          "answer": 2,
+          "explanation": "Existing consumers safely ignore newly added optional fields while continuing to parse all fields they already know."
+        },
+        {
+          "type": "MCQ",
+          "question": "What header standard does OpenTelemetry commonly propagate across HTTP and Kafka so spans stitch into one distributed trace?",
+          "options": ["X-Sticky-Cookie", "W3C traceparent", "Retry-After", "Cache-Control"],
+          "answer": 1,
+          "explanation": "The W3C traceparent header carries the shared trace-id and parent span-id across service and broker boundaries."
+        },
+        {
+          "type": "Scenario",
+          "question": "A slow third-party Email API starts taking 10 seconds per call, exhausting all Tomcat threads and breaking Checkout. Which pattern stops this immediately?",
+          "options": ["Bulkhead isolation (dedicated small pool/semaphore for Email)", "Adding more columns to the orders table", "Switching REST to GraphQL", "Disabling timeouts"],
+          "answer": 0,
+          "explanation": "A Bulkhead caps concurrent resources allocated to the Email dependency so Checkout threads remain healthy and unblocked."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/microservices-fundamentals" class="btn btn-outline">← Previous: Module 4 — Microservices Fundamentals &amp; DDD</a>
+  <a href="#/chapter/microservices/api-gateway-discovery" class="btn btn-primary">Next: Module 6 — API Gateway &amp; Service Discovery →</a>
+</div>

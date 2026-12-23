@@ -1,0 +1,625 @@
+<!-- Phase 9 Real-World System Design Case Studies — Case Study 1: WhatsApp -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Case Study 1: WhatsApp — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Route billions of end-to-end encrypted (E2EE) messages/day over persistent TCP/WebSocket connections with sub-150 ms p99 online delivery, strict per-chat ordering, and offline durability at minimal server footprint.</li>
+      <li><strong>Publicly Documented Facts:</strong> Built on <strong>Erlang/OTP (BEAM VM)</strong> and tuned <strong>FreeBSD</strong> (high FD limits, <code>kqueue</code>), <strong>Mnesia</strong> metadata, compact FunXMPP-style binary framing, and <strong>Signal Protocol</strong> (X3DH + Double Ratchet) E2EE. Undelivered messages are buffered temporarily and deleted after client ACK.</li>
+      <li><strong>Hot Path:</strong> Client sends E2EE frame over persistent TLS socket &rarr; Chat Gateway looks up recipient session &rarr; forwards directly if online, else writes to Offline Inbox (Cassandra/ScyllaDB ref) + fires async APNs/FCM wake-up &rarr; ACK deletes queued copy.</li>
+      <li><strong>Media Separation:</strong> Never stream multi-MB videos over chat sockets. Encrypt locally, upload via HTTPS pre-signed URL to object storage + CDN, send only pointer + hash + key inside E2EE frame.</li>
+      <li><strong>Key Trade-Offs:</strong> E2EE sacrifices server-side full-text search; small groups use fan-out-on-write while huge channels/broadcasts require sender-key or fan-out-on-read.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — Case Study 1: WhatsApp</div>
+  <p>After mastering this Phase 9 case study, you will be able to:</p>
+  <ul>
+    <li>Drive a complete <strong>Parts A–L real-world messaging design</strong> from requirements and explicit math through schemas, wire protocols, and interview follow-ups.</li>
+    <li>Separate a <strong>stateful persistent-connection chat plane</strong> from a <strong>stateless HTTPS media plane</strong> and asynchronous push wake-up pipeline.</li>
+    <li>Explain <strong>Signal Protocol E2EE</strong>, client idempotency, monotonic per-chat ordering, presence throttling, and group sender-key fan-out.</li>
+    <li>Clearly separate <strong>publicly documented WhatsApp architecture facts</strong> from illustrative Java 17 / cloud-native reference designs.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warning">
+  <div class="callout-title">Honesty Note — Public Facts vs. Educational Reference Design</div>
+  <p><strong>Publicly documented:</strong> WhatsApp famously used Erlang/BEAM, customized FreeBSD kernels, Mnesia for cluster state, compact binary XMPP-derived framing, Signal Protocol E2EE (opaque ciphertext on servers), temporary offline queuing purged on ACK, and a remarkably lean engineering team. <strong>Educational reference design:</strong> Specific Cassandra/ScyllaDB table DDL, Kafka topics, Redis Cluster layouts, Kubernetes cell topologies, and the Java 17 code snippet below are <em>illustrative reference designs</em>—not proprietary Meta production internals.</p>
+</div>
+
+<div data-widget="p9-sim-whatsapp"></div>
+
+<h2 id="part-a"><span class="level-tag level-1">Part A</span> Problem Understanding</h2>
+
+<div class="deep-dive-only">
+  <p>Global instant messaging is a <strong>stateful, bidirectional, bursty</strong> workload operating over unreliable mobile networks (elevators, subways, NAT timeouts, airplane mode). Every architectural decision balances latency, connection density, battery life, and cryptographic privacy.</p>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>1:1 Messaging:</strong> Real-time text and reaction delivery between two users with strict per-chat ordering.</li>
+    <li><strong>Group Messaging:</strong> Groups up to ~1,000 members with member add/remove, admin roles, and delivery tracking.</li>
+    <li><strong>Delivery &amp; Read Receipts:</strong> Single tick (server persisted/accepted), double grey tick (delivered to recipient device), double blue tick (read, opt-out respected).</li>
+    <li><strong>Offline Message Queuing:</strong> Store undelivered messages temporarily and deliver in order when the recipient reconnects.</li>
+    <li><strong>Online &amp; Last-Seen Presence:</strong> Ephemeral online indicator, typing indicator, and privacy-controlled last-seen timestamp.</li>
+    <li><strong>Encrypted Media Attachments:</strong> Images, voice notes, documents, and videos up to configured size limits.</li>
+    <li><strong>Multi-Device Linked Sessions:</strong> Up to 4–5 linked devices per account receiving independent encrypted envelopes.</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR)</h3>
+  <ul>
+    <li><strong>Scale:</strong> ~2B monthly active users (MAU), ~1B daily active users (DAU), ~100B messages/day.</li>
+    <li><strong>Latency:</strong> p99 &lt; 150 ms end-to-end send-to-delivery for online same-region recipients; p99 &lt; 400 ms cross-region.</li>
+    <li><strong>Availability:</strong> 99.99% core messaging availability (~52.6 min/year downtime budget).</li>
+    <li><strong>Durability:</strong> Zero message loss after server single-tick ACK; at-least-once network transport + client deduplication for effectively-once UX.</li>
+    <li><strong>Privacy &amp; Security:</strong> E2EE by default; servers cannot read message contents or media bytes.</li>
+    <li><strong>Bandwidth &amp; Battery:</strong> Minimal framing overhead and heartbeat tuning so mobile radios sleep most of the time.</li>
+  </ul>
+
+  <h3>Out of Scope</h3>
+  <ul>
+    <li>Full-featured voice/video WebRTC SFU/TURN signaling internals (noted only as an external media subsystem).</li>
+    <li>WhatsApp Business API catalogs, payments, and broadcast marketing channels.</li>
+    <li>Server-side full-text message search (deliberately impossible under strict E2EE).</li>
+    <li>Client-side SQLite schema optimization and OS background execution hacks.</li>
+  </ul>
+
+  <h3>Clarifying Questions to Ask in an Interview</h3>
+  <ul>
+    <li><em>Q:</em> Should messages be stored permanently on the server or deleted after delivery? <em>A:</em> Ephemeral offline inbox—purge after ACK (public WhatsApp model).</li>
+    <li><em>Q:</em> Is E2EE required, and how does it affect media/search? <em>A:</em> Yes; media is encrypted client-side before upload, and server-side search is out of scope.</li>
+    <li><em>Q:</em> What is the maximum group size? <em>A:</em> Up to ~1,000 members (small-to-medium groups); very large channels use a separate broadcast path.</li>
+    <li><em>Q:</em> Do we need multi-device support? <em>A:</em> Yes, assume up to 4 linked devices per user (sender fans out per device or uses sender keys).</li>
+  </ul>
+
+  <h3>Assumptions &amp; Constraints</h3>
+  <ul>
+    <li>Clients support TLS 1.3 and maintain one persistent TCP/WebSocket connection while foregrounded.</li>
+    <li>Mobile OSes kill background sockets aggressively; APNs/FCM wake-ups are best-effort hints, not durable transports.</li>
+    <li>Device wall clocks drift arbitrarily; ordering cannot rely on client timestamps.</li>
+    <li>Maximum offline retention TTL is 30 days (undelivered envelopes older than 30 days are purged).</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Sealed Postcards &amp; Temporary P.O. Boxes</div>
+    <p>Picture a global postal dispatch hall sorting <strong>locked, tamper-proof envelopes</strong>. If the recipient is standing at their counter window (online socket), the clerk hands over the envelope immediately. If they stepped out (offline), the clerk drops it in a temporary P.O. Box and shreds the box copy the moment they sign the pickup slip (ACK). Heavy crates (videos) travel through a separate freight warehouse (object storage + CDN), while the postcard carries only the claim ticket and padlock key.</p>
+  </div>
+</div>
+
+<h2 id="part-b"><span class="level-tag level-1">Part B</span> Capacity Estimation</h2>
+
+<div class="deep-dive-only">
+  <p>All numbers below are <strong>illustrative back-of-the-envelope calculations</strong> to size gateways, storage, and bandwidth.</p>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th>Formula (Illustrative)</th>
+          <th>Result</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Messages / sec (Avg)</strong></td>
+          <td><code>100B msgs / 86,400 s</code></td>
+          <td>~1.16M msgs/sec</td>
+        </tr>
+        <tr>
+          <td><strong>Messages / sec (Peak, 3&times;)</strong></td>
+          <td><code>1.16M &times; 3</code> (New Year's / regional spikes ~5&times;)</td>
+          <td>~3.5M msgs/sec (burst ~5.8M/s)</td>
+        </tr>
+        <tr>
+          <td><strong>Concurrent Connections</strong></td>
+          <td><code>1B DAU &times; 10% online simultaneously</code> (peak ~20%)</td>
+          <td>100M–200M active sockets</td>
+        </tr>
+        <tr>
+          <td><strong>Chat Gateway Fleet</strong></td>
+          <td><code>200M sockets / 500k sockets per tuned node</code></td>
+          <td>~400 active nodes (+30% N+k headroom &rarr; ~520)</td>
+        </tr>
+        <tr>
+          <td><strong>Socket Memory Footprint</strong></td>
+          <td><code>500k conns &times; ~32 KB</code> (TLS + app state)</td>
+          <td>~16 GB RAM per node (+ OS buffers)</td>
+        </tr>
+        <tr>
+          <td><strong>Daily Text/Ciphertext Volume</strong></td>
+          <td><code>100B &times; 1 KB avg (envelope + headers)</code></td>
+          <td>~100 TB/day flowing through routers</td>
+        </tr>
+        <tr>
+          <td><strong>Offline Inbox Storage (Active)</strong></td>
+          <td>Assume 10% undelivered at any moment, avg 2 days backlog: <code>100B &times; 0.10 &times; 2 &times; 1 KB</code></td>
+          <td>~20 TB hot (with RF=3 &rarr; ~60 TB raw)</td>
+        </tr>
+        <tr>
+          <td><strong>Media Upload Volume / day</strong></td>
+          <td><code>10% of msgs carry media (10B) &times; 200 KB avg</code> (compressed image/voice)</td>
+          <td>~2 PB/day (~23 GB/s avg ingress)</td>
+        </tr>
+        <tr>
+          <td><strong>Media Storage (90-day ref TTL)</strong></td>
+          <td><code>2 PB/day &times; 90 days</code> (if cached temporarily before client download)</td>
+          <td>~180 PB object storage (CDN shields egress)</td>
+        </tr>
+        <tr>
+          <td><strong>Presence Heartbeats / sec</strong></td>
+          <td><code>100M online / 30 s heartbeat interval</code></td>
+          <td>~3.33M pings/sec (handled locally on gateways)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Key Insight:</strong> Notice that text routing is <em>connection- and IOPS-bound</em> (~100 TB/day transient), while media is <em>bandwidth- and object-storage-bound</em> (~2 PB/day). Mixing the two on the same servers destroys both efficiency and tail latency.</p>
+</div>
+
+<h2 id="part-c"><span class="level-tag level-2">Part C</span> API &amp; Wire Protocol Design</h2>
+
+<div class="deep-dive-only">
+  <p>WhatsApp-style systems use a <strong>dual protocol</strong>: a compact binary frame protocol over persistent TLS sockets for the hot chat path, and stateless HTTPS REST APIs for key exchange, media URLs, and group administration.</p>
+
+  <h3>1. Persistent Socket Frames (Binary Protobuf / FunXMPP-style)</h3>
+  <div class="code-block">
+<pre><code>// Client -> Server: Send encrypted message
+MSG_SEND {
+  clientMsgId: "01941a2b-...",   // ULID/UUIDv7 for idempotency
+  chatId: "c_88412",
+  recipientDeviceId: "u_99:d_1", // per-device E2EE envelope
+  ciphertext: "&lt;base64 bytes&gt;",
+  mediaPointer?: { objectId, sha256, mimeType, encKeyRef }
+}
+
+// Server -> Sender: Single grey tick (persisted/accepted)
+MSG_SERVER_ACK { clientMsgId, serverMsgId, chatSeq, timestampMs }
+
+// Server -> Recipient: Deliver envelope
+MSG_DELIVER { serverMsgId, chatId, senderId, chatSeq, ciphertext, mediaPointer? }
+
+// Recipient -> Server: Delivery ACK (triggers offline inbox deletion)
+MSG_DELIVERY_ACK { serverMsgId, chatId }
+
+// Recipient -> Server: Read receipt (optional by user privacy setting)
+MSG_READ { chatId, upToServerMsgId }
+
+// Keepalive (every 25-30s, suppressed while active traffic flows)
+PING {} / PONG {}</code></pre>
+  </div>
+
+  <h3>2. REST Control-Plane Endpoints (HTTPS + JWT Bearer)</h3>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Method &amp; Path</th>
+          <th>Purpose</th>
+          <th>Idempotency / Auth</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>POST /v1/media/upload-url</code></td>
+          <td>Returns short-lived pre-signed PUT URL + <code>objectId</code> for encrypted blob upload.</td>
+          <td>Bearer JWT; <code>Idempotency-Key</code> header</td>
+        </tr>
+        <tr>
+          <td><code>GET /v1/media/{objectId}/download-url</code></td>
+          <td>Returns signed CDN GET URL valid for 10 min.</td>
+          <td>Bearer JWT; verifies non-expired blob</td>
+        </tr>
+        <tr>
+          <td><code>GET /v1/keys/{userId}/prekey-bundle</code></td>
+          <td>Fetches recipient's Signal public identity key, signed pre-key, and pops one one-time pre-key.</td>
+          <td>Bearer JWT; atomic pop prevents reuse</td>
+        </tr>
+        <tr>
+          <td><code>POST /v1/keys/prekeys</code></td>
+          <td>Refills batch of one-time public pre-keys when device pool drops below threshold.</td>
+          <td>Bearer JWT; device-bound signature</td>
+        </tr>
+        <tr>
+          <td><code>POST /v1/groups</code></td>
+          <td>Creates group with initial member list (cursor-paginated member fetch on read).</td>
+          <td>Bearer JWT; <code>Idempotency-Key</code></td>
+        </tr>
+        <tr>
+          <td><code>GET /v1/groups/{groupId}/members?cursor=&amp;limit=100</code></td>
+          <td>Keyset-paginated membership list.</td>
+          <td>Bearer JWT; caller must be member</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h3>3. Standard Error Envelope &amp; Rate Limits</h3>
+  <p>REST endpoints return structured JSON errors: <code>{ "code": "RATE_LIMITED", "message": "...", "retryAfterMs": 2000, "traceId": "..." }</code>. Socket frames return compact error codes: <code>429_RATE_LIMIT</code>, <code>403_BLOCKED</code>, <code>404_DEVICE_NOT_FOUND</code>, <code>410_PREKEY_EXHAUSTED</code>. Clients must treat <code>5xx</code> and socket drops as ambiguous and retry with the same <code>clientMsgId</code>.</p>
+</div>
+
+<h2 id="part-d"><span class="level-tag level-2">Part D</span> Database Design</h2>
+
+<div class="deep-dive-only">
+  <h3>Entity Overview (Logical ER)</h3>
+  <ul>
+    <li><strong>User</strong> (1) &mdash;&mdash; (N) <strong>Device</strong> (active linked devices with public identity keys)</li>
+    <li><strong>Device</strong> (1) &mdash;&mdash; (N) <strong>PreKey</strong> (one-time Signal public keys, deleted on pop)</li>
+    <li><strong>User</strong> (N) &mdash;&mdash; (M) <strong>Group</strong> via <strong>GroupMember</strong> (role: ADMIN/MEMBER, joined_at)</li>
+    <li><strong>OfflineInbox</strong> partitioned by <code>recipient_device_id</code> (ephemeral ciphertext envelopes)</li>
+    <li><strong>MediaObject</strong> metadata (pointer, content hash, TTL expiry, size)</li>
+  </ul>
+
+  <h3>Core Tables (Illustrative DDL)</h3>
+  <div class="code-block">
+<pre><code>-- 1. Offline Inbox (Cassandra / ScyllaDB — wide-column, write-heavy, TTL purge)
+CREATE TABLE offline_inbox (
+  recipient_device_id  TEXT,
+  server_msg_id        TIMEUUID,      -- monotonic sort within device mailbox
+  chat_id              TEXT,
+  sender_id            TEXT,
+  chat_seq             BIGINT,
+  ciphertext           BLOB,
+  media_object_id      TEXT,
+  expires_at           TIMESTAMP,
+  PRIMARY KEY ((recipient_device_id), server_msg_id)
+) WITH CLUSTERING ORDER BY (server_msg_id ASC)
+  AND default_time_to_live = 2592000; -- 30 days hard ceiling
+
+-- 2. Group Metadata &amp; Membership (Sharded PostgreSQL / MySQL)
+CREATE TABLE group_members (
+  group_id     BIGINT NOT NULL,
+  user_id      BIGINT NOT NULL,
+  role         VARCHAR(16) NOT NULL,  -- 'ADMIN' | 'MEMBER'
+  joined_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (group_id, user_id)
+);
+CREATE INDEX idx_group_members_user ON group_members (user_id);
+
+-- 3. Signal Pre-Key Store (Strongly consistent KV / PostgreSQL)
+CREATE TABLE one_time_prekeys (
+  user_id      BIGINT NOT NULL,
+  device_id    SMALLINT NOT NULL,
+  key_id       INT NOT NULL,
+  public_key   BYTEA NOT NULL,
+  PRIMARY KEY (user_id, device_id, key_id)
+);
+
+-- 4. Ephemeral Session Registry (Redis Cluster)
+-- Key: "sess:{userId}:{deviceId}" -> Value: { gatewayNodeId, connEpoch, lastHeartbeatMs } TTL 90s</code></pre>
+  </div>
+
+  <h3>Sharding, Replication &amp; Why Chosen</h3>
+  <ul>
+    <li><strong>Why Wide-Column (Cassandra/ScyllaDB) for Offline Inbox:</strong> Extreme append/delete throughput, partition isolation per <code>recipient_device_id</code>, native row-level TTL, and RF=3 with <code>LOCAL_QUORUM</code> writes across AZs for durability without cross-shard transactions.</li>
+    <li><strong>Why Note on Tombstones:</strong> Deleting rows rapidly on ACK in LSM-tree databases creates tombstones. Mitigation: use <code>TWCS</code> (Time-Window Compaction Strategy), keep mailboxes short-lived, or maintain a dedicated lightweight inbox engine with ring-buffer / ack-cursor compaction (e.g., delete range up to ACKed watermark rather than individual random deletes).</li>
+    <li><strong>Why Sharded RDBMS for Groups &amp; Pre-Keys:</strong> Group membership changes and one-time pre-key pops require strong consistency (<code>DELETE ... RETURNING</code> so two senders never grab the same one-time pre-key).</li>
+    <li><strong>Why Redis Cluster for Sessions:</strong> Sub-millisecond lookup of <code>userId:deviceId &rarr; gatewayNodeId</code> with automatic TTL eviction on abrupt phone power-off.</li>
+  </ul>
+</div>
+
+<h2 id="part-e"><span class="level-tag level-2">Part E</span> High-Level Architecture</h2>
+
+<div class="diagram-card">
+  <svg viewBox="0 0 920 400" width="100%" role="img" aria-label="WhatsApp Phase 9 Reference Architecture Diagram" style="display:block; margin:0 auto;">
+    <defs>
+      <marker id="p9wa-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
+      </marker>
+      <marker id="p9wa-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary)"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="920" height="400" rx="14" fill="var(--bg-card)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="24" y="28" fill="var(--text-primary)" font-size="15" font-weight="700">WhatsApp-Style E2EE Messaging Architecture (Educational Reference Design)</text>
+    <text x="24" y="46" fill="var(--text-secondary)" font-size="11">Stateful Chat Gateways + Distributed Routing + Offline Inbox + Separated HTTPS Encrypted Media Plane</text>
+
+    <!-- Clients -->
+    <rect x="24" y="88" width="118" height="64" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="83" y="116" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Sender Device</text>
+    <text x="83" y="133" text-anchor="middle" fill="var(--text-secondary)" font-size="10">TLS 1.3 + Signal E2EE</text>
+
+    <rect x="24" y="246" width="118" height="64" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="83" y="274" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Recipient Device</text>
+    <text x="83" y="291" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Online / Offline / Multi</text>
+
+    <!-- L4 LB -->
+    <rect x="176" y="102" width="104" height="196" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="228" y="190" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">L4 Edge LB</text>
+    <text x="228" y="207" text-anchor="middle" fill="var(--text-secondary)" font-size="10">ECMP / VIPs</text>
+    <text x="228" y="222" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Conn Drain</text>
+
+    <!-- Chat Gateways -->
+    <rect x="314" y="80" width="146" height="66" rx="10" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="387" y="108" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Chat Gateway A</text>
+    <text x="387" y="125" text-anchor="middle" fill="var(--text-secondary)" font-size="10">500k Persistent Sockets</text>
+
+    <rect x="314" y="244" width="146" height="66" rx="10" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="387" y="272" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Chat Gateway B</text>
+    <text x="387" y="289" text-anchor="middle" fill="var(--text-secondary)" font-size="10">500k Persistent Sockets</text>
+
+    <!-- Core Router -->
+    <rect x="498" y="140" width="166" height="90" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="581" y="170" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Message Router</text>
+    <text x="581" y="187" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Dedup &bull; Per-Chat Seq</text>
+    <text x="581" y="202" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Group Fan-out &bull; Ciphertext</text>
+
+    <!-- Stores & Async -->
+    <rect x="702" y="64" width="194" height="54" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="799" y="88" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Session / Presence KV</text>
+    <text x="799" y="104" text-anchor="middle" fill="var(--text-secondary)" font-size="10">deviceId &rarr; gateway (TTL 90s)</text>
+
+    <rect x="702" y="130" width="194" height="54" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="799" y="154" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Offline Inbox Store</text>
+    <text x="799" y="170" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Cassandra/ScyllaDB (ACK purge)</text>
+
+    <rect x="702" y="196" width="194" height="54" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="799" y="220" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Groups &amp; Pre-Key DB</text>
+    <text x="799" y="236" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Sharded PostgreSQL (Strong)</text>
+
+    <rect x="702" y="262" width="194" height="54" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="799" y="286" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Kafka + Push Bridge</text>
+    <text x="799" y="302" text-anchor="middle" fill="var(--text-secondary)" font-size="10">APNs / FCM Wake-Up</text>
+
+    <!-- Media Plane -->
+    <rect x="314" y="334" width="582" height="46" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="605" y="361" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Stateless Media Plane: HTTPS Pre-Signed URLs &rarr; Object Storage (Encrypted Blobs) + CDN</text>
+
+    <!-- Arrows -->
+    <line x1="142" y1="120" x2="174" y2="120" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9wa-arrow)"/>
+    <line x1="174" y1="278" x2="142" y2="278" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9wa-arrow)"/>
+    <line x1="280" y1="114" x2="312" y2="114" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9wa-arrow)"/>
+    <line x1="312" y1="276" x2="280" y2="276" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9wa-arrow)"/>
+
+    <line x1="460" y1="114" x2="496" y2="165" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9wa-arrow)"/>
+    <line x1="496" y1="205" x2="460" y2="272" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9wa-arrow)"/>
+
+    <line x1="664" y1="158" x2="700" y2="92" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#p9wa-muted)"/>
+    <line x1="664" y1="175" x2="700" y2="157" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#p9wa-muted)"/>
+    <line x1="664" y1="194" x2="700" y2="222" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#p9wa-muted)"/>
+    <line x1="664" y1="212" x2="700" y2="288" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#p9wa-muted)"/>
+
+    <path d="M 83 152 L 83 357 L 312 357" fill="none" stroke="var(--text-secondary)" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#p9wa-muted)"/>
+    <text x="195" y="349" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Encrypted Media Bypass</text>
+  </svg>
+</div>
+
+<h2 id="part-f"><span class="level-tag level-3">Part F</span> Deep Technical Design</h2>
+
+<div class="deep-dive-only">
+  <h3>1. Message Lifecycle &amp; State Transitions</h3>
+  <p><code>CREATED_LOCAL &rarr; SENT_TO_SERVER (single tick) &rarr; DELIVERED_TO_DEVICE (double grey tick) &rarr; READ_BY_USER (double blue tick)</code>. On failure before single tick, the client queues locally in SQLite and retries with exponential backoff reusing <code>clientMsgId</code>.</p>
+
+  <h3>2. Online Delivery vs. Offline Fallback (Sequence Flow)</h3>
+  <ol>
+    <li>Sender encrypts payload using recipient's Signal session and transmits <code>MSG_SEND</code> over Gateway A.</li>
+    <li>Message Router checks dedup cache for <code>(senderId, clientMsgId)</code>; assigns monotonic <code>serverMsgId</code> and <code>chatSeq</code>.</li>
+    <li>Router queries Session KV for <code>recipient:deviceId</code>.
+      <ul>
+        <li><strong>Online hit:</strong> Router forwards via internal gRPC stream to Gateway B, which writes to recipient socket.</li>
+        <li><strong>Offline miss (or gRPC timeout):</strong> Router writes envelope to Offline Inbox (<code>LOCAL_QUORUM</code>) and emits wake-up event to Kafka &rarr; Push Bridge &rarr; APNs/FCM.</li>
+      </ul>
+    </li>
+    <li>Router returns <code>MSG_SERVER_ACK</code> to Sender (single tick).</li>
+    <li>When recipient receives the frame, it sends <code>MSG_DELIVERY_ACK</code>; router purges Offline Inbox copy and notifies Sender (double tick).</li>
+  </ol>
+
+  <h3>3. Group Messaging &amp; Sender Keys</h3>
+  <p>Pairwise Signal encryption for a 1,000-member group would require the sender to encrypt and upload 1,000 separate ciphertexts per message. With <strong>Sender Keys</strong>, each sender generates a symmetric chain key once per group, distributes it pairwise to members via E2EE when joining or when membership shrinks (forward secrecy rotation), and thereafter sends a single encrypted payload that the server fans out.</p>
+
+  <h3>4. Java 17 Reference Implementation — Idempotent Router Core</h3>
+  <div class="code-block">
+<pre><code>// Java 17 — Educational Reference Design: Idempotent Routing &amp; Fencing
+package com.academy.phase9.whatsapp;
+
+import java.time.Instant;
+import java.util.Optional;
+
+public final class MessageRouter {
+    private final DedupStore dedup;
+    private final SessionRegistry sessions;
+    private final GatewayClient gateways;
+    private final OfflineInbox inbox;
+    private final PushPublisher push;
+
+    public MessageRouter(DedupStore dedup, SessionRegistry sessions,
+                         GatewayClient gateways, OfflineInbox inbox, PushPublisher push) {
+        this.dedup = dedup;
+        this.sessions = sessions;
+        this.gateways = gateways;
+        this.inbox = inbox;
+        this.push = push;
+    }
+
+    public Ack route(MsgFrame frame) {
+        // 1. Idempotency check prevents duplicate delivery on mobile retries
+        Optional&lt;String&gt; existingId = dedup.findServerMsgId(frame.senderId(), frame.clientMsgId());
+        if (existingId.isPresent()) {
+            return new Ack(existingId.get(), AckState.DUPLICATE_IGNORED, Instant.now());
+        }
+
+        // 2. Allocate monotonic message ID &amp; record idempotency mapping
+        String serverMsgId = IdGenerator.nextTimeUuid();
+        dedup.record(frame.senderId(), frame.clientMsgId(), serverMsgId);
+
+        // 3. Persist first only if offline, or write-through for strict zero-loss guarantees
+        Optional&lt;SessionPointer&gt; target = sessions.lookup(frame.recipientDeviceId());
+        if (target.isPresent()) {
+            boolean pushed = gateways.tryDeliver(target.get(), serverMsgId, frame);
+            if (pushed) {
+                return new Ack(serverMsgId, AckState.DISPATCHED_ONLINE, Instant.now());
+            }
+        }
+
+        // 4. Offline durable fallback + async mobile push wake-up
+        inbox.enqueue(frame.recipientDeviceId(), serverMsgId, frame.ciphertext(), frame.expiresAt());
+        push.emitWakeup(frame.recipientDeviceId(), serverMsgId);
+        return new Ack(serverMsgId, AckState.QUEUED_OFFLINE, Instant.now());
+    }
+
+    public record MsgFrame(String senderId, String recipientDeviceId, String clientMsgId,
+                           byte[] ciphertext, Instant expiresAt) {}
+    public record SessionPointer(String gatewayNodeId, long connEpoch) {}
+    public record Ack(String serverMsgId, AckState state, Instant ts) {}
+    public enum AckState { DISPATCHED_ONLINE, QUEUED_OFFLINE, DUPLICATE_IGNORED }
+}</code></pre>
+  </div>
+</div>
+
+<h2 id="part-g"><span class="level-tag level-3">Part G</span> Scalability</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Horizontal Gateway Scaling:</strong> Gateways scale linearly with concurrent sockets (~500k per node). L4 ECMP load balancers distribute TCP connections evenly with consistent hashing to reduce churn.</li>
+    <li><strong>Region Pinning / Cell Architecture:</strong> Group users into independent regional cells so most routing stays intra-region. Cross-region messages traverse backbone mesh links only when sender and recipient reside in different cells.</li>
+    <li><strong>Presence Throttling:</strong> Never broadcast every user's online event to their entire contact list ($O(N^2)$). Subscribe only to active chat screens, debounce connect/disconnect flaps within 5–10 s, and suppress per-user typing in large groups.</li>
+    <li><strong>Read-Hot Group Membership Cache:</strong> Cache group member IDs in-process (Caffeine) with Kafka invalidation events on add/remove so sending to a 500-person group doesn't hit PostgreSQL on every message.</li>
+  </ul>
+</div>
+
+<h2 id="part-h"><span class="level-tag level-3">Part H</span> Reliability &amp; Failure Handling</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Gateway Crash / Deploy Drain:</strong> On planned deploys, close sockets gradually over 5–10 minutes. On sudden crash, clients apply <em>exponential backoff with full jitter</em> (1s &rarr; 30s) to avoid thundering-herd TLS handshake storms.</li>
+    <li><strong>Stale Session Fencing:</strong> When a device reconnects to Gateway B while Gateway A still holds a zombie entry, increment a monotonic <code>connEpoch</code> in Session KV so late writes from Gateway A never overwrite the new session.</li>
+    <li><strong>Push Provider Outage (APNs/FCM):</strong> Kafka buffers wake-up jobs with retry and DLQ; messages remain safely queued in Offline Inbox until the user opens the app.</li>
+    <li><strong>Offline Backlog Protection:</strong> Hard 30-day TTL and max queued envelope caps per device protect wide-column storage from abandoned devices accumulating unbounded bytes.</li>
+  </ul>
+</div>
+
+<h2 id="part-i"><span class="level-tag level-3">Part I</span> Distributed Systems Challenges</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Total vs. Per-Chat Ordering:</strong> Global total order across 100B msgs/day is impossible and unnecessary. Assign monotonic sequence numbers per conversation (<code>chat_seq</code>) via single-leader shard ownership or optimistic CAS, and let clients reorder gaps.</li>
+    <li><strong>Dual-Write Race (Online Push vs. Offline Queue):</strong> If recipient drops offline during the microsecond between Session KV lookup and gRPC delivery, gRPC fails and the router falls back to Offline Inbox. If recipient reconnects during enqueue, the reconnect sweep drains the inbox ordered by <code>server_msg_id</code>; client deduplicates via <code>serverMsgId</code>.</li>
+    <li><strong>Clock Skew:</strong> Clients never sort messages purely by sender device clock. Server-assigned TimeUUID/sequence orders the canonical log.</li>
+    <li><strong>Split-Brain Network Partition:</strong> Use quorum writes (<code>LOCAL_QUORUM</code>) in Offline Inbox and prefer availability over blocking writes during transient inter-region partitions.</li>
+  </ul>
+</div>
+
+<h2 id="part-j"><span class="level-tag level-3">Part J</span> Security &amp; Observability</h2>
+
+<div class="deep-dive-only">
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Pillar</th>
+          <th>Controls &amp; Metrics</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>End-to-End Encryption</strong></td>
+          <td>Signal Protocol (X3DH + Double Ratchet) provides forward secrecy and post-compromise security. Servers see only routing headers and opaque ciphertext.</td>
+        </tr>
+        <tr>
+          <td><strong>Abuse &amp; Spam Defense</strong></td>
+          <td>Without plaintext inspection, rely on metadata signals: per-sender token buckets, contact-graph reputation, account age, block/report ratios, and device attestation.</td>
+        </tr>
+        <tr>
+          <td><strong>Transport &amp; Access</strong></td>
+          <td>TLS 1.3 with certificate pinning on clients, mTLS between internal gRPC services, short-lived signed URLs for media.</td>
+        </tr>
+        <tr>
+          <td><strong>Observability</strong></td>
+          <td>RED metrics per gateway (active sockets, frame/sec, p50/p95/p99 send&rarr;delivery latency), offline inbox depth &amp; oldest message age, reconnect storm rate, pre-key pool exhaustion alerts. Never log message payloads.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<h2 id="part-k"><span class="level-tag level-3">Part K</span> Architecture Trade-Offs</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Erlang/BEAM vs. JVM (Java 17/21):</strong> BEAM gives ultra-lightweight isolated processes, fault supervision, and hot code upgrades—historically enabling massive connection density. JVM offers rich enterprise tooling and strong ecosystem velocity; Java 21 virtual threads narrow the gap, though GC pause tuning remains vital at 500k+ sockets/node.</li>
+    <li><strong>E2EE Privacy vs. Server Features:</strong> Sacrifices server-side full-text search, link preview scraping, and automated content moderation in exchange for cryptographic zero-knowledge privacy.</li>
+    <li><strong>Fan-out-on-Write vs. Fan-out-on-Read (Groups):</strong> Writing N copies per message works smoothly for groups &le;1,000 members; at 100k+ channels, fan-out-on-read with pull cursors is essential.</li>
+    <li><strong>10&times; / 100&times; Scale Changes:</strong> At 10&times;, shard gateways by cell, move offline inbox to dedicated LSM/ring-buffer engines with regional replication, and optimize media compression (AVIF/Opus). At 100&times;, custom OS kernel networking (DPDK/eBPF), multi-region active-active routing fabrics, and hardware-accelerated TLS become mandatory.</li>
+    <li><strong>MVP Simplification:</strong> Start with 2 Node/Java WebSocket servers behind an L4 LB, Redis for sessions, PostgreSQL for users/messages (skip ephemeral purge complexity initially), and S3 pre-signed URLs for images. Add Cassandra, Kafka, and Signal multi-device later.</li>
+  </ul>
+</div>
+
+<h2 id="part-l"><span class="level-tag level-3">Part L</span> Interview Preparation (30 Q&amp;As + Quiz)</h2>
+
+<div class="accordion">
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q1. Why use WebSockets/persistent TCP instead of HTTP long polling?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Persistent sockets eliminate repeated TLS/HTTP headers per message, cut delivery latency to sub-100 ms, and reduce mobile radio wake-ups and battery drain.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q2. What do single, double grey, and double blue ticks represent?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Single tick: accepted/persisted by server. Double grey: delivered to recipient's device and ACKed. Double blue: opened/read by recipient (respecting privacy toggle).</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q3. Why shouldn't images and videos go over the chat WebSocket?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Large blobs cause head-of-line blocking for tiny text/ACK frames and saturate stateful gateway memory. Use HTTPS pre-signed URLs + object storage + CDN instead.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q4. What happens to messages sent to an offline user?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>They are stored encrypted in the recipient's temporary offline inbox, an async APNs/FCM wake-up is emitted, and the copy is deleted once the device sends a delivery ACK.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q5. How does the server detect a phone that lost battery abruptly?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Periodic heartbeats refresh a short TTL (e.g., 90 s) in the Session/Presence KV store; missing heartbeats cause the key to expire naturally.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q6. What is the difference between a stateful Chat Gateway and a stateless REST API?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>A Chat Gateway holds open long-lived sockets pinned in memory to specific clients; a REST API processes independent short requests and can route anywhere.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q7. Why use client-generated UUIDs (<code>clientMsgId</code>)?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>They act as idempotency keys so retries on flaky mobile networks never deliver duplicate messages to the recipient.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q8. Why is server-side full-text search unavailable under E2EE?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Servers only see opaque ciphertext without decryption keys, so indexing must run locally on the user's device.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q9. What role do APNs and FCM play if we already have WebSockets?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Mobile OSes suspend background app sockets to save battery. APNs/FCM wake the device to reconnect and pull queued messages from the offline inbox.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q10. Why distinguish publicly documented WhatsApp facts from reference designs?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Engineering honesty builds interviewer credibility; you cite Erlang/FreeBSD/Signal as facts and label Cassandra/Kafka/Java code as educational reference designs.</p></div></div>
+
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q11. How do you guarantee strict ordering within a chat conversation?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Assign monotonic sequence numbers server-side per chat (avoiding unreliable client wall clocks) and buffer/reorder gaps on the client before rendering.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q12. How do you prevent a thundering-herd reconnect storm after a gateway restart?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Drain connections gradually during deploys, use client exponential backoff with full jitter, and enforce token-bucket limits on TLS handshakes.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q13. Why is Cassandra/ScyllaDB well-suited for the Offline Inbox?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>It handles massive append throughput, isolates partitions by <code>recipient_device_id</code>, supports native TTL expiration, and replicates cheaply with <code>LOCAL_QUORUM</code>.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q14. What tombstone pitfall occurs with frequent ACK deletions in LSM trees?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Heavy deletes leave tombstone markers that slow range scans until compaction. Mitigate with TWCS, short TTLs, or watermark/cursor-based inbox purging.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q15. How do you design online/typing presence without $O(N^2)$ traffic?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Use scoped pull-on-view subscriptions (only active chat screens), debounce rapid status flaps (5–10 s), and disable typing broadcasts in large groups.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q16. Why use L4 load balancers rather than L7 for persistent chat gateways?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>L4 avoids expensive per-frame L7 parsing overhead and scales connection counts far higher using ECMP and consistent hashing.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q17. How is Signal E2EE media decrypted on the recipient device?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Sender encrypts the file with a random symmetric key, uploads ciphertext to object storage, and sends the URL + key + SHA-256 hash inside the E2EE chat frame. Recipient downloads and verifies the hash before decrypting locally.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q18. How does multi-device E2EE work without sharing the primary phone offline?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Each linked device holds its own identity key pair and pre-keys. The sender encrypts and fans out an envelope to every active device registered for the recipient.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q19. Why must one-time pre-keys be popped atomically from the database?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Reusing a one-time pre-key across two different senders weakens forward secrecy guarantees during initial X3DH session establishment.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q20. How do you estimate gateway memory for 500k concurrent sockets?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Multiply sockets by per-connection TLS + kernel TCP + app buffer footprint (e.g., 500k &times; 32 KB &approx; 16 GB RAM), plus headroom for burst send queues.</p></div></div>
+
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q21. How do Sender Keys optimize large group E2EE fan-out?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Each sender shares one symmetric chain key pairwise to all members once, then sends a single encrypted payload per message instead of encrypting N times. Keys rotate whenever a member leaves.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q22. How do fencing tokens (<code>connEpoch</code>) prevent stale gateway races?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Every reconnect increments <code>connEpoch</code>. Conditional updates ensure a dying old gateway cannot overwrite or delete the active session entry owned by the new gateway.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q23. How does the system handle abuse/spam if servers cannot read message text?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Through metadata heuristics: sender rate limits, recipient block rates, message forwarding depth caps, phone/device attestation, and user-initiated encrypted report bundles.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q24. Why did Erlang/BEAM historically shine over classic Java threads for WhatsApp?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>BEAM processes cost ~2 KB, use preemptive scheduling with per-process GC (no global STW pause), and offer OTP supervision trees + hot code upgrades.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q25. How do you route messages across regions with minimal latency?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Pin users to a home regional cell for fast local lookup. Cross-region deliveries traverse private backbone links between regional routers directly to the recipient's cell.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q26. What happens if a recipient drops offline during the exact millisecond the router sends over gRPC?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>If gRPC delivery fails or lacks timely ACK, the router writes to the Offline Inbox as fallback. If it delivered just before dropping, the retry is deduplicated by <code>serverMsgId</code> on the client.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q27. How would you evolve the system to support 100k-member channels/communities?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Switch from fan-out-on-write to fan-out-on-read (single immutable append log per channel with client pull cursors and edge CDN caching for recent chunks).</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q28. How do you safely handle a viral forwarded video without duplicating 2 PB of storage?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Reuse the already-uploaded encrypted blob pointer and encryption key when forwarding rather than re-uploading the media bytes from each forwarder's phone.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q29. What single metric best signals an imminent chat gateway outage?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Rising TLS handshake queue / event-loop lag paired with climbing p99 send&rarr;ACK latency or sudden spikes in disconnect/reconnect churn rate.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q30. What would you simplify first if asked to build a WhatsApp MVP in 4 weeks?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Use managed WebSockets behind an L4 LB, Redis for session mapping, PostgreSQL for message history (skipping TTL inbox tuning initially), and S3 pre-signed URLs for images—adding E2EE multi-device and custom offline purging later.</p></div></div>
+</div>
+
+<div data-quiz-id="p9-cs-whatsapp">
+  <script type="application/json">
+    {
+      "title": "Phase 9 Case Study 1: WhatsApp Mastery Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why does WhatsApp's architecture separate the chat WebSocket plane from the media upload/download plane?",
+          "options": ["WebSockets cannot carry binary payloads", "To prevent large media transfers from causing head-of-line blocking and memory exhaustion on stateful chat gateways", "To enable server-side video transcription", "To store messages forever in the media CDN"],
+          "answer": 1,
+          "explanation": "Offloading encrypted media to HTTPS object storage + CDN keeps text/ACK latency sub-150ms and minimizes stateful gateway footprint."
+        },
+        {
+          "type": "Scenario",
+          "question": "A user sends a message in a tunnel, gets no ACK, and their app retries after reconnecting. What prevents duplicate messages on the recipient's screen?",
+          "options": ["Client-generated idempotency ID (clientMsgId) deduplicated by router/client", "Disabling TCP retransmission", "Using server wall-clock timestamps", "Dropping every second retry"],
+          "answer": 0,
+          "explanation": "At-least-once transport combined with (senderId, clientMsgId) deduplication delivers effectively-once UX."
+        },
+        {
+          "type": "MCQ",
+          "question": "How do Signal Protocol Sender Keys dramatically improve group chat scalability?",
+          "options": ["By disabling encryption for groups larger than 5", "By sharing one symmetric chain key pairwise once and sending a single encrypted payload per message instead of N separate ciphertexts", "By letting the server decrypt and re-encrypt messages", "By broadcasting keys over unencrypted UDP"],
+          "answer": 1,
+          "explanation": "Sender Keys reduce sender upload/encryption work from O(N) per message to O(1) while rotating on membership removal for forward secrecy."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which defense prevents a thundering-herd reconnect storm when a Chat Gateway restarts?",
+          "options": ["Closing all sockets simultaneously with zero retry delay", "Gradual connection draining during deploys plus client exponential backoff with full jitter", "Routing all traffic to a single backup node", "Increasing heartbeat frequency to 100ms"],
+          "answer": 1,
+          "explanation": "Draining smooths planned restarts and jitter spreads unplanned reconnects over time so TLS handshakes don't overwhelm surviving gateways."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/phase9/cs-uber" class="btn btn-primary">Next: Case Study 2 — Uber &rarr;</a>
+</div>

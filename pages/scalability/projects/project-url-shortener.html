@@ -1,0 +1,742 @@
+<div class="revision-only">
+  <div class="callout callout-tip">
+    <div class="callout-title">Scalable URL Shortener — Quick Revision Cheat Sheet</div>
+    <ul>
+      <li><strong>Encoding:</strong> Bijective <strong>Base62</strong> (<code>0-9a-zA-Z</code>) converts a unique 64-bit numeric ID into a compact 7-char code (<code>62^7 ≈ 3.52T</code> keys) with zero hash collisions.</li>
+      <li><strong>Hot Read Path:</strong> <strong>Cache-Aside with Redis</strong> serves viral redirects in ~1–3 ms. Short-TTL negative caching (<code>__NULL__</code>) blocks cache-penetration floods on random missing codes.</li>
+      <li><strong>Protection:</strong> Atomic Redis counter rate limiting (per client IP) protects the write endpoint (<code>POST /api/v1/urls</code>) from abuse and spam bursts.</li>
+      <li><strong>Async Analytics:</strong> Redirects return <code>302 Found</code> immediately and emit click events to Kafka (never synchronous DB row increments on the redirect path).</li>
+      <li><strong>Horizontal Scale:</strong> Stateless Spring Boot replicas sit behind an Nginx L7 load balancer (<code>least_conn</code>), scaling linearly with read QPS.</li>
+    </ul>
+  </div>
+</div>
+
+<p>In this hands-on project, you will build a horizontally scalable <strong>URL Shortener service</strong> with <strong>Java 17 LTS and Spring Boot 3.2</strong>. We apply real production patterns from Phase 8: collision-free <strong>Base62 encoding</strong>, <strong>Redis cache-aside</strong> with negative caching, per-IP <strong>rate limiting</strong>, <strong>asynchronous click analytics</strong> over Kafka, and <strong>stateless load balancing</strong> behind Nginx.</p>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives</div>
+  <ul>
+    <li>Implement a bijective, collision-free <strong>Base62 encoder/decoder</strong> backed by a monotonic database sequence ID.</li>
+    <li>Build a <strong>Redis cache-aside</strong> read pipeline with TTL jitter and negative caching to survive viral traffic and miss storms.</li>
+    <li>Enforce per-IP <strong>fixed-window rate limiting</strong> using atomic Redis counters returning standard <code>429 Too Many Requests</code> responses.</li>
+    <li>Decouple click analytics from redirect latency using <strong>Spring Kafka</strong> producers and consumer groups.</li>
+    <li>Horizontally scale multiple stateless Spring Boot instances behind <strong>Nginx</strong> and verify behavior with <strong>JUnit 5</strong> unit tests.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy: Coat-Check Tickets with an Express Rack</div>
+  <p>Giving someone a long UTM-packed URL is like dragging a giant suitcase through town. Instead, you swap it for a 7-character coat-check ticket (Base62). Popular coats hang on the front express rack (Redis) so the attendant returns them in a blink without walking to the basement archive (PostgreSQL). Instead of stopping the line to tally attendance in a ledger, the attendant drops a tally slip into a side bin (Kafka) for a back-office clerk to count later.</p>
+</div>
+
+<h2 id="urlshort-architecture">1. Scalable Architecture Diagram</h2>
+<p>Every Spring Boot pod is 100% stateless: no in-memory sessions or local disk state. Traffic enters through an Nginx load balancer, hits Redis first for rate limiting and cached redirects, falls back to PostgreSQL only on misses, and streams click telemetry asynchronously to Kafka.</p>
+
+<svg viewBox="0 0 860 320" width="100%" role="img" aria-label="Scalable URL Shortener Architecture Diagram" style="background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: 12px; margin: 16px 0;">
+  <defs>
+    <marker id="p8us-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+    </marker>
+    <marker id="p8us-arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber)"/>
+    </marker>
+    <marker id="p8us-arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)"/>
+    </marker>
+  </defs>
+
+  <!-- Clients -->
+  <rect x="20" y="120" width="102" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-primary)" stroke-width="1.8"/>
+  <text x="71" y="148" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Clients</text>
+  <text x="71" y="165" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Browsers / API</text>
+
+  <!-- Nginx LB -->
+  <rect x="158" y="110" width="124" height="84" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <text x="220" y="138" text-anchor="middle" fill="var(--accent-cyan)" font-size="11" font-weight="700">Nginx L7 LB</text>
+  <text x="220" y="155" text-anchor="middle" fill="var(--text-primary)" font-size="9.5">:80 → least_conn</text>
+  <text x="220" y="172" text-anchor="middle" fill="var(--text-muted)" font-size="9">Health &amp; Keepalive</text>
+  <line x1="122" y1="152" x2="156" y2="152" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#p8us-arrow-cyan)"/>
+
+  <!-- Stateless Replicas -->
+  <rect x="326" y="34" width="150" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="401" y="59" text-anchor="middle" fill="var(--accent-emerald)" font-size="10.5" font-weight="700">App Instance #1</text>
+  <text x="401" y="76" text-anchor="middle" fill="var(--text-muted)" font-size="9">Spring Boot 3 (:8080)</text>
+
+  <rect x="326" y="121" width="150" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="401" y="146" text-anchor="middle" fill="var(--accent-emerald)" font-size="10.5" font-weight="700">App Instance #2</text>
+  <text x="401" y="163" text-anchor="middle" fill="var(--text-muted)" font-size="9">Spring Boot 3 (:8080)</text>
+
+  <rect x="326" y="208" width="150" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+  <text x="401" y="233" text-anchor="middle" fill="var(--accent-emerald)" font-size="10.5" font-weight="700">App Instance #N</text>
+  <text x="401" y="250" text-anchor="middle" fill="var(--text-muted)" font-size="9">Stateless / Base62</text>
+
+  <line x1="282" y1="138" x2="324" y2="65" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#p8us-arrow-cyan)"/>
+  <line x1="282" y1="152" x2="324" y2="152" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#p8us-arrow-cyan)"/>
+  <line x1="282" y1="166" x2="324" y2="239" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#p8us-arrow-cyan)"/>
+
+  <!-- Redis -->
+  <rect x="536" y="24" width="144" height="78" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.9"/>
+  <text x="608" y="50" text-anchor="middle" fill="var(--accent-rose)" font-size="11" font-weight="700">Redis 7 (:6379)</text>
+  <text x="608" y="68" text-anchor="middle" fill="var(--text-primary)" font-size="9">Cache-Aside + Neg Cache</text>
+  <text x="608" y="83" text-anchor="middle" fill="var(--text-muted)" font-size="8.8">Per-IP Rate Limit Keys</text>
+
+  <!-- PostgreSQL -->
+  <rect x="536" y="120" width="144" height="70" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.9"/>
+  <text x="608" y="146" text-anchor="middle" fill="var(--accent-purple)" font-size="11" font-weight="700">PostgreSQL 16</text>
+  <text x="608" y="164" text-anchor="middle" fill="var(--text-primary)" font-size="9">url_mappings (PK + seq)</text>
+  <text x="608" y="178" text-anchor="middle" fill="var(--text-muted)" font-size="8.8">Primary + Read Replicas</text>
+
+  <!-- Kafka -->
+  <rect x="536" y="210" width="144" height="70" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.9"/>
+  <text x="608" y="236" text-anchor="middle" fill="var(--accent-amber)" font-size="11" font-weight="700">Kafka (:9092)</text>
+  <text x="608" y="253" text-anchor="middle" fill="var(--text-primary)" font-size="9">topic: url.clicks</text>
+  <text x="608" y="267" text-anchor="middle" fill="var(--text-muted)" font-size="8.8">Non-blocking telemetry</text>
+
+  <!-- Analytics Worker -->
+  <rect x="714" y="210" width="126" height="70" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+  <text x="777" y="236" text-anchor="middle" fill="var(--accent-amber)" font-size="10.2" font-weight="700">Analytics Worker</text>
+  <text x="777" y="253" text-anchor="middle" fill="var(--text-primary)" font-size="9">Batch Aggregator</text>
+  <text x="777" y="267" text-anchor="middle" fill="var(--text-muted)" font-size="8.6">Click Counts / Stats</text>
+
+  <!-- Data Arrows -->
+  <line x1="476" y1="65" x2="534" y2="63" stroke="var(--accent-emerald)" stroke-width="1.7" marker-end="url(#p8us-arrow-emerald)"/>
+  <line x1="476" y1="152" x2="534" y2="155" stroke="var(--accent-emerald)" stroke-width="1.7" marker-end="url(#p8us-arrow-emerald)"/>
+  <line x1="476" y1="239" x2="534" y2="245" stroke="var(--accent-amber)" stroke-width="1.7" marker-end="url(#p8us-arrow-amber)"/>
+  <line x1="680" y1="245" x2="712" y2="245" stroke="var(--accent-amber)" stroke-width="1.7" marker-end="url(#p8us-arrow-amber)"/>
+  <text x="777" y="65" text-anchor="middle" fill="var(--text-muted)" font-size="9">Hit ~1–3 ms</text>
+  <text x="777" y="155" text-anchor="middle" fill="var(--text-muted)" font-size="9">Miss ~8–15 ms</text>
+</svg>
+
+<h2 id="urlshort-structure">2. Project Folder Structure</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>url-shortener/</span>
+    <span class="code-lang">text</span>
+  </div>
+  <pre><code>url-shortener/
+├── pom.xml
+├── docker-compose.yml               # Nginx LB + 2 app replicas + Redis + Postgres + Kafka
+├── nginx.conf                       # L7 load balancer config (least_conn + upstream health)
+├── src/main/resources/
+│   └── application.yml
+├── src/main/java/com/academy/shortener/
+│   ├── UrlShortenerApplication.java
+│   ├── util/Base62Encoder.java
+│   ├── domain/UrlMapping.java
+│   ├── repository/UrlMappingRepository.java
+│   ├── dto/ShortenRequest.java
+│   ├── dto/ShortenResponse.java
+│   ├── dto/ClickEvent.java
+│   ├── service/RedisRateLimiterService.java
+│   ├── service/ClickAnalyticsService.java
+│   ├── service/UrlShortenerService.java
+│   └── web/UrlController.java
+└── src/test/java/com/academy/shortener/
+    ├── util/Base62EncoderTest.java
+    └── service/UrlShortenerServiceTest.java</code></pre>
+</div>
+
+<h2 id="urlshort-config">3. <code>pom.xml</code> &amp; <code>application.yml</code></h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>pom.xml</span>
+    <span class="code-lang">xml</span>
+  </div>
+  <pre><code>&lt;project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0
+         http://maven.apache.org/xsd/maven-4.0.0.xsd"&gt;
+  &lt;modelVersion&gt;4.0.0&lt;/modelVersion&gt;
+
+  &lt;parent&gt;
+    &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+    &lt;artifactId&gt;spring-boot-starter-parent&lt;/artifactId&gt;
+    &lt;version&gt;3.2.5&lt;/version&gt;
+  &lt;/parent&gt;
+
+  &lt;groupId&gt;com.academy&lt;/groupId&gt;
+  &lt;artifactId&gt;url-shortener&lt;/artifactId&gt;
+  &lt;version&gt;1.0.0&lt;/version&gt;
+
+  &lt;properties&gt;
+    &lt;java.version&gt;17&lt;/java.version&gt;
+  &lt;/properties&gt;
+
+  &lt;dependencies&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-data-jpa&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-data-redis&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-actuator&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.kafka&lt;/groupId&gt;&lt;artifactId&gt;spring-kafka&lt;/artifactId&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.postgresql&lt;/groupId&gt;&lt;artifactId&gt;postgresql&lt;/artifactId&gt;&lt;scope&gt;runtime&lt;/scope&gt;&lt;/dependency&gt;
+    &lt;dependency&gt;&lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;&lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;&lt;scope&gt;test&lt;/scope&gt;&lt;/dependency&gt;
+  &lt;/dependencies&gt;
+&lt;/project&gt;</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>src/main/resources/application.yml</span>
+    <span class="code-lang">yaml</span>
+  </div>
+  <pre><code>server:
+  port: 8080
+
+spring:
+  application:
+    name: url-shortener
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/shortener}
+    username: ${DB_USER:app}
+    password: ${DB_PASS:secret}
+    hikari:
+      maximum-pool-size: 20
+      connection-timeout: 3000
+  jpa:
+    hibernate:
+      ddl-auto: update
+  data:
+    redis:
+      host: ${REDIS_HOST:localhost}
+      port: 6379
+      timeout: 500ms
+  kafka:
+    bootstrap-servers: ${KAFKA_BOOTSTRAP:localhost:9092}
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+    consumer:
+      group-id: analytics-group
+      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
+      properties:
+        spring.json.trusted.packages: com.academy.shortener.dto
+
+app:
+  base-url: ${BASE_URL:http://localhost:8080}
+  cache:
+    ttl-hours: 24
+    negative-ttl-seconds: 60
+  rate-limit:
+    writes-per-minute: 30
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,prometheus</code></pre>
+</div>
+
+<h2 id="urlshort-code">4. Complete Java 17 / Spring Boot 3 Implementation</h2>
+
+<h3>4.1 Bijective Base62 Encoder</h3>
+<div class="code-block">
+  <div class="code-header">
+    <span>util/Base62Encoder.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.shortener.util;
+
+public final class Base62Encoder {
+
+    private static final String ALPHABET =
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    private static final int BASE = ALPHABET.length();
+
+    private Base62Encoder() {}
+
+    public static String encode(long value) {
+        if (value &lt; 0) {
+            throw new IllegalArgumentException("ID must be non-negative: " + value);
+        }
+        if (value == 0) {
+            return String.valueOf(ALPHABET.charAt(0));
+        }
+        StringBuilder sb = new StringBuilder();
+        long current = value;
+        while (current &gt; 0) {
+            sb.append(ALPHABET.charAt((int) (current % BASE)));
+            current /= BASE;
+        }
+        return sb.reverse().toString();
+    }
+
+    public static long decode(String code) {
+        if (code == null || code.isBlank()) {
+            throw new IllegalArgumentException("Short code cannot be blank");
+        }
+        long result = 0;
+        for (int i = 0; i &lt; code.length(); i++) {
+            int index = ALPHABET.indexOf(code.charAt(i));
+            if (index &lt; 0) {
+                throw new IllegalArgumentException("Invalid Base62 char: " + code.charAt(i));
+            }
+            result = result * BASE + index;
+        }
+        return result;
+    }
+}</code></pre>
+</div>
+
+<h3>4.2 Atomic Redis Rate Limiter</h3>
+<div class="code-block">
+  <div class="code-header">
+    <span>service/RedisRateLimiterService.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.shortener.service;
+
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.stereotype.Service;
+
+import java.time.Duration;
+import java.time.Instant;
+
+@Service
+public class RedisRateLimiterService {
+
+    private final StringRedisTemplate redis;
+    private final int writesPerMinute;
+
+    public RedisRateLimiterService(StringRedisTemplate redis,
+                                   @Value("${app.rate-limit.writes-per-minute:30}") int writesPerMinute) {
+        this.redis = redis;
+        this.writesPerMinute = writesPerMinute;
+    }
+
+    public boolean allowWrite(String clientIp) {
+        long windowBucket = Instant.now().getEpochSecond() / 60;
+        String key = "rl:shorten:" + clientIp + ":" + windowBucket;
+        Long count = redis.opsForValue().increment(key);
+        if (count != null &amp;&amp; count == 1L) {
+            redis.expire(key, Duration.ofSeconds(65));
+        }
+        return count != null &amp;&amp; count &lt;= writesPerMinute;
+    }
+}</code></pre>
+</div>
+
+<h3>4.3 Cache-Aside Service &amp; Async Click Analytics</h3>
+<div class="code-block">
+  <div class="code-header">
+    <span>service/UrlShortenerService.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.shortener.service;
+
+import com.academy.shortener.domain.UrlMapping;
+import com.academy.shortener.dto.ClickEvent;
+import com.academy.shortener.dto.ShortenRequest;
+import com.academy.shortener.dto.ShortenResponse;
+import com.academy.shortener.repository.UrlMappingRepository;
+import com.academy.shortener.util.Base62Encoder;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Optional;
+import java.util.concurrent.ThreadLocalRandom;
+
+@Service
+public class UrlShortenerService {
+
+    private static final String CACHE_PREFIX = "url:";
+    private static final String NEGATIVE_SENTINEL = "__NOT_FOUND__";
+
+    private final UrlMappingRepository repository;
+    private final StringRedisTemplate redis;
+    private final KafkaTemplate&lt;String, ClickEvent&gt; kafkaTemplate;
+    private final String baseUrl;
+    private final long ttlHours;
+    private final long negativeTtlSeconds;
+
+    public UrlShortenerService(UrlMappingRepository repository,
+                               StringRedisTemplate redis,
+                               KafkaTemplate&lt;String, ClickEvent&gt; kafkaTemplate,
+                               @Value("${app.base-url}") String baseUrl,
+                               @Value("${app.cache.ttl-hours:24}") long ttlHours,
+                               @Value("${app.cache.negative-ttl-seconds:60}") long negativeTtlSeconds) {
+        this.repository = repository;
+        this.redis = redis;
+        this.kafkaTemplate = kafkaTemplate;
+        this.baseUrl = baseUrl;
+        this.ttlHours = ttlHours;
+        this.negativeTtlSeconds = negativeTtlSeconds;
+    }
+
+    @Transactional
+    public ShortenResponse shorten(ShortenRequest request) {
+        UrlMapping mapping = new UrlMapping();
+        mapping.setLongUrl(request.longUrl());
+        mapping.setCreatedAt(Instant.now());
+        mapping.setExpiresAt(request.expiresAt());
+
+        // Flush once to obtain the DB sequence ID, then encode cleanly to Base62
+        UrlMapping saved = repository.saveAndFlush(mapping);
+        String code = (request.customAlias() != null &amp;&amp; !request.customAlias().isBlank())
+                ? request.customAlias()
+                : Base62Encoder.encode(saved.getId() + 10_000_000L);
+        saved.setShortCode(code);
+        repository.save(saved);
+
+        cacheUrl(code, request.longUrl());
+        return new ShortenResponse(code, baseUrl + "/" + code, request.longUrl(), saved.getExpiresAt());
+    }
+
+    public Optional&lt;String&gt; resolveAndTrack(String shortCode, String referrer, String userAgent) {
+        String cacheKey = CACHE_PREFIX + shortCode;
+        String cached = redis.opsForValue().get(cacheKey);
+        if (NEGATIVE_SENTINEL.equals(cached)) {
+            return Optional.empty();
+        }
+
+        String longUrl = cached;
+        if (longUrl == null) {
+            Optional&lt;UrlMapping&gt; found = repository.findByShortCode(shortCode)
+                    .filter(m -&gt; m.getExpiresAt() == null || m.getExpiresAt().isAfter(Instant.now()));
+            if (found.isEmpty()) {
+                redis.opsForValue().set(cacheKey, NEGATIVE_SENTINEL, Duration.ofSeconds(negativeTtlSeconds));
+                return Optional.empty();
+            }
+            longUrl = found.get().getLongUrl();
+            cacheUrl(shortCode, longUrl);
+        }
+
+        // Fire-and-forget click event so analytics never slows down the redirect
+        kafkaTemplate.send("url.clicks", shortCode,
+                new ClickEvent(shortCode, Instant.now(), referrer, userAgent));
+        return Optional.of(longUrl);
+    }
+
+    private void cacheUrl(String code, String longUrl) {
+        // Add +/- 10% jitter to avoid synchronized cache-avalanche expirations
+        long baseSeconds = ttlHours * 3600;
+        long jitter = ThreadLocalRandom.current().nextLong(-baseSeconds / 10, baseSeconds / 10);
+        redis.opsForValue().set(CACHE_PREFIX + code, longUrl, Duration.ofSeconds(baseSeconds + jitter));
+    }
+}</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>service/ClickAnalyticsService.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.shortener.service;
+
+import com.academy.shortener.dto.ClickEvent;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.stereotype.Service;
+
+@Service
+public class ClickAnalyticsService {
+
+    private final StringRedisTemplate redis;
+
+    public ClickAnalyticsService(StringRedisTemplate redis) {
+        this.redis = redis;
+    }
+
+    @KafkaListener(topics = "url.clicks", groupId = "analytics-group")
+    public void consumeClick(ClickEvent event) {
+        redis.opsForValue().increment("stats:clicks:" + event.shortCode());
+    }
+
+    public long getClickCount(String shortCode) {
+        String val = redis.opsForValue().get("stats:clicks:" + shortCode);
+        return val == null ? 0L : Long.parseLong(val);
+    }
+}</code></pre>
+</div>
+
+<h3>4.4 REST Controller</h3>
+<div class="code-block">
+  <div class="code-header">
+    <span>web/UrlController.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.shortener.web;
+
+import com.academy.shortener.dto.ShortenRequest;
+import com.academy.shortener.dto.ShortenResponse;
+import com.academy.shortener.service.ClickAnalyticsService;
+import com.academy.shortener.service.RedisRateLimiterService;
+import com.academy.shortener.service.UrlShortenerService;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.validation.Valid;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+import java.net.URI;
+import java.util.Map;
+
+@RestController
+public class UrlController {
+
+    private final UrlShortenerService shortenerService;
+    private final RedisRateLimiterService rateLimiter;
+    private final ClickAnalyticsService analyticsService;
+
+    public UrlController(UrlShortenerService shortenerService,
+                         RedisRateLimiterService rateLimiter,
+                         ClickAnalyticsService analyticsService) {
+        this.shortenerService = shortenerService;
+        this.rateLimiter = rateLimiter;
+        this.analyticsService = analyticsService;
+    }
+
+    @PostMapping("/api/v1/urls")
+    public ResponseEntity&lt;?&gt; shorten(@Valid @RequestBody ShortenRequest request,
+                                     HttpServletRequest httpReq) {
+        String clientIp = httpReq.getHeader("X-Forwarded-For") != null
+                ? httpReq.getHeader("X-Forwarded-For").split(",")[0].trim()
+                : httpReq.getRemoteAddr();
+        if (!rateLimiter.allowWrite(clientIp)) {
+            return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                    .body(Map.of("error", "Rate limit exceeded. Try again next minute."));
+        }
+        ShortenResponse response = shortenerService.shorten(request);
+        return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    }
+
+    @GetMapping("/{shortCode:[a-zA-Z0-9_-]{3,32}}")
+    public ResponseEntity&lt;Void&gt; redirect(@PathVariable String shortCode,
+                                         @RequestHeader(value = HttpHeaders.REFERER, required = false) String referrer,
+                                         @RequestHeader(value = HttpHeaders.USER_AGENT, required = false) String userAgent) {
+        return shortenerService.resolveAndTrack(shortCode, referrer, userAgent)
+                .map(target -&gt; ResponseEntity.status(HttpStatus.FOUND)
+                        .location(URI.create(target))
+                        .build())
+                .orElseGet(() -&gt; ResponseEntity.notFound().build());
+    }
+
+    @GetMapping("/api/v1/urls/{shortCode}/stats")
+    public Map&lt;String, Object&gt; stats(@PathVariable String shortCode) {
+        return Map.of("shortCode", shortCode, "totalClicks", analyticsService.getClickCount(shortCode));
+    }
+}</code></pre>
+</div>
+
+<h2 id="urlshort-scaling">5. Horizontal Scaling &amp; Load Balancing (Nginx)</h2>
+<p>Because rate limits, cached URLs, and click totals all live in Redis/PostgreSQL/Kafka rather than JVM heap, you can scale out to any number of stateless Spring Boot containers behind Nginx.</p>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>nginx.conf</span>
+    <span class="code-lang">nginx</span>
+  </div>
+  <pre><code>upstream shortener_cluster {
+    least_conn;
+    server app-1:8080 max_fails=3 fail_timeout=10s;
+    server app-2:8080 max_fails=3 fail_timeout=10s;
+    keepalive 64;
+}
+
+server {
+    listen 80;
+
+    location / {
+        proxy_pass http://shortener_cluster;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_read_timeout 5s;
+    }
+}</code></pre>
+</div>
+
+<h2 id="urlshort-api">6. API / Postman Examples</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>curl / Postman Smoke Commands</span>
+    <span class="code-lang">bash</span>
+  </div>
+  <pre><code># 1. Create a short URL (201 Created)
+curl -X POST http://localhost:8080/api/v1/urls \
+  -H "Content-Type: application/json" \
+  -d '{"longUrl":"https://example.com/system-design/caching?utm_source=academy"}'
+
+# Sample 201 Response:
+# {
+#   "shortCode": "F9qB3",
+#   "shortUrl": "http://localhost:8080/F9qB3",
+#   "longUrl": "https://example.com/system-design/caching?utm_source=academy",
+#   "expiresAt": null
+# }
+
+# 2. Follow redirect header without auto-redirecting (302 Found)
+curl -i http://localhost:8080/F9qB3
+
+# 3. Check asynchronously aggregated click count
+curl http://localhost:8080/api/v1/urls/F9qB3/stats
+# { "shortCode": "F9qB3", "totalClicks": 1 }</code></pre>
+</div>
+
+<h2 id="urlshort-setup">7. Setup &amp; Run Instructions</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>Local Run &amp; Scale Out</span>
+    <span class="code-lang">bash</span>
+  </div>
+  <pre><code># Build JAR and execute JUnit 5 test suite
+mvn clean verify
+
+# Start full clustered stack (Nginx + 2 replicas + Redis + Postgres + Kafka)
+docker compose up --build -d
+
+# Check instance health through Nginx load balancer
+curl http://localhost/actuator/health</code></pre>
+</div>
+
+<h2 id="urlshort-tests">8. JUnit 5 Tests</h2>
+<div class="code-block">
+  <div class="code-header">
+    <span>src/test/java/com/academy/shortener/util/Base62EncoderTest.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.shortener.util;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class Base62EncoderTest {
+
+    @ParameterizedTest
+    @ValueSource(longs = {0L, 1L, 61L, 62L, 10_000_000L, 3_521_614_606_207L})
+    void roundTripEncodeDecodePreservesId(long originalId) {
+        String encoded = Base62Encoder.encode(originalId);
+        assertEquals(originalId, Base62Encoder.decode(encoded));
+    }
+
+    @Test
+    void rejectsNegativeValuesAndInvalidCharacters() {
+        assertThrows(IllegalArgumentException.class, () -&gt; Base62Encoder.encode(-5));
+        assertThrows(IllegalArgumentException.class, () -&gt; Base62Encoder.decode("abc$1"));
+    }
+}</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>src/test/java/com/academy/shortener/service/UrlShortenerServiceTest.java</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>package com.academy.shortener.service;
+
+import com.academy.shortener.dto.ClickEvent;
+import com.academy.shortener.repository.UrlMappingRepository;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.ValueOperations;
+import org.springframework.kafka.core.KafkaTemplate;
+
+import java.util.Optional;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class UrlShortenerServiceTest {
+
+    @Mock UrlMappingRepository repository;
+    @Mock StringRedisTemplate redis;
+    @Mock ValueOperations&lt;String, String&gt; valueOps;
+    @Mock KafkaTemplate&lt;String, ClickEvent&gt; kafkaTemplate;
+
+    @Test
+    void cacheHitSkipsDatabaseAndPublishesAsyncClickEvent() {
+        when(redis.opsForValue()).thenReturn(valueOps);
+        when(valueOps.get("url:F9qB3")).thenReturn("https://example.com/target");
+
+        UrlShortenerService service = new UrlShortenerService(
+                repository, redis, kafkaTemplate, "http://localhost:8080", 24, 60);
+
+        Optional&lt;String&gt; target = service.resolveAndTrack("F9qB3", "https://google.com", "JUnit/5");
+
+        assertEquals(Optional.of("https://example.com/target"), target);
+        verifyNoInteractions(repository);
+        verify(kafkaTemplate).send(eq("url.clicks"), eq("F9qB3"), any(ClickEvent.class));
+    }
+}</code></pre>
+</div>
+
+<p>Pair this implementation with <a href="#/chapter/scalability/caching-performance-scale">Caching &amp; Performance at Scale</a>, <a href="#/chapter/scalability/load-balancing-traffic">Load Balancing &amp; Traffic Engineering</a>, and <a href="#/chapter/microservices/project-ecommerce-platform">Project: E-Commerce Microservices Platform</a>.</p>
+
+<h2 id="urlshort-faq">9. Engineering Q&amp;A</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why offset the database ID by +10,000,000 before Base62 encoding?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Starting from ID <code>1</code> would generate 1-character codes like <code>1</code> or <code>a</code> that leak how new your service is and collide conceptually with short reserved paths. Adding a fixed offset produces clean, uniform-length short codes immediately while preserving a strictly 1-to-1 bijective mapping.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why return HTTP 302 instead of HTTP 301 for redirects?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>301 Moved Permanently</code> tells browsers to cache the redirect target indefinitely, so future clicks bypass your server—breaking click analytics and making malicious-link takedowns slow. <code>302 Found</code> ensures requests still hit your fast Redis-backed redirect path so analytics stay accurate and revocations take effect instantly.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does adding +/- 10% TTL jitter help Redis stability?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If a marketing campaign creates 100,000 links during the same minute and all share an exact 24-hour TTL, they all expire together the next day—causing a synchronized <strong>cache avalanche</strong> that slams PostgreSQL. Randomizing each TTL by ±10% spreads expirations smoothly over time.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="p8-project-url-shortener">
+  <script type="application/json">
+    {
+      "title": "Scalable URL Shortener Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why does UrlShortenerService store the sentinel value __NOT_FOUND__ in Redis for 60 seconds when a short code is missing in PostgreSQL?",
+          "options": ["To compress the database table", "To prevent cache penetration floods from repeatedly querying PostgreSQL", "To force HTTP 301 redirects", "To speed up Base62 decoding"],
+          "answer": 1,
+          "explanation": "Negative caching stops bots or typos requesting non-existent keys from bypassing Redis and overwhelming PostgreSQL."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why are click events published to Kafka instead of running UPDATE url_mappings SET clicks = clicks + 1 during each GET redirect?",
+          "options": ["PostgreSQL does not support integer columns", "Kafka guarantees shorter URLs", "Synchronous row updates create lock contention and add latency to viral redirects", "Base62 requires Kafka to decode IDs"],
+          "answer": 2,
+          "explanation": "Redirect traffic is heavily read-skewed; decoupling analytics via Kafka keeps redirect p99 latency in single-digit milliseconds even for viral hot links."
+        },
+        {
+          "type": "True / False",
+          "question": "Storing rate-limit counters in a local JVM HashMap instead of Redis works accurately when scaled across multiple Nginx-balanced Spring Boot replicas.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False—each replica would maintain an isolated counter, letting clients multiply their quota by the number of instances. Shared atomic counters in Redis keep rate limits globally accurate."
+        }
+      ]
+    }
+  </script>
+</div>

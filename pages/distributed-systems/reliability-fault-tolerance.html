@@ -1,0 +1,473 @@
+<!-- Phase 7 Distributed Systems — Module 10: Reliability, Resilience & Chaos Engineering -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(244,63,94,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Reliability, Resilience &amp; Chaos Engineering — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Trio:</strong> <em>Reliability</em> = probability of performing correctly over time · <em>Fault Tolerance</em> = surviving component failures without total outage · <em>Availability</em> = uptime % (<code>MTBF / (MTBF + MTTR)</code>).</li>
+      <li><strong>Timeouts + Retries:</strong> Always set connect, read, and propagated deadline timeouts. Use <strong>exponential backoff + full jitter</strong>, only retry <em>idempotent</em> transient failures, and cap total retries with a <strong>retry budget</strong> (typically ≤10% of requests) to stop retry storms.</li>
+      <li><strong>Circuit Breaker:</strong> State machine with <strong>Closed</strong> (normal) → <strong>Open</strong> (fail fast when failure rate crosses threshold) → <strong>Half-Open</strong> (send limited probe requests to test recovery).</li>
+      <li><strong>Bulkhead Isolation:</strong> Partition thread pools or semaphores per downstream dependency so one slow vendor cannot exhaust the whole service's threads.</li>
+      <li><strong>Graceful Degradation &amp; Load Shedding:</strong> Shed non-critical traffic early (HTTP <code>429</code>/<code>503</code>), serve cached/default fallbacks, and disable expensive optional features under overload.</li>
+      <li><strong>Kubernetes Probes:</strong> <em>Startup</em> (slow boot grace), <em>Readiness</em> (can serve traffic right now — remove from LB if false), <em>Liveness</em> (deadlocked — restart container; never depend on downstream DBs!).</li>
+      <li><strong>Dangerous Failure Loops:</strong> Cascading failures, thundering herds, and <strong>metastable failures</strong> (outage persists even after the initial trigger vanishes because retry/queue loops sustain overload).</li>
+      <li><strong>Chaos Engineering:</strong> Form a steady-state hypothesis → inject controlled faults with a tiny <strong>blast radius</strong> → observe telemetry → run automated kill-switch rollbacks → fix weaknesses before customers find them.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of this module (22 core topics), you will be able to:</p>
+  <ul>
+    <li>Distinguish <strong>reliability, fault tolerance, and availability</strong>, compute SLA/SLO error budgets, and contrast Active-Active vs. Active-Passive redundancy.</li>
+    <li>Design defensive network calls using <strong>connect/read timeouts, deadline propagation, exponential backoff with full jitter</strong>, and retry budgets.</li>
+    <li>Architect self-healing systems with <strong>Circuit Breakers, Bulkhead isolation</strong> (thread-pool vs. semaphore), rate limiting, load shedding, and graceful degradation.</li>
+    <li>Configure production-safe <strong>liveness, readiness, and startup health probes</strong> and prevent cascading failures, thundering herds, and <strong>metastable failures</strong>.</li>
+    <li>Run disciplined <strong>Chaos Engineering experiments</strong>, fault injection labs, and game days with strict blast-radius containment.</li>
+    <li>Implement resilient downstream calls in <strong>Spring Boot + Resilience4j (Java 17)</strong> with proper decorator ordering and fallback design.</li>
+  </ul>
+</div>
+
+<h2 id="reliability-availability-redundancy"><span class="level-tag level-1">Level 1 – Beginner</span> Reliability, Fault Tolerance, Error Budgets &amp; Redundancy</h2>
+
+<div class="deep-dive-only">
+  <p>In distributed systems, hardware fails, disks corrupt, switches drop packets, TLS certificates expire, and bad configs deploy every single day. The goal of resilience engineering is <em>not</em> the impossible dream of zero component failures—it is building a system that keeps serving users gracefully <em>when</em> components inevitably fail.</p>
+
+  <p>Three terms are often blurred in interviews, so define them precisely:</p>
+  <ul>
+    <li><strong>Reliability:</strong> The probability that a system performs its intended function accurately and consistently over a specified period (correctness + durability + uptime). A fast API that returns corrupted balances has high availability but terrible reliability.</li>
+    <li><strong>Fault Tolerance:</strong> The architectural ability to continue operating (possibly in a degraded mode) despite one or more failing components—eliminating Single Points of Failure (SPOFs).</li>
+    <li><strong>Availability:</strong> The proportion of time a system is operational and responsive to valid requests: <code>Availability = MTBF / (MTBF + MTTR)</code>, where <strong>MTBF</strong> is Mean Time Between Failures and <strong>MTTR</strong> is Mean Time To Recovery. Lowering MTTR via fast rollback and automated failover often improves availability faster than trying to make hardware unbreakable.</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — A Modern Ship's Watertight Bulkheads &amp; Circuit Box</div>
+    <p>An ocean liner stays afloat after grazing an iceberg because its hull is divided into sealed compartments (<strong>bulkheads</strong>): flooding one chamber does not sink the ship. Inside your home, a <strong>circuit breaker</strong> trips automatically during a short circuit to prevent wires from catching fire, protecting the whole house instead of letting one broken toaster burn everything down. Distributed resilience patterns apply these exact physical safety mechanisms to software networks.</p>
+  </div>
+
+  <h3>Error Budgets &amp; Availability Math (SLIs, SLOs, SLAs)</h3>
+  <p>Chasing 100% availability is economically and operationally absurd: the last 0.009% often costs more than the first 99.9%. Instead, teams pair an internal <strong>SLO</strong> (Service Level Objective, e.g., 99.95% successful requests) with an external contractual <strong>SLA</strong> (e.g., 99.9% with billing credits). The difference between 100% and your SLO is your <strong>error budget</strong>—an explicit allowance for planned releases, experiments, and minor incidents. When the budget is healthy, ship features fast; when the budget burns out, freeze risky feature work and invest in reliability.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Availability Target ("Nines")</th>
+        <th>Error Budget / Month (30d)</th>
+        <th>Error Budget / Year</th>
+        <th>Typical Architecture Required</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>99% (Two nines)</strong></td>
+        <td>~7.2 hours</td>
+        <td>~3.65 days</td>
+        <td>Single region, basic backups &amp; manual restart</td>
+      </tr>
+      <tr>
+        <td><strong>99.9% (Three nines)</strong></td>
+        <td>~43.2 minutes</td>
+        <td>~8.76 hours</td>
+        <td>Multi-AZ redundancy, health checks, auto-restart</td>
+      </tr>
+      <tr>
+        <td><strong>99.95%</strong></td>
+        <td>~21.6 minutes</td>
+        <td>~4.38 hours</td>
+        <td>Automated failover, canary deploys, circuit breakers</td>
+      </tr>
+      <tr>
+        <td><strong>99.99% (Four nines)</strong></td>
+        <td>~4.3 minutes</td>
+        <td>~52.6 minutes</td>
+        <td>Multi-region HA, zero-downtime DB migrations, chaos testing</td>
+      </tr>
+      <tr>
+        <td><strong>99.999% (Five nines)</strong></td>
+        <td>~26 seconds</td>
+        <td>~5.26 minutes</td>
+        <td>Active-Active global regions, extreme automation, formal drills</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Redundancy Models: Active-Active vs. Active-Passive</h3>
+  <ul>
+    <li><strong>Active-Passive (Warm/Hot Standby):</strong> One primary node or region handles 100% of writes while a standby replicates state and waits to take over on failover. Simpler consistency (no multi-master conflicts), but standby capacity sits idle during normal operation and failover takes seconds to minutes (risk of cold caches).</li>
+    <li><strong>Active-Active:</strong> Multiple nodes or regions simultaneously serve live traffic. Delivers higher utilization, lower user latency (geo-routing), and near-zero failover time—at the cost of harder data synchronization, conflict resolution, and split-brain defense (see <a href="#/chapter/distributed-systems/replication-sync">Replication &amp; Sync</a>).</li>
+  </ul>
+
+  <h3>Graceful Degradation &amp; Fallbacks</h3>
+  <p>When a critical dependency degrades, never fail the entire user journey if a safe partial experience works. Classic fallback hierarchy:</p>
+  <ol>
+    <li><strong>Cached / Stale Data:</strong> Serve slightly outdated product pricing or user profile from L1/L2 cache with a warning flag.</li>
+    <li><strong>Feature Shedding:</strong> On an e-commerce checkout page, disable live ML recommendations, loyalty point previews, and "users also bought" widgets so core order placement still succeeds.</li>
+    <li><strong>Queued Async Processing:</strong> Accept a non-instant action (e.g., invoice generation or webhook dispatch) into Kafka and return <code>202 Accepted</code>.</li>
+    <li><strong>Deterministic Default:</strong> Return an empty list <code>[]</code> for optional enrichments—<em>never</em> fabricate financial or authorization decisions! Fail closed for security/payments; fail open only for optional UX features.</li>
+  </ol>
+</div>
+
+<h2 id="timeouts-retries-breakers"><span class="level-tag level-2">Level 2 – Technical</span> Timeouts, Retries with Jitter, Circuit Breakers &amp; Bulkheads</h2>
+
+<div class="deep-dive-only">
+  <h3>Timeouts &amp; Deadline Propagation</h3>
+  <p>The single most dangerous default in distributed software is an <strong>unbounded timeout</strong>. A thread waiting forever on a hung TCP socket consumes memory, DB connections, and worker slots until the entire fleet locks up. Always configure three distinct bounds:</p>
+  <ul>
+    <li><strong>Connect Timeout:</strong> Max time to complete the TCP/TLS handshake (typically 200 ms – 2 s).</li>
+    <li><strong>Read / Socket Timeout:</strong> Max idle time waiting for response bytes after connecting (set slightly above your dependency's P99 latency).</li>
+    <li><strong>Deadline Propagation (Request Budget):</strong> If the client gateway gives a request a 1,500 ms total deadline and Service A already spent 900 ms, Service A passes the <em>remaining 600 ms</em> (e.g., via gRPC deadline or HTTP header) to Service B. Without deadline propagation, Service B wastes CPU completing work for a caller that already timed out and gave up.</li>
+  </ul>
+
+  <h3>Retries, Exponential Backoff, Full Jitter &amp; Retry Budgets</h3>
+  <p>Retries heal brief blips (packet drop, rolling pod restart), but naive fixed-interval retries create synchronized <strong>retry storms</strong> that multiply traffic 3×–10× precisely when a struggling service needs breathing room. Four strict rules govern safe retries:</p>
+  <ol>
+    <li><strong>Retry Only Idempotent &amp; Transient Errors:</strong> Retry HTTP <code>429</code>, <code>502</code>, <code>503</code>, <code>504</code>, and network resets on idempotent operations (<code>GET</code>, or <code>POST</code> carrying an idempotency key). Never blindly retry <code>400</code>, <code>401</code>, <code>403</code>, or <code>404</code>.</li>
+    <li><strong>Exponential Backoff + Full Jitter:</strong> Grow the delay exponentially and randomize it to desynchronize clients: <code>sleep = random(0, min(maxCap, baseDelay × 2^attempt))</code>.</li>
+    <li><strong>Retry at Only One Layer:</strong> If the API Gateway retries 3×, Service A retries 3×, and the DB client retries 3×, a single user click spawns <code>3 × 3 × 3 = 27</code> calls! Push retries toward the edge/caller or coordinate via headers.</li>
+    <li><strong>Enforce a Retry Budget:</strong> Cap total retry traffic (e.g., Envoy/gRPC default: retries ≤ 10%–20% of active normal requests). During a real outage, shed retries quickly so you don't amplify a localized brownout into a full outage.</li>
+  </ol>
+
+  <h3>Circuit Breaker State Machine</h3>
+  <p>A <strong>Circuit Breaker</strong> wraps remote calls and prevents a service from repeatedly hammering an already-dead downstream dependency. It transitions across three states:</p>
+  <ul>
+    <li><strong>Closed (Normal):</strong> Requests flow through normally while a sliding window (count-based or time-based) tracks failure rate and slow-call rate. If failures exceed a threshold (e.g., 50% over the last 20 calls), the breaker trips to <em>Open</em>.</li>
+    <li><strong>Open (Fail Fast):</strong> Calls fail immediately in microseconds (throwing <code>CallNotPermittedException</code> or invoking a fallback) without touching the network—freeing caller threads and giving the downstream service recovery time.</li>
+    <li><strong>Half-Open (Probing):</strong> After a configured wait duration (e.g., 30 s), the breaker admits a small number of probe calls (e.g., 5). If they succeed, it closes and resumes normal traffic; if they fail, it immediately re-opens and resets the cooldown timer.</li>
+  </ul>
+
+  <svg viewBox="0 0 920 265" width="100%" role="img" aria-label="Circuit Breaker State Machine: Closed, Open, Half-Open transitions with Bulkhead and Retry Guard" style="display:block; margin:20px 0; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="cb-arrow-rose" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-rose)"/>
+      </marker>
+      <marker id="cb-arrow-am" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber)"/>
+      </marker>
+      <marker id="cb-arrow-em" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)"/>
+      </marker>
+    </defs>
+
+    <text x="460" y="28" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Circuit Breaker State Machine (Resilience4j Model)</text>
+
+    <!-- CLOSED -->
+    <rect x="65" y="90" width="205" height="92" rx="12" fill="none" stroke="var(--accent-emerald)" stroke-width="2.5"/>
+    <text x="167" y="118" text-anchor="middle" fill="var(--accent-emerald)" font-size="15" font-weight="700">CLOSED</text>
+    <text x="167" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11">All calls pass through</text>
+    <text x="167" y="156" text-anchor="middle" fill="var(--text-muted)" font-size="10">Sliding window tracks failure</text>
+    <text x="167" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="10">&amp; slow-call rate</text>
+
+    <!-- OPEN -->
+    <rect x="357" y="90" width="205" height="92" rx="12" fill="none" stroke="var(--accent-rose)" stroke-width="2.5"/>
+    <text x="460" y="118" text-anchor="middle" fill="var(--accent-rose)" font-size="15" font-weight="700">OPEN</text>
+    <text x="460" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11">Fail fast (no network I/O)</text>
+    <text x="460" y="156" text-anchor="middle" fill="var(--text-muted)" font-size="10">Invokes fallback immediately</text>
+    <text x="460" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="10">Wait timer (e.g., 30s)</text>
+
+    <!-- HALF-OPEN -->
+    <rect x="650" y="90" width="205" height="92" rx="12" fill="none" stroke="var(--accent-amber)" stroke-width="2.5"/>
+    <text x="752" y="118" text-anchor="middle" fill="var(--accent-amber)" font-size="15" font-weight="700">HALF-OPEN</text>
+    <text x="752" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11">Limited probe calls (e.g., 5)</text>
+    <text x="752" y="156" text-anchor="middle" fill="var(--text-muted)" font-size="10">Tests whether downstream</text>
+    <text x="752" y="170" text-anchor="middle" fill="var(--text-muted)" font-size="10">has recovered</text>
+
+    <!-- CLOSED -> OPEN -->
+    <path d="M 270 130 L 355 130" stroke="var(--accent-rose)" stroke-width="2.2" marker-end="url(#cb-arrow-rose)"/>
+    <text x="312" y="116" text-anchor="middle" fill="var(--accent-rose)" font-size="10" font-weight="600">failureRate &gt; 50%</text>
+
+    <!-- OPEN -> HALF-OPEN -->
+    <path d="M 562 122 L 648 122" stroke="var(--accent-amber)" stroke-width="2.2" marker-end="url(#cb-arrow-am)"/>
+    <text x="605" y="109" text-anchor="middle" fill="var(--accent-amber)" font-size="10" font-weight="600">waitDuration elapsed</text>
+
+    <!-- HALF-OPEN -> OPEN -->
+    <path d="M 650 154 L 564 154" stroke="var(--accent-rose)" stroke-width="2" stroke-dasharray="5,3" marker-end="url(#cb-arrow-rose)"/>
+    <text x="605" y="170" text-anchor="middle" fill="var(--accent-rose)" font-size="10">probe fails</text>
+
+    <!-- HALF-OPEN -> CLOSED -->
+    <path d="M 752 182 Q 460 250 167 184" fill="none" stroke="var(--accent-emerald)" stroke-width="2.2" marker-end="url(#cb-arrow-em)"/>
+    <text x="460" y="236" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="600">All probe calls succeed → reset metrics &amp; resume traffic</text>
+
+    <!-- Decorator order note -->
+    <text x="460" y="56" text-anchor="middle" fill="var(--text-muted)" font-size="11">Execution Order (outer → inner):  Retry ( TimeLimiter ( CircuitBreaker ( Bulkhead ( Remote Call ) ) ) )</text>
+  </svg>
+
+  <h3>Bulkhead Isolation: Thread-Pool vs. Semaphore</h3>
+  <p>Even with timeouts, a slow vendor API that takes 1.9 seconds (just under a 2s timeout) can occupy all 200 Tomcat worker threads, starving healthy endpoints like <code>/health</code> or <code>/login</code>. A <strong>Bulkhead</strong> limits concurrency per dependency so a sick integration only consumes its own allocated slice.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Bulkhead Type</th>
+        <th>Mechanism</th>
+        <th>Strengths</th>
+        <th>Trade-offs</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Semaphore Bulkhead</strong></td>
+        <td>Atomic counter limiting concurrent calls on the <em>caller's thread</em></td>
+        <td>Ultra-low overhead, no context switch, great for non-blocking/reactive I/O</td>
+        <td>Cannot interrupt a truly hung blocking call cleanly without async wrapper</td>
+      </tr>
+      <tr>
+        <td><strong>Thread-Pool Bulkhead</strong></td>
+        <td>Dedicated bounded <code>ExecutorService</code> + queue per downstream</td>
+        <td>True physical thread isolation &amp; timeout cancellation support</td>
+        <td>Higher memory footprint &amp; thread context-switching overhead</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interactive-fault-lab"><span class="level-tag level-2">Interactive Lab</span> Fault Injection, Retry Storm &amp; Circuit Breaker Lab</h2>
+<p>Trigger downstream latency spikes, watch retries amplify load, toggle Circuit Breaker and Bulkhead protections, and measure how load shedding keeps tail latency bounded.</p>
+<div data-widget="ds-fault-lab"></div>
+
+<h2 id="failure-modes-probes-chaos"><span class="level-tag level-3">Level 3 – Production Systems</span> Health Checks, Metastable Failures &amp; Chaos Engineering</h2>
+
+<div class="deep-dive-only">
+  <h3>Rate Limiting, Load Shedding &amp; Backpressure</h3>
+  <p><strong>Rate limiting</strong> protects a service from abusive or bursty callers (per-tenant quotas, HTTP <code>429 Too Many Requests</code>), while <strong>load shedding</strong> protects a service from <em>itself</em> when overall CPU, memory, or queue depth exceeds safe capacity (dropping low-priority requests early with <code>503 Service Unavailable</code> before latency climbs toward infinity). Combined with explicit <strong>backpressure</strong> (bounded queues, Kafka consumer pausing, gRPC flow control), these mechanisms ensure throughput plateaus gracefully under overload instead of collapsing to zero.</p>
+
+  <h3>Health Checks: Startup, Readiness &amp; Liveness Probes</h3>
+  <p>Misconfigured Kubernetes probes cause some of the worst self-inflicted outages in cloud-native engineering. Know the exact contract of each probe:</p>
+  <ul>
+    <li><strong>Startup Probe:</strong> Tells Kubernetes when a slow-booting JVM/Spring app has finished initializing. While failing, liveness and readiness probes are disabled so the pod isn't killed mid-boot.</li>
+    <li><strong>Readiness Probe:</strong> Answers <em>"Should the load balancer send traffic to this pod right now?"</em> Temporarily failing readiness removes the pod from Service endpoints (useful during warm-up or severe local overload) <strong>without restarting it</strong>.</li>
+    <li><strong>Liveness Probe:</strong> Answers <em>"Is this process permanently wedged/deadlocked?"</em> Failing liveness <strong>restarts the container</strong>. <strong>Golden Rule:</strong> Never check external dependencies (PostgreSQL, Redis, third-party APIs) inside a liveness probe! If PostgreSQL blinks for 10 seconds, every pod fails liveness simultaneously, triggering a fleet-wide restart storm that turns a brief hiccup into a prolonged outage.</li>
+  </ul>
+
+  <h3>Cascading Failures, Thundering Herd &amp; Metastable Failures</h3>
+  <ul>
+    <li><strong>Cascading Failure:</strong> One overloaded service slows down → callers fill their thread pools waiting → callers' upstream services also stall → outage ripples backward across the entire service graph.</li>
+    <li><strong>Thundering Herd:</strong> Thousands of clients retry or hit a cold cache/service at the exact same instant (e.g., right after a cache expires or a server restarts). Mitigate with jittered backoff, singleflight request coalescing, and warm-up traffic ramping.</li>
+    <li><strong>Metastable Failure:</strong> The scariest distributed failure mode. A temporary trigger (e.g., a 30-second network blip or GC pause) pushes the system into a degraded, self-sustaining bad state—typically driven by <strong>retry amplification, bloated request queues, or lock contention</strong>. Even <em>after</em> the original network blip completely disappears, incoming traffic plus accumulated retries keep the system trapped in outage until operators manually shed load, drain queues, or disable retries.</li>
+  </ul>
+
+  <h3>Failover, Failback &amp; Recovery Metrics (RPO vs. RTO)</h3>
+  <p>Disaster recovery plans are anchored on two numbers: <strong>RPO (Recovery Point Objective)</strong>—the maximum tolerable age of lost data (e.g., 5 seconds of async replication lag)—and <strong>RTO (Recovery Time Objective)</strong>—the maximum tolerable downtime to restore service. Remember that <strong>failback</strong> (returning traffic to the healed primary region) is often riskier than failover because the returning region has cold caches, stale connections, and possible split-brain writes to reconcile. Always ramp traffic back gradually (e.g., 5% → 25% → 50% → 100%).</p>
+
+  <h3>Chaos Engineering Principles, Blast Radius &amp; Game Days</h3>
+  <p><strong>Chaos Engineering</strong> is the disciplined practice of experimenting on a system in controlled environments (and eventually production) to build confidence in its ability to withstand turbulent conditions. Follow the five-step loop:</p>
+  <ol>
+    <li><strong>Define Steady State:</strong> Pick measurable business/SLO output (e.g., orders placed per second, P99 latency &lt; 250 ms, error rate &lt; 0.1%).</li>
+    <li><strong>Form a Falsifiable Hypothesis:</strong> <em>"If one Redis shard drops packets with 200 ms latency, checkout success stays above 99.9% via fallback reads."</em></li>
+    <li><strong>Constrain the Blast Radius:</strong> Start in staging, then inject faults into a single canary pod or 1% of synthetic traffic during business hours with engineers watching.</li>
+    <li><strong>Automate Abort / Kill Switch:</strong> Immediately stop the experiment if error rate or latency breaches safety guardrails.</li>
+    <li><strong>Run Game Days &amp; Remediate:</strong> Simulate realistic incidents (AZ blackout, expired cert, Kafka broker kill, DNS failure) with on-call teams to test runbooks, dashboards, and alerts together—then close every discovered gap.</li>
+  </ol>
+</div>
+
+<h2 id="resilience4j-implementation"><span class="level-tag level-3">Java 17 &amp; Spring Boot</span> Production Resilience4j Implementation</h2>
+
+<p>The Java 17 service below wraps a flaky downstream fraud/pricing API with <code>@CircuitBreaker</code>, <code>@Retry</code>, <code>@Bulkhead</code>, and <code>@TimeLimiter</code>. Notice how non-blocking <code>CompletableFuture</code> enables <code>@TimeLimiter</code> to enforce strict deadlines, and how fallback methods return safe degraded responses.</p>
+
+<pre class="code-block"><code>// PricingClient.java — Spring Boot 3 + Resilience4j (Java 17)
+package com.academy.resilience;
+
+import io.github.resilience4j.bulkhead.annotation.Bulkhead;
+import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
+import io.github.resilience4j.timelimiter.annotation.TimeLimiter;
+import org.springframework.stereotype.Service;
+import org.springframework.web.client.RestClient;
+
+import java.math.BigDecimal;
+import java.util.concurrent.CompletableFuture;
+
+@Service
+public class PricingClient {
+
+    public record Quote(String sku, BigDecimal price, boolean degradedFallback) {}
+
+    private final RestClient restClient;
+    private final LocalPriceCache cache;
+
+    public PricingClient(RestClient.Builder builder, LocalPriceCache cache) {
+        this.restClient = builder.baseUrl("https://pricing.internal").build();
+        this.cache = cache;
+    }
+
+    // Default Resilience4j aspect order: Retry -&gt; CircuitBreaker -&gt; RateLimiter -&gt; TimeLimiter -&gt; Bulkhead
+    @Retry(name = "pricingService")
+    @CircuitBreaker(name = "pricingService", fallbackMethod = "fallbackQuote")
+    @Bulkhead(name = "pricingService", type = Bulkhead.Type.THREADPOOL)
+    @TimeLimiter(name = "pricingService")
+    public CompletableFuture&lt;Quote&gt; fetchLiveQuote(String sku) {
+        return CompletableFuture.supplyAsync(() -&gt; {
+            BigDecimal price = restClient.get()
+                    .uri("/v1/quotes/{sku}", sku)
+                    .retrieve()
+                    .body(BigDecimal.class);
+            cache.put(sku, price);
+            return new Quote(sku, price, false);
+        });
+    }
+
+    // Fallback signature must match parameters + trailing Throwable
+    private CompletableFuture&lt;Quote&gt; fallbackQuote(String sku, Throwable ex) {
+        BigDecimal stale = cache.getOrNull(sku);
+        if (stale != null) {
+            // Graceful degradation: serve last known cached quote flagged as stale
+            return CompletableFuture.completedFuture(new Quote(sku, stale, true));
+        }
+        return CompletableFuture.failedFuture(
+                new IllegalStateException("Pricing unavailable and no cached quote for " + sku, ex));
+    }
+}</code></pre>
+
+<pre class="code-block"><code>// Resilience4jConfig.java — Programmatic Config Showing Full Jitter &amp; Sliding Window
+package com.academy.resilience;
+
+import io.github.resilience4j.circuitbreaker.CircuitBreakerConfig;
+import io.github.resilience4j.core.IntervalFunction;
+import io.github.resilience4j.retry.RetryConfig;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.web.client.HttpClientErrorException;
+
+import java.time.Duration;
+
+@Configuration
+public class Resilience4jConfig {
+
+    @Bean
+    public CircuitBreakerConfig pricingBreakerConfig() {
+        return CircuitBreakerConfig.custom()
+                .slidingWindowType(CircuitBreakerConfig.SlidingWindowType.COUNT_BASED)
+                .slidingWindowSize(20)
+                .minimumNumberOfCalls(10)
+                .failureRateThreshold(50.0f)
+                .slowCallRateThreshold(60.0f)
+                .slowCallDurationThreshold(Duration.ofMillis(800))
+                .waitDurationInOpenState(Duration.ofSeconds(30))
+                .permittedNumberOfCallsInHalfOpenState(5)
+                .ignoreExceptions(HttpClientErrorException.BadRequest.class) // 400 != outage
+                .build();
+    }
+
+    @Bean
+    public RetryConfig pricingRetryConfig() {
+        return RetryConfig.custom()
+                .maxAttempts(3)
+                // Exponential backoff (200ms base, 2x multiplier) with 50% jitter
+                .intervalFunction(IntervalFunction.ofExponentialRandomBackoff(
+                        Duration.ofMillis(200), 2.0, 0.5))
+                .ignoreExceptions(HttpClientErrorException.class) // Never retry 4xx
+                .build();
+    }
+}</code></pre>
+
+<h2 id="interview-qa">Interview Q&amp;A (Deep Resilience Scenarios)</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. What is a metastable failure and why doesn't fixing the root cause bring the system back?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A <strong>metastable failure</strong> occurs when a temporary trigger (like a brief network blip or slow DB query) pushes a system into a self-sustaining overloaded state—usually fueled by client retries, growing work queues, or cold-cache misses. Even after the trigger disappears, the amplified retry workload keeps CPU/connections pinned at 100%, so throughput stays collapsed. Recovery requires actively breaking the feedback loop: shed load, pause retries, drain queues, or trip circuit breakers.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why should you NEVER check PostgreSQL health inside a Kubernetes liveness probe?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because failing a liveness probe forces Kubernetes to <strong>kill and restart the pod</strong>. If PostgreSQL blips for 15 seconds, every healthy stateless API pod fails liveness simultaneously and restarts in lockstep—turning a brief database blip into a full fleet-wide outage and adding cold-start/connection-storm pressure onto the recovering database. Put database checks in the <strong>readiness</strong> probe only (or handle gracefully with circuit breakers).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is full jitter essential when implementing exponential backoff?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pure exponential backoff spreads retries over time (<code>1s, 2s, 4s</code>), but if 10,000 clients failed together at <code>T=0</code>, they all wake up and hammer the server simultaneously again at <code>T=1s</code>, <code>T=3s</code>, and <code>T=7s</code>. Adding <strong>full jitter</strong> (<code>random(0, min(cap, base × 2^n))</code>) flattens retry spikes into a smooth, manageable stream so the recovering service isn't knocked over repeatedly.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the difference between a Circuit Breaker and a Bulkhead?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A <strong>Bulkhead</strong> is <em>preventive structural isolation</em>: it caps how many concurrent threads/calls one dependency can consume so a slow dependency never starves unrelated features. A <strong>Circuit Breaker</strong> is <em>reactive fast-failing</em>: once a dependency's error/slow rate crosses a threshold, it stops sending traffic altogether for a cooldown period to speed up caller responses and let the dependency heal. Production services use both together.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. Should a payment authorization fallback ever "fail open" and return success?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Absolutely not. Financial authorization, fraud/security checks, and access control must <strong>fail closed</strong> (deny or enqueue as <code>PENDING</code> for asynchronous retry/review) when unreachable—otherwise attackers or outages cause unbounded revenue loss or unauthorized access. Reserve <strong>fail open</strong> strictly for low-risk optional features such as personalization widgets, analytics, or recommendation carousels.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-reliability-fault-tolerance">
+  <script type="application/json">
+    {
+      "title": "Reliability, Resilience & Chaos Engineering Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Approximately how much downtime per month is allowed by a 99.9% ('three nines') availability SLO?",
+          "options": ["4.3 minutes", "43.2 minutes", "7.2 hours", "26 seconds"],
+          "answer": 1,
+          "explanation": "0.1% of 30 days (43,200 minutes) equals 43.2 minutes per month."
+        },
+        {
+          "type": "Scenario",
+          "question": "A downstream service hits 80% error rate, causing a Circuit Breaker to trip OPEN. Thirty seconds later, the breaker transitions to HALF-OPEN. What happens next?",
+          "options": ["All queued traffic floods the service at once", "The pod is automatically restarted", "A small limited number of probe calls are allowed through to test recovery", "Retries are permanently disabled until manual deploy"],
+          "answer": 2,
+          "explanation": "In HALF-OPEN state, the breaker admits a small configured batch of probe requests. Success transitions back to CLOSED; failure re-opens the breaker immediately."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which retry configuration is safest during a partial outage across 5,000 concurrent clients?",
+          "options": ["Immediate retry loop with no limit", "Fixed 500ms retry at gateway, service, and DB client layers", "Exponential backoff with full jitter, idempotent calls only, and a 10% retry budget", "Retrying HTTP 400 Bad Request errors until success"],
+          "answer": 2,
+          "explanation": "Combining exponential backoff, full jitter, idempotency, and a retry budget prevents synchronized retry storms and protects struggling dependencies."
+        },
+        {
+          "type": "Scenario",
+          "question": "A Kubernetes API service returns HTTP 500 on /livez whenever PostgreSQL temporarily restarts, causing all 40 API pods to crash-loop. What should you fix?",
+          "options": ["Increase retry attempts to 10", "Remove downstream DB dependency checks from the liveness probe", "Disable all health checks in production", "Switch from active-passive to active-active"],
+          "answer": 1,
+          "explanation": "Liveness probes trigger container restarts and should only detect internal process deadlock. External dependencies belong in readiness probes or circuit breakers."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the primary purpose of limiting the 'blast radius' in Chaos Engineering?",
+          "options": ["To hide incidents from monitoring dashboards", "To expose weaknesses while bounding potential impact to a small controlled slice of traffic or pods", "To eliminate the need for automated rollbacks", "To run experiments only on weekends without engineers"],
+          "answer": 1,
+          "explanation": "Blast-radius containment ensures a chaos experiment validates resilience hypotheses safely without causing a wide customer-facing outage."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/distributed-systems/messaging-kafka-internals" class="btn btn-outline">← Previous: Module 9 — Messaging &amp; Kafka Internals</a>
+  <a href="#/chapter/distributed-systems/distributed-caching-global" class="btn btn-primary">Next: Module 11 — Distributed Caching &amp; Global Systems →</a>
+</div>

@@ -1,0 +1,467 @@
+<!-- Phase 9 Real-World System Design Case Study 11: Design Twitter / X (Parts A–L) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Case Study 11: Twitter / X — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Massively read-heavy microblogging network (100:1+ read/write) with extreme <strong>celebrity skew</strong> (a few accounts have 100M+ followers).</li>
+      <li><strong>Hybrid Timeline Fan-Out:</strong> <strong>Fan-out on write (Push)</strong> into Redis home timelines for normal accounts (&lt; 100K followers); <strong>Fan-out on read (Pull)</strong> merged dynamically for celebrity accounts so a single tweet never triggers 100M Redis writes!</li>
+      <li><strong>ID Generation:</strong> 64-bit time-sortable <strong>Snowflake IDs</strong> (timestamp + datacenter/worker + sequence) enable k-way merging and cursor pagination without heavy secondary indexes.</li>
+      <li><strong>Trending &amp; Search:</strong> Streaming pipeline (Kafka → Flink/Count-Min Sketch + sliding windows) computes real-time trends; inverted index (OpenSearch/Earlybird-style) powers keyword/hashtag search.</li>
+      <li><strong>Key Trade-Off:</strong> Choose <strong>eventual consistency &amp; low latency (AP/EL)</strong> for timelines, counts, and trends; keep durable write replication for posted tweets and social graph edges.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of Case Study 11 (Parts A–L), you will be able to:</p>
+  <ul>
+    <li>Calculate read/write asymmetry, fan-out amplification, and Redis timeline RAM requirements accurately.</li>
+    <li>Architect a <strong>Hybrid Fan-Out (Push + Pull) Timeline</strong> that tames the celebrity hot-key problem.</li>
+    <li>Use <strong>Snowflake IDs</strong> and cursor-based pagination for stable, high-throughput home feeds.</li>
+    <li>Design near-real-time <strong>trending hashtag detection</strong> and sharded inverted-index tweet search.</li>
+  </ul>
+  <p><em>Accuracy Note:</em> Educational reference architecture inspired by publicly documented Twitter/X engineering concepts (Snowflake IDs, hybrid fan-out, Redis timeline clusters, Kafka streaming, Earlybird-style search). Code examples use <strong>Java 17</strong>.</p>
+</div>
+
+<h2 id="part-a"><span class="level-tag level-1">Part A</span> Problem Statement &amp; Requirements</h2>
+
+<p>Design a global real-time microblogging platform where users post short text/media updates, follow other users, read a low-latency personalized home timeline, search tweets, and view live trending topics.</p>
+
+<h3>Functional Requirements (FR)</h3>
+<ul>
+  <li><strong>Post Tweet:</strong> Create text posts (up to 280 chars), attach images/video (via pre-signed object storage upload), reply/quote/retweet, and delete posts.</li>
+  <li><strong>Social Graph:</strong> Follow/unfollow accounts, block/mute users, inspect follower/following lists.</li>
+  <li><strong>Home &amp; User Timelines:</strong> Fetch a reverse-chronological (or ranked) home timeline blending followed accounts and user profile timeline.</li>
+  <li><strong>Engagement:</strong> Like, repost, bookmark, and view approximate counters (likes, reposts, replies, views).</li>
+  <li><strong>Search &amp; Trends:</strong> Full-text/hashtag search and top trending topics per region/globally over sliding windows.</li>
+</ul>
+
+<h3>Non-Functional Requirements (NFR)</h3>
+<ul>
+  <li><strong>Availability:</strong> 99.99% target for timeline reads (read-heavy core experience).</li>
+  <li><strong>Latency:</strong> Home timeline read p99 &lt; 200 ms; tweet write p99 &lt; 300 ms (fan-out runs asynchronously).</li>
+  <li><strong>Scale:</strong> Hundreds of millions of DAU, 100:1+ read-to-write ratio, surviving global breaking-news spikes.</li>
+  <li><strong>Eventual Consistency:</strong> A new tweet appearing in followers' timelines within 1–3 seconds is acceptable.</li>
+  <li><strong>Out of Scope (v1):</strong> Direct messages (see Case Study 1: WhatsApp), live audio spaces, and ad-auction internals.</li>
+</ul>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy — Newspapers vs. Billboard Subscriptions</div>
+  <p>For a neighborhood writer with 200 readers, it's easy to drop a printed copy into each reader's mailbox as soon as it's published (<strong>Push / Fan-out on write</strong>). For a global superstar with 100 million fans, printing and delivering 100 million copies at once jams the entire postal system! Instead, the superstar posts on a <strong>central billboard</strong>, and each fan simply glances at the billboard whenever they open their mailbox (<strong>Pull / Fan-out on read</strong>).</p>
+</div>
+
+<h2 id="part-b"><span class="level-tag level-2">Part B</span> Back-of-the-Envelope Capacity Estimation</h2>
+
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>Metric</th>
+      <th>Formula / Assumption</th>
+      <th>Estimated Value</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td>DAU &amp; Write Volume</td>
+      <td>200M DAU; avg 2 tweets/day each → 400M tweets/day</td>
+      <td><strong>~4,630 tweets/sec avg</strong> (~20K/sec peak)</td>
+    </tr>
+    <tr>
+      <td>Timeline Read Volume</td>
+      <td>200M DAU × 10 timeline refreshes/day = 2B reads/day</td>
+      <td><strong>~23,150 reads/sec avg</strong> (~100K/sec peak)</td>
+    </tr>
+    <tr>
+      <td>Tweet Metadata Storage (5 Yr)</td>
+      <td><code>400M × 1 KB/tweet × 365 × 5</code> (+ 3× repl)</td>
+      <td><strong>~730 TB logical (~2.2 PB raw)</strong></td>
+    </tr>
+    <tr>
+      <td>Media Storage (5 Yr)</td>
+      <td>20% tweets have media avg 300 KB → <code>80M × 300 KB × 365 × 5</code></td>
+      <td><strong>~43.8 PB</strong> (Object Storage + CDN)</td>
+    </tr>
+    <tr>
+      <td>Redis Home Timeline RAM</td>
+      <td>200M active users × 800 tweet IDs × 8 bytes (Snowflake long)</td>
+      <td><strong>~1.28 TB RAM</strong> (clusterable across ~20–30 shards w/ repl)</td>
+    </tr>
+    <tr>
+      <td>Bandwidth (Peak Read)</td>
+      <td><code>100K reads/s × 20 tweets × 1 KB × 8</code></td>
+      <td><strong>~16 Gbps</strong> (JSON text; media offloaded to CDN)</td>
+    </tr>
+  </tbody>
+</table>
+
+<p><strong>Key Insight:</strong> Storing <em>only 8-byte Snowflake tweet IDs</em> (not full hydrated tweet JSON) inside Redis timelines keeps 200M active timelines in ~1.28 TB of RAM! Tweet objects are hydrated in parallel from a separate hot-object cache (Redis/Memcached).</p>
+
+<h2 id="part-c"><span class="level-tag level-2">Part C</span> API Design &amp; Pagination</h2>
+
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>Method &amp; Endpoint</th>
+      <th>Purpose &amp; Key Semantics</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>POST /v1/tweets</code></td>
+      <td>Requires <code>Idempotency-Key</code>. Accepts <code>text</code>, <code>mediaIds[]</code>, <code>replyToId</code>. Persists tweet, publishes event to Kafka, returns <code>201 Created</code> with Snowflake <code>tweetId</code>.</td>
+    </tr>
+    <tr>
+      <td><code>GET /v1/timelines/home?cursor=&amp;limit=20</code></td>
+      <td>Uses <strong>cursor pagination</strong> keyed by Snowflake <code>tweetId</code> (never <code>OFFSET</code>!). Returns hydrated tweets + <code>nextCursor</code>.</td>
+    </tr>
+    <tr>
+      <td><code>GET /v1/timelines/users/{userId}?cursor=&amp;limit=20</code></td>
+      <td>Fetches a user's own authored tweets/replies in reverse Snowflake order.</td>
+    </tr>
+    <tr>
+      <td><code>POST /v1/users/{targetId}/follow</code></td>
+      <td>Idempotent edge creation; updates social graph and triggers celebrity threshold check.</td>
+    </tr>
+    <tr>
+      <td><code>POST /v1/tweets/{tweetId}/like</code></td>
+      <td>Records <code>(user_id, tweet_id)</code> edge; emits async counter increment event to Kafka.</td>
+    </tr>
+    <tr>
+      <td><code>GET /v1/search?q=&amp;cursor=&amp;mode=latest</code></td>
+      <td>Scatter-gather query across sharded inverted index; supports keyword, hashtag, and user filters.</td>
+    </tr>
+    <tr>
+      <td><code>GET /v1/trends?woeid=1</code></td>
+      <td>Returns cached top-20 trending hashtags/phrases for a region (refreshed every 30–60s).</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="part-d"><span class="level-tag level-2">Part D</span> Database Design &amp; Sharding</h2>
+
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>Table / Store</th>
+      <th>Engine</th>
+      <th>Primary Key / Structure</th>
+      <th>Sharding &amp; Notes</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><code>tweets</code></td>
+      <td>Cassandra / Sharded MySQL</td>
+      <td><code>tweet_id (Snowflake PK)</code>, <code>author_id</code>, <code>text</code>, <code>media_ids[]</code>, <code>reply_to_id</code>, <code>created_at</code></td>
+      <td>Shard by <code>tweet_id</code> (or <code>author_id</code> for profile timeline index). Time-ordered PK enables fast range scans.</td>
+    </tr>
+    <tr>
+      <td><code>follows</code></td>
+      <td>Graph Store / Sharded SQL</td>
+      <td>Forward: <code>(follower_id, followee_id)</code>; Reverse: <code>(followee_id, follower_id)</code></td>
+      <td>Dual index required: fan-out needs <em>followers</em>; pull-merge needs <em>following celebrities</em>.</td>
+    </tr>
+    <tr>
+      <td><code>home_timelines</code></td>
+      <td>Redis Cluster</td>
+      <td><code>timeline:{user_id} → List&lt;tweet_id&gt;</code> (capped at 800)</td>
+      <td>Active users only; cold users rebuilt lazily from DB on login.</td>
+    </tr>
+    <tr>
+      <td><code>tweet_cache</code></td>
+      <td>Memcached / Redis</td>
+      <td><code>tweet:{tweet_id} → serialized tweet JSON</code></td>
+      <td>Hydrates timeline IDs in batch <code>MGET</code>; prevents thundering herd on viral tweets.</td>
+    </tr>
+    <tr>
+      <td><code>tweet_counters</code></td>
+      <td>Redis + ScyllaDB (async)</td>
+      <td><code>tweet_id → {likes, reposts, replies, views}</code></td>
+      <td>Buffered in Kafka/Redis and flushed periodically to avoid hot-row DB contention.</td>
+    </tr>
+    <tr>
+      <td><code>search_index</code></td>
+      <td>OpenSearch / Inverted Index</td>
+      <td><code>term → posting list [tweet_id...]</code></td>
+      <td>Time-sliced shards (recent tweets stay in hot RAM segments).</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="part-e"><span class="level-tag level-2">Part E</span> High-Level Architecture (HLD)</h2>
+
+<svg viewBox="0 0 880 350" width="100%" style="max-width:880px;display:block;margin:20px auto;" role="img" aria-label="Twitter / X hybrid fan-out timeline and search architecture diagram">
+  <rect x="8" y="8" width="864" height="334" rx="14" fill="var(--bg-surface)" stroke="var(--border-default)" stroke-width="1.5"/>
+
+  <!-- Clients -->
+  <rect x="24" y="114" width="108" height="108" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+  <text x="78" y="158" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Clients</text>
+  <text x="78" y="176" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5">Web · iOS · Android</text>
+  <text x="78" y="192" text-anchor="middle" fill="var(--accent-cyan)" font-size="9">HTTPS / CDN</text>
+
+  <!-- API Gateway -->
+  <rect x="164" y="82" width="108" height="172" rx="10" fill="var(--bg-elevated)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+  <text x="218" y="156" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">API Gateway</text>
+  <text x="218" y="174" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5">Auth · Rate Limit</text>
+  <text x="218" y="190" text-anchor="middle" fill="var(--accent-purple)" font-size="9">GraphQL / REST</text>
+
+  <!-- Core Services -->
+  <rect x="304" y="30" width="314" height="290" rx="12" fill="var(--bg-surface-2)" stroke="var(--border-accent)" stroke-width="1.4" stroke-dasharray="6 3"/>
+  <text x="320" y="52" fill="var(--accent-purple)" font-size="10" font-weight="700">CORE SERVICES &amp; HYBRID FAN-OUT</text>
+
+  <rect x="320" y="68" width="130" height="58" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.4"/>
+  <text x="385" y="93" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Tweet Write Svc</text>
+  <text x="385" y="110" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Snowflake ID · Persist</text>
+
+  <rect x="466" y="68" width="136" height="58" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-emerald)" stroke-width="1.4"/>
+  <text x="534" y="93" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Fan-Out Workers</text>
+  <text x="534" y="110" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Push &lt;100K Followers</text>
+
+  <rect x="320" y="142" width="130" height="58" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-purple)" stroke-width="1.4"/>
+  <text x="385" y="167" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Timeline Read Svc</text>
+  <text x="385" y="184" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Merge Push + Celeb Pull</text>
+
+  <rect x="466" y="142" width="136" height="58" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-amber)" stroke-width="1.4"/>
+  <text x="534" y="167" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Social Graph Svc</text>
+  <text x="534" y="184" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Follows · Celeb Flag</text>
+
+  <rect x="320" y="216" width="130" height="52" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-rose)" stroke-width="1.4"/>
+  <text x="385" y="239" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Trends Stream</text>
+  <text x="385" y="255" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Flink · Count-Min Sketch</text>
+
+  <rect x="466" y="216" width="136" height="52" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.4"/>
+  <text x="534" y="239" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Search Indexer</text>
+  <text x="534" y="255" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Inverted Index · BM25</text>
+
+  <rect x="320" y="278" width="282" height="30" rx="6" fill="var(--bg-surface)" stroke="var(--border-strong)" stroke-width="1.2"/>
+  <text x="461" y="297" text-anchor="middle" fill="var(--accent-cyan)" font-size="9.5" font-weight="600">Kafka Event Bus (tweet.created · engagement · trends)</text>
+
+  <!-- Data Stores -->
+  <rect x="650" y="38" width="204" height="56" rx="10" fill="var(--bg-elevated)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+  <text x="752" y="62" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Redis Home Timelines</text>
+  <text x="752" y="79" text-anchor="middle" fill="var(--text-secondary)" font-size="9">List of 8-byte Snowflake IDs</text>
+
+  <rect x="650" y="108" width="204" height="56" rx="10" fill="var(--bg-elevated)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+  <text x="752" y="132" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Tweet Store + Obj Cache</text>
+  <text x="752" y="149" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Cassandra · Memcached</text>
+
+  <rect x="650" y="178" width="204" height="56" rx="10" fill="var(--bg-elevated)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+  <text x="752" y="202" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">OpenSearch Cluster</text>
+  <text x="752" y="219" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Time-Sharded Hot Index</text>
+
+  <rect x="650" y="248" width="204" height="54" rx="10" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+  <text x="752" y="271" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">Object Storage + CDN</text>
+  <text x="752" y="288" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Images · Video Segments</text>
+
+  <!-- Arrows -->
+  <line x1="132" y1="168" x2="164" y2="168" stroke="var(--accent-cyan)" stroke-width="2"/>
+  <line x1="272" y1="168" x2="304" y2="168" stroke="var(--accent-purple)" stroke-width="2"/>
+  <line x1="602" y1="97" x2="650" y2="66" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+  <line x1="602" y1="170" x2="650" y2="136" stroke="var(--accent-purple)" stroke-width="1.6"/>
+  <line x1="602" y1="242" x2="650" y2="206" stroke="var(--accent-amber)" stroke-width="1.6"/>
+  <line x1="602" y1="286" x2="650" y2="274" stroke="var(--accent-cyan)" stroke-width="1.4" stroke-dasharray="4 3"/>
+</svg>
+
+<h2 id="part-f"><span class="level-tag level-3">Part F</span> Deep Technical Design &amp; Failure Recovery</h2>
+
+<h3>Hybrid Fan-Out Workflow (Write + Read Merge)</h3>
+<ol>
+  <li><strong>Normal User Tweets (&lt; 100K followers):</strong> Tweet Write Service persists tweet with a 64-bit Snowflake ID and publishes <code>tweet.created</code> to Kafka. Fan-out Workers look up active followers and <code>LPUSH</code> the 8-byte <code>tweetId</code> into each follower's Redis timeline (trimming to 800 items).</li>
+  <li><strong>Celebrity Tweets (≥ 100K followers):</strong> Fan-out Workers <em>skip</em> pushing to followers! Instead, the tweet sits only in the celebrity's cached user timeline.</li>
+  <li><strong>Home Timeline Read:</strong> Timeline Service fetches the reader's precomputed Redis list, looks up the small list of celebrities they follow, pulls recent IDs from those celebrity timelines (cached heavily!), performs a <strong>k-way merge sorted by Snowflake ID</strong>, filters muted/blocked authors, and hydrates tweet JSON via batched <code>MGET</code>.</li>
+  <li><strong>Failure Recovery — Redis Timeline Cold or Lost:</strong> On Redis miss/crash, reconstruct the user's top 200 tweets asynchronously by pulling recent tweets from their followed accounts in Cassandra/SQL and repopulating Redis.</li>
+</ol>
+
+<div class="code-block">
+  <div class="code-block-header">
+    <span>Java 17 — Hybrid Home Timeline Merge (Push IDs + Celebrity Pull)</span>
+    <span class="pill pill-purple">Java 17</span>
+  </div>
+  <pre><code>public record TweetView(long tweetId, String authorId, String text, long likeCount) {}
+
+public final class HybridTimelineService {
+    private final TimelineCache pushCache;
+    private final SocialGraphClient graphClient;
+    private final UserTimelineCache celebCache;
+    private final TweetHydrator hydrator;
+
+    public HybridTimelineService(TimelineCache pushCache,
+                                 SocialGraphClient graphClient,
+                                 UserTimelineCache celebCache,
+                                 TweetHydrator hydrator) {
+        this.pushCache = pushCache;
+        this.graphClient = graphClient;
+        this.celebCache = celebCache;
+        this.hydrator = hydrator;
+    }
+
+    public List&lt;TweetView&gt; fetchHomeTimeline(String userId, Long cursorMaxId, int limit) {
+        // 1. Fetch precomputed pushed tweet IDs (normal accounts)
+        List&lt;Long&gt; mergedIds = new ArrayList&lt;&gt;(pushCache.getIdsBefore(userId, cursorMaxId, limit));
+
+        // 2. Pull recent IDs from followed celebrities (avoids 100M-write fan-out!)
+        List&lt;String&gt; celebIds = graphClient.getFollowedCelebrities(userId);
+        for (String celebId : celebIds) {
+            mergedIds.addAll(celebCache.getIdsBefore(celebId, cursorMaxId, limit));
+        }
+
+        // 3. Deduplicate and sort descending by time-sortable Snowflake ID
+        List&lt;Long&gt; topIds = mergedIds.stream()
+                .distinct()
+                .sorted(Comparator.reverseOrder())
+                .limit(limit)
+                .toList();
+
+        // 4. Batch-hydrate tweet JSON + approximate engagement counts
+        return hydrator.hydrateInOrder(topIds);
+    }
+}</code></pre>
+</div>
+
+<h2 id="part-g"><span class="level-tag level-3">Part G</span> Scalability &amp; Hotspots</h2>
+
+<ul>
+  <li><strong>Celebrity Read Hot-Keys:</strong> When a viral celebrity tweets, millions of timeline reads pull that same <code>user_timeline:{celebId}</code> key. Replicate celebrity keys across multiple Redis read replicas and add a tiny local L1 in-process cache (2–5s TTL) inside Timeline Service pods.</li>
+  <li><strong>Viral Like-Count Contention:</strong> Never run <code>UPDATE tweets SET likes = likes + 1</code> directly on SQL. Aggregate increments in sharded Redis/Flink micro-batches and flush totals asynchronously every few seconds.</li>
+  <li><strong>Trending Spike Detection:</strong> Stream tokenized hashtags through Kafka → Flink using <strong>Count-Min Sketch</strong> (probabilistic sub-linear memory) with decaying sliding windows (5 min vs. 24 hr baseline) to surface sudden velocity surges while filtering spam bots.</li>
+</ul>
+
+<h2 id="part-h"><span class="level-tag level-3">Part H</span> Reliability &amp; Fault Tolerance</h2>
+
+<ul>
+  <li><strong>Inactive User Optimization:</strong> Skip Redis push fan-out for followers who haven't opened the app in 14+ days; lazily rebuild their timeline on next login to slash wasted RAM and CPU.</li>
+  <li><strong>Partial Degradation on Hydration Failure:</strong> If the counter service or recommendation ranker times out, return chronological tweets with cached/omitted counts instead of failing the entire home feed.</li>
+  <li><strong>Delete / Edit Propagation:</strong> Publish <code>tweet.deleted</code> tombstone events; Hydration filters out deleted tweets immediately even if an old ID briefly lingers inside a follower's Redis list.</li>
+</ul>
+
+<h2 id="part-i"><span class="level-tag level-4">Part I</span> Distributed Systems Challenges</h2>
+
+<ul>
+  <li><strong>Snowflake ID Clock Drift:</strong> A 64-bit Snowflake ID packs 41 bits timestamp + 10 bits worker ID + 12 bits sequence. Guard against NTP backward clock jumps by pausing ID generation (or bumping sequence) until the clock catches up.</li>
+  <li><strong>CAP / PACELC Choice:</strong> Strictly <strong>AP/EL</strong> for timelines, likes, and trends—stale read by 1–2 seconds is fine, blank timeline is not. Durable quorum writes protect authored tweets from disappearing.</li>
+  <li><strong>Cursor vs. Offset Pagination:</strong> Because new tweets arrive continuously at the top of a feed, <code>OFFSET</code> causes duplicate or skipped tweets. Keyset pagination using <code>tweet_id &lt; cursorMaxId</code> stays completely stable.</li>
+</ul>
+
+<h2 id="part-j"><span class="level-tag level-4">Part J</span> Security &amp; Observability</h2>
+
+<ul>
+  <li><strong>Security &amp; Abuse:</strong> OAuth2 tokens, strict media upload content-type validation + malware scanning before publishing to CDN, rate-limiting tweet/follow velocity, and automated spam/bot graph clustering.</li>
+  <li><strong>Block/Mute Consistency:</strong> Apply block/mute filtering at hydration time so blocked users vanish from home feeds immediately without scanning millions of Redis timeline lists.</li>
+  <li><strong>Key Metrics:</strong> Home timeline p50/p95/p99 latency, fan-out end-to-end delay (<code>t_pushed - t_created</code>), Redis cache hit ratio, celebrity L1 hit rate, Kafka consumer lag, and search scatter-gather timeout rate.</li>
+</ul>
+
+<h2 id="part-k"><span class="level-tag level-4">Part K</span> Trade-Offs &amp; Evolution (MVP → 10× → 100×)</h2>
+
+<table class="data-table">
+  <thead>
+    <tr>
+      <th>Stage</th>
+      <th>Architecture Choice</th>
+      <th>Why / Trade-Off</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td><strong>MVP (100K users)</strong></td>
+      <td>Simple pull-only SQL timeline joining <code>tweets</code> &amp; <code>follows</code> with index on <code>(author_id, created_at)</code>.</td>
+      <td>Zero fan-out complexity, immediate consistency on deletes/blocks.</td>
+    </tr>
+    <tr>
+      <td><strong>10× Scale (10M users)</strong></td>
+      <td>Introduce Redis push timelines for all users + Kafka fan-out workers + Memcached tweet object cache.</td>
+      <td>Timeline reads drop to sub-50 ms; starts hitting strain only on top celebrity accounts.</td>
+    </tr>
+    <tr>
+      <td><strong>100× Scale (200M+ DAU)</strong></td>
+      <td>Hybrid push/pull fan-out, Snowflake IDs, L1 caches for viral celeb keys, sharded OpenSearch, Flink Count-Min Sketch trends, multi-region edge read replicas.</td>
+      <td>Eliminates catastrophic write amplification while keeping global timeline p99 under 200 ms.</td>
+    </tr>
+  </tbody>
+</table>
+
+<h2 id="part-l"><span class="level-tag level-5">Part L</span> Interview Prep — Q&amp;A &amp; Knowledge Check</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is pure fan-out on write disastrous for celebrity accounts?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>If a user with 100M followers tweets, pure push fan-out must execute 100M Redis writes within seconds. That saturates fan-out workers and delays every normal user's tweets (head-of-line blocking). Hybrid fan-out skips pushing for accounts above a follower threshold and merges them on read instead.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why store only 8-byte Snowflake tweet IDs inside Redis home timelines instead of full tweet JSON?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Storing full 1 KB JSON per follower multiplies RAM cost by ~125× (160 TB instead of 1.28 TB!) and makes edits/deletes or counter updates impossible to reflect consistently. Storing IDs keeps memory compact and lets a shared object cache serve fresh hydrated tweets and deletions.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you detect trending topics in real time without storing every single unique word globally?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use a probabilistic streaming data structure like <strong>Count-Min Sketch</strong> inside Apache Flink over sliding windows (e.g., last 5 minutes vs. 24-hour baseline). It tracks approximate frequencies in bounded memory and surfaces sudden velocity spikes rather than merely common words.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why is cursor-based pagination (tweet_id &lt; cursor) better than OFFSET/LIMIT for social feeds?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When new tweets are inserted at the top while a user scrolls, <code>OFFSET</code> shifts every row index, causing the user to see duplicate tweets across pages. Keyset/cursor pagination anchored to time-sortable Snowflake IDs keeps page boundaries stable and avoids expensive deep-offset scans.</p>
+    </div>
+  </div>
+</div>
+
+<h3>Knowledge Check Quiz</h3>
+<div data-quiz-id="p9-cs-twitter">
+  <script type="application/json">
+    {
+      "title": "Case Study 11: Twitter / X System Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "How does a Hybrid Fan-Out timeline handle a celebrity account with 50 million followers?",
+          "options": ["Pushes the tweet synchronously to all 50M followers before returning 201", "Skips pushing to followers and merges the celebrity's cached timeline dynamically at read time", "Drops the tweet after 10 seconds", "Disables following for celebrity accounts"],
+          "answer": 1,
+          "explanation": "Pull-on-read for high-follower accounts eliminates massive write amplification while keeping normal-user timelines fast via push-on-write."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why are 64-bit Snowflake IDs ideal for social media timelines?",
+          "options": ["They encrypt tweet text", "They are globally unique, compact (8 bytes), and roughly time-sortable without central DB coordination", "They replace CDN edge servers", "They guarantee zero network latency"],
+          "answer": 1,
+          "explanation": "Time-sortable 8-byte Snowflake IDs make Redis timeline lists tiny, enable k-way merge sorting, and power stable cursor pagination."
+        },
+        {
+          "type": "Scenario",
+          "question": "A tweet goes viral and receives 50,000 likes per second. What happens if you update the likes column directly in PostgreSQL on every click?",
+          "options": ["Performance improves linearly", "Severe hot-row lock contention stalls writes; batch/aggregate increments in Redis/Kafka first", "Snowflake IDs become invalid", "Nothing—single rows handle unlimited writes/sec"],
+          "answer": 1,
+          "explanation": "Single-row locks serialize concurrent updates. Buffering increments asynchronously in memory/streams protects database throughput."
+        },
+        {
+          "type": "True / False",
+          "question": "True or False: Twitter/X home timelines should skip pushing tweets into Redis for users who have been inactive for weeks.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True. Skipping fan-out for inactive users saves huge amounts of RAM and write throughput; their timeline is lazily rebuilt on return."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/interview-preparation/cs-ticket-booking" class="btn btn-outline">← Previous: Case Study 10 — Ticket Booking</a>
+  <a href="#/chapter/interview-preparation/cs-notification" class="btn btn-primary">Next: Case Study 12 — Notification System →</a>
+</div>

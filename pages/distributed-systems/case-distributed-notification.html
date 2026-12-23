@@ -1,0 +1,361 @@
+<!-- Case Study: Distributed Notification System (Distributed Systems Deep Dive) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Case Study: Distributed Notification System — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Delivery Semantics:</strong> <strong>At-least-once</strong> broker delivery (Kafka) + idempotency <strong>deduplication keys</strong> to achieve practical <em>effectively-once</em> user delivery.</li>
+      <li><strong>Priority Isolation:</strong> Separate Kafka topics/worker pools for <strong>OTP/Auth (P0)</strong>, <strong>Transactional (P1)</strong>, and <strong>Marketing/Bulk (P2)</strong> so promos never starve 2FA codes.</li>
+      <li><strong>Resilience Pattern:</strong> Per-provider circuit breakers + automatic failover (e.g., Twilio → Vonage, SendGrid → SES) + tiered exponential retry queues → <strong>DLQ</strong> for poison pills.</li>
+      <li><strong>Rate &amp; Preference Control:</strong> User preference check, quiet-hours deferral, and per-tenant/provider token-bucket throttling before calling external APIs.</li>
+      <li><strong>Audit &amp; Status:</strong> Append-only delivery log tracking <code>QUEUED → SENT → DELIVERED / BOUNCED / DLQ</code> updated via provider webhooks.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Design a multi-channel notification platform (Push, SMS, Email, Webhook) with strict <strong>priority-queue isolation</strong>.</li>
+    <li>Handle unreliable external vendors using <strong>exponential backoff retry topics, DLQs, circuit breakers, and multi-provider failover</strong>.</li>
+    <li>Prevent duplicate SMS/emails during broker rebalances and HTTP timeouts using distributed <strong>idempotency deduplication</strong>.</li>
+    <li>Implement a <strong>Java 17 provider dispatcher with failover &amp; dedup guard</strong>.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏥 Real-World Analogy — Hospital Triage &amp; Backup Couriers</div>
+  <p>A hospital dispatch desk never puts heart-attack alerts behind magazine subscriptions in one single line. Emergency sirens (<strong>P0 OTP/fraud alerts</strong>) get a dedicated ambulance lane, routine lab results (<strong>P1 receipts</strong>) take the standard lane, and health newsletters (<strong>P2 marketing</strong>) wait for off-peak hours. If the primary courier's van breaks down, dispatch automatically flips to a backup courier while keeping a clipboard log of every package ID so nobody receives the same bill twice.</p>
+</div>
+
+<h2 id="problem-statement"><span class="level-tag level-1">1. Problem Statement</span></h2>
+<p>Build a distributed notification platform serving dozens of internal microservices across Push (APNs/FCM), SMS, Email, and customer Webhooks. The platform must survive sudden traffic bursts (e.g., flash-sale marketing blasts of 10M messages), third-party provider brownouts, Kafka consumer rebalances, and ambiguous network timeouts—all while delivering critical OTP/security alerts in under 2 seconds and preventing duplicate spam.</p>
+
+<h2 id="functional-requirements"><span class="level-tag level-1">2. Functional Requirements</span></h2>
+<ul>
+  <li><strong>Unified Send API:</strong> Accept single or batch requests with <code>idempotencyKey</code>, <code>userId</code>, <code>channel</code>, <code>priority</code>, <code>templateId</code>, and payload parameters.</li>
+  <li><strong>Multi-Channel Routing:</strong> Dispatch via Push, Email, SMS, or Webhook using pluggable vendor adapters.</li>
+  <li><strong>User Preferences &amp; Quiet Hours:</strong> Enforce opt-outs, channel preferences, localization, and marketing frequency caps (bypassed only for mandatory legal/security alerts).</li>
+  <li><strong>Delivery Tracking &amp; Status API:</strong> Ingest async provider webhooks (delivered, bounced, complained) and expose delivery state for support and debugging.</li>
+  <li><strong>Scheduled &amp; Recurring Sends:</strong> Defer future-dated notifications without holding worker threads.</li>
+</ul>
+
+<h2 id="non-functional-requirements"><span class="level-tag level-1">3. Non-Functional Requirements</span></h2>
+<ul>
+  <li><strong>Latency:</strong> P0 (OTP/2FA) end-to-end p99 &lt; 2 s; P1 transactional p99 &lt; 10 s; P2 bulk best-effort within minutes.</li>
+  <li><strong>Availability:</strong> 99.99% ingestion API availability; zero message loss once accepted (<code>202 Accepted</code>).</li>
+  <li><strong>Durability &amp; Reliability:</strong> At-least-once processing across broker/worker crashes with aggressive deduplication window (24–72 h).</li>
+  <li><strong>Vendor Isolation:</strong> An outage at Twilio or SendGrid must automatically shift traffic to secondary providers without dropping unrelated channels.</li>
+  <li><strong>Compliance:</strong> PII masking in logs, GDPR unsubscribe enforcement, and webhook HMAC signatures.</li>
+</ul>
+
+<h2 id="capacity-estimation"><span class="level-tag level-1">4. Capacity Estimation (Illustrative Estimates)</span></h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Illustrative Estimate</th><th>Engineering Implication</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Daily Notifications</td><td>~1B / day (80% Push, 15% Email, 5% SMS)</td><td>~11.6K/s avg across channels; heavy async decoupling required.</td></tr>
+      <tr><td>Peak Burst (Flash Sale)</td><td>~150,000 / sec</td><td>Dedicated P2 bulk topic prevents P0 OTP starvation.</td></tr>
+      <tr><td>OTP / P0 Traffic</td><td>~500 avg / 3,000 peak / sec</td><td>Small isolated cluster with warm HTTP connections to vendors.</td></tr>
+      <tr><td>Dedup Store Size (24 h)</td><td>1B keys × 64 B ≈ 64 GB</td><td>Fits comfortably in sharded Redis Cluster with 24 h TTL.</td></tr>
+      <tr><td>Delivery Log Storage</td><td>1B/day × 400 B ≈ 400 GB/day</td><td>Partitioned by date/channel; hot 30 days in DB, archive to S3/Parquet.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="high-level-architecture"><span class="level-tag level-2">5. High-Level Architecture</span></h2>
+<p>Producers call the stateless <strong>Notification Gateway</strong>, which validates schemas, records an idempotency entry, and writes durably to priority-segregated Kafka topics (<code>notif.p0</code>, <code>notif.p1</code>, <code>notif.p2</code>). Channel workers consume their assigned priority tier, check preferences/rate limits, render templates, atomically claim the dedup key in Redis, and invoke a <strong>Vendor Router</strong> protected by circuit breakers. Transient failures route to delay retry topics (<code>retry-10s</code>, <code>retry-1m</code>, <code>retry-15m</code>); exhausted or malformed messages land in the <strong>DLQ</strong> for inspection and replay.</p>
+
+<div style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 920 360" width="100%" style="max-width:920px; display:block; margin:0 auto; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;" role="img" aria-label="Distributed Notification System Multi-Channel Architecture">
+    <defs>
+      <marker id="nfArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+    </defs>
+    <text x="460" y="28" text-anchor="middle" fill="var(--text-primary)" font-size="15" font-weight="700">Priority-Isolated Notification Pipeline With Retry Topics, DLQ &amp; Failover</text>
+
+    <!-- Ingestion -->
+    <rect x="20" y="126" width="128" height="84" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"></rect>
+    <text x="84" y="158" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Notification API</text>
+    <text x="84" y="176" text-anchor="middle" fill="var(--text-muted)" font-size="10">Auth + Validate</text>
+    <text x="84" y="192" text-anchor="middle" fill="var(--accent-cyan)" font-size="10">202 Accepted</text>
+
+    <!-- Priority Topics -->
+    <rect x="188" y="64" width="144" height="44" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"></rect>
+    <text x="260" y="90" text-anchor="middle" fill="var(--accent-rose)" font-size="12" font-weight="700">Kafka: P0 (OTP)</text>
+
+    <rect x="188" y="126" width="144" height="44" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.6"></rect>
+    <text x="260" y="152" text-anchor="middle" fill="var(--accent-amber)" font-size="12" font-weight="700">Kafka: P1 (Txnal)</text>
+
+    <rect x="188" y="188" width="144" height="44" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"></rect>
+    <text x="260" y="214" text-anchor="middle" fill="var(--accent-emerald)" font-size="12" font-weight="700">Kafka: P2 (Bulk)</text>
+
+    <!-- Channel Workers -->
+    <rect x="378" y="88" width="160" height="122" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"></rect>
+    <text x="458" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Channel Workers</text>
+    <text x="458" y="134" text-anchor="middle" fill="var(--text-muted)" font-size="10">1. Prefs &amp; Quiet Hours</text>
+    <text x="458" y="150" text-anchor="middle" fill="var(--text-muted)" font-size="10">2. Dedup Guard (Redis)</text>
+    <text x="458" y="166" text-anchor="middle" fill="var(--text-muted)" font-size="10">3. Rate Limit + Render</text>
+    <text x="458" y="182" text-anchor="middle" fill="var(--accent-purple)" font-size="10">Circuit Breaker Router</text>
+
+    <!-- Retry & DLQ -->
+    <rect x="378" y="250" width="160" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"></rect>
+    <text x="458" y="275" text-anchor="middle" fill="var(--accent-amber)" font-size="12" font-weight="700">Retry Topics + DLQ</text>
+    <text x="458" y="293" text-anchor="middle" fill="var(--text-muted)" font-size="10">10s / 1m / 15m → DLQ</text>
+
+    <!-- Stores -->
+    <rect x="188" y="254" width="144" height="54" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"></rect>
+    <text x="260" y="278" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Redis Dedup</text>
+    <text x="260" y="295" text-anchor="middle" fill="var(--text-muted)" font-size="10">SET NX EX 24h</text>
+
+    <!-- Providers -->
+    <rect x="594" y="64" width="150" height="44" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"></rect>
+    <text x="669" y="90" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">APNs / FCM Push</text>
+
+    <rect x="594" y="126" width="150" height="44" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"></rect>
+    <text x="669" y="152" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">SMS (Twilio → Vonage)</text>
+
+    <rect x="594" y="188" width="150" height="44" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"></rect>
+    <text x="669" y="214" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Email (SES → SendGrid)</text>
+
+    <!-- Webhook / Status Store -->
+    <rect x="780" y="126" width="120" height="106" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"></rect>
+    <text x="840" y="160" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Status Log</text>
+    <text x="840" y="178" text-anchor="middle" fill="var(--text-muted)" font-size="10">Webhook Ingest</text>
+    <text x="840" y="196" text-anchor="middle" fill="var(--accent-amber)" font-size="10">Audit / Replay</text>
+
+    <!-- Arrows -->
+    <line x1="148" y1="148" x2="188" y2="86" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="148" y1="168" x2="188" y2="148" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="148" y1="188" x2="188" y2="210" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="332" y1="86" x2="378" y2="120" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="332" y1="148" x2="378" y2="148" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="332" y1="210" x2="378" y2="180" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="458" y1="210" x2="458" y2="250" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="332" y1="278" x2="378" y2="195" stroke="var(--accent-cyan)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#nfArr)"></line>
+    <line x1="538" y1="120" x2="594" y2="86" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="538" y1="148" x2="594" y2="148" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="538" y1="180" x2="594" y2="210" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#nfArr)"></line>
+    <line x1="744" y1="86" x2="780" y2="146" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#nfArr)"></line>
+    <line x1="744" y1="148" x2="780" y2="178" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#nfArr)"></line>
+    <line x1="744" y1="210" x2="780" y2="206" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#nfArr)"></line>
+    <text x="460" y="338" text-anchor="middle" fill="var(--text-muted)" font-size="11">Provider webhooks close the loop on delivery state; unrecoverable errors land in the DLQ with operator replay tooling.</text>
+  </svg>
+</div>
+
+<h2 id="core-services"><span class="level-tag level-2">6. Core Services</span></h2>
+<ul>
+  <li><strong>Notification Gateway:</strong> Rate-limits callers, validates template schemas, stores initial <code>ACCEPTED</code> status row, and publishes to Kafka with <code>acks=all</code>.</li>
+  <li><strong>Scheduler Service:</strong> Polls time-bucketed delayed jobs (sorted sets or DB partitions by minute) and forwards due items into the normal Kafka priority topics.</li>
+  <li><strong>Preference &amp; Template Service:</strong> Caches user channel opt-ins, quiet hours, device tokens, and versioned localized templates.</li>
+  <li><strong>Channel Dispatch Workers:</strong> Horizontally scalable consumers separated by priority <em>and</em> channel so slow SMTP relays never block APNs/FCM HTTP/2 streams.</li>
+  <li><strong>Webhook Receiver:</strong> Verifies provider signatures and updates delivery status asynchronously, feeding bounce-suppression lists automatically.</li>
+</ul>
+
+<h2 id="storage-design"><span class="level-tag level-2">7. Storage Design</span></h2>
+<ul>
+  <li><strong>Deduplication Store (Redis Cluster):</strong> Atomic state machine via key <code>dedup:{idempotencyKey}</code> storing <code>IN_FLIGHT</code> (short lease TTL 60 s) then <code>SENT</code> (24–72 h TTL) so crashed workers release locks without duplicate sends.</li>
+  <li><strong>Delivery Audit Log (Cassandra / Partitioned Postgres):</strong> Keyed by <code>(notificationId, createdAt)</code> with secondary lookup by <code>userId</code> and date bucket; append-only state transitions eliminate row lock contention.</li>
+  <li><strong>Device Tokens &amp; Preferences:</strong> Sharded relational/document store with read-through cache; invalid APNs/FCM tokens trigger async pruning on <code>410 Gone</code> responses.</li>
+</ul>
+
+<h2 id="replication-strategy"><span class="level-tag level-2">8. Replication Strategy</span></h2>
+<p>Kafka topics run with replication factor <code>RF=3</code> and <code>min.insync.replicas=2</code> across three AZs. Cross-region setups deploy <strong>independent regional Kafka clusters</strong> (active-active ingestion) with the Preference DB replicated globally, so a regional outage never stops local OTP delivery. Deduplication keys remain scoped to the originating region for low latency; cross-region retries carry an explicit <code>originRegion</code> header to prevent double-dispatch during DR failover.</p>
+
+<h2 id="partitioning-sharding"><span class="level-tag level-2">9. Partitioning / Sharding</span></h2>
+<ul>
+  <li><strong>Kafka Partition Key:</strong> Partition by <code>userId</code> when ordering matters (e.g., order created → shipped → delivered); use round-robin/random keys for pure OTP/broadcast blasts to avoid hot partitions from multi-tenant enterprise senders.</li>
+  <li><strong>Per-Tenant Fairness:</strong> Weighted fair-queuing or tenant-level token buckets keep one noisy enterprise customer running a 5M email campaign from exhausting shared worker pools.</li>
+</ul>
+
+<h2 id="consistency-model"><span class="level-tag level-2">10. Consistency Model (CAP / PACELC)</span></h2>
+<p>Ingestion chooses <strong>CP / PC/EC</strong> inside a region (quorum write to Kafka before returning <code>202</code>) so accepted notifications are never silently dropped. Delivery is <strong>AP / eventual</strong>: external telecom networks and SMTP servers do not participate in distributed transactions (see <a href="#/chapter/distributed-systems/distributed-transactions">Distributed Transactions</a>). Thus, strict end-to-end <em>exactly-once</em> is mathematically impossible—instead we combine at-least-once broker delivery with Redis deduplication and provider-side idempotency headers.</p>
+
+<h2 id="communication-protocols"><span class="level-tag level-2">11. Communication &amp; Protocols</span></h2>
+<ul>
+  <li><strong>Upstream Producers:</strong> gRPC or HTTPS REST; batch endpoints compress 100–500 notifications per call to cut TLS and framing overhead.</li>
+  <li><strong>Kafka Backbone:</strong> Binary Protobuf payloads with schema registry versioning and header-carried W3C <code>traceparent</code> context.</li>
+  <li><strong>External Vendors:</strong> Persistent HTTP/2 pools for APNs/FCM; strict connect/read timeouts (e.g., 1.5 s connect, 3 s read for OTP) with <code>Idempotency-Key</code> headers where supported.</li>
+</ul>
+
+<h2 id="failure-scenarios"><span class="level-tag level-3">12. Failure Scenarios</span></h2>
+<ul>
+  <li><strong>Ambiguous Provider Timeout:</strong> Worker sends SMS to Twilio, TCP connection drops before <code>200 OK</code> returns—did the user receive it or not? Retrying blindly risks duplicate texts; skipping risks a lost OTP.</li>
+  <li><strong>Poison-Pill Message:</strong> Malformed UTF-8 or deleted template ID throws an exception on every retry, blocking the Kafka partition if retried synchronously in place.</li>
+  <li><strong>Primary Provider Brownout:</strong> Twilio error rate jumps from 0.2% to 45%, causing thread pool exhaustion and cascading P0 latency spikes.</li>
+  <li><strong>Consumer Rebalance Storm:</strong> Slow DB/API calls exceed <code>max.poll.interval.ms</code>, causing Kafka to kick the worker and redeliver the entire batch to a peer.</li>
+</ul>
+
+<h2 id="recovery-failover"><span class="level-tag level-3">13. Recovery &amp; Failover</span></h2>
+<ul>
+  <li><strong>Non-Blocking Retry Topics:</strong> Immediately commit the original offset after forwarding transient failures to a delayed retry topic (<code>retry-10s</code>, <code>retry-1m</code>, <code>retry-15m</code>) with jitter; move permanent errors (<code>400</code>, invalid token) straight to the DLQ.</li>
+  <li><strong>Circuit Breaker Failover:</strong> Per-provider circuit breaker opens when 5xx/timeout ratio exceeds threshold over a rolling window, shifting traffic immediately to the secondary vendor (e.g., Twilio → Vonage) and probing recovery in half-open state.</li>
+  <li><strong>Rebalance Mitigation:</strong> Cooperative sticky assignors, bounded batch sizes, and decoupling slow retries prevent rebalance storms.</li>
+</ul>
+
+<h2 id="observability-slos"><span class="level-tag level-3">14. Observability &amp; SLOs</span></h2>
+<ul>
+  <li><strong>SLOs:</strong> P0 OTP delivery latency p99 &lt; 2 s, successful acceptance rate &ge; 99.99%, DLQ rate &lt; 0.1% of volume, duplicate-send complaint rate &lt; 0.01%.</li>
+  <li><strong>Metrics:</strong> Queue lag per priority topic, provider error/latency breakdown by country/carrier, circuit-breaker state transitions, and bounce/spam-complaint rates.</li>
+  <li><strong>Correlation:</strong> One immutable <code>notificationId</code> flows through Gateway, Kafka headers, Redis dedup, vendor request, and async webhook log for instant root-cause lookup.</li>
+</ul>
+
+<h2 id="key-tradeoffs"><span class="level-tag level-3">15. Key Trade-Offs</span></h2>
+<ul>
+  <li><strong>Duplicate vs. Drop on Timeout:</strong> For OTPs, a rare duplicate is less harmful than dropping the code (though better yet: include a "resend" flow and provider idempotency keys). For promotional blasts, lean toward dropping on ambiguous timeout to protect sender reputation.</li>
+  <li><strong>Separate Topics vs. Priority Heap in One Worker:</strong> Dedicated Kafka topics add operational overhead (more consumer groups), but guarantee hard resource isolation under massive P2 spikes.</li>
+  <li><strong>In-Region Dedup vs. Global Dedup:</strong> Global synchronous dedup adds cross-region RTT; regional dedup is fast and covers 99.99% of broker redeliveries.</li>
+</ul>
+
+<h3>Java 17 Implementation — Dedup-Guarded Failover Dispatcher</h3>
+<div class="code-block">
+<pre><code>import java.time.Duration;
+import java.util.List;
+
+public final class NotificationDispatcher {
+    public record Notification(String idempotencyKey, String recipient, String body, String channel) {}
+    public enum DeliveryOutcome { SENT, DUPLICATE_SKIPPED, RETRYABLE_FAILURE, PERMANENT_FAILURE }
+
+    public interface DedupStore {
+        boolean claimInFlight(String key, Duration lease);
+        void markSent(String key, Duration retention);
+        void releaseClaim(String key);
+    }
+
+    public interface ProviderClient {
+        String name();
+        boolean isCircuitClosed();
+        boolean send(Notification n) throws TransientVendorException, PermanentVendorException;
+    }
+
+    public static class TransientVendorException extends Exception {}
+    public static class PermanentVendorException extends Exception {}
+
+    private final DedupStore dedupStore;
+    private final List&lt;ProviderClient&gt; orderedProviders; // e.g., [Twilio, Vonage]
+
+    public NotificationDispatcher(DedupStore dedupStore, List&lt;ProviderClient&gt; orderedProviders) {
+        this.dedupStore = dedupStore;
+        this.orderedProviders = orderedProviders;
+    }
+
+    public DeliveryOutcome dispatch(Notification notification) {
+        if (!dedupStore.claimInFlight(notification.idempotencyKey(), Duration.ofSeconds(60))) {
+            return DeliveryOutcome.DUPLICATE_SKIPPED;
+        }
+
+        for (ProviderClient provider : orderedProviders) {
+            if (!provider.isCircuitClosed()) {
+                continue; // skip tripped provider immediately
+            }
+            try {
+                if (provider.send(notification)) {
+                    dedupStore.markSent(notification.idempotencyKey(), Duration.ofHours(24));
+                    return DeliveryOutcome.SENT;
+                }
+            } catch (PermanentVendorException ex) {
+                dedupStore.markSent(notification.idempotencyKey(), Duration.ofHours(24));
+                return DeliveryOutcome.PERMANENT_FAILURE; // route straight to DLQ
+            } catch (TransientVendorException ex) {
+                // fall through to backup provider
+            }
+        }
+
+        // All closed providers failed or none were healthy — release lease for delayed retry topic.
+        dedupStore.releaseClaim(notification.idempotencyKey());
+        return DeliveryOutcome.RETRYABLE_FAILURE;
+    }
+}</code></pre>
+</div>
+
+<h2 id="interview-discussion"><span class="level-tag level-3">16. Interview Discussion</span></h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why can't Kafka "exactly-once semantics" guarantee exactly-once SMS delivery?</button>
+    <div class="accordion-content">
+      <p>Kafka's EOS covers transactions strictly <em>within</em> Kafka (consume-process-produce). An external HTTP call to Twilio or APNs is a non-transactional side effect: if the worker dies after Twilio accepts the SMS but before Kafka commits the offset, the message is redelivered. That's why we pair at-least-once consumption with a Redis dedup key and vendor-side idempotency tokens.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you prevent one broken message from stalling an entire Kafka partition during retries?</button>
+    <div class="accordion-content">
+      <p>Never block the consumer thread with <code>Thread.sleep()</code> retries. Commit the main topic offset immediately after publishing the failed message to a delayed retry topic (e.g., 10 s → 1 m → 15 m). After N exhausted attempts (or on permanent 4xx errors), route it to a Dead Letter Queue (DLQ) for alerting and manual replay.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you isolate P0 OTP traffic from a 10M-message marketing campaign?</button>
+    <div class="accordion-content">
+      <p>Use physically separate Kafka topics, consumer groups, HTTP connection pools, and autoscaling policies for P0 (OTP), P1 (transactional), and P2 (marketing). Even if P2 saturates its cluster with millions of queued messages, P0 workers stay completely idle-ready for sub-2-second delivery.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why use a two-state dedup key (<code>IN_FLIGHT</code> → <code>SENT</code>) instead of a single boolean key?</button>
+    <div class="accordion-content">
+      <p>A single permanent key set before calling the provider causes silent message loss if the worker crashes mid-request. Setting <code>IN_FLIGHT</code> with a short 60 s lease lets a peer safely reclaim the message if the worker dies, while transitioning to <code>SENT</code> (24 h TTL) blocks future duplicates once delivery succeeds.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="follow-up-questions"><span class="level-tag level-3">17. Follow-up Questions &amp; Self-Check Quiz</span></h2>
+<ul>
+  <li>How would you handle automatic fallback across <em>channels</em> (e.g., send SMS only if a push notification isn't delivered or opened within 30 seconds)?</li>
+  <li>How do you rate-limit outbound webhooks to a customer's fragile server without blocking other customers in the same partition?</li>
+  <li>How would you replay 50,000 messages from a DLQ safely after a bad template deployment without spiking provider costs?</li>
+</ul>
+
+<div data-quiz-id="ds-notification-quiz">
+  <script type="application/json">
+  {
+    "title": "Distributed Notification System Assessment",
+    "questions": [
+      {
+        "question": "Why are OTP alerts placed on a dedicated Kafka topic and worker pool separate from marketing campaigns?",
+        "options": [
+          "To eliminate head-of-line blocking and guarantee sub-2-second latency during massive bulk bursts",
+          "Because Kafka topics cannot store more than one template ID",
+          "To avoid paying for third-party SMS providers",
+          "Because marketing emails require linearizable consensus"
+        ],
+        "correct": 0,
+        "explanation": "Priority isolation ensures a 10M-message promo blast never delays time-sensitive 2FA/OTP notifications."
+      },
+      {
+        "question": "What is the recommended pattern for retrying transient third-party provider errors without stalling a Kafka consumer?",
+        "options": [
+          "Sleep inside the consumer thread for 15 minutes",
+          "Forward failed messages to tiered delayed retry topics, then to a DLQ after max attempts",
+          "Crash and restart the Kafka broker",
+          "Drop the message immediately on the first 503 response"
+        ],
+        "correct": 1,
+        "explanation": "Non-blocking retry topics keep main partitions moving smoothly while preserving exponential backoff and eventually isolating poison pills in a DLQ."
+      },
+      {
+        "question": "Which combination achieves practical effectively-once notification delivery over an external HTTP vendor API?",
+        "options": [
+          "Kafka exactly-once mode alone",
+          "At-least-once consumption + distributed dedup key (IN_FLIGHT → SENT) + vendor idempotency headers",
+          "Setting acks=0 on the Kafka producer",
+          "Disabling consumer group rebalances permanently"
+        ],
+        "correct": 1,
+        "explanation": "External HTTP APIs cannot join a Kafka transaction, so deduplication keys and provider idempotency headers are needed to guard against redeliveries and ambiguous timeouts."
+      },
+      {
+        "question": "When a primary SMS provider's error rate spikes to 45%, what should the dispatcher do?",
+        "options": [
+          "Continue calling the primary provider synchronously until all threads time out",
+          "Trip its circuit breaker and fail over traffic automatically to a secondary healthy provider",
+          "Delete all pending OTP messages from Kafka",
+          "Switch the entire platform from AP to CA mode"
+        ],
+        "correct": 1,
+        "explanation": "Per-provider circuit breakers stop cascading timeouts immediately and route notifications through backup vendors until the primary recovers."
+      }
+    ]
+  }
+  </script>
+</div>

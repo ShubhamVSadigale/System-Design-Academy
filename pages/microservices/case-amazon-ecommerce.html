@@ -1,0 +1,372 @@
+<!-- Phase 8 Scalability & Microservices — Case Study: Amazon E-commerce Architecture -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Amazon E-commerce — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Organizational Origin:</strong> Classic evolution from monolith to autonomous <strong>two-pizza teams</strong> communicating exclusively via well-defined service interfaces and APIs (no direct back-door DB sharing).</li>
+      <li><strong>Core Read vs Write Split:</strong> Product detail &amp; search are massively <strong>read-heavy</strong> (CDN, multi-tier caching, pre-assembled views); Cart, Checkout, Inventory, and Orders are <strong>write-critical</strong> and fault-isolated.</li>
+      <li><strong>Availability-First Cart (Dynamo Heritage):</strong> Publicly documented Dynamo paper prioritized high write availability ("always-on cart") using consistent hashing, sloppy quorums, and vector-clock/reconciliation principles.</li>
+      <li><strong>Cell-Based Architecture:</strong> Partitioning checkout/order stacks into independent <strong>cells</strong> (bulkhead isolation) bounds blast radius—even a severe bug or hot-event failure impacts only one cell fraction.</li>
+      <li><strong>Flash-Sale Inventory:</strong> Combine Redis/atomic reservation counters, conditional DB updates (<code>WHERE available &gt;= qty</code>), queue-based admission control (virtual waiting room), and Saga compensations.</li>
+      <li><strong>Eventual Consistency:</strong> Checkout confirms order intent quickly, then orchestrates inventory deduction, payment capture, fraud screening, and warehouse fulfillment asynchronously with idempotency keys.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Decompose an e-commerce platform into <strong>Catalog, Search, Cart, Inventory, Pricing, Order, Payment, and Fulfillment</strong> services with strict DB ownership.</li>
+    <li>Design <strong>cell-based isolation</strong> and <strong>flash-sale inventory protection</strong> against hot-key contention and overselling.</li>
+    <li>Apply <strong>Saga / Transactional Outbox</strong> patterns for eventual consistency across checkout, payment, and shipping.</li>
+    <li>Distinguish <strong>publicly documented Amazon engineering concepts</strong> (two-pizza teams, Dynamo principles, cell-based architecture) from <strong>educational Spring Boot reference designs</strong>.</li>
+  </ul>
+  <p><em>Accuracy Note:</em> This page references publicly documented Amazon principles (the 2007 Dynamo paper, two-pizza service orientation, and AWS Builders' Library cell-based architecture / shuffle sharding concepts). It does not claim access to Amazon's proprietary internal retail codebase or live infrastructure metrics; Java code is an <strong>educational reference design</strong>.</p>
+</div>
+
+<h2 id="business-requirements"><span class="level-tag level-1">Level 1 – Beginner</span> Business Context, FR &amp; NFR</h2>
+
+<div class="deep-dive-only">
+  <p>Global e-commerce blends two wildly different workloads under one roof: a <strong>read-dominated storefront</strong> (millions browsing products, prices, reviews, and images concurrently) and a <strong>business-critical checkout funnel</strong> where double-charging a customer or overselling scarce flash-sale stock directly costs money and trust.</p>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>Catalog &amp; Search:</strong> Browse product detail pages (PDPs), variants (size/color), reviews, seller offers, and faceted full-text search.</li>
+    <li><strong>Shopping Cart:</strong> Add/remove/merge items across anonymous and signed-in sessions, retaining availability even during partial outages.</li>
+    <li><strong>Inventory &amp; Reservations:</strong> Track stock per SKU and fulfillment center; prevent overselling during normal and flash-sale spikes.</li>
+    <li><strong>Checkout &amp; Order Placement:</strong> Calculate totals/taxes/shipping, validate promo codes, reserve stock, capture payment, and record an immutable order.</li>
+    <li><strong>Fulfillment &amp; Notifications:</strong> Dispatch warehouse pick/pack jobs, generate tracking updates, and send order confirmation emails/SMS.</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR) — Educational Targets</h3>
+  <ul>
+    <li><strong>High Availability:</strong> Product pages and shopping carts must remain available during peak seasonal traffic (e.g., holiday/Prime-style spikes).</li>
+    <li><strong>Low Read Latency:</strong> Sub-second PDP rendering via edge caching, pre-computed views, and parallel backend fan-out with strict timeouts.</li>
+    <li><strong>Zero Overselling &amp; Idempotent Orders:</strong> Conditional stock updates and idempotency keys ensure retries never create duplicate orders or double charges.</li>
+    <li><strong>Blast-Radius Containment:</strong> Faults in recommendations, reviews, or one regional cell must never stop core checkout in healthy cells.</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Shopping Aisles vs Express Checkout Lanes</div>
+    <p>Think of a giant retail superstore: the <strong>display aisles (Catalog/Search)</strong> are open to thousands of browsers at once and restocked asynchronously from the back. Your <strong>shopping basket (Cart)</strong> should never magically lock up just because the price-checker screen flickered. When you reach the <strong>checkout lane (Order + Payment + Inventory)</strong>, items are strictly scanned, reserved, and paid for once—and opening independent checkout banks (<strong>Cells</strong>) ensures one jammed register never freezes the entire store.</p>
+  </div>
+</div>
+
+<h2 id="service-boundaries"><span class="level-tag level-2">Level 2 – Technical</span> Service Boundaries &amp; Two-Pizza Ownership</h2>
+
+<div class="deep-dive-only">
+  <p>Following strict API-only contracts (no shared database access) and <a href="#/chapter/microservices/microservices-fundamentals">Module 4: Microservices Fundamentals &amp; DDD</a>:</p>
+  <ul>
+    <li><strong>Catalog Service:</strong> Authoritative SKU attributes, images, descriptions, and category hierarchy.</li>
+    <li><strong>Search Service:</strong> Read-optimized inverted index fed asynchronously from catalog &amp; pricing updates.</li>
+    <li><strong>Pricing &amp; Promotions Service:</strong> Dynamic list prices, discounts, coupons, and tax calculation APIs.</li>
+    <li><strong>Cart Service:</strong> High-availability per-customer shopping cart with session merge and TTL cleanup.</li>
+    <li><strong>Inventory Service:</strong> Available vs reserved stock counts across fulfillment centers with atomic decrement/release.</li>
+    <li><strong>Order Service (Checkout Orchestrator):</strong> Owns order state machine, idempotency records, and Saga coordination.</li>
+    <li><strong>Payment Service:</strong> Isolated PCI-scoped payment intents, PSP failover, captures, and refunds.</li>
+    <li><strong>Fulfillment &amp; Notification Services:</strong> Event-driven warehouse dispatch, carrier labels, and customer emails/push alerts.</li>
+  </ul>
+</div>
+
+<h2 id="architecture-diagram"><span class="level-tag level-2">Level 2 – Technical</span> Cell-Based E-Commerce Reference Architecture</h2>
+
+<svg viewBox="0 0 860 320" width="100%" style="max-width:860px;display:block;margin:20px auto;" role="img" aria-label="Amazon-style cell-based e-commerce microservices architecture diagram">
+  <rect x="10" y="10" width="840" height="300" rx="14" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.5"/>
+
+  <!-- Client + CDN -->
+  <rect x="24" y="96" width="96" height="120" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="72" y="140" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Web / Mobile</text>
+  <text x="72" y="158" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Shoppers</text>
+  <text x="72" y="176" text-anchor="middle" fill="#10b981" font-size="9">CDN Static/PDP</text>
+
+  <!-- Cell Router -->
+  <rect x="150" y="88" width="110" height="136" rx="10" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="205" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Cell Router</text>
+  <text x="205" y="156" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5">API Gateway</text>
+  <text x="205" y="172" text-anchor="middle" fill="var(--accent)" font-size="9">Hash(CustomerID)</text>
+  <text x="205" y="188" text-anchor="middle" fill="var(--text-secondary)" font-size="9">WAF · Rate Limit</text>
+
+  <!-- Read Path (Shared/Cached) -->
+  <rect x="294" y="28" width="328" height="78" rx="10" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="310" y="48" fill="var(--text-secondary)" font-size="10" font-weight="700">READ-HEAVY STOREFRONT PATH (Cached / CDN-Shielded)</text>
+  <rect x="310" y="58" width="94" height="36" rx="6" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.3"/>
+  <text x="357" y="80" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Catalog</text>
+  <rect x="414" y="58" width="94" height="36" rx="6" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.3"/>
+  <text x="461" y="80" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Search</text>
+  <rect x="518" y="58" width="90" height="36" rx="6" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.3"/>
+  <text x="563" y="80" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Pricing</text>
+
+  <!-- Cell 1 -->
+  <rect x="294" y="120" width="328" height="106" rx="10" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.8"/>
+  <text x="310" y="140" fill="var(--accent)" font-size="10" font-weight="700">CHECKOUT CELL A (Blast-Radius Isolated)</text>
+  <rect x="310" y="150" width="70" height="58" rx="6" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="345" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Cart</text>
+  <text x="345" y="192" text-anchor="middle" fill="var(--text-secondary)" font-size="8.5">KV Store</text>
+  <rect x="390" y="150" width="72" height="58" rx="6" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.3"/>
+  <text x="426" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Order</text>
+  <text x="426" y="192" text-anchor="middle" fill="var(--text-secondary)" font-size="8.5">Saga+Outbox</text>
+  <rect x="472" y="150" width="68" height="58" rx="6" fill="var(--bg-card)" stroke="#f59e0b" stroke-width="1.3"/>
+  <text x="506" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Inventory</text>
+  <text x="506" y="192" text-anchor="middle" fill="var(--text-secondary)" font-size="8.5">Atomic Dec</text>
+  <rect x="550" y="150" width="58" height="58" rx="6" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.3"/>
+  <text x="579" y="176" text-anchor="middle" fill="var(--text-primary)" font-size="9.5" font-weight="700">Payment</text>
+  <text x="579" y="192" text-anchor="middle" fill="var(--text-secondary)" font-size="8.5">PCI Vault</text>
+
+  <!-- Cell B indicator -->
+  <rect x="294" y="238" width="328" height="52" rx="10" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.4" stroke-dasharray="5 3"/>
+  <text x="458" y="268" text-anchor="middle" fill="var(--text-secondary)" font-size="10.5" font-weight="700">CHECKOUT CELL B · CELL C · ... CELL N (Independent Stacks)</text>
+
+  <!-- Async Bus + Downstream -->
+  <rect x="652" y="42" width="180" height="52" rx="22" fill="#10b981" fill-opacity="0.14" stroke="#10b981" stroke-width="1.5"/>
+  <text x="742" y="72" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Redis / Edge Cache</text>
+
+  <rect x="652" y="114" width="180" height="54" rx="22" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="742" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Event Bus (SQS / Kafka)</text>
+  <text x="742" y="153" text-anchor="middle" fill="var(--text-secondary)" font-size="8.5">OrderPlaced · StockReserved</text>
+
+  <rect x="652" y="188" width="180" height="44" rx="8" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="742" y="214" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Fulfillment / Warehouse</text>
+
+  <rect x="652" y="244" width="180" height="44" rx="8" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="742" y="270" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Notifications &amp; Analytics</text>
+
+  <!-- Arrows -->
+  <line x1="120" y1="156" x2="150" y2="156" stroke="var(--accent)" stroke-width="2"/>
+  <line x1="260" y1="124" x2="294" y2="72" stroke="#10b981" stroke-width="1.6"/>
+  <line x1="260" y1="158" x2="294" y2="173" stroke="var(--accent)" stroke-width="2"/>
+  <line x1="260" y1="194" x2="294" y2="262" stroke="var(--text-secondary)" stroke-width="1.4" stroke-dasharray="4 3"/>
+  <line x1="622" y1="68" x2="652" y2="68" stroke="#10b981" stroke-width="1.5"/>
+  <line x1="622" y1="168" x2="652" y2="142" stroke="#f59e0b" stroke-width="1.6"/>
+  <line x1="742" y1="168" x2="742" y2="188" stroke="var(--text-secondary)" stroke-width="1.5"/>
+  <line x1="742" y1="232" x2="742" y2="244" stroke="var(--text-secondary)" stroke-width="1.5"/>
+</svg>
+
+<h2 id="api-data-comm"><span class="level-tag level-2">Level 2 – Technical</span> API Design, Database Ownership &amp; Communication</h2>
+
+<div class="deep-dive-only">
+  <h3>API Design</h3>
+  <ul>
+    <li><code>GET /api/v1/products/{sku}</code> — Cacheable PDP response with <code>ETag</code> and short <code>Cache-Control</code> TTLs.</li>
+    <li><code>POST /api/v1/cart/items</code> — High-availability cart mutation keyed by session/customer ID.</li>
+    <li><code>POST /api/v1/orders</code> (mandatory <code>Idempotency-Key</code> header) — Starts checkout Saga; returns <code>202 Accepted</code> or <code>201 Created</code> with order status.</li>
+    <li><code>GET /api/v1/orders/{orderId}</code> — Polls or renders order status across inventory, payment, and shipping milestones.</li>
+  </ul>
+
+  <h3>Database Ownership</h3>
+  <ul>
+    <li><strong>Catalog DB:</strong> Document/NoSQL store (e.g., DynamoDB / MongoDB) for flexible product schemas across millions of diverse item categories.</li>
+    <li><strong>Search Index:</strong> OpenSearch/Elasticsearch synchronized asynchronously via CDC or domain events.</li>
+    <li><strong>Cart Store:</strong> Partitioned key-value store (DynamoDB-style) tuned for ultra-high write availability and automatic TTL expiration.</li>
+    <li><strong>Inventory &amp; Order DBs:</strong> Strongly consistent relational/transactional stores (PostgreSQL / conditional DynamoDB writes) so stock counts never go negative and order + outbox rows commit atomically—see <a href="#/chapter/microservices/microservices-data-management">Module 7: Microservices Data Management</a>.</li>
+  </ul>
+
+  <h3>Communication Strategy</h3>
+  <p>Storefront pages fan out synchronously in parallel with strict deadlines and fallbacks (e.g., hide "Customers Also Bought" if recommendations time out). Post-checkout workflows run asynchronously via durable queues/topics (SQS/Kafka + Outbox) so warehouse hiccups or email delays never block order placement.</p>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — Educational Reference: Atomic Flash-Sale Reservation + Outbox</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>@Service
+public class CheckoutReservationService {
+    private final JdbcTemplate jdbc;
+    private final OutboxRepository outbox;
+
+    public CheckoutReservationService(JdbcTemplate jdbc, OutboxRepository outbox) {
+        this.jdbc = jdbc;
+        this.outbox = outbox;
+    }
+
+    @Transactional
+    public ReservationResult reserveAndQueueOrder(UUID orderId, String sku, int qty, String idempotencyKey) {
+        // 1. Atomic conditional update prevents overselling under flash-sale contention
+        int rows = jdbc.update("""
+            UPDATE inventory
+               SET available = available - ?,
+                   reserved  = reserved  + ?,
+                   updated_at = NOW()
+             WHERE sku = ? AND available &gt;= ?
+            """, qty, qty, sku, qty);
+
+        if (rows == 0) {
+            return ReservationResult.outOfStock(sku);
+        }
+
+        // 2. Write immutable Order + Outbox event in the SAME local DB transaction
+        jdbc.update("""
+            INSERT INTO orders (id, sku, qty, status, idempotency_key)
+            VALUES (?, ?, ?, 'PENDING_PAYMENT', ?)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            """, orderId, sku, qty, idempotencyKey);
+
+        outbox.save(new OutboxEvent(
+                UUID.randomUUID(), "ORDER", orderId.toString(),
+                "StockReservedEvent",
+                "{\"orderId\":\"" + orderId + "\",\"sku\":\"" + sku + "\",\"qty\":" + qty + "}"
+        ));
+        return ReservationResult.reserved(orderId);
+    }
+}</code></pre>
+</div>
+
+<h2 id="caching-lb-scale-deploy"><span class="level-tag level-3">Level 3 – Advanced</span> Caching, Load Balancing, Scaling &amp; Deployment</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Caching &amp; Hot Keys:</strong> Product images/static assets sit on CDN. Popular PDP fragments live in Redis with jittered TTLs and request coalescing (single-flight) to prevent cache stampedes during flash drops—see <a href="#/chapter/scalability/caching-performance-scale">Module 8: Caching &amp; Performance at Scale</a>.</li>
+    <li><strong>Load Balancing &amp; Cells:</strong> Edge routing hashes customer/tenant IDs into fixed-size <strong>cells</strong>, preventing one bad deploy or runaway customer from exhausting the entire fleet—see <a href="#/chapter/microservices/advanced-scalability-patterns">Module 15: Advanced Patterns &amp; Service Mesh</a>.</li>
+    <li><strong>Scaling Strategy:</strong> Pre-warm autoscaling groups before announced sales events; place a virtual waiting room / token bucket in front of ultra-scarce flash-sale SKUs to smooth incoming bursts before they touch the inventory DB.</li>
+    <li><strong>Deployment Strategy:</strong> Wave-based deployments starting in a tiny canary cell, expanding to one region, and then progressing globally with automated rollback alarms on order-conversion drop or 5xx rate.</li>
+  </ul>
+</div>
+
+<h2 id="security-observability-failures"><span class="level-tag level-3">Level 3 – Advanced</span> Security, Observability, Failures &amp; Cost</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Security:</strong> WAF + bot mitigation against scalper scripts during flash sales, strict PCI-DSS network isolation around Payment services, tokenization of card data, least-privilege IAM per service, and audit logging.</li>
+    <li><strong>Observability:</strong> Golden signals per cell, distributed traces across Cart → Order → Inventory → Payment, and real-time business KPIs (<em>checkout conversion rate</em>, <em>payment decline spikes</em>, <em>outbox lag</em>)—see <a href="#/chapter/microservices/observability-production-ops">Module 14: Observability &amp; Prod Operations</a>.</li>
+    <li><strong>Failure Scenarios &amp; Resilience:</strong>
+      <ul>
+        <li><em>Payment succeeds, order confirmation email fails:</em> Order stays committed; async Notification worker retries from queue/DLQ.</li>
+        <li><em>Inventory reserved, payment declined:</em> Saga executes compensating transaction releasing reserved stock back to <code>available</code>.</li>
+        <li><em>Poison cell deploy:</em> Cell router drains/shifts affected customer hash range to healthy capacity while isolating the broken cell.</li>
+      </ul>
+    </li>
+    <li><strong>Cost Considerations:</strong> Tiered storage (hot orders in primary DB, archived historical orders in cold object storage), aggressive CDN offloading for media, right-sized cell capacities, and auto-scaling down immediately after peak retail windows.</li>
+  </ul>
+</div>
+
+<h2 id="tradeoffs"><span class="level-tag level-3">Level 3 – Advanced</span> Architectural Trade-Offs</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Benefit</th>
+        <th>Cost / Risk</th>
+        <th>Best Fit</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Cell-Based Architecture</strong></td>
+        <td>Bounded blast radius &amp; predictable scaling unit</td>
+        <td>Cross-cell routing layer &amp; slight over-provisioning</td>
+        <td>Mission-critical multi-tenant or high-scale checkout</td>
+      </tr>
+      <tr>
+        <td><strong>Saga + Outbox (No 2PC)</strong></td>
+        <td>High throughput, decoupled service failures</td>
+        <td>Eventual consistency, compensating logic required</td>
+        <td>Checkout across Orders, Inventory &amp; Payments</td>
+      </tr>
+      <tr>
+        <td><strong>Always-On AP Cart</strong></td>
+        <td>Higher add-to-cart availability during partitions</td>
+        <td>Rare duplicate/merged item reconciliation needed</td>
+        <td>Pre-checkout shopping carts</td>
+      </tr>
+      <tr>
+        <td><strong>Atomic Conditional Stock</strong></td>
+        <td>Guarantees zero overselling under contention</td>
+        <td>Row lock contention on a single viral SKU</td>
+        <td>Standard + limited stock (add queue/bucket for viral drops)</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-qas">Interview Follow-Ups &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How do you stop 50,000 shoppers from overselling 100 units during a flash sale?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use three layers of defense: (1) bot/rate-limit filtering and a virtual queue at the edge so only bounded concurrency reaches inventory; (2) fast Redis/in-memory pre-check rejecting traffic once stock hits zero; and (3) an authoritative atomic conditional update (<code>WHERE available &gt;= qty</code>) inside the inventory DB transaction as the single source of truth preventing overselling.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why does the Dynamo paper argue for high availability on the shopping cart even if it risks occasional conflicts?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>From a business perspective, blocking a customer from adding an item to their cart loses revenue immediately. If a rare partition produces two slightly different cart versions (e.g., an item appears deleted in one replica and present in another), merging them conservatively so the customer removes an extra item at checkout is far better than an unavailable cart.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why use a Cell-Based Architecture instead of one giant global cluster?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>In a single giant cluster, a poison request, noisy neighbor, or bad deployment can take down 100% of users simultaneously. Cells cap the maximum blast radius to <code>1 / N</code> of traffic (e.g., 5% or 10%), let you load-test one complete production-sized unit accurately, and make capacity scaling linear by stamping out more identical cells.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What happens if a customer double-clicks "Place Order" during a slow network response?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The client sends a unique <code>Idempotency-Key</code> generated per checkout intent. The Order service stores that key with a unique database constraint so the second request returns the original order response rather than reserving inventory or charging the card a second time.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-case-amazon-ecommerce">
+  <script type="application/json">
+    {
+      "title": "Case Study: Amazon E-commerce Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What is the primary architectural benefit of a Cell-Based Architecture?",
+          "options": ["Eliminating all databases", "Containing blast radius so a fault or bad deploy affects only a bounded subset of customers", "Forcing all services to share one schema", "Removing the need for monitoring"],
+          "answer": 1,
+          "explanation": "Partitioning users into independent cells caps failure impact to one cell rather than taking down the entire platform."
+        },
+        {
+          "type": "Scenario",
+          "question": "In a checkout Saga, inventory is reserved successfully, but the payment gateway declines the card. What must happen next?",
+          "options": ["Leave inventory permanently reserved", "Run a compensating transaction to release the reserved inventory back to available stock", "Delete the customer profile", "Retry the declined charge infinitely"],
+          "answer": 1,
+          "explanation": "Sagas undo earlier committed steps via compensating actions whenever a downstream step fails permanently."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why should the Order service write the new Order row and the Outbox event in the same local database transaction?",
+          "options": ["To avoid dual-write inconsistency where the DB commits but the message broker never receives the event", "To make Kafka synchronous", "To bypass idempotency keys", "To share tables with the Search service"],
+          "answer": 0,
+          "explanation": "The Transactional Outbox guarantees atomic durability so events are never lost even if the service crashes right after committing."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which HTTP/API mechanism prevents duplicate orders when a mobile client retries a timed-out POST /orders call?",
+          "options": ["Disabling TLS", "Client-supplied Idempotency-Key backed by a unique constraint", "Randomizing the SKU ID", "Removing timeouts"],
+          "answer": 1,
+          "explanation": "Idempotency keys let the server safely recognize retried mutations and return the original result without executing twice."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/case-uber" class="btn btn-outline">← Previous: Case Study — Uber Microservices</a>
+  <a href="#/chapter/microservices/case-whatsapp-backend" class="btn btn-primary">Next: Case Study — WhatsApp Backend →</a>
+</div>

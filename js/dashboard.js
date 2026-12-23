@@ -4,7 +4,15 @@
 // ==========================================================================
 
 import { CURRICULUM, getAllChapters, getReadyChapters, findChapter } from './curriculum.js';
-import { getState, getLearningStreak, getLast7DaysData } from './progress.js';
+import {
+  getState,
+  getLearningStreak,
+  getLast7DaysData,
+  toggleCompleted,
+  getVisitTimestamp,
+  formatRelativeTime,
+  setDisplayName
+} from './progress.js';
 import { icon } from './icons.js';
 import { renderLoadBalancerSimulator, renderConsistentHashRing, renderRequestFlowAnimator } from './simulations.js';
 import {
@@ -27,84 +35,306 @@ import {
 import {
   getHldAnimEntries, renderHldEstimator, renderRateLimiterSim, renderCacheSim, renderArchBuilder
 } from './phase6-hld.js';
+import { getDistributedSimEntries } from './phase7-distributed.js';
+import { getPhase8SimEntries } from './phase8-scalability.js';
+import { getPhase9SimEntries } from './phase9-cases.js';
+
+// ==========================================================================
+// Phase Grouping Helper (Derived 100% Dynamically from CURRICULUM)
+// Maps the existing curriculum modules into the 6 implemented Learning Phases
+// without duplicating any lesson titles, IDs, or counts.
+// ==========================================================================
+const PHASE_META = [
+  {
+    phaseNum: 1,
+    title: 'System Design Fundamentals',
+    description: 'Core engineering vocabulary, scalability, availability, latency vs throughput, scaling strategies, communication models, CAP intro & SPOF.',
+    moduleIds: ['fundamentals']
+  },
+  {
+    phaseNum: 2,
+    title: 'OOP and SOLID Principles',
+    description: 'Object-oriented modeling in Java 17, UML relationships, coupling/cohesion, all 5 SOLID principles, synthesis & Payment Processing mini-project.',
+    moduleIds: ['oop', 'solid']
+  },
+  {
+    phaseNum: 3,
+    title: 'Low-Level Design (LLD)',
+    description: 'LLD fundamentals, all 7 UML diagram modules, interactive 15-step interview workspace & Java 17 case studies with live simulators.',
+    moduleIds: ['lld', 'uml', 'lld-cases']
+  },
+  {
+    phaseNum: 4,
+    title: 'Design Patterns',
+    description: 'All 23 Gang of Four patterns in Java 17, interactive Explorer, 16 comparisons, JDK/Spring mechanisms, refactoring exercises & 5 projects.',
+    moduleIds: ['design-patterns']
+  },
+  {
+    phaseNum: 5,
+    title: 'Database Design and Internals',
+    description: 'MySQL 8+/PostgreSQL SQL, 40+ SQL problems, normalization, ER diagrams, B+Trees, InnoDB internals, ACID, isolation, replication, sharding & NoSQL.',
+    moduleIds: ['database-design']
+  },
+  {
+    phaseNum: 6,
+    title: 'High-Level Design (HLD)',
+    description: 'Estimation calculator, load balancing, gateway, caching, CDN, Kafka/RabbitMQ, reliability, rate limiting, storage, search, WebSockets & 15 case studies.',
+    moduleIds: ['hld', 'case-studies']
+  },
+  {
+    phaseNum: 7,
+    title: 'Distributed Systems',
+    description: 'CAP/PACELC, replication, sharding, 5-node Raft, 2PC/Saga, locking, logical clocks, Kafka internals, resilience, multi-region, observability, 10 cases & 5 projects.',
+    moduleIds: ['distributed-systems']
+  },
+  {
+    phaseNum: 8,
+    title: 'Scalability & Microservices',
+    description: 'Scaling laws, Java 17/21+ concurrency, LB/traffic, DDD, API Gateway, DB-per-service, Docker, Kubernetes/HPA, CI/CD, security, observability, mesh, 10 cases & 5 projects.',
+    moduleIds: ['scalability', 'microservices']
+  },
+  {
+    phaseNum: 9,
+    title: 'Real-World Case Studies & Interviews',
+    description: '25-step methodology, estimation workshop, 15 full Parts A–L case studies, Architecture Builder, Interview Simulator, 10 Java 17 labs & 200+ Q&A bank.',
+    moduleIds: ['interview-preparation']
+  }
+];
+
+function buildPhaseStats(completedSet) {
+  return PHASE_META.map((meta) => {
+    const modules = CURRICULUM.filter((m) => meta.moduleIds.includes(m.id));
+    const chapters = [];
+    for (const mod of modules) {
+      for (const ch of mod.chapters) {
+        chapters.push({ ...ch, moduleId: mod.id, moduleTitle: mod.title, phaseNum: meta.phaseNum });
+      }
+    }
+    const readyChapters = chapters.filter((c) => c.status === 'ready');
+    const plannedCount = chapters.length - readyChapters.length;
+    const completedCount = readyChapters.filter((c) => completedSet.has(c.id)).length;
+    const totalReady = readyChapters.length;
+    const pct = totalReady > 0 ? Math.round((completedCount / totalReady) * 100) : 0;
+    const nextLesson = readyChapters.find((c) => !completedSet.has(c.id)) || readyChapters[0] || null;
+    const status = completedCount === totalReady && totalReady > 0
+      ? 'Completed'
+      : completedCount > 0
+        ? 'In Progress'
+        : 'Not Started';
+    return {
+      ...meta,
+      modules,
+      readyChapters,
+      totalReady,
+      plannedCount,
+      completedCount,
+      remainingCount: Math.max(0, totalReady - completedCount),
+      pct,
+      status,
+      nextLesson
+    };
+  });
+}
+
+function getGreeting(displayName) {
+  const hr = new Date().getHours();
+  const base = hr < 12 ? 'Good morning' : hr < 17 ? 'Good afternoon' : 'Good evening';
+  return displayName ? `${base}, ${escapeHtml(displayName)}` : `${base}, Architect`;
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[ch]));
+}
+
+function getDailyChallenges(readyList) {
+  const daySeed = Math.floor(Date.now() / 86400000);
+  const pickFrom = (predicate) => {
+    const pool = readyList.filter(predicate);
+    if (!pool.length) return null;
+    return pool[daySeed % pool.length];
+  };
+  return [
+    { label: 'System Design Case', pill: 'pill-cyan', item: pickFrom((c) => c.moduleId === 'case-studies') },
+    { label: 'SQL Problem Sheet', pill: 'pill-emerald', item: findChapter('database-design/sql-interview-40') },
+    { label: 'Design Pattern', pill: 'pill-purple', item: pickFrom((c) => c.moduleId === 'design-patterns' && !['design-patterns/intro', 'design-patterns/explorer', 'design-patterns/comparisons', 'design-patterns/java-spring-real-world', 'design-patterns/interview-exercises'].includes(c.id) && !c.id.includes('project-')) },
+    { label: 'LLD Case Study', pill: 'pill-amber', item: pickFrom((c) => c.moduleId === 'lld-cases') }
+  ].filter((d) => d.item && d.item.status === 'ready');
+}
 
 export function renderDashboard(container, navigate) {
   const state = getState();
   const ready = getReadyChapters();
   const all = getAllChapters();
-  const completedReady = ready.filter((c) => state.completedChapters.includes(c.id));
+  const completedSet = new Set(state.completedChapters);
+  const completedReady = ready.filter((c) => completedSet.has(c.id));
+  const remainingReady = Math.max(0, ready.length - completedReady.length);
   const pct = ready.length ? Math.round((completedReady.length / ready.length) * 100) : 0;
+
+  const phases = buildPhaseStats(completedSet);
+  const completedPhases = phases.filter((p) => p.status === 'Completed').length;
+  const inProgressPhases = phases.filter((p) => p.status === 'In Progress').length;
+
   const streak = getLearningStreak();
   const week = getLast7DaysData();
-  const lastChapter = state.lastVisited ? findChapter(state.lastVisited) : ready[0];
-  const recommended = ready.find((c) => !state.completedChapters.includes(c.id)) || ready[0];
-  const recentChapters = state.recentVisits.map(findChapter).filter(Boolean).slice(0, 4);
+
+  // Continue Learning target: most recently visited ready lesson, else first incomplete ready lesson
+  const lastVisitedObj = state.lastVisited ? findChapter(state.lastVisited) : null;
+  const hasStarted = Boolean(lastVisitedObj && lastVisitedObj.status === 'ready');
+  const continueChapter = hasStarted
+    ? lastVisitedObj
+    : (ready.find((c) => !completedSet.has(c.id)) || ready[0] || null);
+  const continuePhase = continueChapter
+    ? phases.find((p) => p.moduleIds.includes(continueChapter.moduleId))
+    : null;
+  const continueIsDone = continueChapter ? completedSet.has(continueChapter.id) : false;
+  const continueTs = continueChapter ? formatRelativeTime(getVisitTimestamp(continueChapter.id)) : '';
+
+  // Recently Studied (deduplicated, ready lessons only)
+  const seenRecent = new Set();
+  const recentChapters = [];
+  for (const id of state.recentVisits) {
+    if (seenRecent.has(id)) continue;
+    const ch = findChapter(id);
+    if (ch && ch.status === 'ready') {
+      seenRecent.add(id);
+      recentChapters.push(ch);
+    }
+    if (recentChapters.length >= 6) break;
+  }
+
+  // Recommended Next Lessons (strict Phase 1 → Phase 6 order, skipping completed unless all done)
+  const orderedReady = phases.flatMap((p) => p.readyChapters);
+  const incompleteOrdered = orderedReady.filter((c) => !completedSet.has(c.id));
+  const allComplete = orderedReady.length > 0 && incompleteOrdered.length === 0;
+  const recommendedList = (allComplete ? orderedReady : incompleteOrdered).slice(0, 5);
+
+  // Practice & Interview Resources (verified live chapters only)
+  const practiceResources = [
+    { title: 'LLD Practice & 15-Step Workspace', desc: 'Step-by-step design process + Parking Lot walkthrough.', route: 'chapter/lld/15-step-lld-process', tag: 'LLD' },
+    { title: 'Design Pattern Exercises', desc: '10-question quiz + 5 reveal-on-demand Java refactors.', route: 'chapter/design-patterns/interview-exercises', tag: 'Patterns' },
+    { title: '40+ SQL Interview Problems', desc: 'Window functions, Nth salary, dedup, retention & analytics.', route: 'chapter/database-design/sql-interview-40', tag: 'SQL' },
+    { title: '100+ Database Internals Q&As', desc: 'Indexing, B+Trees, InnoDB, MVCC, isolation, replication & sharding.', route: 'chapter/database-design/db-interview-100', tag: 'DB Internals' },
+    { title: 'HLD Flagship Case Studies', desc: 'WhatsApp, Instagram, YouTube, Uber & Ticket Booking architectures.', route: 'chapter/case-studies/whatsapp', tag: 'HLD Cases' },
+    { title: '100+ System Design Challenges', desc: 'Beginner to Advanced HLD questions with follow-up drills.', route: 'chapter/hld/hld-interview-100', tag: 'Interviews' }
+  ].filter((r) => {
+    const id = r.route.slice('chapter/'.length);
+    const ch = findChapter(id);
+    return ch && ch.status === 'ready';
+  });
+
+  // Quick Access Cards (verified live destinations)
+  const quickAccess = [
+    { title: 'LLD Case Studies', sub: `${phases[2].modules.find((m) => m.id === 'lld-cases')?.chapters.filter((c) => c.status === 'ready').length || 0} Java 17 Systems`, iconName: 'layers', route: 'chapter/lld-cases/parking-lot', accent: 'var(--accent-purple)' },
+    { title: 'Design Patterns', sub: 'Explore All 23 GoF Patterns', iconName: 'cpu', route: 'chapter/design-patterns/explorer', accent: 'var(--accent-cyan)' },
+    { title: 'SQL Practice Lab', sub: 'Interactive Query Simulator', iconName: 'zap', route: 'chapter/database-design/sql-lab', accent: 'var(--accent-emerald)' },
+    { title: 'Database Internals', sub: 'InnoDB, B+Trees & MVCC', iconName: 'barChart', route: 'chapter/database-design/storage-engine-innodb', accent: 'var(--accent-blue)' },
+    { title: 'HLD Concepts', sub: 'Architecture Playground', iconName: 'map', route: 'chapter/hld/architecture-playground', accent: 'var(--accent-amber)' },
+    { title: 'Architecture Cases', sub: '15 Real-World Systems', iconName: 'flame', route: 'chapter/case-studies/instagram', accent: 'var(--accent-rose)' }
+  ];
+
+  // Daily Learning Challenge (deterministic daily pick from real curriculum)
+  const dailyChallenges = getDailyChallenges(orderedReady);
+  const totalSimWidgets = 104;
 
   container.classList.add('wide-view');
   container.innerHTML = `
     <div class="animate-fade-in">
-      <!-- Hero Banner -->
+      <!-- 1. Welcome Hero -->
       <section class="hero-banner">
-        <div class="hero-eyebrow"><span class="status-dot-live"></span> Phase 2 Complete · 50 Authored Chapters · 82,000+ Words Offline</div>
-        <h1 class="hero-title">Master System Design from <span class="hero-gradient-text">Beginner to Principal Architect</span></h1>
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px;">
+          <div class="hero-eyebrow"><span class="status-dot-live"></span> ${phases.length} Learning Phases Live · ${ready.length} Authored Lessons Offline</div>
+          <button type="button" class="btn btn-ghost btn-sm" id="editNameBtn" title="Set your display name">${icon('note', 13)} ${state.displayName ? escapeHtml(state.displayName) : 'Set Name'}</button>
+        </div>
+        <h1 class="hero-title">${getGreeting(state.displayName)} — <span class="hero-gradient-text">System Design Academy</span></h1>
         <p class="hero-desc">
-          A complete interactive engineering textbook built with real architecture explanations, Java &amp; Spring Boot implementations, SQL/MongoDB schemas, animated request flows, and live simulators — not an empty roadmap.
+          Your interactive textbook from fundamentals and Java OOP/SOLID through LLD case studies, all 23 GoF Design Patterns, MySQL/InnoDB/NoSQL internals, and large-scale HLD architectures — all saved locally in your browser.
         </p>
         <div class="hero-actions">
-          <button type="button" class="btn btn-primary" data-route="chapter/${recommended.id}">
-            ${icon('book', 15)} Open Flagship Chapter: ${recommended.title} →
-          </button>
+          ${continueChapter ? `
+            <button type="button" class="btn btn-primary" data-route="chapter/${continueChapter.id}">
+              ${icon('play', 14)} ${hasStarted ? 'Continue Learning' : 'Start Learning'}: ${escapeHtml(continueChapter.title)} →
+            </button>
+          ` : ''}
           <button type="button" class="btn" data-route="simulations">
-            ${icon('cpu', 15)} Launch Simulations Lab
+            ${icon('cpu', 15)} Simulations Lab (${totalSimWidgets})
           </button>
           <button type="button" class="btn" data-route="roadmap">
-            ${icon('map', 15)} Full ${CURRICULUM.length}-Module Roadmap
+            ${icon('map', 15)} Full Roadmap
           </button>
         </div>
       </section>
 
-      <!-- Honest KPI Strip -->
-      <section class="grid-4" style="margin-bottom:24px;">
-        <div class="stat-card">
-          <div class="stat-label">Authored Chapters Ready</div>
-          <div class="stat-value" style="color:var(--accent-cyan);">${ready.length} <span style="font-size:0.9rem; color:var(--text-muted); font-weight:500;">/ ${all.length} planned</span></div>
-          <div class="stat-hint">Fundamentals, OOP, SOLID &amp; Load Balancing</div>
+      <!-- 2. Overall Learning Progress -->
+      <section class="card" style="margin-bottom:22px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+          <div>
+            <h2 style="margin:0; font-size:1.15rem;">Overall Learning Progress</h2>
+            <p style="margin:3px 0 0; font-size:0.82rem; color:var(--text-muted);">Calculated live from ${ready.length} authored lessons (${all.length - ready.length} additional topics queued in later roadmap phases).</p>
+          </div>
+          <span class="pill pill-cyan" style="font-family:var(--font-mono); font-size:0.82rem;">${pct}% Complete</span>
         </div>
-        <div class="stat-card">
-          <div class="stat-label">Your Completion</div>
-          <div class="stat-value">${pct}%</div>
-          <div class="progress-track" style="margin-top:4px;"><div class="progress-fill" style="width:${pct}%"></div></div>
+        <div class="progress-track" style="height:10px; margin-bottom:16px;" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}">
+          <div class="progress-fill" style="width:${pct}%"></div>
         </div>
-        <div class="stat-card">
-          <div class="stat-label">Study Streak</div>
-          <div class="stat-value">${streak} ${streak === 1 ? 'day' : 'days'}</div>
-          <div class="stat-hint">${icon('flame', 12)} Active days logged locally</div>
-        </div>
-        <div class="stat-card">
-          <div class="stat-label">Learning Time</div>
-          <div class="stat-value">${Math.floor((state.totalMinutes || 0) / 60)}h ${(state.totalMinutes || 0) % 60}m</div>
-          <div class="stat-hint">${state.bookmarks.length} bookmarks · ${Object.keys(state.notes || {}).length} notes</div>
+        <div class="dash-stats-row">
+          <div class="stat-card">
+            <div class="stat-label">Completed Lessons</div>
+            <div class="stat-value" style="color:var(--accent-emerald);">${completedReady.length} <span style="font-size:0.85rem; color:var(--text-muted); font-weight:500;">/ ${ready.length}</span></div>
+            <div class="stat-hint">${remainingReady} remaining to finish</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Phases Live</div>
+            <div class="stat-value">${phases.length}</div>
+            <div class="stat-hint">${completedPhases} completed · ${inProgressPhases} in progress</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Study Streak</div>
+            <div class="stat-value">${streak} ${streak === 1 ? 'day' : 'days'}</div>
+            <div class="stat-hint">${icon('flame', 12)} Active days logged</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">Study Time</div>
+            <div class="stat-value">${Math.floor((state.totalMinutes || 0) / 60)}h ${(state.totalMinutes || 0) % 60}m</div>
+            <div class="stat-hint">${state.bookmarks.length} bookmarks · ${Object.keys(state.notes || {}).length} notes</div>
+          </div>
         </div>
       </section>
 
-      <!-- Flagship Chapter Showcase -->
+      <!-- 3. Continue Learning + Weekly Activity Chart -->
       <section class="grid-2" style="margin-bottom:24px;">
-        <div class="card card-interactive" style="border-color:rgba(34,211,238,0.35); display:flex; flex-direction:column; gap:12px;">
+        <div class="card" style="border-color:rgba(34,211,238,0.35); display:flex; flex-direction:column; gap:12px;">
           <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-            <span class="pill pill-cyan">Featured Live Masterclass</span>
-            <span class="pill">${icon('clock', 12)} ${ready[0].readTime}</span>
+            <span class="pill pill-cyan">${hasStarted ? 'Continue Learning' : 'Start Your Journey'}</span>
+            <span class="pill ${continueIsDone ? 'pill-emerald' : hasStarted ? 'pill-amber' : ''}">
+              ${continueIsDone ? 'Completed ✓' : hasStarted ? 'In Progress' : 'Not Started'}
+            </span>
           </div>
-          <h2 style="margin:0; font-size:1.35rem;">${ready[0].title}</h2>
-          <p style="margin:0; color:var(--text-secondary); font-size:0.9rem; line-height:1.6;">
-            ${ready[0].summary}
-          </p>
-          <div style="display:flex; flex-wrap:wrap; gap:6px;">
-            ${ready[0].tags.map((t) => `<span class="pill">${t}</span>`).join('')}
-          </div>
-          <div style="margin-top:auto; padding-top:8px; display:flex; gap:10px; flex-wrap:wrap;">
-            <button type="button" class="btn btn-primary btn-sm" data-route="chapter/${ready[0].id}">Start Reading →</button>
-            <button type="button" class="btn btn-sm" data-route="simulations">Jump to Live Simulator</button>
-          </div>
+          ${continueChapter ? `
+            <div>
+              <div style="font-size:0.75rem; font-family:var(--font-mono); color:var(--text-muted); margin-bottom:4px;">
+                ${continuePhase ? `Phase ${continuePhase.phaseNum}: ${escapeHtml(continuePhase.title)} · ` : ''}${escapeHtml(continueChapter.moduleTitle)}
+              </div>
+              <h2 style="margin:0 0 6px; font-size:1.3rem;">${escapeHtml(continueChapter.title)}</h2>
+              <p style="margin:0; color:var(--text-secondary); font-size:0.875rem; line-height:1.58;">
+                ${escapeHtml(continueChapter.summary || 'Interactive textbook chapter with diagrams, examples, and knowledge check.')}
+              </p>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:10px; font-size:0.76rem; color:var(--text-muted); font-family:var(--font-mono);">
+              <span>${icon('clock', 12)} ${escapeHtml(continueChapter.readTime || '15 min')}</span>
+              <span>Level: ${escapeHtml(continueChapter.level || 'Core')}</span>
+              ${continueTs ? `<span>Last opened: ${escapeHtml(continueTs)}</span>` : ''}
+            </div>
+            <div style="margin-top:auto; padding-top:8px; display:flex; flex-wrap:wrap; gap:8px;">
+              <button type="button" class="btn btn-primary btn-sm" data-route="chapter/${continueChapter.id}">
+                ${hasStarted ? 'Resume Lesson →' : 'Start Learning →'}
+              </button>
+              <button type="button" class="btn btn-sm" data-toggle-done="${continueChapter.id}" style="${continueIsDone ? 'color:var(--accent-emerald); border-color:rgba(16,185,129,0.45);' : ''}">
+                ${icon('check', 13)} ${continueIsDone ? 'Completed' : 'Mark Complete'}
+              </button>
+            </div>
+          ` : '<p>No authored lessons found.</p>'}
         </div>
 
         <div class="card" style="display:flex; flex-direction:column; gap:10px;">
@@ -112,57 +342,191 @@ export function renderDashboard(container, navigate) {
             <h3 style="margin:0; font-size:1.05rem;">Weekly Learning Activity</h3>
             <span class="pill">Minutes</span>
           </div>
-          <div style="position:relative; flex:1; min-height:165px;" id="dashboardChartWrap">
+          <div style="position:relative; flex:1; min-height:175px;" id="dashboardChartWrap">
             <canvas id="weeklyChartCanvas" aria-label="Weekly study minutes chart"></canvas>
           </div>
         </div>
       </section>
 
-      <!-- Continue & Recently Visited -->
-      <section class="grid-2" style="margin-bottom:24px;">
+      <!-- 4. Curriculum Overview (All 6 Phases) -->
+      <section style="margin-bottom:26px;">
+        <div class="dash-section-head">
+          <div>
+            <h2 style="margin:0; font-size:1.3rem;">Curriculum Overview (Phases 1–6)</h2>
+            <p style="margin:3px 0 0; font-size:0.84rem; color:var(--text-muted);">Live lesson counts &amp; completion percentages calculated directly from the curriculum.</p>
+          </div>
+          <button type="button" class="btn btn-sm" data-route="roadmap">View Full Roadmap →</button>
+        </div>
+        <div class="grid-3">
+          ${phases.map((p) => `
+            <article class="card card-interactive dash-phase-card">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+                <span class="pill pill-purple">Phase ${p.phaseNum}</span>
+                <span class="pill ${p.status === 'Completed' ? 'pill-emerald' : p.status === 'In Progress' ? 'pill-amber' : ''}">${p.status}</span>
+              </div>
+              <h3 style="margin:8px 0 4px; font-size:1.06rem; color:var(--text-primary);">${escapeHtml(p.title)}</h3>
+              <p style="margin:0 0 12px; font-size:0.82rem; color:var(--text-secondary); line-height:1.52;">${escapeHtml(p.description)}</p>
+              <div style="margin-top:auto;">
+                <div style="display:flex; justify-content:space-between; font-family:var(--font-mono); font-size:0.74rem; color:var(--text-muted); margin-bottom:6px;">
+                  <span>${p.completedCount} / ${p.totalReady} completed${p.plannedCount ? ` (+${p.plannedCount} queued)` : ''}</span>
+                  <span style="color:var(--text-primary); font-weight:700;">${p.pct}%</span>
+                </div>
+                <div class="progress-track" style="margin-bottom:12px;">
+                  <div class="progress-fill" style="width:${p.pct}%"></div>
+                </div>
+                <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                  ${p.nextLesson ? `
+                    <button type="button" class="btn btn-primary btn-sm" data-route="chapter/${p.nextLesson.id}">
+                      ${p.status === 'Completed' ? 'Review →' : 'Continue →'}
+                    </button>
+                  ` : ''}
+                  <button type="button" class="btn btn-sm" data-route="roadmap~phase-${p.phaseNum}">Open Phase</button>
+                </div>
+              </div>
+            </article>
+          `).join('')}
+        </div>
+      </section>
+
+      <!-- 5. Recently Studied & Recommended Next Lessons -->
+      <section class="grid-2" style="margin-bottom:26px;">
         <div class="card">
-          <h3 style="margin:0 0 10px; font-size:1.02rem;">Continue Studying</h3>
-          ${lastChapter ? `
-            <div style="padding:14px; border-radius:10px; background:var(--bg-surface-2); border:1px solid var(--border-subtle); display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap;">
-              <div>
-                <div style="font-size:0.74rem; color:var(--accent-cyan); font-family:var(--font-mono); margin-bottom:2px;">${lastChapter.moduleFullTitle}</div>
-                <div style="font-weight:700; color:var(--text-primary);">${lastChapter.title}</div>
-              </div>
-              <button type="button" class="btn btn-sm btn-primary" data-route="chapter/${lastChapter.id}">Resume →</button>
-            </div>
-          ` : ''}
-          ${recentChapters.length > 0 ? `
-            <div style="margin-top:14px;">
-              <div style="font-size:0.74rem; font-weight:700; color:var(--text-muted); text-transform:uppercase; letter-spacing:0.05em; margin-bottom:8px;">Recently Visited</div>
-              <div style="display:flex; flex-direction:column; gap:6px;">
-                ${recentChapters.map((c) => `
-                  <button type="button" class="sidebar-nav-item" style="margin:0; background:var(--bg-surface-2);" data-route="chapter/${c.id}">
-                    ${icon('book', 14)} <span>${c.title}</span>
-                    <span class="nav-badge ${c.status === 'ready' ? 'ready' : ''}">${c.moduleTitle}</span>
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <h3 style="margin:0; font-size:1.05rem;">Recently Studied Lessons</h3>
+            <span class="pill">${recentChapters.length} recent</span>
+          </div>
+          ${recentChapters.length === 0 ? `
+            <p style="font-size:0.85rem; color:var(--text-muted); margin:0 0 12px;">No lessons opened yet. Opening a chapter tracks your history here without auto-marking it completed.</p>
+            ${continueChapter ? `<button type="button" class="btn btn-sm btn-primary" data-route="chapter/${continueChapter.id}">Open First Lesson →</button>` : ''}
+          ` : `
+            <div class="dash-list">
+              ${recentChapters.map((c) => {
+                const done = completedSet.has(c.id);
+                const ts = formatRelativeTime(getVisitTimestamp(c.id));
+                return `
+                  <button type="button" class="dash-list-item" data-route="chapter/${c.id}">
+                    <span class="chapter-status-dot ${done ? 'completed' : 'ready'}"></span>
+                    <span class="dash-list-main">
+                      <span class="dash-list-title">${escapeHtml(c.title)}</span>
+                      <span class="dash-list-meta">${escapeHtml(c.moduleTitle)}${ts ? ` · ${escapeHtml(ts)}` : ''}</span>
+                    </span>
+                    <span class="pill ${done ? 'pill-emerald' : ''}" style="font-size:0.64rem;">${done ? 'Done' : 'In Progress'}</span>
                   </button>
-                `).join('')}
-              </div>
+                `;
+              }).join('')}
             </div>
-          ` : ''}
+          `}
         </div>
 
         <div class="card">
-          <h3 style="margin:0 0 10px; font-size:1.02rem;">Build Strategy &amp; Next Phases</h3>
-          <p style="font-size:0.85rem; color:var(--text-secondary); margin:0 0 12px;">Every phase is authored to textbook depth before advancing — zero placeholder pages marked complete:</p>
-          <ul style="margin:0; padding-left:18px; font-size:0.835rem; color:var(--text-secondary); line-height:1.7;">
-            <li><strong style="color:var(--accent-emerald);">Phase 1 (Done):</strong> Shell, navigation, search, quiz/flashcard engine, simulator framework + flagship <em>Load Balancing</em> chapter.</li>
-            <li><strong style="color:var(--accent-emerald);">Phase 2 (Done):</strong> 25 Fundamentals, 17 OOP (Java), 5 SOLID principles, Synthesis chapter + complete 24-file Java <em>Payment Processing Mini-Project</em>.</li>
-            <li><strong>Phase 3 (Next):</strong> LLD methodology &amp; UML, 12 LLD Java case studies &amp; 22 GoF Design Patterns.</li>
-            <li><strong>Phase 4–5:</strong> Database Design, remaining HLD, Distributed Systems, Scalability &amp; Microservices.</li>
-            <li><strong>Phase 6–7:</strong> WhatsApp, Uber, Instagram, Netflix, Amazon + Mock Interview Workspace.</li>
-          </ul>
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <h3 style="margin:0; font-size:1.05rem;">${allComplete ? 'Recommended Revision' : 'Recommended Next Lessons'}</h3>
+            <span class="pill pill-cyan">Phase Order</span>
+          </div>
+          <div class="dash-list">
+            ${recommendedList.map((c) => {
+              const done = completedSet.has(c.id);
+              return `
+                <div class="dash-list-item" style="cursor:default;">
+                  <button type="button" style="flex:1; min-width:0; display:flex; align-items:center; gap:9px; background:transparent; border:none; padding:0; text-align:left;" data-route="chapter/${c.id}">
+                    <span class="chapter-status-dot ${done ? 'completed' : 'ready'}"></span>
+                    <span class="dash-list-main">
+                      <span class="dash-list-title">${escapeHtml(c.title)}</span>
+                      <span class="dash-list-meta">Phase ${c.phaseNum} · ${escapeHtml(c.moduleTitle)} · ${escapeHtml(c.readTime || '15 min')}</span>
+                    </span>
+                  </button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-toggle-done="${c.id}" title="${done ? 'Mark incomplete' : 'Mark complete'}" style="padding:3px 7px; font-size:0.7rem; ${done ? 'color:var(--accent-emerald);' : ''}">
+                    ${done ? '✓' : 'Done'}
+                  </button>
+                </div>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      </section>
+
+      <!-- 6. Quick Access Grid -->
+      <section style="margin-bottom:26px;">
+        <h2 style="margin:0 0 12px; font-size:1.2rem;">Quick Access</h2>
+        <div class="grid-3">
+          ${quickAccess.map((q) => `
+            <button type="button" class="card card-interactive dash-quick-card" data-route="${q.route}">
+              <span class="dash-quick-icon" style="color:${q.accent};">${icon(q.iconName, 18)}</span>
+              <span style="text-align:left;">
+                <span style="display:block; font-weight:700; font-size:0.93rem; color:var(--text-primary);">${escapeHtml(q.title)}</span>
+                <span style="display:block; font-size:0.78rem; color:var(--text-muted);">${escapeHtml(q.sub)}</span>
+              </span>
+              <span style="margin-left:auto; color:var(--text-muted);">→</span>
+            </button>
+          `).join('')}
+        </div>
+      </section>
+
+      <!-- 7. Practice & Interview Prep + Daily Learning Challenge -->
+      <section class="grid-2" style="margin-bottom:12px;">
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <h3 style="margin:0; font-size:1.05rem;">Practice &amp; Interview Preparation</h3>
+            <span class="pill pill-emerald">${practiceResources.length} Live</span>
+          </div>
+          <div class="dash-list">
+            ${practiceResources.map((r) => `
+              <button type="button" class="dash-list-item" data-route="${r.route}">
+                <span class="pill" style="font-size:0.64rem; flex-shrink:0;">${escapeHtml(r.tag)}</span>
+                <span class="dash-list-main">
+                  <span class="dash-list-title">${escapeHtml(r.title)}</span>
+                  <span class="dash-list-meta">${escapeHtml(r.desc)}</span>
+                </span>
+                <span style="color:var(--text-muted);">→</span>
+              </button>
+            `).join('')}
+          </div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+            <h3 style="margin:0; font-size:1.05rem;">Daily Learning Challenge</h3>
+            <span class="pill pill-amber">${new Date().toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>
+          </div>
+          <p style="font-size:0.8rem; color:var(--text-muted); margin:0 0 12px;">Rotated daily from actual chapters, SQL sheets, and case studies in your curriculum.</p>
+          <div class="dash-list">
+            ${dailyChallenges.map((d) => `
+              <button type="button" class="dash-list-item" data-route="chapter/${d.item.id}">
+                <span class="pill ${d.pill}" style="font-size:0.64rem; flex-shrink:0;">${escapeHtml(d.label)}</span>
+                <span class="dash-list-main">
+                  <span class="dash-list-title">${escapeHtml(d.item.title)}</span>
+                  <span class="dash-list-meta">${escapeHtml(d.item.moduleTitle)} · ${escapeHtml(d.item.readTime || '20 min')}</span>
+                </span>
+                <span style="color:var(--text-muted);">→</span>
+              </button>
+            `).join('')}
+          </div>
         </div>
       </section>
     </div>
   `;
 
+  // Bind navigation routes
   container.querySelectorAll('[data-route]').forEach((el) => {
     el.addEventListener('click', () => navigate(el.dataset.route));
+  });
+
+  // Bind live Mark Complete toggles (updates localStorage & re-renders immediately!)
+  container.querySelectorAll('[data-toggle-done]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      toggleCompleted(btn.dataset.toggleDone);
+      renderDashboard(container, navigate);
+    });
+  });
+
+  // Editable local display name
+  container.querySelector('#editNameBtn')?.addEventListener('click', () => {
+    const next = prompt('Enter your display name for the dashboard greeting (saved locally):', state.displayName || '');
+    if (next !== null) {
+      setDisplayName(next);
+      renderDashboard(container, navigate);
+    }
   });
 
   renderWeeklyChart(container.querySelector('#dashboardChartWrap'), week);
@@ -216,7 +580,7 @@ function renderWeeklyChart(wrap, week) {
   `;
 }
 
-export function renderRoadmap(container, navigate) {
+export function renderRoadmap(container, navigate, anchor = null) {
   container.classList.add('wide-view');
   container.innerHTML = `
     <div class="animate-fade-in">
@@ -232,7 +596,7 @@ export function renderRoadmap(container, navigate) {
       ${CURRICULUM.map((mod) => {
         const readyCount = mod.chapters.filter((c) => c.status === 'ready').length;
         return `
-          <div class="roadmap-phase-card">
+          <div class="roadmap-phase-card" id="phase-${mod.buildPhase}-${mod.id}" data-build-phase="${mod.buildPhase}">
             <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
               <div>
                 <div style="display:flex; align-items:center; gap:8px; margin-bottom:4px;">
@@ -261,6 +625,15 @@ export function renderRoadmap(container, navigate) {
   container.querySelectorAll('[data-route]').forEach((el) => {
     el.addEventListener('click', () => navigate(el.dataset.route));
   });
+
+  if (anchor) {
+    setTimeout(() => {
+      const target = anchor.startsWith('phase-')
+        ? container.querySelector(`[data-build-phase="${anchor.replace('phase-', '')}"]`)
+        : document.getElementById(anchor);
+      target?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 60);
+  }
 }
 
 export function renderSimulationsHub(container, navigate) {
@@ -270,10 +643,10 @@ export function renderSimulationsHub(container, navigate) {
       <div class="chapter-header">
         <div class="chapter-meta-row">
           <span class="pill pill-cyan">${icon('cpu', 12)} Interactive Visual Mode</span>
-          <span class="pill pill-emerald">3 Live Labs in Phase 1</span>
+          <span class="pill pill-emerald">131 Interactive Labs &amp; Animations Live</span>
         </div>
         <h1 class="chapter-title">Visual Simulations Lab</h1>
-        <p class="chapter-lead">Experiment directly with architectural parameters — add servers, kill nodes, change routing algorithms, inspect virtual node hash rings, and step through packet lifecycles. Additional labs (CAP, Caching, Rate Limiting, Raft, WhatsApp WS, Uber Geo-Match) plug straight into this engine in Phases 4–6.</p>
+        <p class="chapter-lead">Experiment directly with load balancing, Phase 2 OOP/SOLID animations, Phase 3 LLD &amp; UML simulators, all 21 GoF Design Pattern animations, Phase 5 SQL &amp; DB internals labs, and Phase 6 HLD Architecture Playground &amp; Capacity Estimator.</p>
         <div class="chapter-toolbar">
           <span style="font-size:0.82rem; color:var(--text-muted);">Companion reading: <strong>Load Balancing Masterclass</strong></span>
           <button type="button" class="btn btn-sm btn-primary" data-route="chapter/hld/load-balancing">Read Full Explanation →</button>
@@ -368,6 +741,39 @@ export function renderSimulationsHub(container, navigate) {
         </div>
         <div id="hubP6SimStage"></div>
       </section>
+
+      <section class="card" style="margin-top:26px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+          <div>
+            <h2 style="margin:0; font-size:1.2rem;">Phase 7 Distributed Systems Simulators (11 Interactive Labs)</h2>
+            <p style="margin:4px 0 0; font-size:0.84rem; color:var(--text-muted);">CAP Theorem, Replication/Split-Brain, Quorum W+R&gt;N, 5-Node Raft, 2PC vs Saga, Vector Clocks, Kafka, Fault Lab, Fencing Locks, Multi-Region &amp; Mock Interview Mode.</p>
+          </div>
+          <select id="p7SimPicker" class="sim-select" style="width:auto; min-width:300px;"></select>
+        </div>
+        <div id="hubP7SimStage"></div>
+      </section>
+
+      <section class="card" style="margin-top:26px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+          <div>
+            <h2 style="margin:0; font-size:1.2rem;">Phase 8 Scalability &amp; Microservices Simulators (14 Interactive Labs)</h2>
+            <p style="margin:4px 0 0; font-size:0.84rem; color:var(--text-muted);">Scaling laws, Statelessness, Weighted LB, Gateway/Discovery, Sync vs Async, DB-per-Service, Cache Strategies, Broker/DLQ, Docker, K8s HPA, Canary/Blue-Green, Service Mesh, Observability &amp; Mock Interview.</p>
+          </div>
+          <select id="p8SimPicker" class="sim-select" style="width:auto; min-width:300px;"></select>
+        </div>
+        <div id="hubP8SimStage"></div>
+      </section>
+
+      <section class="card" style="margin-top:26px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+          <div>
+            <h2 style="margin:0; font-size:1.2rem;">Phase 9 Case Study Simulators, Builder &amp; Interview Simulator (13 Labs)</h2>
+            <p style="margin:4px 0 0; font-size:0.84rem; color:var(--text-muted);">Capacity Estimator, Architecture Builder, 12-Step Interview Simulator &amp; 10 real-world flow simulators (WhatsApp, Uber, Instagram, YouTube, Amazon, Payments, Tickets, Notifications, Search, Logging).</p>
+          </div>
+          <select id="p9SimPicker" class="sim-select" style="width:auto; min-width:300px;"></select>
+        </div>
+        <div id="hubP9SimStage"></div>
+      </section>
     </div>
   `;
 
@@ -445,6 +851,42 @@ export function renderSimulationsHub(container, navigate) {
     picker6.addEventListener('change', (e) => {
       const item = p6Entries[Number(e.target.value)];
       if (item) item.fn(stage6);
+    });
+  }
+
+  const p7Entries = getDistributedSimEntries();
+  const stage7 = container.querySelector('#hubP7SimStage');
+  const picker7 = container.querySelector('#p7SimPicker');
+  if (picker7 && stage7 && p7Entries.length) {
+    picker7.innerHTML = p7Entries.map((e, i) => `<option value="${i}">${e.title}</option>`).join('');
+    p7Entries[0].fn(stage7);
+    picker7.addEventListener('change', (e) => {
+      const item = p7Entries[Number(e.target.value)];
+      if (item) item.fn(stage7);
+    });
+  }
+
+  const p8Entries = getPhase8SimEntries();
+  const stage8 = container.querySelector('#hubP8SimStage');
+  const picker8 = container.querySelector('#p8SimPicker');
+  if (picker8 && stage8 && p8Entries.length) {
+    picker8.innerHTML = p8Entries.map((e, i) => `<option value="${i}">${e.title}</option>`).join('');
+    p8Entries[0].fn(stage8);
+    picker8.addEventListener('change', (e) => {
+      const item = p8Entries[Number(e.target.value)];
+      if (item) item.fn(stage8);
+    });
+  }
+
+  const p9Entries = getPhase9SimEntries();
+  const stage9 = container.querySelector('#hubP9SimStage');
+  const picker9 = container.querySelector('#p9SimPicker');
+  if (picker9 && stage9 && p9Entries.length) {
+    picker9.innerHTML = p9Entries.map((e, i) => `<option value="${i}">${e.title}</option>`).join('');
+    p9Entries[0].fn(stage9);
+    picker9.addEventListener('change', (e) => {
+      const item = p9Entries[Number(e.target.value)];
+      if (item) item.fn(stage9);
     });
   }
 

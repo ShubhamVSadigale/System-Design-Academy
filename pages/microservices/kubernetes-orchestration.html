@@ -1,0 +1,577 @@
+<!-- Phase 8 Module 11: Kubernetes & Container Orchestration (All 33 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M11: Kubernetes &amp; Orchestration — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Kubernetes:</strong> Declarative desired-state reconciliation across clusters — automated scheduling, self-healing, rolling updates, service discovery, secrets, and autoscaling beyond single-host Docker Compose.</li>
+      <li><strong>Control Plane:</strong> <code>kube-apiserver</code> (single gateway), <code>etcd</code> (strongly consistent cluster state), <code>kube-scheduler</code> (bin-packs Pods to nodes), <code>kube-controller-manager</code> (reconciliation loops).</li>
+      <li><strong>Worker Nodes:</strong> <code>kubelet</code> (node agent running Pods), <code>kube-proxy</code> (ClusterIP/iptables/IPVS routing), Container Runtime (<code>containerd</code> / CRI-O).</li>
+      <li><strong>Workloads:</strong> <strong>Deployment</strong> (stateless, manages ReplicaSets), <strong>StatefulSet</strong> (stable DNS/ordinal identity + dedicated PVCs), <strong>DaemonSet</strong> (one Pod per node for agents/logs), <strong>Job/CronJob</strong> (run-to-completion &amp; scheduled batch).</li>
+      <li><strong>Networking:</strong> <code>ClusterIP</code> (internal virtual IP), <code>NodePort</code> (static port 30000–32767), <code>LoadBalancer</code> (cloud LB), <strong>Ingress</strong> (L7 HTTP/HTTPS routing + TLS termination).</li>
+      <li><strong>Probes &amp; Autoscaling:</strong> <strong>Startup</strong> (slow boot shield) → <strong>Readiness</strong> (traffic gate) &amp; <strong>Liveness</strong> (restart trigger). <strong>HPA</strong> scales Pod replicas; <strong>Cluster Autoscaler</strong> adds/removes VM nodes.</li>
+      <li><strong>Always Set Requests &amp; Limits:</strong> Scheduler uses <code>requests</code>; kernel enforces CPU throttling &amp; OOMKill using <code>limits</code>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 11, you will be able to:</p>
+  <ul>
+    <li>Explain why production microservices move from <a href="#/chapter/microservices/docker-containerization">Docker Compose</a> to <strong>Kubernetes</strong> and trace every component of the <strong>Control Plane</strong> and <strong>Worker Nodes</strong>.</li>
+    <li>Choose the right workload controller (<strong>Deployment, StatefulSet, DaemonSet, Job, CronJob</strong>) and Service type (<strong>ClusterIP, NodePort, LoadBalancer, Ingress</strong>).</li>
+    <li>Configure <strong>ConfigMaps, Secrets, Namespaces, PV/PVC, probes, resource requests/limits, HPA, and Cluster Autoscaler</strong> safely for JVM / Spring Boot services.</li>
+    <li>Author production-ready Kubernetes <strong>YAML manifests</strong> (Deployment, Service, Ingress, HPA) with rolling updates, zero-downtime rollbacks, and RBAC/NetworkPolicy security fundamentals.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="interactive-k8s-sim"><span class="level-tag level-1">Interactive Lab</span> Live Kubernetes Cluster &amp; Autoscaling Simulator</h2>
+<p>Explore how Kubernetes schedules Pods, responds to sudden traffic spikes via <strong>Horizontal Pod Autoscaler (HPA)</strong>, handles node crashes with self-healing reconciliation, and performs zero-downtime rolling updates.</p>
+
+<div data-widget="p8-k8s-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-4: WHY K8S & ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="k8s-architecture"><span class="level-tag level-1">Topics 1–4</span> Why Kubernetes, Architecture, Control Plane &amp; Worker Nodes</h2>
+
+<h3>1. Why Kubernetes?</h3>
+<p>Running three containers on one laptop with Docker Compose is effortless. Running 120 Spring Boot microservices across 40 cloud VMs brings hard operational problems: <em>Which machine has spare RAM? What restarts a crashed JVM at 3 AM? How do you roll out v2 without dropping checkout requests? How do Pods discover each other as IPs change every minute?</em></p>
+<p><strong>Kubernetes (K8s)</strong> solves these with a <strong>declarative reconciliation loop</strong>. Instead of running imperative SSH scripts ("start 3 containers on server A"), you submit YAML declaring your <em>desired state</em> ("keep 5 healthy replicas of <code>order-service:2.4</code> running"). Kubernetes continuously compares <em>actual state</em> against <em>desired state</em> and repairs any drift automatically.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🚢 Real-World Analogy — The Harbor Master &amp; Cargo Ships</div>
+  <p>Think of Docker containers as standardized shipping containers and <strong>Kubernetes as the automated Harbor Master</strong>. You hand the Harbor Master a manifest: <em>"Keep 6 refrigerated containers of Order Service powered on, accessible at dock <code>orders.internal</code>, and add 4 more if the queue doubles."</em> The Harbor Master picks which cargo ships (Worker Nodes) have deck space and power (CPU/RAM), replaces any damaged container automatically, and routes trucks (Ingress/Service) strictly to healthy docks—without you ever touching an individual crane.</p>
+</div>
+
+<h3>2. High-Level Kubernetes Architecture</h3>
+<p>A Kubernetes cluster consists of two logical planes: the <strong>Control Plane</strong> (the brain that stores state, makes scheduling decisions, and drives reconciliation loops) and one or more <strong>Worker Nodes</strong> (the compute machines—VMs or bare-metal servers—that execute your application Pods). In managed clouds like EKS, GKE, and AKS, the cloud provider operates the Control Plane for high availability across three availability zones.</p>
+
+<!-- INLINE SVG: KUBERNETES ARCHITECTURE -->
+<div class="card" style="margin:20px 0; padding:16px; overflow-x:auto;">
+  <svg viewBox="0 0 860 360" width="100%" style="max-width:860px; display:block; margin:0 auto;" role="img" aria-label="Kubernetes Control Plane and Worker Node Architecture">
+    <defs>
+      <marker id="k8s-arrow" markerWidth="10" markerHeight="10" refX="8" refY="3" orient="auto">
+        <path d="M0,0 L0,6 L9,3 z" fill="var(--accent-primary, #6366f1)"/>
+      </marker>
+    </defs>
+    <!-- Control Plane Box -->
+    <rect x="20" y="20" width="380" height="320" rx="12" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-primary, #6366f1)" stroke-width="2"/>
+    <text x="40" y="48" font-size="14" font-weight="700" fill="var(--accent-primary, #6366f1)">Control Plane (Cluster Brain)</text>
+
+    <rect x="44" y="72" width="156" height="64" rx="8" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)" stroke-width="1.5"/>
+    <text x="122" y="99" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">kube-apiserver</text>
+    <text x="122" y="118" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">REST / AuthN / Admission</text>
+
+    <rect x="220" y="72" width="156" height="64" rx="8" fill="var(--bg-card, #0f172a)" stroke="var(--accent-warning, #f59e0b)" stroke-width="1.5"/>
+    <text x="298" y="99" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">etcd</text>
+    <text x="298" y="118" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">Raft Key-Value Store (CP)</text>
+
+    <rect x="44" y="164" width="156" height="64" rx="8" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)" stroke-width="1.5"/>
+    <text x="122" y="191" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">kube-scheduler</text>
+    <text x="122" y="210" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">Filters &amp; Scores Nodes</text>
+
+    <rect x="220" y="164" width="156" height="64" rx="8" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)" stroke-width="1.5"/>
+    <text x="298" y="191" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">controller-manager</text>
+    <text x="298" y="210" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">Reconciliation Loops</text>
+
+    <rect x="44" y="254" width="332" height="58" rx="8" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)" stroke-width="1.5" stroke-dasharray="5,4"/>
+    <text x="210" y="279" text-anchor="middle" font-size="12" font-weight="700" fill="var(--text-primary, #f8fafc)">cloud-controller-manager + CoreDNS</text>
+    <text x="210" y="297" text-anchor="middle" font-size="10" fill="var(--text-secondary, #94a3b8)">Cloud LBs, Volumes, Nodes &amp; Internal DNS</text>
+
+    <!-- Worker Node 1 -->
+    <rect x="460" y="20" width="380" height="150" rx="12" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-success, #10b981)" stroke-width="2"/>
+    <text x="480" y="46" font-size="13" font-weight="700" fill="var(--accent-success, #10b981)">Worker Node 1 (App Compute)</text>
+
+    <rect x="480" y="60" width="106" height="44" rx="6" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)"/>
+    <text x="533" y="80" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text-primary, #f8fafc)">kubelet</text>
+    <text x="533" y="95" text-anchor="middle" font-size="9" fill="var(--text-secondary, #94a3b8)">Pod lifecycle</text>
+
+    <rect x="598" y="60" width="106" height="44" rx="6" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)"/>
+    <text x="651" y="80" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text-primary, #f8fafc)">kube-proxy</text>
+    <text x="651" y="95" text-anchor="middle" font-size="9" fill="var(--text-secondary, #94a3b8)">iptables / IPVS</text>
+
+    <rect x="716" y="60" width="106" height="44" rx="6" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)"/>
+    <text x="769" y="80" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text-primary, #f8fafc)">containerd</text>
+    <text x="769" y="95" text-anchor="middle" font-size="9" fill="var(--text-secondary, #94a3b8)">OCI runtime</text>
+
+    <rect x="480" y="114" width="160" height="40" rx="6" fill="rgba(99,102,241,0.18)" stroke="var(--accent-primary, #6366f1)"/>
+    <text x="560" y="138" text-anchor="middle" font-size="11" font-weight="600" fill="var(--text-primary, #f8fafc)">Pod: order-svc-a</text>
+
+    <rect x="662" y="114" width="160" height="40" rx="6" fill="rgba(99,102,241,0.18)" stroke="var(--accent-primary, #6366f1)"/>
+    <text x="742" y="138" text-anchor="middle" font-size="11" font-weight="600" fill="var(--text-primary, #f8fafc)">Pod: payment-svc-a</text>
+
+    <!-- Worker Node 2 -->
+    <rect x="460" y="190" width="380" height="150" rx="12" fill="var(--bg-elevated, #1e293b)" stroke="var(--accent-success, #10b981)" stroke-width="2"/>
+    <text x="480" y="216" font-size="13" font-weight="700" fill="var(--accent-success, #10b981)">Worker Node 2 (App Compute)</text>
+
+    <rect x="480" y="230" width="106" height="44" rx="6" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)"/>
+    <text x="533" y="250" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text-primary, #f8fafc)">kubelet</text>
+    <text x="533" y="265" text-anchor="middle" font-size="9" fill="var(--text-secondary, #94a3b8)">Pod lifecycle</text>
+
+    <rect x="598" y="230" width="106" height="44" rx="6" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)"/>
+    <text x="651" y="250" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text-primary, #f8fafc)">kube-proxy</text>
+    <text x="651" y="265" text-anchor="middle" font-size="9" fill="var(--text-secondary, #94a3b8)">iptables / IPVS</text>
+
+    <rect x="716" y="230" width="106" height="44" rx="6" fill="var(--bg-card, #0f172a)" stroke="var(--border-color, #334155)"/>
+    <text x="769" y="250" text-anchor="middle" font-size="11" font-weight="700" fill="var(--text-primary, #f8fafc)">containerd</text>
+    <text x="769" y="265" text-anchor="middle" font-size="9" fill="var(--text-secondary, #94a3b8)">OCI runtime</text>
+
+    <rect x="480" y="284" width="160" height="40" rx="6" fill="rgba(99,102,241,0.18)" stroke="var(--accent-primary, #6366f1)"/>
+    <text x="560" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="var(--text-primary, #f8fafc)">Pod: order-svc-b</text>
+
+    <rect x="662" y="284" width="160" height="40" rx="6" fill="rgba(16,185,129,0.18)" stroke="var(--accent-success, #10b981)"/>
+    <text x="742" y="308" text-anchor="middle" font-size="11" font-weight="600" fill="var(--text-primary, #f8fafc)">Pod: daemonset-log</text>
+
+    <!-- Arrows -->
+    <line x1="200" y1="104" x2="218" y2="104" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#k8s-arrow)"/>
+    <line x1="122" y1="164" x2="122" y2="138" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#k8s-arrow)"/>
+    <line x1="298" y1="164" x2="180" y2="138" stroke="var(--accent-primary, #6366f1)" stroke-width="1.5" marker-end="url(#k8s-arrow)"/>
+    <line x1="400" y1="90" x2="458" y2="90" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#k8s-arrow)"/>
+    <line x1="400" y1="120" x2="458" y2="245" stroke="var(--accent-primary, #6366f1)" stroke-width="2" marker-end="url(#k8s-arrow)"/>
+    <text x="429" y="80" text-anchor="middle" font-size="9" fill="var(--text-secondary, #94a3b8)">watch API</text>
+  </svg>
+</div>
+
+<h3>3. Control Plane Components</h3>
+<ul>
+  <li><strong><code>kube-apiserver</code>:</strong> The stateless front door to the cluster. Every <code>kubectl</code> command, CI pipeline, and internal component speaks HTTPS/REST exclusively to the API server, which enforces authentication, RBAC authorization, and admission controllers (mutating/validating webhooks).</li>
+  <li><strong><code>etcd</code>:</strong> A distributed, strongly consistent (Raft-backed, CP) key-value database storing the entire cluster state—every Deployment, Secret, Service, and Lease. Only <code>kube-apiserver</code> talks directly to <code>etcd</code>.</li>
+  <li><strong><code>kube-scheduler</code>:</strong> Watches for unscheduled Pods (<code>nodeName: ""</code>), filters eligible nodes (sufficient CPU/RAM requests, taints/tolerations, affinity rules), scores the remaining nodes, and assigns the best node.</li>
+  <li><strong><code>kube-controller-manager</code>:</strong> Runs independent reconciliation loops (Deployment controller, ReplicaSet controller, Node controller, Job controller) that continuously push actual state toward desired state.</li>
+</ul>
+
+<h3>4. Worker Node Components</h3>
+<ul>
+  <li><strong><code>kubelet</code>:</strong> The primary node agent. Watches the API server for Pods scheduled to its node, instructs the container runtime to pull images and start containers, executes health probes, mounts volumes, and reports status back.</li>
+  <li><strong><code>kube-proxy</code>:</strong> Programs network forwarding rules (<code>iptables</code>, <code>IPVS</code>, or eBPF via Cilium) on each node so traffic sent to a virtual <code>ClusterIP</code> load-balances cleanly across healthy backend Pods.</li>
+  <li><strong>Container Runtime:</strong> Implements the Container Runtime Interface (CRI)—typically <code>containerd</code> or <code>CRI-O</code>—to pull OCI images, isolate cgroups/namespaces, and run container processes.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 5-7 & 15-17: CORE WORKLOADS -->
+<!-- ====================================================================== -->
+<h2 id="k8s-workloads"><span class="level-tag level-1">Topics 5–7, 15–17</span> Pods, Deployments, ReplicaSets, StatefulSets, DaemonSets &amp; Jobs</h2>
+
+<h3>5. Pods</h3>
+<p>A <strong>Pod</strong> is the smallest deployable unit in Kubernetes—not a bare container. A Pod wraps one or more tightly coupled containers that share a <strong>network namespace</strong> (same IP address, communicate over <code>localhost</code>) and optional <strong>shared storage volumes</strong>. Most microservices run one container per Pod, adding a <em>sidecar</em> container (e.g., Envoy proxy, OpenTelemetry collector, or Vault agent) when cross-cutting functionality belongs alongside the app.</p>
+
+<h3>6. ReplicaSets &amp; 7. Deployments</h3>
+<p>A <strong>ReplicaSet</strong> guarantees that a specified number of identical Pod replicas matching a label selector are running at any moment. In practice, you almost never create a ReplicaSet directly—you create a <strong>Deployment</strong>. A Deployment manages ReplicaSets declaratively, enabling zero-downtime rolling updates (creating a new ReplicaSet v2 while gradually scaling down ReplicaSet v1), revision history, and instant rollbacks.</p>
+
+<h3>15. StatefulSets</h3>
+<p>Stateless microservices use Deployments where any Pod can replace any other. Stateful workloads (Kafka brokers, ZooKeeper, PostgreSQL replicas, Redis Sentinel) require <strong>StatefulSets</strong>, which provide: (a) deterministic ordinal names (<code>kafka-0</code>, <code>kafka-1</code>, <code>kafka-2</code>), (b) stable headless DNS records, (c) ordered startup/shutdown, and (d) dedicated <code>PersistentVolumeClaim</code>s that stay pinned to each ordinal identity across restarts.</p>
+
+<h3>16. DaemonSets</h3>
+<p>A <strong>DaemonSet</strong> guarantees that a copy of a specific Pod runs on <em>every</em> Worker Node (or every node matching a selector). Whenever a new node joins the cluster, the DaemonSet automatically schedules the Pod onto it. Common uses: log shippers (Fluent Bit), node metrics exporters (Prometheus Node Exporter), and CNI networking agents (Calico, Cilium).</p>
+
+<h3>17. Jobs &amp; CronJobs</h3>
+<p><strong>Jobs</strong> run finite, run-to-completion tasks (Flyway DB migrations, bulk CSV imports, report generation) and retry failed Pods up to <code>backoffLimit</code> until <code>completions</code> succeed. <strong>CronJobs</strong> wrap Jobs on a Unix cron schedule (e.g., <code>0 2 * * *</code> for nightly billing reconciliation).</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Workload Kind</th>
+        <th>Identity &amp; Storage</th>
+        <th>Scheduling Pattern</th>
+        <th>Best Microservice Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Deployment</strong></td>
+        <td>Ephemeral names; stateless</td>
+        <td>N interchangeable replicas</td>
+        <td>Spring Boot REST/gRPC APIs, workers</td>
+      </tr>
+      <tr>
+        <td><strong>StatefulSet</strong></td>
+        <td>Sticky ordinals (<code>-0</code>, <code>-1</code>) &amp; PVCs</td>
+        <td>Ordered deploy &amp; scale</td>
+        <td>Kafka, Elasticsearch, primary/replica DBs</td>
+      </tr>
+      <tr>
+        <td><strong>DaemonSet</strong></td>
+        <td>Node-bound</td>
+        <td>1 Pod per Worker Node</td>
+        <td>Fluent Bit, Node Exporter, CNI, Cilium</td>
+      </tr>
+      <tr>
+        <td><strong>Job / CronJob</strong></td>
+        <td>Ephemeral; exits 0 on success</td>
+        <td>Once or cron schedule</td>
+        <td>DB migrations, invoice batch, cleanup</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 8-10, 26-27: SERVICES, INGRESS, NETWORKING & DISCOVERY -->
+<!-- ====================================================================== -->
+<h2 id="k8s-networking"><span class="level-tag level-2">Topics 8–10, 26–27</span> Services, Ingress, Networking &amp; Service Discovery</h2>
+
+<h3>8. Services &amp; 9. ClusterIP, NodePort, LoadBalancer</h3>
+<p>Pods are mortal: when a Pod restarts, it receives a brand-new IP address. A <strong>Service</strong> places a stable virtual IP and DNS name in front of a dynamic set of Pods matched by a label selector:</p>
+<ul>
+  <li><strong><code>ClusterIP</code> (default):</strong> Internal-only virtual IP reachable strictly from inside the cluster. Ideal for backend microservices like <code>payment-service</code> or <code>inventory-service</code>.</li>
+  <li><strong><code>NodePort</code>:</strong> Exposes the Service on a static port (<code>30000–32767</code>) across every Worker Node's IP. Useful for dev/bare-metal clusters or behind an external hardware LB.</li>
+  <li><strong><code>LoadBalancer</code>:</strong> Provisions a cloud provider L4/L7 load balancer (AWS NLB/ELB, GCP LB) with a public IP forwarding traffic to the underlying NodePorts. Avoid creating one per microservice (costly); use one in front of an Ingress controller instead.</li>
+</ul>
+
+<h3>10. Ingress</h3>
+<p>An <strong>Ingress</strong> manages external HTTP/HTTPS (L7) routing into cluster Services using hostnames, URL paths, and TLS termination. Instead of 20 expensive LoadBalancers, a single Ingress controller (NGINX Ingress, AWS Load Balancer Controller, Traefik, or the newer <strong>Gateway API</strong>) routes <code>api.example.com/orders</code> → <code>order-service:8080</code> and <code>api.example.com/users</code> → <code>user-service:8080</code>.</p>
+
+<h3>26. Kubernetes Networking Model</h3>
+<p>Kubernetes enforces a flat pod-to-pod network model implemented by CNI plugins (Calico, Cilium, VPC CNI): every Pod gets its own unique routable IP address; any Pod can reach any other Pod directly without NAT (unless blocked by a <code>NetworkPolicy</code>); and agents on a node can communicate with all Pods on that node.</p>
+
+<h3>27. Service Discovery</h3>
+<p>Internal DNS is powered by <strong>CoreDNS</strong>. Every Service automatically receives a DNS record formatted as <code>&lt;service-name&gt;.&lt;namespace&gt;.svc.cluster.local</code>. Within the same namespace, a Spring Boot service simply calls <code>http://inventory-service:8080/api/stock</code>—no external Eureka server required! (See also <a href="#/chapter/microservices/api-gateway-discovery">Module 6: API Gateway &amp; Service Discovery</a>.)</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 11-14, 28: CONFIG, SECRETS, NAMESPACES & STORAGE -->
+<!-- ====================================================================== -->
+<h2 id="k8s-config-storage"><span class="level-tag level-2">Topics 11–14, 28</span> ConfigMaps, Secrets, Namespaces &amp; Persistent Storage</h2>
+
+<h3>11. ConfigMaps &amp; 12. Secrets</h3>
+<p><strong>ConfigMaps</strong> decouple non-sensitive configuration (Spring profiles, Kafka bootstrap URLs, feature flags, <code>application.yml</code> overrides) from container images so the exact same artifact promotes from staging to production. <strong>Secrets</strong> store sensitive data (database passwords, API keys, TLS certificates). Important caveat: by default, Kubernetes Secrets are only <strong>Base64-encoded</strong>, not encrypted! Always enable <em>encryption at rest in etcd</em> and integrate external vaults (AWS Secrets Manager, HashiCorp Vault, External Secrets Operator)—covered deeply in <a href="#/chapter/microservices/microservices-security">Module 13</a>.</p>
+
+<h3>13. Namespaces</h3>
+<p><strong>Namespaces</strong> logically partition a physical cluster into isolated virtual environments (e.g., <code>payments-prod</code>, <code>payments-staging</code>, <code>monitoring</code>, <code>kube-system</code>). Namespaces scope Service names, RBAC permissions, <code>ResourceQuota</code>s (caps on CPU/RAM/Pod count), and <code>LimitRange</code> defaults. They are soft isolation boundaries; pair them with <code>NetworkPolicy</code> for true traffic isolation.</p>
+
+<h3>14. PV / PVC &amp; 28. Storage Architecture</h3>
+<p>Container filesystems are ephemeral—data disappears when a container restarts. Kubernetes decouples storage consumption from infrastructure using three abstractions:</p>
+<ul>
+  <li><strong><code>StorageClass</code>:</strong> Defines cloud storage tiers (e.g., <code>gp3-encrypted</code> SSD, IOPS, reclaim policy) for dynamic provisioning via CSI drivers.</li>
+  <li><strong><code>PersistentVolume (PV)</code>:</strong> The actual piece of network-attached storage (AWS EBS, GCP PD, NFS) provisioned in the cluster.</li>
+  <li><strong><code>PersistentVolumeClaim (PVC)</code>:</strong> A Pod's request for storage size and access mode (<code>ReadWriteOnce</code> for single-node DBs, <code>ReadWriteMany</code> for shared file mounts).</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 18-24: PROBES, AUTOSCALING, RESOURCES & ROLLOUTS -->
+<!-- ====================================================================== -->
+<h2 id="k8s-operations"><span class="level-tag level-2">Topics 18–24</span> Health Probes, Autoscaling, Resource Limits &amp; Zero-Downtime Rollouts</h2>
+
+<h3>18. Liveness, Readiness &amp; Startup Probes</h3>
+<p>Spring Boot Actuator exposes dedicated health endpoints (<code>/actuator/health/liveness</code> and <code>/actuator/health/readiness</code>). Mixing them up causes outages!</p>
+<ul>
+  <li><strong>Startup Probe:</strong> Shields slow-starting JVM apps during boot. While running, liveness and readiness probes are paused—preventing Kubernetes from killing a warming Spring Boot container prematurely.</li>
+  <li><strong>Readiness Probe:</strong> Answers <em>"Can this Pod accept traffic right now?"</em> If it fails (e.g., DB pool exhausted or cache warming), Kubernetes removes the Pod IP from Service endpoints <strong>without restarting it</strong>.</li>
+  <li><strong>Liveness Probe:</strong> Answers <em>"Is the process deadlocked or fatally broken?"</em> If it fails repeatedly, <code>kubelet</code> kills and restarts the container. <strong>Never</strong> tie liveness to an external DB—if the DB blips, restarting every app Pod turns a blip into a thundering-herd outage!</li>
+</ul>
+
+<h3>19. Horizontal Pod Autoscaler (HPA) &amp; 20. Cluster Autoscaler</h3>
+<p><strong>HPA</strong> adjusts a Deployment's <code>replicas</code> every 15 seconds based on observed CPU, memory, or custom metrics (e.g., Kafka consumer lag via KEDA):</p>
+<p style="font-family:var(--font-mono, monospace); background:var(--bg-elevated, #1e293b); padding:10px 14px; border-radius:8px;">
+  desiredReplicas = ceil(currentReplicas &times; (currentMetricValue / desiredMetricValue))
+</p>
+<p>When HPA requests more Pods than existing Worker Nodes can fit, Pods enter the <code>Pending</code> state. The <strong>Cluster Autoscaler</strong> (or <strong>Karpenter</strong>) watches for unschedulable Pending Pods and provisions new cloud VM nodes automatically—and drains/terminates underutilized nodes during quiet hours to control cost.</p>
+
+<h3>21. Resource Requests &amp; Limits</h3>
+<p>Always set both <code>requests</code> and <code>limits</code> on production Pods:</p>
+<ul>
+  <li><strong><code>requests</code> (Scheduling Guarantee):</strong> Minimum CPU/RAM the scheduler reserves on a node for the Pod. HPA CPU percentages are calculated against <code>requests.cpu</code>!</li>
+  <li><strong><code>limits</code> (Hard Ceiling):</strong> If a container exceeds <code>limits.memory</code>, the Linux kernel immediately <strong>OOMKills</strong> it (exit code <code>137</code>). If it exceeds <code>limits.cpu</code>, Linux CFS throttles its CPU cycles (causing tail-latency spikes). For JVMs, configure <code>-XX:MaxRAMPercentage=75.0</code> so the heap stays safely inside the container memory limit with headroom for metaspace, threads, and off-heap buffers.</li>
+</ul>
+
+<h3>22. Rolling Updates &amp; 23. Rollbacks</h3>
+<p>During a <strong>Rolling Update</strong>, Kubernetes creates new v2 Pods and waits until their Readiness Probes pass before terminating old v1 Pods. Two fields control blast radius and speed: <code>maxSurge</code> (extra Pods allowed above desired count, e.g., <code>25%</code> or <code>1</code>) and <code>maxUnavailable</code> (how many Pods may be down, set to <code>0</code> for strict zero-downtime capacity). If a rollout breaks in production, roll back instantly:</p>
+<pre class="code-block"><code>kubectl rollout status deployment/order-service -n ecommerce-prod
+kubectl rollout history deployment/order-service -n ecommerce-prod
+kubectl rollout undo deployment/order-service -n ecommerce-prod --to-revision=4</code></pre>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 29-33: SECURITY & SPRING BOOT YAML MANIFESTS -->
+<!-- ====================================================================== -->
+<h2 id="k8s-security-yaml"><span class="level-tag level-3">Topics 29–33</span> Security Fundamentals &amp; Deploying Spring Boot on Kubernetes</h2>
+
+<h3>29. Kubernetes Security Fundamentals</h3>
+<ul>
+  <li><strong>RBAC (Role-Based Access Control):</strong> Bind least-privilege <code>Role</code> / <code>ClusterRole</code> objects to dedicated <code>ServiceAccount</code>s per microservice—disable automounting API tokens unless the Pod actually queries the K8s API.</li>
+  <li><strong>Pod Security Standards:</strong> Run as non-root (<code>runAsNonRoot: true</code>, <code>runAsUser: 1001</code>), drop all Linux capabilities (<code>drop: ["ALL"]</code>), disable privilege escalation, and prefer read-only root filesystems.</li>
+  <li><strong>NetworkPolicies:</strong> Default-deny ingress/egress inside sensitive namespaces, explicitly allowing only required paths (e.g., <code>api-gateway</code> → <code>order-service:8080</code> → <code>postgres:5432</code>).</li>
+  <li><strong>Image &amp; Supply Chain Hygiene:</strong> Pin immutable image digests (not <code>:latest</code>), scan with Trivy/Grype in CI, and sign images with Cosign.</li>
+</ul>
+
+<h3>30–33. Complete Annotated Spring Boot Manifests (Deployment, Service, Ingress &amp; HPA)</h3>
+<p>Below is a production-grade Kubernetes manifest bundle deploying a Java 17 Spring Boot <code>order-service</code> with non-root security context, graceful shutdown (<code>terminationGracePeriodSeconds: 30</code>), startup/readiness/liveness probes, ConfigMap/Secret injection, ClusterIP Service, TLS Ingress, and HPA.</p>
+
+<pre class="code-block"><code>apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-service
+  namespace: ecommerce-prod
+  labels:
+    app: order-service
+    tier: backend
+spec:
+  replicas: 3
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1            # Spin up 1 new Pod before killing an old one
+      maxUnavailable: 0      # Guarantee full baseline capacity during deploy
+  selector:
+    matchLabels:
+      app: order-service
+  template:
+    metadata:
+      labels:
+        app: order-service
+        version: "2.4.1"
+    spec:
+      terminationGracePeriodSeconds: 30
+      serviceAccountName: order-service-sa
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        fsGroup: 1001
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: order-service
+      containers:
+        - name: order-service
+          image: ghcr.io/acme/order-service:2.4.1@sha256:9f86d081884c7d659a2feaa0c55ad015
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: JAVA_TOOL_OPTIONS
+              value: "-XX:MaxRAMPercentage=75.0 -XX:+UseG1GC -XX:+ExitOnOutOfMemoryError"
+            - name: SPRING_PROFILES_ACTIVE
+              valueFrom:
+                configMapKeyRef:
+                  name: order-service-config
+                  key: spring.profile
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: order-service-secrets
+                  key: db-password
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "768Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          startupProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            failureThreshold: 12     # Allows up to 60s JVM startup
+            periodSeconds: 5
+          readinessProbe:
+            httpGet:
+              path: /actuator/health/readiness
+              port: http
+            periodSeconds: 10
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /actuator/health/liveness
+              port: http
+            periodSeconds: 15
+            failureThreshold: 3
+          lifecycle:
+            preStop:
+              exec:
+                # Give kube-proxy / Ingress time to drain in-flight requests
+                command: ["sh", "-c", "sleep 5"]
+          volumeMounts:
+            - name: tmp-dir
+              mountPath: /tmp
+      volumes:
+        - name: tmp-dir
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-service
+  namespace: ecommerce-prod
+spec:
+  type: ClusterIP
+  selector:
+    app: order-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ecommerce-ingress
+  namespace: ecommerce-prod
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "30"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: ["api.ecommerce.example.com"]
+      secretName: api-tls-cert
+  rules:
+    - host: api.ecommerce.example.com
+      http:
+        paths:
+          - path: /api/v1/orders
+            pathType: Prefix
+            backend:
+              service:
+                name: order-service
+                port:
+                  number: 8080
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: order-service-hpa
+  namespace: ecommerce-prod
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: order-service
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 65
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300  # Avoid thrashing during brief dips</code></pre>
+
+<p><strong>Next Steps:</strong> See how CI/CD pipelines build, test, scan, and roll out these manifests automatically in <a href="#/chapter/microservices/cicd-deployment-strategies">Module 12: CI/CD &amp; Deployment Strategies</a>, and lock down inter-service traffic in <a href="#/chapter/microservices/microservices-security">Module 13: Microservices Security</a>.</p>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="k8s-interview-qas"><span class="level-tag level-3">Interview Check</span> Kubernetes &amp; Orchestration Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">What happens if you connect a Spring Boot liveness probe to PostgreSQL and the database briefly blips?</button>
+    <div class="accordion-content">
+      <p>Every Pod's liveness probe fails simultaneously, causing Kubernetes to kill and restart all replicas of your microservice. When the database recovers, dozens of JVMs boot at once and slam the database with fresh connection pools (a thundering herd). Database connectivity belongs strictly in the <strong>readiness probe</strong> (which stops routing traffic without restarting Pods), never in the liveness probe.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why do Pods get OOMKilled (Exit Code 137) even when the Java heap (-Xmx) is smaller than the container memory limit?</button>
+    <div class="accordion-content">
+      <p>The JVM uses substantial non-heap memory: Metaspace, thread stacks (~1 MB per thread), Direct ByteBuffers (Netty/Kafka), GC metadata, and JIT code cache. If a container limit is <code>1Gi</code> and <code>-Xmx</code> is <code>900m</code>, non-heap usage pushes RSS past <code>1Gi</code> and Linux OOMKills the process. Use <code>-XX:MaxRAMPercentage=75.0</code> (or 70%) to reserve headroom for off-heap memory.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How does a Kubernetes Deployment differ from a StatefulSet?</button>
+    <div class="accordion-content">
+      <p>A <strong>Deployment</strong> treats Pods as interchangeable cattle with random suffixes and shared/ephemeral storage—ideal for stateless APIs. A <strong>StatefulSet</strong> provides stable ordinal identities (<code>broker-0</code>, <code>broker-1</code>), stable per-Pod DNS records, ordered creation/termination, and sticky <code>PersistentVolumeClaim</code>s that reattach to the exact same Pod identity after restarts—essential for databases and Kafka.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why is a <code>preStop: sleep 5</code> hook recommended for zero-downtime Spring Boot rolling updates?</button>
+    <div class="accordion-content">
+      <p>Pod endpoint removal from <code>kube-proxy</code>/Ingress and <code>SIGTERM</code> delivery happen <strong>asynchronously in parallel</strong>. Without a brief <code>preStop</code> sleep, Spring Boot can start closing its Tomcat server before every node's load balancer finishes removing the Pod IP, causing transient <code>502 Bad Gateway</code> errors. Sleeping 5 seconds lets traffic drain completely before graceful shutdown begins.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">What is the difference between Horizontal Pod Autoscaler (HPA) and Cluster Autoscaler?</button>
+    <div class="accordion-content">
+      <p><strong>HPA</strong> scales the <em>number of Pods</em> inside a Deployment based on CPU, memory, or custom metrics. <strong>Cluster Autoscaler</strong> (or Karpenter) scales the <em>number of Worker Nodes (VMs)</em> in the cluster when Pods stay <code>Pending</code> due to insufficient node capacity, and removes underutilized nodes when load drops.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="k8s-quiz"><span class="level-tag level-1">Self-Check</span> Module 11 Quiz</h2>
+
+<div data-quiz-id="p8-k8s-quiz">
+  <script type="application/json">
+  {
+    "title": "Kubernetes & Container Orchestration Assessment",
+    "questions": [
+      {
+        "question": "Which Control Plane component is the ONLY one that communicates directly with etcd?",
+        "options": [
+          "kube-scheduler",
+          "kubelet",
+          "kube-apiserver",
+          "kube-proxy"
+        ],
+        "correct": 2,
+        "explanation": "All cluster components and clients talk exclusively to kube-apiserver, which validates requests, enforces RBAC, and persists state to etcd."
+      },
+      {
+        "question": "Which Kubernetes workload ensures exactly one log-collector Pod runs on every Worker Node, including newly added nodes?",
+        "options": [
+          "Deployment",
+          "StatefulSet",
+          "DaemonSet",
+          "CronJob"
+        ],
+        "correct": 2,
+        "explanation": "A DaemonSet schedules one replica of a Pod on every matching node automatically—ideal for logging, monitoring, and CNI agents."
+      },
+      {
+        "question": "A newly deployed Spring Boot Pod takes 45 seconds to initialize. What probe prevents Kubernetes from prematurely killing it during boot?",
+        "options": [
+          "Readiness probe",
+          "Startup probe",
+          "NetworkPolicy probe",
+          "ClusterIP probe"
+        ],
+        "correct": 1,
+        "explanation": "A startup probe disables liveness and readiness checks until the application successfully completes initialization, shielding slow-booting JVMs."
+      },
+      {
+        "question": "Which Service type should you use for an internal payment-service that should ONLY be reachable by other Pods inside the cluster?",
+        "options": [
+          "NodePort",
+          "LoadBalancer",
+          "ClusterIP",
+          "ExternalName"
+        ],
+        "correct": 2,
+        "explanation": "ClusterIP exposes the Service on an internal-only virtual IP resolved via CoreDNS, keeping internal services off the public internet."
+      },
+      {
+        "question": "In a RollingUpdate strategy, which setting guarantees that full baseline Pod capacity remains available throughout the deployment?",
+        "options": [
+          "maxUnavailable: 0",
+          "maxSurge: 0",
+          "revisionHistoryLimit: 0",
+          "terminationGracePeriodSeconds: 0"
+        ],
+        "correct": 0,
+        "explanation": "Setting maxUnavailable: 0 ensures Kubernetes never terminates an existing healthy Pod until a replacement Pod passes its readiness probe."
+      }
+    ]
+  }
+  </script>
+</div>

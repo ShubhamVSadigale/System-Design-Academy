@@ -15,7 +15,10 @@ const { CURRICULUM, getAllChapters, getReadyChapters } = await import(
 const diagramsSrc = fs.readFileSync(path.join(ROOT, 'js/diagrams.js'), 'utf8')
   + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase4-patterns.js'), 'utf8')
   + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase5-database.js'), 'utf8')
-  + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase6-hld.js'), 'utf8');
+  + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase6-hld.js'), 'utf8')
+  + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase7-distributed.js'), 'utf8')
+  + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase8-scalability.js'), 'utf8')
+  + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase9-cases.js'), 'utf8');
 const allIds = new Set(getAllChapters().map((c) => c.id));
 const ready = getReadyChapters();
 
@@ -129,7 +132,26 @@ for (const ch of ready) {
     'database-design/db-case-studies-1',
     'database-design/db-case-studies-2',
     'hld/architecture-playground',
-    'hld/hld-interview-100'
+    'hld/hld-interview-100',
+    'distributed-systems/ds-overview',
+    'distributed-systems/ds-interview-100',
+    'distributed-systems/project-distributed-order',
+    'distributed-systems/project-distributed-cache',
+    'distributed-systems/project-distributed-rate-limiter',
+    'distributed-systems/project-distributed-notification',
+    'distributed-systems/project-distributed-lock',
+    'scalability/phase8-overview',
+    'scalability/project-url-shortener',
+    'scalability/project-notification-platform',
+    'scalability/project-multitenant-saas',
+    'scalability/project-production-microservice',
+    'microservices/project-ecommerce-platform',
+    'microservices/p8-interview-120',
+    'interview-preparation/phase9-overview',
+    'interview-preparation/architecture-builder',
+    'interview-preparation/interview-simulator',
+    'interview-preparation/java-implementation-labs',
+    'interview-preparation/question-bank-200'
   ]).has(ch.id);
 
   if (wordCount < 450) issues.push(`LOW WORD COUNT (${wordCount}) in ${ch.id}`);

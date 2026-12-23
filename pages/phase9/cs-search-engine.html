@@ -1,0 +1,429 @@
+<!-- Phase 9 · Case Study 13: Distributed Search Engine (Parts A–L) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">🔎 Distributed Search Engine — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Data Structure:</strong> Sharded <strong>inverted index</strong> (<code>term → sorted posting list of doc_id, tf, positions</code>) stored in immutable LSM-like Lucene segments.</li>
+      <li><strong>Two-Phase Write Path:</strong> Kafka ingest → tokenize/normalize/stem → append to in-memory buffer → periodic refresh builds immutable segment → background merge/compaction.</li>
+      <li><strong>Scatter-Gather Read Path:</strong> Coordinator fans query out to all shards in parallel → each shard computes top-K BM25 scores → coordinator merges global top-K (two-phase fetch skips heavy stored fields until winners are chosen).</li>
+      <li><strong>Ranking Evolution:</strong> Lexical BM25 recall + hybrid vector/semantic embedding reranking + lightweight ML LTR features for freshness/CTR.</li>
+      <li><strong>Hot Queries &amp; Scale:</strong> Cache normalized query results in Redis/edge; shard by <code>doc_id</code> hash for even writes or by tenant/tier for bounded fan-out.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <p>After completing this case study, you will be able to:</p>
+  <ul>
+    <li>Explain document ingestion, text analysis (tokenization, lowercasing, stop-words, stemming), and immutable inverted index segments.</li>
+    <li>Design a distributed <strong>scatter-gather query coordinator</strong> with partial-failure tolerance and two-phase fetch.</li>
+    <li>Apply <strong>BM25 ranking</strong> in Java 17 and articulate why pure lexical search is augmented with vector/LTR reranking.</li>
+    <li>Size shards, memory buffers, replication factors, and segment merge budgets for billion-document corpora.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📚 Real-World Analogy — A Library's Multi-Volume Back-of-Book Index</div>
+  <p>Instead of reading every page of 10 million books to find "idempotency" (<strong>full table scan</strong>), you open the index at the back (<strong>inverted index</strong>) that immediately lists exact book numbers and page positions. When the library grows huge, you split the books into 50 wings (<strong>shards</strong>). A head librarian asks all 50 wing librarians for their top 10 matches simultaneously (<strong>scatter</strong>) and merges the winning list onto one desk (<strong>gather</strong>).</p>
+</div>
+
+<!-- PART A -->
+<h2 id="part-a">A. Problem Understanding</h2>
+<p>Design a distributed full-text <strong>Search Engine</strong> (like Elasticsearch/OpenSearch or an e-commerce/product search platform) capable of indexing millions of document updates per hour while serving sub-150ms typo-tolerant, ranked search queries with faceted filtering and pagination.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Document Indexing:</strong> Create, update (upsert), and delete structured documents (title, body, tags, price, updated_at).</li>
+      <li><strong>Full-Text Search:</strong> Multi-term keyword matching, phrase search, prefix autocomplete, and fuzzy typo tolerance.</li>
+      <li><strong>Filtering &amp; Facets:</strong> Exact-match filters (category, in-stock, price range) and facet aggregation counts.</li>
+      <li><strong>Relevance Ranking:</strong> Score results via BM25 + field boosts (title &gt; body) + recency/popularity signals.</li>
+      <li><strong>Near Real-Time (NRT):</strong> Newly ingested documents become searchable within 1–5 seconds.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Read Latency:</strong> Query p95 &lt; 100ms, p99 &lt; 250ms across 1B documents.</li>
+      <li><strong>Availability:</strong> 99.95% read availability with graceful partial results if one shard is slow.</li>
+      <li><strong>Write Throughput:</strong> 10,000+ doc updates/sec sustained with burst buffering via Kafka.</li>
+      <li><strong>Consistency:</strong> Eventual NRT consistency (reads lag writes by ~1–5s); strong durability in source-of-truth DB + Kafka.</li>
+      <li><strong>Cost Efficiency:</strong> Compress posting lists (delta + variable-byte/FOR encoding) and keep hot index segments in OS page cache.</li>
+    </ul>
+  </div>
+</div>
+
+<p><strong>Scope &amp; Assumptions:</strong> Focuses on indexing pipeline, inverted index storage, distributed scatter-gather search, BM25 ranking, caching, and operations. A massive adversarial web-crawler with anti-bot politeness scheduling is noted as an upstream producer but out of core storage scope.</p>
+
+<!-- PART B -->
+<h2 id="part-b">B. Capacity Estimation</h2>
+<p>Target: <strong>1 billion documents</strong>, average raw doc size <strong>2 KB</strong> (after text + metadata), <strong>50,000 search QPS</strong> peak (10,000 avg), <strong>10,000 doc writes/sec</strong>:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Formula</th><th>Estimate</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Raw Corpus Size</td><td><code>10^9 docs × 2 KB</code></td><td>~2 TB raw text</td></tr>
+      <tr><td>Inverted Index Size (~0.6× raw)</td><td>Compressed posting lists + term dict + doc values</td><td>~1.2 TB primary index</td></tr>
+      <tr><td>Total Disk (RF=2, +30% merge headroom)</td><td><code>(2 TB + 1.2 TB) × 2 × 1.3</code></td><td>~8.3 TB SSD total</td></tr>
+      <tr><td>Shard Count (~40 GB/shard target)</td><td><code>ceil(1,200 GB / 40 GB)</code></td><td>30 primary shards (60 with RF=2)</td></tr>
+      <tr><td>Shard QPS (RF=2 → 60 copies)</td><td><code>50,000 query QPS / 2 replicas</code></td><td>~25,000 scatter fan-outs / node pair</td></tr>
+      <tr><td>Avg / Peak Read Bandwidth</td><td><code>50,000 × 15 KB JSON × 8 / 1,024</code></td><td>~5.8 Gbps peak egress</td></tr>
+      <tr><td>Write Buffer Ingestion</td><td><code>10,000 docs/s × 2 KB</code></td><td>~20 MB/s sustained into Kafka</td></tr>
+      <tr><td>Query Cache (Top 15% hot queries)</td><td><code>5M unique hot keys × 8 KB</code></td><td>~40 GB Redis RAM</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p><strong>Sizing Rule of Thumb:</strong> Keep individual shards between <strong>20 GB and 50 GB</strong> so segment merges finish quickly, shard recovery over the network takes minutes instead of hours, and OS page cache can keep the hot posting lists resident in RAM.</p>
+
+<!-- PART C -->
+<h2 id="part-c">C. API Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Endpoint</th><th>Method</th><th>Purpose &amp; Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/v1/indexes/{index}/docs/{doc_id}</code></td><td><code>PUT / DELETE</code></td><td>Idempotent upsert/delete using monotonic <code>_version</code> to prevent stale overwrites.</td></tr>
+      <tr><td><code>/v1/indexes/{index}/docs/_bulk</code></td><td><code>POST</code></td><td>Batched ingestion (e.g., 500–1,000 docs) for high-throughput indexing pipelines.</td></tr>
+      <tr><td><code>/v1/indexes/{index}/_search</code></td><td><code>POST</code></td><td>Structured search with <code>query</code>, <code>filters</code>, <code>facets</code>, <code>size</code>, and cursor <code>search_after</code>.</td></tr>
+      <tr><td><code>/v1/indexes/{index}/_suggest</code></td><td><code>GET</code></td><td>Low-latency prefix autocomplete backed by in-memory FST (Finite State Transducer).</td></tr>
+      <tr><td><code>/v1/indexes/{index}/_health</code></td><td><code>GET</code></td><td>Shard allocation, lag, green/yellow/red cluster status for SRE monitoring.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="code-block">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">JSON</span><span>POST /v1/indexes/products/_search — Request &amp; Response</span></div></div>
+  <pre><code>{
+  "query": "wireless noise cancelling headphones",
+  "filters": { "category": "electronics", "in_stock": true, "price_max": 350 },
+  "facets": ["brand", "rating_bucket"],
+  "size": 20,
+  "search_after": [12.84, "doc_448291"],
+  "timeout_ms": 120
+}
+
+// HTTP 200 OK
+{
+  "took_ms": 42,
+  "partial_results": false,
+  "shards": { "total": 30, "successful": 30, "failed": 0 },
+  "hits": [
+    { "doc_id": "doc_902114", "score": 14.31, "title": "AeroQuiet ANC Headphones" }
+  ],
+  "facets": { "brand": { "Sony": 184, "Bose": 129 } }
+}</code></pre>
+</div>
+
+<!-- PART D -->
+<h2 id="part-d">D. Database &amp; Storage Design</h2>
+<p>A search engine is a <strong>secondary index</strong>, not your primary system of record. Durable documents live in PostgreSQL/DynamoDB, while CDC (Debezium) streams mutations through Kafka into immutable Lucene-style segments:</p>
+
+<div class="code-block">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Text</span><span>On-Disk Segment Layout (Immutable LSM-Style Inverted Index)</span></div></div>
+  <pre><code>/data/shard_07/segments/
+  _seg_0042.tim   # Term dictionary (sorted terms + FST index kept in RAM)
+  _seg_0042.doc   # Posting lists: delta-encoded doc_ids + term frequency (tf)
+  _seg_0042.pos   # Term positions for phrase queries ("noise cancelling")
+  _seg_0042.dvd   # Columnar doc values (price, rating, updated_at) for fast filters/sorts
+  _seg_0042.del   # Live-docs bitset (soft deletes; reclaimed during background merge)
+  _seg_0042.fdt   # Compressed stored fields returned ONLY in Phase 2 fetch
+  _segments_N     # Atomic commit point listing active immutable segments</code></pre>
+</div>
+
+<p><strong>Why Immutable Segments?</strong> Concurrent readers never take locks on postings lists; updates write a tombstone bit in <code>.del</code> and append the new doc version to the next segment; OS page cache stays warm because segment files never mutate in place.</p>
+
+<!-- PART E -->
+<h2 id="part-e">E. High-Level Design</h2>
+<p>Writes enter asynchronously via Kafka and hit sharded Indexer nodes that build immutable segments replicated to follower shards. Reads hit a stateless <strong>Query Coordinator</strong> that checks Redis query cache, scatters requests in parallel to one replica per shard, merges top-K hits, and fetches stored fields only for winning IDs.</p>
+
+<div class="diagram-container" style="background:var(--bg-surface-2); border:1px solid var(--border-default); border-radius:12px; padding:16px; overflow-x:auto; margin:18px 0;">
+  <svg viewBox="0 0 920 310" width="100%" role="img" aria-label="Distributed Search Engine Architecture" style="max-width:920px; display:block; margin:0 auto; font-family:inherit;">
+    <defs>
+      <marker id="s-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+    <!-- Write Path Top -->
+    <text x="20" y="24" fill="var(--accent-amber)" font-size="11" font-weight="700">WRITE / INDEXING PATH (NRT 1–5s)</text>
+    <rect x="20" y="36" width="142" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="91" y="61" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Primary DB + CDC</text>
+    <text x="91" y="78" text-anchor="middle" fill="var(--text-muted)" font-size="10">Postgres / Debezium</text>
+
+    <rect x="208" y="36" width="146" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="281" y="61" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Kafka Doc Stream</text>
+    <text x="281" y="78" text-anchor="middle" fill="var(--text-muted)" font-size="10">Partitioned by doc_id</text>
+
+    <rect x="400" y="36" width="176" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="488" y="61" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Analyzer &amp; Tokenizer</text>
+    <text x="488" y="78" text-anchor="middle" fill="var(--text-muted)" font-size="10">Lowercase · Stem · N-gram</text>
+
+    <rect x="626" y="36" width="268" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+    <text x="760" y="61" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Index Shard Builders (Primary)</text>
+    <text x="760" y="78" text-anchor="middle" fill="var(--text-muted)" font-size="10">RAM Buffer → Immutable Segments + Merge</text>
+
+    <!-- Read Path Bottom -->
+    <text x="20" y="144" fill="var(--accent-cyan)" font-size="11" font-weight="700">READ / QUERY PATH (SCATTER-GATHER &lt;100ms p95)</text>
+    <rect x="20" y="160" width="132" height="64" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="86" y="187" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Client / UI</text>
+    <text x="86" y="205" text-anchor="middle" fill="var(--text-muted)" font-size="10">Search + Autocomplete</text>
+
+    <rect x="196" y="160" width="166" height="64" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="279" y="186" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Query Coordinator</text>
+    <text x="279" y="204" text-anchor="middle" fill="var(--text-muted)" font-size="10">Parse · Scatter · Merge K</text>
+
+    <rect x="196" y="246" width="166" height="44" rx="8" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="1.4"/>
+    <text x="279" y="272" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Redis Hot Query Cache</text>
+
+    <!-- Shards -->
+    <rect x="424" y="152" width="144" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="496" y="177" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Shard 0..9 (R1/R2)</text>
+    <text x="496" y="194" text-anchor="middle" fill="var(--text-muted)" font-size="10">BM25 + Doc Values</text>
+
+    <rect x="588" y="152" width="144" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="660" y="177" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Shard 10..19</text>
+    <text x="660" y="194" text-anchor="middle" fill="var(--text-muted)" font-size="10">BM25 + Doc Values</text>
+
+    <rect x="752" y="152" width="144" height="58" rx="8" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="824" y="177" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Shard 20..29</text>
+    <text x="824" y="194" text-anchor="middle" fill="var(--text-muted)" font-size="10">BM25 + Doc Values</text>
+
+    <rect x="424" y="242" width="472" height="48" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-dasharray="4 3" stroke-width="1.4"/>
+    <text x="660" y="264" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Phase 2 Reranker (Vector/LTR) + Stored Field Fetch (_fdt)</text>
+    <text x="660" y="279" text-anchor="middle" fill="var(--text-muted)" font-size="9">Fetches full JSON titles/snippets ONLY for final top-K winners</text>
+
+    <!-- Arrows -->
+    <line x1="162" y1="65" x2="206" y2="65" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#s-arr)"/>
+    <line x1="354" y1="65" x2="398" y2="65" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#s-arr)"/>
+    <line x1="576" y1="65" x2="624" y2="65" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#s-arr)"/>
+    <line x1="760" y1="94" x2="760" y2="150" stroke="var(--accent-emerald)" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#s-arr)"/>
+    <line x1="152" y1="192" x2="194" y2="192" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#s-arr)"/>
+    <line x1="279" y1="224" x2="279" y2="244" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#s-arr)"/>
+    <line x1="362" y1="184" x2="422" y2="181" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#s-arr)"/>
+    <line x1="496" y1="210" x2="496" y2="240" stroke="var(--accent-cyan)" stroke-width="1.3" marker-end="url(#s-arr)"/>
+    <line x1="660" y1="210" x2="660" y2="240" stroke="var(--accent-cyan)" stroke-width="1.3" marker-end="url(#s-arr)"/>
+    <line x1="824" y1="210" x2="824" y2="240" stroke="var(--accent-cyan)" stroke-width="1.3" marker-end="url(#s-arr)"/>
+  </svg>
+</div>
+
+<!-- PART F -->
+<h2 id="part-f">F. Deep Technical Design</h2>
+
+<h3>Interactive Simulation — Search Indexing &amp; Scatter-Gather Query</h3>
+<div data-widget="p9-sim-search"></div>
+
+<h3>Core Workflows &amp; Failure Recovery</h3>
+<ol>
+  <li><strong>Text Analysis Pipeline:</strong> Raw text → HTML strip → whitespace/punctuation tokenizer → lowercase → stop-word filter → stemmer (Porter/Snowball) → optional edge n-grams for autocomplete. Apply the <em>exact same</em> analyzer at query time (except edge n-grams).</li>
+  <li><strong>Two-Phase Scatter-Gather Query:</strong>
+    <ul>
+      <li><em>Phase 1 (Query):</em> Coordinator hits every shard with a strict timeout (e.g., 100ms). Each shard returns only <code>(doc_id, float score, sort_key)</code> for its local top-K (plus facet histograms).</li>
+      <li><em>Phase 2 (Fetch):</em> Coordinator merges global top-K using a min-heap, then fetches full stored fields only from the shards owning those K winning IDs.</li>
+    </ul>
+  </li>
+  <li><strong>Deep Pagination Trap:</strong> Never use <code>OFFSET 100000</code> (each shard must sort 100,020 docs!). Use cursor-based <code>search_after</code> keyed on <code>[last_score, last_doc_id]</code>.</li>
+  <li><strong>Schema Change / Reindexing:</strong> Use index aliases (<code>products_live → products_v1</code>). To change analyzers or shard count, backfill <code>products_v2</code> in parallel from Kafka/DB, dual-write deltas, verify relevance, and flip the alias atomically.</li>
+</ol>
+
+<div class="code-block">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Java 17</span><span>Bm25ScatterGatherRanker.java — Inverted Index Scoring &amp; Top-K Merge</span></div></div>
+  <pre><code>package academy.phase9.search;
+
+import java.util.*;
+
+public final class Bm25ScatterGatherRanker {
+
+    public record Posting(String docId, int termFreq, int docLength) {}
+    public record ScoredDoc(String docId, double score) {}
+
+    private static final double K1 = 1.2;
+    private static final double B  = 0.75;
+
+    /** Computes BM25 score contributions for a query across one local shard. */
+    public static List&lt;ScoredDoc&gt; scoreShard(
+            List&lt;String&gt; queryTerms,
+            Map&lt;String, List&lt;Posting&gt;&gt; invertedIndex,
+            long totalDocs,
+            double avgDocLen,
+            int topK) {
+
+        Map&lt;String, Double&gt; scores = new HashMap&lt;&gt;();
+        for (String term : queryTerms) {
+            List&lt;Posting&gt; postings = invertedIndex.getOrDefault(term, List.of());
+            if (postings.isEmpty()) continue;
+            double df = postings.size();
+            double idf = Math.log(1.0 + (totalDocs - df + 0.5) / (df + 0.5));
+            for (Posting p : postings) {
+                double norm = K1 * (1.0 - B + B * (p.docLength() / avgDocLen));
+                double tfPart = (p.termFreq() * (K1 + 1.0)) / (p.termFreq() + norm);
+                scores.merge(p.docId(), idf * tfPart, Double::sum);
+            }
+        }
+        return topK(scores.entrySet().stream()
+                .map(e -&gt; new ScoredDoc(e.getKey(), e.getValue()))
+                .toList(), topK);
+    }
+
+    /** Coordinator gather step: merges shard top-K lists in O(N log K). */
+    public static List&lt;ScoredDoc&gt; mergeShardResults(List&lt;List&lt;ScoredDoc&gt;&gt; shardLists, int globalK) {
+        PriorityQueue&lt;ScoredDoc&gt; minHeap = new PriorityQueue&lt;&gt;(Comparator.comparingDouble(ScoredDoc::score));
+        for (List&lt;ScoredDoc&gt; list : shardLists) {
+            for (ScoredDoc doc : list) {
+                minHeap.offer(doc);
+                if (minHeap.size() &gt; globalK) {
+                    minHeap.poll();
+                }
+            }
+        }
+        List&lt;ScoredDoc&gt; out = new ArrayList&lt;&gt;(minHeap);
+        out.sort(Comparator.comparingDouble(ScoredDoc::score).reversed());
+        return out;
+    }
+
+    private static List&lt;ScoredDoc&gt; topK(List&lt;ScoredDoc&gt; docs, int k) {
+        return mergeShardResults(List.of(docs), k);
+    }
+}</code></pre>
+</div>
+
+<!-- PART G -->
+<h2 id="part-g">G. Scalability Strategy</h2>
+<ul>
+  <li><strong>Read Replicas &amp; Adaptive Selection:</strong> Scale read QPS by adding shard replicas (RF=2 → 3 → 5). Route queries to the replica with lowest in-flight queue/latency rather than naive round-robin.</li>
+  <li><strong>Tiered Hot/Warm Nodes:</strong> Place recent/popular documents on NVMe SSD hot nodes and older archive docs on dense warm nodes.</li>
+  <li><strong>Query &amp; Filter Caching:</strong> Cache exact-match filter bitsets (Roaring Bitmaps) inside each shard and hot normalized queries in Redis/CDN.</li>
+  <li><strong>Routing Keys for Tenant Isolation:</strong> In multi-tenant SaaS search, route by <code>tenant_id</code> so queries touch 1 shard instead of scattering across 30.</li>
+</ul>
+
+<!-- PART H -->
+<h2 id="part-h">H. Reliability &amp; Fault Tolerance</h2>
+<ul>
+  <li><strong>Partial Results Over Total Outage:</strong> If 29/30 shards respond within 100ms, return results with <code>partial_results: true</code> rather than failing with 504.</li>
+  <li><strong>Circuit-Broken Heavy Queries:</strong> Reject pathological leading-wildcard regexes (<code>*foo*</code>) and enforce per-shard memory/time budgets to stop one query from OOMing a node.</li>
+  <li><strong>Segment Snapshots &amp; Replay:</strong> Back up immutable segments incrementally to S3; Kafka retention allows rebuilding corrupted shards cleanly.</li>
+  <li><strong>Dedicated Master/Coordinator Nodes:</strong> Isolate cluster-state consensus (Raft/Zen2) on small dedicated master nodes so heavy GC on data nodes never triggers split-brain elections.</li>
+</ul>
+
+<!-- PART I -->
+<h2 id="part-i">I. Distributed Systems Challenges</h2>
+<ul>
+  <li><strong>DF / IDF Skew Across Shards:</strong> Local shard IDF diverges if shards are tiny or unevenly loaded. Fix by hashing <code>doc_id</code> uniformly or using distributed IDF (<code>dfs_query_then_fetch</code>) when corpus is small.</li>
+  <li><strong>Out-of-Order Document Updates:</strong> Kafka retries or concurrent CDC workers can emit v4 after v5. Guard every upsert with external monotonic <code>_version</code> (reject if <code>incoming &lt;= current</code>).</li>
+  <li><strong>Split-Brain &amp; Quorum Writes:</strong> Require odd dedicated master nodes (3 or 5) with quorum consensus before electing a new primary shard.</li>
+  <li><strong>Merge I/O Storms:</strong> Background segment merges compete with query reads for disk I/O; throttle merge MB/s dynamically based on query p95.</li>
+</ul>
+
+<!-- PART J -->
+<h2 id="part-j">J. Security &amp; Observability</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Security Controls</h3>
+    <ul>
+      <li><strong>Document-Level AuthZ:</strong> Inject mandatory tenant/ACL filter bitsets at the coordinator — never trust client-supplied filters.</li>
+      <li><strong>Injection &amp; DoS Guards:</strong> Cap query length, nested boolean clauses, fuzzy edit distance (max 2), and deep pagination.</li>
+      <li><strong>Encryption:</strong> TLS 1.3 inter-node and client-to-coordinator; KMS-encrypted NVMe volumes and S3 snapshots.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Observability (SLIs / SLOs)</h3>
+    <ul>
+      <li><strong>Query Latency:</strong> p95 &lt; 100ms, p99 &lt; 250ms; track Phase 1 vs Phase 2 time separately.</li>
+      <li><strong>Search Quality Metrics:</strong> Zero-result query rate, click-through position (MRR / NDCG@10), autocomplete latency.</li>
+      <li><strong>Cluster Health:</strong> Segment count per shard, JVM GC pause &gt;50ms, OS page cache hit rate, indexing refresh lag, rejected thread-pool count.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- PART K -->
+<h2 id="part-k">K. Trade-Offs &amp; Scale Evolution</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-Off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Pagination</td><td><code>from + size</code> offset</td><td><code>search_after</code> cursor</td><td>Cursors break arbitrary page jumps, but run in O(K) instead of O(offset).</td></tr>
+      <tr><td>Relevance</td><td>Pure BM25 lexical</td><td>Hybrid BM25 + Vector/LTR</td><td>Hybrid understands synonyms/intent at higher GPU/memory cost.</td></tr>
+      <tr><td>Availability vs Completeness</td><td>Wait for slowest shard</td><td>Partial results on timeout</td><td>Sub-second UX beats waiting 5s for one degraded shard.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Evolution: MVP → 10× → 100×</h3>
+<ul>
+  <li><strong>MVP (&lt;1M docs):</strong> PostgreSQL <code>tsvector</code> + GIN index — zero extra infra, strong ACID consistency with primary data.</li>
+  <li><strong>10× (50M docs):</strong> Dedicated 3-node OpenSearch/Elasticsearch cluster, Kafka CDC pipeline, Redis hot-query cache, zero-downtime alias reindexing.</li>
+  <li><strong>100× (1B+ docs):</strong> 30+ sharded index tier with dedicated masters/coordinators, hot/warm storage, Roaring Bitmap filter caching, hybrid dense-vector HNSW reranking, and offline NDCG evaluation loops.</li>
+</ul>
+
+<!-- PART L -->
+<h2 id="part-l">L. Interview Prep</h2>
+<p><strong>30-Second Closing Pitch:</strong> <em>"I treat search as a derived index fed by CDC → Kafka into immutable, delta-compressed inverted index segments. Reads run two-phase scatter-gather through stateless coordinators with Redis hot-query caching, cursor pagination, partial-result timeouts, and BM25 recall optionally refined by vector/LTR reranking."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why do modern search engines write immutable segments instead of updating B-trees in place?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>Immutable segments turn random disk writes into sequential appends, eliminate reader-writer locks, keep OS page cache warm, and make posting-list compression (delta/bitpacking) far tighter. Deletes use lightweight bitsets reclaimed during background compaction.</p></div>
+</div>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you change an analyzer or shard count with zero downtime?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>Point applications at an index alias (<code>products_read</code>). Spin up <code>products_v2</code>, backfill from the primary DB/Kafka while dual-writing live deltas, run relevance/latency checks, and atomically swap the alias.</p></div>
+</div>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. Explain why two-phase query-then-fetch saves huge bandwidth and memory.</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>With 30 shards and <code>size=20</code>, Phase 1 transfers only tiny <code>(doc_id, score)</code> tuples (600 tuples total). Only the 20 global winners trigger disk seeks and JSON decompression in Phase 2, cutting I/O and network egress dramatically.</p></div>
+</div>
+
+<div data-quiz-id="p9-cs-search-engine">
+  <script type="application/json">
+    {
+      "title": "Case Study 13 Quiz: Distributed Search Engine",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What does an inverted index map?",
+          "options": ["doc_id to raw HTML bytes", "Normalized term to sorted posting list of doc_ids (with term freq/positions)", "SQL foreign keys to joins", "IP addresses to TLS certificates"],
+          "answer": 1,
+          "explanation": "Inverting the mapping from term → documents lets queries jump straight to matching docs in sub-millisecond time."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "Why should search pagination use search_after cursors instead of deep OFFSET values?",
+          "options": ["OFFSET uses too little RAM", "Deep OFFSET forces every shard to sort and discard offset+size documents per page", "Cursors require full table scans", "OFFSET breaks TLS"],
+          "answer": 1,
+          "explanation": "Deep offsets cause O(shards × offset) work and latency spikes; search_after resumes directly from the last (score, doc_id)."
+        },
+        {
+          "type": "True / False",
+          "question": "If 1 of 30 shards times out during scatter-gather, returning partial results with a flag is generally preferred over failing the entire search page.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Fast graceful degradation preserves user experience unless strict completeness is explicitly mandated."
+        },
+        {
+          "type": "Scenario",
+          "question": "Two out-of-order CDC events arrive: doc_v5 first, then stale doc_v4. How do you prevent overwriting newer data?",
+          "options": ["Sleep 5 seconds before indexing", "Enforce monotonic external _version checks and drop updates where incoming <= current", "Disable Kafka retries", "Store both versions as separate products"],
+          "answer": 1,
+          "explanation": "Monotonic version checks make indexing idempotent and immune to out-of-order event delivery."
+        }
+      ]
+    }
+  </script>
+</div>

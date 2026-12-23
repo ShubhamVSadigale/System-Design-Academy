@@ -1,0 +1,631 @@
+<!-- Phase 9 Real-World Case Study 6: Amazon E-Commerce -->
+<!-- Complete 12-Part Architecture Blueprint (A–L) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Case Study 6: Amazon E-Commerce — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Hot-Path Consistency Split:</strong> Browse/Search/Cart optimize for <em>availability &amp; low latency</em>; Checkout/Inventory/Payment demand <em>strong consistency, zero oversell, and idempotency</em>.</li>
+      <li><strong>Two-Phase Inventory Reservation:</strong> Reserve stock with TTL hold (atomic conditional update: <code>WHERE available &gt;= qty</code>) → authorize payment with idempotency key → confirm reservation or release on timeout/failure.</li>
+      <li><strong>Saga Orchestration:</strong> Order creation spans Inventory, Payment, Fraud, and Fulfillment microservices. Use a durable state-machine Saga with compensating actions (refund, unreserve) instead of distributed 2PC locks.</li>
+      <li><strong>Cart Durability:</strong> High-availability KV store (Dynamo-style) keyed by <code>cart_id</code> — "Always-Add" shopping cart merged at login so outages never lose sales.</li>
+      <li><strong>Flash-Sale Protection:</strong> Token-bucket rate limiting, virtual waiting room, Redis pre-decrement/sharded inventory buckets, and CDN-cached product detail pages.</li>
+      <li><strong>Real vs. Reference:</strong> Publicly known: Dynamo paper (always-writable cart), SOA/microservices, Aurora/DynamoDB ecosystem, event-driven fulfillment. Reference additions: PostgreSQL/Kafka/Redis concrete mappings and Java 17 Saga/Reservation code.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — Amazon E-Commerce Architecture</div>
+  <p>By completing this case study, you will be able to:</p>
+  <ul>
+    <li>Separate <strong>eventual, high-availability storefront flows</strong> (catalog, search, cart) from <strong>strongly consistent checkout &amp; inventory transactions</strong>.</li>
+    <li>Design <strong>race-free inventory reservations</strong> with atomic conditional updates, TTL expirations, and idempotent payment retries.</li>
+    <li>Orchestrate multi-service checkout using the <strong>Saga pattern + Transactional Outbox</strong> instead of blocking two-phase commit (2PC).</li>
+    <li>Handle <strong>flash-sale / Prime Day hot SKUs</strong> without overselling, deadlocks, or cascading retry storms.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🛒 Real-World Analogy — Grocery Basket vs. Cashier Register &amp; Stockroom Ticket</div>
+  <p>Walking down supermarket aisles and dropping cereal into a basket (<strong>Catalog &amp; Cart</strong>) never requires locking the store — anyone can add items freely. But at the register (<strong>Checkout</strong>), a clerk puts a 10-minute "RESERVED" sticker on the last blender (<strong>Inventory Hold</strong>), swipes your card once with a unique receipt number (<strong>Idempotent Payment</strong>), and prints a warehouse pick slip (<strong>Outbox → Fulfillment Saga</strong>). If your card declines, the sticker peels off automatically so the next shopper can buy it.</p>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">📌 Publicly Documented vs. Educational Reference Architecture</div>
+  <p><strong>Publicly documented facts:</strong> Amazon’s 2007 <strong>Dynamo paper</strong> famously prioritized an always-writable shopping cart (eventual consistency + conflict resolution). Amazon also pioneered large-scale Service-Oriented Architecture (microservices), cell-based blast-radius isolation, and AWS primitives (DynamoDB, Aurora, SQS/SNS).</p>
+  <p><strong>Educational reference design:</strong> The specific REST APIs, sharded PostgreSQL/Redis/Kafka/OpenSearch reference stack, Saga state machine, and capacity numbers below are <strong>educational reference designs</strong> illustrating modern e-commerce best practices.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART A: PROBLEM UNDERSTANDING & REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-a">A. Problem Understanding &amp; Requirements</h2>
+<p>An Amazon-scale e-commerce marketplace balances two opposing distributed-systems forces: <strong>massive read-heavy browsing</strong> across hundreds of millions of SKUs, and <strong>zero-error transactional integrity</strong> during checkout, inventory allocation, and payment capture — all while surviving 10×–50× flash-sale spikes (Prime Day / Black Friday).</p>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Catalog &amp; Product Detail Page (PDP):</strong> Rich item attributes, variants, pricing, seller offers, reviews, estimated delivery dates.</li>
+      <li><strong>Search &amp; Faceted Discovery:</strong> Full-text search, filters (price, brand, Prime), typo tolerance, sort/ranking.</li>
+      <li><strong>Shopping Cart:</strong> Add/update/remove items for guest &amp; logged-in users with cart merge on sign-in.</li>
+      <li><strong>Checkout &amp; Inventory Hold:</strong> Atomic stock reservation, promo/tax calculation, idempotent payment authorization.</li>
+      <li><strong>Order Management &amp; Fulfillment:</strong> Durable order state machine (Created → Paid → Fulfilling → Shipped → Delivered / Refunded).</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Storefront Availability:</strong> 99.99% availability on browse/search/cart; sub-200 ms P99 read latency on PDP.</li>
+      <li><strong>Zero Oversell &amp; Zero Double-Charge:</strong> Strict inventory invariants and idempotent payment execution under concurrent retries.</li>
+      <li><strong>Flash-Sale Absorption:</strong> Graceful admission control for hot SKUs receiving 50K+ concurrent checkout attempts.</li>
+      <li><strong>Auditability:</strong> Immutable append-only ledger of order state transitions, reservations, and payment events.</li>
+      <li><strong>Blast-Radius Isolation:</strong> Cell-based deployment limits failure impact when a downstream service or shard degrades.</li>
+    </ul>
+  </div>
+</div>
+
+<p><strong>Scope &amp; Explicit Assumptions:</strong> In scope are catalog/PDP, search, cart, inventory reservation, Saga-orchestrated checkout, payment idempotency, and fulfillment event emission. Out of scope are warehouse robotics routing, live carrier GPS tracking, and seller ad-auction bidding.</p>
+
+<!-- ====================================================================== -->
+<!-- PART B: CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-b">B. Capacity Estimation (Back-of-the-Envelope Formulas)</h2>
+<p><em>All figures below are hypothetical, rounded educational estimates for system design practice.</em></p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Formula &amp; Assumptions</th>
+        <th>Estimated Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>DAU &amp; Catalog Size</strong></td>
+        <td>100M DAU · 500M active SKUs across sellers</td>
+        <td><strong>100M DAU · 500M SKUs</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Browse / PDP Reads</strong></td>
+        <td>100M DAU × 30 page views/day ÷ 86,400 s (5× flash spike)</td>
+        <td><strong>~35K avg · ~175K peak QPS</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Search Queries</strong></td>
+        <td>~30% of browse sessions query search</td>
+        <td><strong>~10K avg · ~50K peak QPS</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Daily Orders</strong></td>
+        <td>100M DAU × 2% daily conversion = 2M orders/day ÷ 86,400 s (10× peak)</td>
+        <td><strong>~23 avg · ~230 peak orders/s</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Prime Day / Flash SKU</strong></td>
+        <td>Single hot SKU drop with 100K concurrent "Buy Now" clicks</td>
+        <td><strong>100K+ req/s contention on 1 SKU</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Order Storage (5 yr)</strong></td>
+        <td>2M × 365 × 5 = 3.65B orders × ~3 KB (header + line items + events)</td>
+        <td><strong>~11 TB primary (~33 TB replicated)</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART C: API DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-c">C. API Design</h2>
+<p>Checkout endpoints enforce mandatory <code>Idempotency-Key</code> headers so client retries over flaky mobile networks never place duplicate orders or double-charge credit cards.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Endpoint</th>
+        <th>Purpose &amp; Key Fields</th>
+        <th>Response / Status / Guarantees</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>GET /v1/products/{skuId}</code></td>
+        <td>Fetch PDP aggregate: details, winning buy-box offer, price, delivery ETA</td>
+        <td><code>200 OK</code> (CDN + Redis cached; short TTL for dynamic inventory badge)</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/search?q=&amp;filters=&amp;cursor=</code></td>
+        <td>Faceted full-text product search</td>
+        <td><code>200 OK</code> with ranked SKUs, facet counts, <code>nextCursor</code></td>
+      </tr>
+      <tr>
+        <td><code>PUT /v1/carts/{cartId}/items/{skuId}</code></td>
+        <td>Idempotent quantity set/add in shopping cart</td>
+        <td><code>200 OK</code> with merged cart snapshot + estimated subtotal</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/checkouts</code></td>
+        <td>Create checkout session: locks price quote, calculates tax/shipping, checks soft stock</td>
+        <td><code>201 Created</code>: <code>checkoutId</code>, quote expiry timestamp</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/orders</code></td>
+        <td>Commit order: <code>checkoutId</code>, <code>paymentMethodId</code>, header <code>Idempotency-Key</code></td>
+        <td><code>202 Accepted</code> (or <code>200</code> cached replay for same key) → <code>orderId</code> + Saga status</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/orders/{orderId}</code></td>
+        <td>Read order status, line items, fulfillment shipments, invoice link</td>
+        <td><code>200 OK</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART D: DATABASE & STORAGE DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-d">D. Database &amp; Storage Design</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Domain / Store</th>
+        <th>Key Tables / Collections</th>
+        <th>Sharding / Indexing</th>
+        <th>Consistency Model</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Catalog (Document / KV)</strong></td>
+        <td><code>products</code>, <code>sku_attributes</code>, <code>seller_offers</code></td>
+        <td>Keyed by <code>sku_id</code>; multi-region replicas</td>
+        <td>Eventual (seconds lag fine for descriptions)</td>
+      </tr>
+      <tr>
+        <td><strong>Search (OpenSearch)</strong></td>
+        <td>Inverted index + numeric facets + availability flag</td>
+        <td>Sharded by <code>sku_id</code>; updated via CDC</td>
+        <td>Eventual (near-real-time)</td>
+      </tr>
+      <tr>
+        <td><strong>Cart (Dynamo-style KV)</strong></td>
+        <td><code>carts(cart_id, items[], version_vec)</code></td>
+        <td>Partitioned by <code>cart_id</code>; TTL 90 days</td>
+        <td>High-availability eventual ("always add")</td>
+      </tr>
+      <tr>
+        <td><strong>Inventory (Sharded SQL)</strong></td>
+        <td><code>inventory(sku_id, warehouse_id, available, reserved)</code>, <code>reservations</code></td>
+        <td>Sharded by <code>(sku_id, warehouse_id)</code>; atomic conditional UPDATE</td>
+        <td><strong>Strong ACID</strong> (zero oversell invariant)</td>
+      </tr>
+      <tr>
+        <td><strong>Orders &amp; Outbox (Sharded SQL)</strong></td>
+        <td><code>orders</code>, <code>order_items</code>, <code>idempotency_keys</code>, <code>outbox_events</code></td>
+        <td>Sharded by <code>order_id</code> (or <code>customer_id</code> lookup index)</td>
+        <td><strong>Strong ACID</strong> + transactional outbox</td>
+      </tr>
+      <tr>
+        <td><strong>Payment Ledger (SQL)</strong></td>
+        <td>Immutable double-entry <code>ledger_entries</code>, <code>payment_attempts</code></td>
+        <td>Unique index on <code>idempotency_key</code></td>
+        <td><strong>Strict serializable / ACID</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART E: HIGH-LEVEL DESIGN (INLINE SVG) -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-e">E. High-Level Design</h2>
+<p>The diagram distinguishes the <strong>high-availability storefront plane</strong> (top) from the <strong>strongly consistent Checkout &amp; Fulfillment Saga plane</strong> (bottom).</p>
+
+<div class="diagram-container" style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 980 480" role="img" aria-label="Amazon E-Commerce Reference High-Level Architecture" style="width:100%; max-width:980px; height:auto; display:block; margin:0 auto; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:12px;">
+    <defs>
+      <marker id="p9amz-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+      <marker id="p9amz-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"></path>
+      </marker>
+      <marker id="p9amz-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber)"></path>
+      </marker>
+    </defs>
+
+    <!-- Storefront Zone -->
+    <rect x="200" y="20" width="760" height="175" rx="12" fill="none" stroke="var(--accent-cyan)" stroke-width="1.3" stroke-dasharray="6 4"/>
+    <text x="218" y="42" style="fill:var(--accent-cyan); font-family:var(--font-mono); font-size:10px; font-weight:700;">HIGH-AVAILABILITY STOREFRONT (READ-HEAVY, EVENTUAL OK)</text>
+
+    <!-- Transactional Zone -->
+    <rect x="200" y="220" width="760" height="240" rx="12" fill="none" stroke="var(--accent-amber)" stroke-width="1.4" stroke-dasharray="6 4"/>
+    <text x="218" y="242" style="fill:var(--accent-amber); font-family:var(--font-mono); font-size:10px; font-weight:700;">CHECKOUT, INVENTORY &amp; FULFILLMENT SAGA (STRONG ACID + IDEMPOTENT)</text>
+
+    <!-- Client + Edge -->
+    <rect x="24" y="100" width="132" height="76" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.7"/>
+    <text x="90" y="132" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Shopper App</text>
+    <text x="90" y="150" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">CDN / WAF / LB</text>
+
+    <rect x="24" y="250" width="132" height="76" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="90" y="282" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">API Gateway</text>
+    <text x="90" y="300" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Auth · Rate Limit</text>
+
+    <!-- Storefront Services -->
+    <rect x="228" y="68" width="175" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="315" y="93" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Catalog &amp; PDP Svc</text>
+    <text x="315" y="110" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Buy Box · Redis Cache</text>
+
+    <rect x="425" y="68" width="165" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="507" y="93" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Search Service</text>
+    <text x="507" y="110" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">OpenSearch Facets</text>
+
+    <rect x="615" y="68" width="155" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="692" y="93" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Cart Service</text>
+    <text x="692" y="110" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Dynamo-style KV</text>
+
+    <rect x="792" y="68" width="148" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="866" y="93" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Cache / CDN</text>
+    <text x="866" y="110" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Redis + Edge PDP</text>
+
+    <!-- Checkout & Saga Services -->
+    <rect x="228" y="268" width="185" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.8"/>
+    <text x="320" y="298" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Order Orchestrator</text>
+    <text x="320" y="316" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Saga State Machine</text>
+    <text x="320" y="330" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:8.5px;">Idempotency + Outbox</text>
+
+    <rect x="448" y="268" width="160" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.6"/>
+    <text x="528" y="298" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Inventory Service</text>
+    <text x="528" y="316" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Reserve / Commit</text>
+    <text x="528" y="330" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:8.5px;">TTL Auto-Release</text>
+
+    <rect x="632" y="268" width="150" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+    <text x="707" y="298" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Payment Service</text>
+    <text x="707" y="316" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Auth / Capture</text>
+    <text x="707" y="330" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:8.5px;">Double-Entry Ledger</text>
+
+    <rect x="802" y="268" width="138" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="871" y="298" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Fulfillment</text>
+    <text x="871" y="316" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Pick · Pack · Ship</text>
+
+    <!-- Bottom Event Bus + SQL -->
+    <rect x="228" y="378" width="335" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="395" y="403" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Kafka Event Bus (Outbox Relay)</text>
+    <text x="395" y="420" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">OrderConfirmed · StockReleased · SearchCDC</text>
+
+    <rect x="592" y="378" width="348" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="766" y="403" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Sharded ACID SQL Clusters</text>
+    <text x="766" y="420" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Orders · Reservations · Payment Ledger</text>
+
+    <!-- Arrows -->
+    <line x1="90" y1="176" x2="90" y2="250" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#p9amz-arrow)"/>
+    <line x1="156" y1="120" x2="228" y2="97" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#p9amz-cyan)"/>
+    <line x1="156" y1="288" x2="228" y2="300" stroke="var(--accent-amber)" stroke-width="1.7" marker-end="url(#p9amz-amber)"/>
+    <line x1="413" y1="304" x2="448" y2="304" stroke="var(--accent-amber)" stroke-width="1.6" marker-end="url(#p9amz-amber)"/>
+    <line x1="608" y1="304" x2="632" y2="304" stroke="var(--accent-amber)" stroke-width="1.6" marker-end="url(#p9amz-amber)"/>
+    <line x1="782" y1="304" x2="802" y2="304" stroke="var(--accent-emerald)" stroke-width="1.5" marker-end="url(#p9amz-arrow)"/>
+
+    <line x1="320" y1="340" x2="320" y2="378" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#p9amz-amber)"/>
+    <line x1="528" y1="340" x2="660" y2="378" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#p9amz-arrow)"/>
+    <line x1="707" y1="340" x2="730" y2="378" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#p9amz-arrow)"/>
+    <path d="M 395 378 L 395 160 L 507 160 L 507 126" fill="none" stroke="var(--text-muted)" stroke-width="1.2" stroke-dasharray="5 3" marker-end="url(#p9amz-arrow)"/>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART F: DEEP TECHNICAL DESIGN & INTERACTIVE SIMULATION -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-f">F. Deep Technical Design, Workflows &amp; Failure Recovery</h2>
+
+<h3>Interactive Simulation — Flash-Sale Inventory, Cart &amp; Checkout Saga</h3>
+<p>Test concurrent buyers racing for limited stock, see atomic reservations prevent overselling, and watch compensating rollbacks trigger when payment fails:</p>
+<div data-widget="p9-sim-amazon"></div>
+
+<h3>Core Checkout Saga Workflow</h3>
+<ol>
+  <li><strong>Idempotency Gate:</strong> Order Orchestrator inserts <code>(idempotency_key, request_hash)</code> with a unique constraint. Duplicate retries return the stored result instead of creating a second order.</li>
+  <li><strong>Two-Phase Inventory Reserve:</strong> Calls Inventory Service to run an atomic conditional update: <code>UPDATE inventory SET available = available - :q, reserved = reserved + :q WHERE sku_id = :id AND available &gt;= :q</code>. Writes a <code>reservations</code> row with a 10-minute TTL.</li>
+  <li><strong>Payment Authorization:</strong> Calls Payment Service with the order’s deterministic idempotency key. If the PSP returns ambiguous timeout, status stays <code>PENDING_RECONCILE</code> and a background poller resolves it safely before releasing stock.</li>
+  <li><strong>Commit &amp; Outbox Emit:</strong> In one local transaction, mark order <code>CONFIRMED</code>, transition reservation to <code>COMMITTED</code>, and insert <code>OrderConfirmed</code> into <code>outbox_events</code>. An outbox relay publishes to Kafka for fulfillment, receipts, and search index updates.</li>
+  <li><strong>Failure Compensation:</strong> If payment explicitly declines (or TTL expires unpaid), Saga marks order <code>CANCELLED</code> and executes compensating <code>releaseReservation()</code> (idempotent!) so stock immediately returns to available inventory.</li>
+</ol>
+
+<h3>Java 17 Reference — Atomic Reservation &amp; Idempotent Checkout Saga</h3>
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">JAVA</span><span>Java 17 — Two-Phase Inventory Hold &amp; Compensating Saga</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>import java.time.Instant;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public final class CheckoutSagaService {
+
+    public enum OrderState { PENDING, RESERVED, CONFIRMED, CANCELLED, NEEDS_RECONCILE }
+    public record OrderResult(String orderId, OrderState state, String reason) {}
+
+    public interface PaymentGateway {
+        // Returns CONFIRMED, DECLINED, or TIMEOUT (ambiguous)
+        String authorize(String idempotencyKey, long amountCents);
+    }
+
+    private final Map&lt;String, AtomicInteger&gt; availableStock = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, OrderResult&gt; idempotencyStore = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, Integer&gt; activeReservations = new ConcurrentHashMap&lt;&gt;();
+    private final PaymentGateway payments;
+
+    public CheckoutSagaService(PaymentGateway payments) {
+        this.payments = payments;
+    }
+
+    public void seedStock(String skuId, int quantity) {
+        availableStock.put(skuId, new AtomicInteger(quantity));
+    }
+
+    public OrderResult placeOrder(String idempotencyKey, String orderId, String skuId, int qty, long totalCents) {
+        // 1. Idempotency check — prevents duplicate orders on network retries
+        OrderResult previous = idempotencyStore.get(idempotencyKey);
+        if (previous != null) return previous;
+
+        // 2. Atomic compare-and-swap reservation (zero oversell invariant)
+        if (!tryReserveAtomic(skuId, qty)) {
+            OrderResult soldOut = new OrderResult(orderId, OrderState.CANCELLED, "OUT_OF_STOCK");
+            idempotencyStore.putIfAbsent(idempotencyKey, soldOut);
+            return soldOut;
+        }
+        String resKey = orderId + ":" + skuId;
+        activeReservations.put(resKey, qty);
+
+        // 3. Payment authorization with the same idempotency key
+        String payStatus = payments.authorize(idempotencyKey + ":pay", totalCents);
+        OrderResult finalResult;
+        switch (payStatus) {
+            case "CONFIRMED" -&gt; {
+                activeReservations.remove(resKey); // commit stock permanently
+                finalResult = new OrderResult(orderId, OrderState.CONFIRMED, "PAID_" + Instant.now().getEpochSecond());
+            }
+            case "DECLINED" -&gt; {
+                releaseIdempotent(resKey, skuId);  // compensating action
+                finalResult = new OrderResult(orderId, OrderState.CANCELLED, "PAYMENT_DECLINED");
+            }
+            default -&gt; {
+                // Ambiguous timeout: NEVER double-charge or prematurely release stock
+                finalResult = new OrderResult(orderId, OrderState.NEEDS_RECONCILE, "PAYMENT_TIMEOUT");
+            }
+        }
+        idempotencyStore.putIfAbsent(idempotencyKey, finalResult);
+        return finalResult;
+    }
+
+    private boolean tryReserveAtomic(String skuId, int qty) {
+        AtomicInteger stock = availableStock.get(skuId);
+        if (stock == null) return false;
+        while (true) {
+            int current = stock.get();
+            if (current &lt; qty) return false;
+            if (stock.compareAndSet(current, current - qty)) return true;
+        }
+    }
+
+    private void releaseIdempotent(String resKey, String skuId) {
+        Integer qty = activeReservations.remove(resKey);
+        if (Optional.ofNullable(qty).isPresent()) {
+            availableStock.get(skuId).addAndGet(qty);
+        }
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART G: SCALABILITY STRATEGY -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-g">G. Scalability Strategy</h2>
+<ul>
+  <li><strong>Flash-Sale Hot-SKU Sharding:</strong> For a 100K QPS drop, split one SKU’s stock across <em>N</em> logical buckets (e.g., <code>sku_id#0..#31</code>) or gate admission through Redis/virtual waiting room so a single SQL row never saturates lock queues.</li>
+  <li><strong>CDN + Multi-Layer PDP Cache:</strong> Static product descriptions and images sit on CDN edge; semi-dynamic buy-box pricing sits in Redis with short TTL + event-driven invalidation.</li>
+  <li><strong>Cell-Based Architecture:</strong> Partition storefront and order services into independent cells (by customer ID hash or region). A noisy neighbor or bad deploy impacts only one cell, never the entire marketplace.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- PART H: RELIABILITY & FAULT TOLERANCE -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-h">H. Reliability &amp; Fault Tolerance</h2>
+<ul>
+  <li><strong>Ambiguous Payment Reconciliation:</strong> Never assume a payment timeout means failure. Leave the order in <code>NEEDS_RECONCILE</code>, keep the hold active, and run a background job querying the PSP by idempotency key to either confirm or safely roll back.</li>
+  <li><strong>Abandoned Reservation Reaper:</strong> A scheduled sweeper expires unpaid <code>RESERVED</code> holds older than TTL (10–15 min) and atomically returns stock to <code>available</code>.</li>
+  <li><strong>Graceful Checkout Degradation:</strong> If personalization, reviews, or "Frequently Bought Together" fail, strip those widgets so the shopper can still complete payment cleanly.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- PART I: DISTRIBUTED SYSTEMS CHALLENGES -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-i">I. Distributed Systems Challenges</h2>
+<ul>
+  <li><strong>CAP Trade-Off Per Service:</strong> Cart favors AP (always-writable with CRDT/version-vector merge). Inventory and Ledger favor CP (reject writes rather than oversell or corrupt balances).</li>
+  <li><strong>Dual-Write Hazard:</strong> Updating SQL and publishing to Kafka separately risks silent divergence if the process crashes between calls. The <strong>Transactional Outbox + CDC Relay</strong> makes DB commit and event publication atomic.</li>
+  <li><strong>At-Least-Once Consumer Idempotency:</strong> Kafka/SQS can deliver <code>OrderConfirmed</code> twice; Fulfillment, Email, and Analytics consumers must track processed <code>event_id</code>s.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- PART J: SECURITY & OBSERVABILITY -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-j">J. Security &amp; Observability</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Security &amp; Fraud</h3>
+    <ul>
+      <li><strong>PCI-DSS Isolation:</strong> Tokenize cards at the edge PSP vault; internal services only handle opaque payment tokens.</li>
+      <li><strong>Bot &amp; Scalper Defense:</strong> WAF rate limits, device fingerprinting, and per-account purchase caps on flash-sale SKUs.</li>
+      <li><strong>Immutable Audit Log:</strong> Double-entry ledger records every debit, credit, refund, and chargeback for financial reconciliation.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Observability &amp; Business Alerts</h3>
+    <ul>
+      <li><strong>Golden Business Signals:</strong> Orders/minute, checkout conversion drop, payment auth decline rate, reservation expiry rate.</li>
+      <li><strong>Consistency Monitors:</strong> Automated drift detector comparing sum(<code>orders.confirmed</code>) vs. sum(<code>ledger.captured</code>) vs. <code>inventory.committed</code>.</li>
+      <li><strong>Distributed Tracing:</strong> End-to-end trace ID from API Gateway → Order Saga → Inventory → Payment → Outbox Relay.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART K: TRADE-OFFS & EVOLUTION -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-k">K. Trade-Offs &amp; Evolution (MVP → 10× → 100×)</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Option A (Chosen)</th>
+        <th>Option B (Alternative)</th>
+        <th>Trade-Off Rationale</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Checkout Coordination</strong></td>
+        <td>Saga + Outbox + Compensation</td>
+        <td>Distributed 2PC (XA locks)</td>
+        <td>2PC blocks across external PSP calls and kills throughput; Saga stays resilient under failures.</td>
+      </tr>
+      <tr>
+        <td><strong>Stock Reservation Timing</strong></td>
+        <td>Reserve at Checkout start (TTL)</td>
+        <td>Reserve on Add-to-Cart</td>
+        <td>Cart reservation lets bots lock entire stock without paying; checkout holds protect real buyers.</td>
+      </tr>
+      <tr>
+        <td><strong>Flash-Sale Contention</strong></td>
+        <td>Virtual queue + sharded buckets</td>
+        <td>Single hot SQL row lock</td>
+        <td>Prevents cascading DB lock timeouts and keeps storefront healthy for unrelated SKUs.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<ul>
+  <li><strong>MVP:</strong> Modular monolith with PostgreSQL (orders/inventory), Redis cache, single Stripe/PSP integration with idempotency keys, basic OpenSearch.</li>
+  <li><strong>10× Scale:</strong> Separate Catalog/Search/Cart/Order/Inventory services, Kafka outbox relay, Dynamo-style cart store, async reservation reaper.</li>
+  <li><strong>100× Global Scale:</strong> Cell-based active-active multi-region deployment, sharded inventory buckets + flash-sale waiting rooms, double-entry financial ledger, automated ML fraud &amp; delivery-promise prediction.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- PART L: INTERVIEW PREPARATION -->
+<!-- ====================================================================== -->
+<h2 id="p9-amz-l">L. Interview Preparation — Deep Q&amp;As &amp; Quiz</h2>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why reserve inventory during checkout instead of when a shopper clicks "Add to Cart"?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Reserving on Add-to-Cart lets abandoned carts and malicious bots lock out real buyers from purchasing finite stock. A short TTL reservation (10–15 min) placed only at Checkout start balances fairness with high conversion.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you prevent double-charging a customer when their phone loses signal mid-payment?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Attach a unique <strong>Idempotency-Key</strong> to the order and pass a derived idempotency key to the Payment Service/PSP. Both the Order DB (unique constraint) and PSP cache the original outcome, so retried requests replay the original result safely.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. Why should the Saga avoid immediately releasing inventory on a payment gateway timeout?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>A timeout is <em>ambiguous</em> — the bank may have already charged the card! Releasing stock prematurely risks an oversell when the charge settles. Mark the order <code>NEEDS_RECONCILE</code> and query the PSP with the idempotency key before committing or compensating.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q4. How do you handle 100,000 shoppers clicking "Buy Now" on a single limited-edition SKU?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Put a virtual waiting room/token-bucket rate limiter in front of checkout, shard the SKU inventory across <em>N</em> logical buckets (or pre-allocate fast counters in Redis with durable reconciliation), and isolate hot-SKU traffic so unrelated product purchases remain unaffected.</p>
+  </div>
+</div>
+
+<h3>Knowledge Check Quiz</h3>
+<div data-quiz-id="p9-cs-amazon">
+  <script type="application/json">
+    {
+      "title": "Phase 9 Case Study: Amazon E-Commerce Quiz",
+      "questions": [
+        {
+          "type": "Inventory",
+          "question": "Which SQL pattern prevents overselling when two buyers race for the last unit of a SKU?",
+          "options": [
+            "SELECT available first, wait 50 ms in app memory, then UPDATE blindly.",
+            "Atomic conditional update: UPDATE inventory SET available = available - q WHERE sku_id = ? AND available >= q.",
+            "Store inventory count inside a browser cookie.",
+            "Disable database transactions during flash sales."
+          ],
+          "answer": 1,
+          "explanation": "An atomic conditional UPDATE checks and decrements under a single row lock, making overselling mathematically impossible."
+        },
+        {
+          "type": "Sagas & Outbox",
+          "question": "Why does e-commerce checkout prefer the Transactional Outbox pattern over writing to SQL and Kafka in two separate calls?",
+          "options": [
+            "Kafka cannot store JSON messages.",
+            "It eliminates the dual-write hazard so order commit and event publication never silently diverge after a crash.",
+            "It removes the need for consumer idempotency.",
+            "It makes credit card numbers public."
+          ],
+          "answer": 1,
+          "explanation": "Writing the event inside the same local DB transaction as the order state guarantees reliable eventual publication."
+        },
+        {
+          "type": "Payments",
+          "question": "What is the safest immediate action when a payment gateway call times out?",
+          "options": [
+            "Immediately charge a different credit card.",
+            "Mark the order NEEDS_RECONCILE, retain the hold briefly, and query the PSP using the idempotency key.",
+            "Delete the order and customer account.",
+            "Immediately mark the order CONFIRMED without verifying."
+          ],
+          "answer": 1,
+          "explanation": "A timeout is ambiguous; reconciling before releasing stock or retrying prevents both double-charges and oversells."
+        },
+        {
+          "type": "CAP Trade-Off",
+          "question": "How do Cart and Inventory intentionally choose different CAP trade-offs?",
+          "options": [
+            "Both strictly reject all writes on network jitter.",
+            "Cart favors high availability ('always add' with merge), while Inventory favors strong consistency to prevent overselling.",
+            "Inventory uses eventual consistency while Cart uses 2PC.",
+            "Neither service persists data to disk."
+          ],
+          "answer": 1,
+          "explanation": "Matching consistency guarantees to business risk maximizes revenue without compromising correctness."
+        }
+      ]
+    }
+  </script>
+</div>

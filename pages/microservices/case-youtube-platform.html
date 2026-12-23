@@ -1,0 +1,405 @@
+<!-- Phase 8 Scalability & Microservices — Case Study: YouTube Video Platform -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">YouTube Video Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Ingest massive resumable video uploads (gigabytes each), transcode into dozens of codecs/bitrates asynchronously, and stream smoothly to billions of viewers globally over variable networks.</li>
+      <li><strong>Publicly Known Facts:</strong> YouTube famously evolved using <strong>Vitess</strong> (horizontally sharded MySQL proxy/orchestrator), <strong>Google's global CDN/edge peering</strong>, DAG-based distributed transcoding pipelines, <strong>adaptive bitrate streaming (ABR)</strong> via DASH/HLS with AV1/VP9/H.264, and Borg/containerized compute fleets.</li>
+      <li><strong>Upload &rarr; Transcode Pipeline:</strong> Chunked resumable upload (TUS-like) &rarr; raw object storage &rarr; event bus splits video into parallel GOP chunks &rarr; stateless workers transcode each chunk into multiple resolutions/codecs &rarr; stitch into manifest + segments &rarr; push hot videos to CDN.</li>
+      <li><strong>Playback Path:</strong> Metadata/manifest served by API + cache; heavy video segments served directly from CDN edge (shielded by origin storage). Client ABR player dynamically picks the next chunk quality based on measured bandwidth and buffer health.</li>
+      <li><strong>Hot vs Cold Tiering:</strong> Top ~1–5% popular videos stay hot in SSD/memory CDN POPs; long-tail archive videos sit in cheap cold object storage with origin-shielding to protect against thundering misses.</li>
+      <li><strong>Trade-Offs:</strong> High upfront transcoding compute and multi-codec storage cost is traded for dramatically lower global egress bandwidth and instant buffer-free playback.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By working through this case study, you will be able to:</p>
+  <ul>
+    <li>Design a <strong>resumable chunked video upload</strong> workflow resilient to flaky mobile/broadband connections.</li>
+    <li>Architect a <strong>parallel DAG-based transcoding pipeline</strong> generating adaptive bitrate (ABR) manifests (HLS/DASH).</li>
+    <li>Combine <strong>tiered CDN caching, origin shielding, and hot/cold storage</strong> to handle massive egress scale cost-effectively.</li>
+    <li>Separate <strong>real-time playback control</strong> from <strong>asynchronous view-count analytics</strong> and avoid hot database writes on viral premieres.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warning">
+  <div class="callout-title">Honesty Note — Public Facts vs. Educational Reference Design</div>
+  <p><strong>Publicly documented:</strong> YouTube publicly built and open-sourced <strong>Vitess</strong> for MySQL sharding, documented adaptive bitrate streaming (DASH/HLS with VP9/AV1/H.264), chunk-parallel video transcoding pipelines, and Google's global edge caching network. <strong>Educational reference design:</strong> Exact internal Google Borg/Colossus/Spanner topologies, ML recommendation models, and the Java 17 / Spring Boot + Kafka + S3/CDN code snippet below are <em>illustrative educational reference designs</em>.</p>
+</div>
+
+<h2 id="requirements"><span class="level-tag level-1">Level 1 – Framing</span> Business Context, Functional &amp; Non-Functional Requirements</h2>
+
+<div class="deep-dive-only">
+  <p>Video streaming is dominated by <strong>asymmetric bandwidth and compute</strong>: uploading a 4K raw file happens once over minutes, transcoding burns heavy CPU/ASIC cycles asynchronously, and playback reads petabytes per day across wildly varying mobile networks.</p>
+  <ul>
+    <li><strong>Functional Requirements (FR):</strong> Resumable video upload, automated multi-resolution transcoding &amp; thumbnail generation, adaptive bitrate playback (360p–4K), video metadata (title, description, chapters), view/like counters, comments, and watch history.</li>
+    <li><strong>Non-Functional Requirements (NFR):</strong>
+      <ul>
+        <li><strong>Scale:</strong> 500+ hours of video uploaded/min; 1B+ hours watched/day; strongly read-heavy.</li>
+        <li><strong>Playback Startup Latency:</strong> Time-to-first-frame &lt; 1–2 s globally; minimal rebuffering ratio (&lt; 0.5%).</li>
+        <li><strong>Upload Reliability:</strong> Pause/resume across dropped Wi-Fi/cellular connections without re-uploading completed chunks.</li>
+        <li><strong>Availability:</strong> 99.99% playback availability (metadata caching + multi-CDN edge failover).</li>
+        <li><strong>Eventual Consistency:</strong> View counts and newly published HD renditions may lag seconds to minutes; SD/360p preview publishes fast first.</li>
+      </ul>
+    </li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Industrial Publishing House &amp; Local Libraries</div>
+    <p>When an author drops off a massive raw manuscript (raw upload), the printing house splits it into chapters so 20 presses run simultaneously (<strong>chunk-parallel transcoding</strong>), producing paperback, hardcover, and large-print editions (<strong>ABR bitrates</strong>). Bestsellers are stocked at every neighborhood bookstore (<strong>edge CDN</strong>), while rare out-of-print books remain in a central warehouse and get shipped only when requested (<strong>cold storage + origin shield</strong>).</p>
+  </div>
+</div>
+
+<h2 id="service-boundaries"><span class="level-tag level-2">Level 2 – Architecture</span> Service Boundaries &amp; Database Ownership</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Service</th>
+        <th>Responsibility</th>
+        <th>Owned Data Store (Ref Design)</th>
+        <th>Scaling Bottleneck</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Upload Session Service</strong></td>
+        <td>Creates resumable upload sessions, tracks uploaded byte ranges/chunks, verifies checksums.</td>
+        <td>Metadata DB (PostgreSQL/Vitess) + Raw Object Storage</td>
+        <td>Stateful chunk tracking; high ingress bandwidth</td>
+      </tr>
+      <tr>
+        <td><strong>Transcoding Orchestrator (DAG)</strong></td>
+        <td>Splits raw video into GOP segments, dispatches parallel jobs (transcode, audio, thumbnails, moderation).</td>
+        <td>Job state DB + Kafka/Work Queues</td>
+        <td>CPU/GPU/ASIC compute bursts</td>
+      </tr>
+      <tr>
+        <td><strong>Video Metadata Service</strong></td>
+        <td>Titles, descriptions, duration, visibility, manifest URLs, chapters.</td>
+        <td>Sharded MySQL (Vitess pattern) + Redis</td>
+        <td>Read-heavy; shielded by CDN/cache</td>
+      </tr>
+      <tr>
+        <td><strong>Manifest &amp; Playback Service</strong></td>
+        <td>Authenticates playback, checks geo-licensing, signs CDN cookies/URLs, returns DASH/HLS manifest.</td>
+        <td>Redis + Replica Reads</td>
+        <td>Low-latency p99 startup critical</td>
+      </tr>
+      <tr>
+        <td><strong>CDN &amp; Origin Shield</strong></td>
+        <td>Caches immutable video segments (2–6 s chunks) close to viewers globally.</td>
+        <td>Edge SSD/RAM + Tiered Object Storage</td>
+        <td>Network egress bandwidth</td>
+      </tr>
+      <tr>
+        <td><strong>Analytics &amp; View Counter</strong></td>
+        <td>Ingests heartbeat/watch events, deduplicates bot/replay inflation, rolls up view counts.</td>
+        <td>Kafka &rarr; Stream Aggregator &rarr; OLAP/KV</td>
+        <td>Massive write QPS on viral premieres</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="architecture-diagram"><span class="level-tag level-2">Level 2 – Visual</span> High-Level Architecture Diagram</h2>
+
+<div class="diagram-card">
+  <svg viewBox="0 0 920 390" width="100%" role="img" aria-label="YouTube Video Platform Reference Architecture Diagram" style="display:block; margin:0 auto;">
+    <defs>
+      <marker id="yt-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
+      </marker>
+      <marker id="yt-arrow-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary)"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="920" height="390" rx="14" fill="var(--bg-card)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="24" y="30" fill="var(--text-primary)" font-size="15" font-weight="700">YouTube-Style Video Platform (Educational Reference Design)</text>
+    <text x="24" y="48" fill="var(--text-secondary)" font-size="11">Chunked Upload &rarr; Parallel DAG Transcoding &rarr; Adaptive Bitrate CDN Playback &amp; Async Analytics</text>
+
+    <!-- Upload Pipeline (Top) -->
+    <rect x="24" y="76" width="118" height="62" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="83" y="103" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Creator Client</text>
+    <text x="83" y="120" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Resumable Chunks</text>
+
+    <rect x="178" y="76" width="140" height="62" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="248" y="103" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Upload Service</text>
+    <text x="248" y="120" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Pre-Signed Raw Store</text>
+
+    <rect x="354" y="76" width="150" height="62" rx="10" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="429" y="103" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">DAG Orchestrator</text>
+    <text x="429" y="120" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Split GOP &amp; Fan-Out</text>
+
+    <rect x="540" y="76" width="166" height="62" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="623" y="103" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Transcode Workers</text>
+    <text x="623" y="120" text-anchor="middle" fill="var(--text-secondary)" font-size="10">H.264/VP9/AV1 + Thumbs</text>
+
+    <rect x="742" y="76" width="154" height="62" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="819" y="103" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Encoded Storage</text>
+    <text x="819" y="120" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Manifest + Segments</text>
+
+    <!-- Playback Pipeline (Middle) -->
+    <rect x="24" y="206" width="118" height="68" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="83" y="235" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Viewer ABR</text>
+    <text x="83" y="252" text-anchor="middle" fill="var(--text-secondary)" font-size="10">HLS / DASH Player</text>
+
+    <rect x="178" y="206" width="140" height="68" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="248" y="235" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Playback API</text>
+    <text x="248" y="252" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Signed URL + Manifest</text>
+
+    <rect x="354" y="206" width="150" height="68" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="429" y="235" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Metadata DB</text>
+    <text x="429" y="252" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Sharded MySQL (Vitess)</text>
+
+    <rect x="540" y="206" width="166" height="68" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="623" y="235" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Edge CDN POPs</text>
+    <text x="623" y="252" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Hot 1–5% Videos</text>
+
+    <rect x="742" y="206" width="154" height="68" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="819" y="235" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Origin Shield</text>
+    <text x="819" y="252" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Request Coalescing</text>
+
+    <!-- Analytics (Bottom) -->
+    <rect x="178" y="316" width="718" height="48" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="537" y="344" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Async Analytics Plane: Heartbeat Events &rarr; Kafka &rarr; Stream Dedup/Bot Filter &rarr; View Counters &amp; OLAP Warehouse</text>
+
+    <!-- Arrows -->
+    <line x1="142" y1="107" x2="176" y2="107" stroke="var(--accent)" stroke-width="2" marker-end="url(#yt-arrow)"/>
+    <line x1="318" y1="107" x2="352" y2="107" stroke="var(--accent)" stroke-width="2" marker-end="url(#yt-arrow)"/>
+    <line x1="504" y1="107" x2="538" y2="107" stroke="var(--accent)" stroke-width="2" marker-end="url(#yt-arrow)"/>
+    <line x1="706" y1="107" x2="740" y2="107" stroke="var(--accent)" stroke-width="2" marker-end="url(#yt-arrow)"/>
+
+    <line x1="819" y1="138" x2="819" y2="204" stroke="var(--text-secondary)" stroke-width="1.8" marker-end="url(#yt-arrow-muted)"/>
+    <line x1="742" y1="240" x2="708" y2="240" stroke="var(--accent)" stroke-width="2" marker-end="url(#yt-arrow)"/>
+
+    <line x1="142" y1="230" x2="176" y2="230" stroke="var(--accent)" stroke-width="2" marker-end="url(#yt-arrow)"/>
+    <line x1="318" y1="240" x2="352" y2="240" stroke="var(--text-secondary)" stroke-width="1.8" marker-end="url(#yt-arrow-muted)"/>
+    <path d="M 83 206 L 83 176 L 623 176 L 623 204" fill="none" stroke="var(--accent)" stroke-width="2" marker-end="url(#yt-arrow)"/>
+    <text x="354" y="169" text-anchor="middle" fill="var(--text-secondary)" font-size="10">ABR Chunks Directly From Nearest CDN Edge</text>
+
+    <path d="M 83 274 L 83 340 L 176 340" fill="none" stroke="var(--text-secondary)" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#yt-arrow-muted)"/>
+  </svg>
+</div>
+
+<h2 id="api-design"><span class="level-tag level-2">Level 2 – Contracts</span> API Design (Resumable Upload &amp; Playback)</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong><code>POST /v1/videos/uploads</code>:</strong> Initiates a resumable session, returning <code>uploadId</code>, chunk size (e.g., 8 MB), and initial pre-signed part URLs.</li>
+    <li><strong><code>GET /v1/videos/uploads/{uploadId}/status</code>:</strong> Lets interrupted clients query which byte ranges already landed so they only re-upload missing chunks.</li>
+    <li><strong><code>POST /v1/videos/uploads/{uploadId}/complete</code>:</strong> Verifies checksums, flips status to <code>PROCESSING</code>, and publishes <code>VideoUploaded</code> to Kafka.</li>
+    <li><strong><code>GET /v1/videos/{videoId}/playback</code>:</strong> Returns metadata, storyboard sprite URLs, signed CDN cookies, and the master HLS/DASH manifest URL listing available resolutions/codecs.</li>
+  </ul>
+</div>
+
+<div class="code-block">
+<pre><code>// Java 17 / Spring Boot — Educational Reference Design: Transcoding DAG Dispatcher
+package com.academy.youtube.transcode;
+
+import org.springframework.stereotype.Service;
+import java.util.List;
+
+@Service
+public class TranscodeDagService {
+
+    private final VideoJobRepository jobRepo;        // Tracks chunk completion atomically
+    private final TranscodeTaskProducer taskQueue;   // Kafka topic partitioned by videoId/codec
+    private final ManifestService manifestService;   // Publishes HLS/DASH master manifest
+
+    public TranscodeDagService(VideoJobRepository jobRepo,
+                               TranscodeTaskProducer taskQueue,
+                               ManifestService manifestService) {
+        this.jobRepo = jobRepo;
+        this.taskQueue = taskQueue;
+        this.manifestService = manifestService;
+    }
+
+    public void onVideoUploaded(VideoUploadedEvent event) {
+        List&lt;GopChunk&gt; chunks = SegmentPlanner.splitByKeyframe(event.rawObjectKey(), event.durationSec());
+        // Publish fast 360p/480p ladder first so video becomes watchable within seconds
+        List&lt;RenditionProfile&gt; profiles = List.of(
+                new RenditionProfile("h264_360p", 600, true),
+                new RenditionProfile("h264_720p", 2500, true),
+                new RenditionProfile("av1_1080p", 4000, false) // higher compression, async upgrade
+        );
+
+        jobRepo.createJob(event.videoId(), chunks.size() * profiles.size());
+
+        for (GopChunk chunk : chunks) {
+            for (RenditionProfile profile : profiles) {
+                // Idempotent taskId prevents double work on worker retries
+                String taskId = event.videoId() + ":" + chunk.index() + ":" + profile.name();
+                taskQueue.enqueue(new TranscodeTask(taskId, event.videoId(), chunk, profile));
+            }
+        }
+    }
+
+    public void onChunkTranscoded(ChunkCompletedEvent done) {
+        boolean allPriorityReady = jobRepo.markTaskDoneAndCheckPriority(done.videoId(), done.taskId());
+        if (allPriorityReady) {
+            // Publish playable manifest immediately once fast H.264 profiles finish
+            manifestService.publishOrUpdateMasterManifest(done.videoId());
+        }
+    }
+
+    public record VideoUploadedEvent(String videoId, String rawObjectKey, int durationSec) {}
+    public record GopChunk(int index, double startSec, double endSec) {}
+    public record RenditionProfile(String name, int bitrateKbps, boolean priorityFastPublish) {}
+    public record TranscodeTask(String taskId, String videoId, GopChunk chunk, RenditionProfile profile) {}
+    public record ChunkCompletedEvent(String videoId, String taskId, String outputSegmentKey) {}
+}</code></pre>
+</div>
+
+<h2 id="communication-caching-lb"><span class="level-tag level-3">Level 3 – Scale</span> Communication, Caching, Load Balancing &amp; Scaling</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Sync vs Async Communication:</strong> Viewer manifest fetches and metadata queries are synchronous REST/gRPC. Transcoding, thumbnail extraction, caption generation, copyright checks, and view-count aggregation are strictly asynchronous event pipelines.</li>
+    <li><strong>Caching &amp; Origin Shielding:</strong> CDN POPs absorb ~90–95% of segment traffic. When a cache miss occurs for a popular new upload, an <strong>origin shield</strong> layer coalesces thousands of concurrent identical requests into a single fetch from object storage, preventing thundering-herd origin collapse.</li>
+    <li><strong>Load Balancing:</strong> Anycast/Geo-DNS steers viewers to the closest healthy CDN edge. Multi-CDN fallback routes around regional ISP congestion automatically.</li>
+    <li><strong>Scaling Strategy:</strong> Scale transcoding workers horizontally on autoscaling queues (queue depth + oldest-job age) using spot/preemptible instances since chunk jobs are idempotent and easily retried.</li>
+  </ul>
+</div>
+
+<h2 id="deployment-security-obs"><span class="level-tag level-3">Level 3 – Ops</span> Deployment, Security &amp; Observability</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pillar</th>
+        <th>Reference Production Practice</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Deployment</strong></td>
+        <td>Staged canary rollouts for playback API and player SDKs (measuring rebuffer rate before global push); blue/green worker images for FFmpeg/transcoder codec updates.</td>
+      </tr>
+      <tr>
+        <td><strong>Security &amp; DRM</strong></td>
+        <td>Signed short-lived CDN cookies/URLs prevent hotlinking; optional Widevine/FairPlay DRM for premium content; virus/content-moderation scanning in the upload DAG before public visibility.</td>
+      </tr>
+      <tr>
+        <td><strong>Observability</strong></td>
+        <td>Player QoE metrics (time-to-first-frame, rebuffer ratio, average bitrate, error rate), transcoding pipeline p95 wait-to-publish time, CDN cache-hit %, and origin shield egress bytes.</td>
+      </tr>
+      <tr>
+        <td><strong>Cost Considerations</strong></td>
+        <td>Egress bandwidth is the #1 cost driver. Investing extra transcoding CPU in AV1/VP9 reduces bitrate by 30–50% for popular videos; <em>never</em> waste expensive AV1 encodes on 0-view long-tail videos until they cross a view threshold!</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="failure-tradeoffs"><span class="level-tag level-3">Level 3 – Reliability</span> Failure Scenarios &amp; Architectural Trade-Offs</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Scenario 1 — Live Premiere Spike (1M+ Concurrent Viewers):</strong> Pre-warm CDN edge POPs ahead of scheduled premiere start; serve metadata from read-through edge cache; buffer heartbeats in Kafka so the DB never sees 1M direct view-count writes/sec.</li>
+    <li><strong>Scenario 2 — Corrupt/Poison Video Upload:</strong> Isolate transcoders in sandboxed containers with strict CPU/memory/timeout limits; route repeatedly failing files to a DLQ with creator-friendly error status rather than crashing worker nodes.</li>
+    <li><strong>Scenario 3 — CDN POP Outage:</strong> Player client detects failed segment downloads and falls back seamlessly to a secondary CDN domain or lowers bitrate temporarily to stay uninterrupted.</li>
+    <li><strong>Key Trade-Offs:</strong>
+      <ul>
+        <li><em>Fast-publish H.264 vs. high-efficiency AV1:</em> Publish universally compatible H.264 360p/720p first for fast creator feedback, then encode AV1/4K asynchronously only for videos expected to receive high watch volume.</li>
+        <li><em>Smaller ABR chunks (2 s) vs. larger chunks (6–10 s):</em> Smaller chunks adapt faster to bandwidth drops and reduce startup latency, but increase HTTP request overhead and CDN header traffic.</li>
+        <li><em>Eventual view counts vs. exact real-time counts:</em> Streaming aggregation scales effortlessly and filters spam bots; exact strong consistency would bottleneck viral videos.</li>
+      </ul>
+    </li>
+  </ul>
+</div>
+
+<h2 id="interview-qas">Interview Follow-Ups &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why split a video into GOP chunks before transcoding instead of transcoding the whole file on one server?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A 2-hour 4K video might take hours to encode sequentially on one machine, and a crash at minute 115 wastes everything. Splitting at keyframe/GOP boundaries lets dozens of stateless spot workers transcode chunks in parallel, slashes upload-to-playable latency from hours to minutes, and makes retries cheap and isolated.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How does Adaptive Bitrate (ABR) streaming prevent constant buffering on flaky mobile networks?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The server encodes the video into multiple bitrates/resolutions sliced into aligned 2–6 second segments listed in an HLS/DASH manifest. The client player continuously measures download throughput and buffer depth; when bandwidth drops, it seamlessly requests the next segment at a lower bitrate, keeping playback continuous instead of stalling.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you optimize transcoding cost when most uploaded videos get very few views?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use a <strong>popularity-tiered encoding strategy</strong>: encode every upload into cheap, fast baseline profiles (e.g., H.264 360p/720p). Trigger expensive high-compression codecs (VP9/AV1) and high resolutions (4K HDR) only when a video crosses a view-velocity threshold—paying compute cost only where bandwidth savings actually pay off.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the purpose of an Origin Shield in a video CDN architecture?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Without an origin shield, when a brand-new viral video misses at 50 regional CDN edge POPs simultaneously, all 50 edges hammer the central object storage origin. An origin shield sits between edges and origin as a consolidated mid-tier cache that coalesces duplicate misses into a single origin fetch, protecting availability and lowering egress charges.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-case-youtube-platform">
+  <script type="application/json">
+    {
+      "title": "YouTube Video Platform Case Study Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "What is the primary advantage of resumable chunked video uploads?",
+          "options": ["It eliminates the need for CDNs", "Dropped connections only require retrying unfinished chunks instead of restarting a multi-GB upload", "It compresses 4K video to zero bytes", "It forces strong consistency on view counters"],
+          "answer": 1,
+          "explanation": "Tracking uploaded byte ranges/parts makes large uploads reliable over flaky mobile or home broadband networks."
+        },
+        {
+          "type": "Scenario",
+          "question": "A newly uploaded viral video misses cache across 40 edge POPs at the exact same second. Which component prevents all 40 POPs from overloading raw origin storage?",
+          "options": ["Client-side UUID generator", "Origin Shield with request coalescing", "SQL OFFSET pagination", "WebSocket presence TTL"],
+          "answer": 1,
+          "explanation": "An origin shield consolidates concurrent edge misses into a single origin request."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why does a video platform publish fast H.264 360p/720p renditions before finishing AV1/4K transcodes?",
+          "options": ["H.264 files cannot be cached on CDNs", "To minimize upload-to-playable latency while upgrading quality asynchronously", "AV1 disables adaptive bitrate streaming", "To avoid using object storage"],
+          "answer": 1,
+          "explanation": "Creators get immediate playback verification while heavy compression codecs finish in the background."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why are view counts typically processed through Kafka and stream aggregators rather than direct SQL UPDATEs per viewer?",
+          "options": ["SQL cannot store integers", "Direct updates cause severe row-lock contention on viral premieres and bypass bot deduplication", "Kafka encrypts video frames", "To prevent CDN caching"],
+          "answer": 1,
+          "explanation": "Async batch aggregation scales to millions of concurrent viewers and supports spam/bot filtering before updating display counters."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/case-instagram-backend" class="btn btn-outline">&larr; Previous: Case Study — Instagram Backend</a>
+  <a href="#/chapter/microservices/case-food-delivery" class="btn btn-primary">Next: Case Study — Food Delivery Platform &rarr;</a>
+</div>

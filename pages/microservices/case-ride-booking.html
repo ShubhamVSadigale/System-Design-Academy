@@ -1,0 +1,386 @@
+<!-- Phase 8 Scalability & Microservices — Case Study: Ride Booking Platform (Reference Architecture) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Ride Booking Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Reference Framing:</strong> Production-grade educational reference architecture for real-time mobility matching (riders ↔ drivers)—not an internal blueprint of any specific rideshare company.</li>
+      <li><strong>Core Bounded Contexts:</strong> <code>Trip Service (State Machine)</code>, <code>Matching / Dispatch</code>, <code>Driver Location &amp; Geospatial Index</code>, <code>Dynamic Pricing / Surge</code>, <code>Routing &amp; ETA</code>, <code>Payment &amp; Billing</code>, <code>WebSocket Gateway</code>.</li>
+      <li><strong>Trip State Machine:</strong> <code>REQUESTED → MATCHING → ACCEPTED → ARRIVING → IN_PROGRESS → COMPLETED</code> (plus <code>CANCELLED</code>/<code>NO_DRIVERS</code>). All transitions guarded by CAS/optimistic locking.</li>
+      <li><strong>Geospatial Matching:</strong> Drivers stream GPS pings over persistent WebSocket/UDP every 3–5 s into H3/S2 sharded cells. Matching searches k-ring neighbors in memory—zero full-table SQL geo scans.</li>
+      <li><strong>Surge Pricing &amp; Hysteresis:</strong> Computed per hex cell from rolling supply/demand ratios; smoothed with caps and TTL quote tokens (<code>fare_quote_id</code>, 2 min) so the quoted price matches what the rider confirms.</li>
+      <li><strong>Key Trade-Off:</strong> Slightly stale driver dots (1–3 s eventual consistency) for extreme write throughput vs strict single-assignment locking on driver offers and trip state transitions.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>This chapter outlines a <strong>production-grade educational reference architecture</strong> for a real-time ride booking platform. By the end, you will be able to:</p>
+  <ul>
+    <li>Model a concurrency-safe <strong>Trip State Machine</strong> with strict idempotency and single-driver offer locking.</li>
+    <li>Design a sharded <strong>geospatial matching pipeline</strong> handling tens of thousands of GPS writes per second.</li>
+    <li>Architect <strong>dynamic surge pricing with price-lock quotes, WebSocket telemetry fan-out, and surge protection</strong>.</li>
+    <li>Analyze <strong>failure degradation, security, observability, cost drivers, and trade-offs</strong> under interview pressure.</li>
+  </ul>
+</div>
+
+<h2 id="business-requirements"><span class="level-tag level-1">Level 1 – Beginner</span> Business Context, FR &amp; NFR</h2>
+
+<div class="deep-dive-only">
+  <p>A ride booking platform is a hyper-local, real-time dispatch marketplace where supply (moving vehicles) and demand (waiting riders) shift minute by minute across a city grid. Correctness hinges on ensuring <strong>one driver is never double-booked</strong> and <strong>every rider sees a reliable fare quote before confirming</strong>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — A City Taxi Radio Grid</div>
+    <p>Instead of shouting every pickup request over a single nationwide megaphone, dispatchers split the city into small radio sectors (<strong>H3 hex cells</strong>). When a rider waves on 5th Street, the dispatcher only checks drivers tuned to Sector 12 and its immediate neighbors, locks one cab with a 15-second confirmation countdown, and hands them the exact ticket price quoted to the passenger.</p>
+  </div>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>Fare &amp; ETA Estimate:</strong> Return route polyline, estimated pickup ETA, and locked upfront fare quote (valid for 120 s).</li>
+    <li><strong>Ride Request &amp; Matching:</strong> Create a trip from a valid quote, find nearby available drivers, send sequential/batched offers with TTL countdown, and handle rejections/timeouts.</li>
+    <li><strong>Trip Lifecycle &amp; Live Tracking:</strong> Stream real-time driver location to the rider over WebSocket and record trip waypoints for billing/safety.</li>
+    <li><strong>Dynamic Surge Pricing:</strong> Balance sudden demand spikes (rainstorms, concerts) using per-cell supply/demand multipliers.</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR — Educational Scale Targets)</h3>
+  <ul>
+    <li><strong>Availability:</strong> 99.95% for trip creation and matching; localized city failure must not bring down unrelated cities.</li>
+    <li><strong>Latency:</strong> Fare estimate p95 &lt; 250 ms; Trip request ack p95 &lt; 300 ms; GPS ingest p95 &lt; 40 ms; Driver match target &lt; 3–8 s.</li>
+    <li><strong>Throughput:</strong> ~500K concurrent active drivers × 1 ping / 4 s ≈ 125K geo writes/sec globally; peak 5K ride requests/sec.</li>
+    <li><strong>Consistency:</strong> Strong consistency for trip state transitions and driver lock ownership; eventual consistency (1–3 s) for map pins and surge heatmaps.</li>
+  </ul>
+</div>
+
+<h2 id="service-boundaries-architecture"><span class="level-tag level-2">Level 2 – Technical</span> Service Boundaries &amp; Reference Architecture</h2>
+
+<svg viewBox="0 0 860 365" width="100%" style="max-width:860px;display:block;margin:20px auto;" role="img" aria-label="Ride booking platform microservices reference architecture">
+  <defs>
+    <marker id="rb-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary)"/>
+    </marker>
+  </defs>
+
+  <!-- Clients -->
+  <rect x="16" y="42" width="136" height="52" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="84" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Rider App</text>
+  <text x="84" y="80" text-anchor="middle" fill="var(--text-secondary)" font-size="9">HTTPS + WS Map</text>
+
+  <rect x="16" y="138" width="136" height="52" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="84" y="160" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Driver App</text>
+  <text x="84" y="176" text-anchor="middle" fill="var(--text-secondary)" font-size="9">GPS 4s + Offers</text>
+
+  <!-- Edge -->
+  <rect x="188" y="34" width="114" height="72" rx="10" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.8"/>
+  <text x="245" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">API Gateway</text>
+  <text x="245" y="80" text-anchor="middle" fill="var(--text-secondary)" font-size="9">JWT · Rate Limit</text>
+
+  <rect x="188" y="128" width="114" height="74" rx="10" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.8"/>
+  <text x="245" y="158" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">WS Gateway</text>
+  <text x="245" y="174" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Telemetry Fan-out</text>
+  <text x="245" y="188" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Conn Registry</text>
+
+  <!-- Core Domain Services -->
+  <rect x="348" y="18" width="150" height="62" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="2"/>
+  <text x="423" y="40" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Trip Service</text>
+  <text x="423" y="56" text-anchor="middle" fill="var(--text-secondary)" font-size="9">State Machine + Outbox</text>
+  <text x="423" y="70" text-anchor="middle" fill="var(--accent)" font-size="9">Sharded by city_id</text>
+
+  <rect x="348" y="98" width="150" height="58" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="423" y="120" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Matching Service</text>
+  <text x="423" y="136" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Offer TTL + Driver Lock</text>
+
+  <rect x="348" y="174" width="150" height="58" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="423" y="196" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Geo Location Index</text>
+  <text x="423" y="212" text-anchor="middle" fill="var(--text-secondary)" font-size="9">In-Mem H3 / Redis Geo</text>
+
+  <!-- Supporting Services -->
+  <rect x="550" y="18" width="142" height="58" rx="8" fill="var(--bg-elevated)" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="621" y="40" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Dynamic Pricing</text>
+  <text x="621" y="56" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Surge Cells + Quote TTL</text>
+
+  <rect x="550" y="98" width="142" height="58" rx="8" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="621" y="120" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Routing &amp; ETA</text>
+  <text x="621" y="136" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Road Graph + Traffic</text>
+
+  <rect x="550" y="174" width="142" height="58" rx="8" fill="var(--bg-elevated)" stroke="#ef4444" stroke-width="1.6"/>
+  <text x="621" y="196" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Payment &amp; Billing</text>
+  <text x="621" y="212" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Auth/Capture + Receipts</text>
+
+  <!-- City Cells Note -->
+  <rect x="716" y="18" width="128" height="214" rx="10" fill="var(--accent)" fill-opacity="0.08" stroke="var(--accent)" stroke-width="1.4" stroke-dasharray="4 3"/>
+  <text x="780" y="48" text-anchor="middle" fill="var(--accent)" font-size="10" font-weight="700">CELL ISOLATION</text>
+  <text x="780" y="84" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">City Cell A</text>
+  <text x="780" y="124" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">City Cell B</text>
+  <text x="780" y="164" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">City Cell C</text>
+  <text x="780" y="206" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Noisy city contained</text>
+
+  <!-- Stream Backbone -->
+  <rect x="188" y="276" width="656" height="56" rx="10" fill="var(--accent)" fill-opacity="0.12" stroke="var(--accent)" stroke-width="1.8"/>
+  <text x="516" y="300" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Kafka Event &amp; Telemetry Stream (Partitioned by h3_cell / city_id)</text>
+  <text x="516" y="318" text-anchor="middle" fill="var(--text-secondary)" font-size="10">trip.state · driver.location.raw · surge.metrics · billing.completed</text>
+
+  <!-- Arrows -->
+  <line x1="152" y1="68" x2="188" y2="68" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#rb-arr)"/>
+  <line x1="152" y1="164" x2="188" y2="164" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#rb-arr)"/>
+  <line x1="302" y1="54" x2="348" y2="48" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#rb-arr)"/>
+  <line x1="302" y1="164" x2="348" y2="202" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#rb-arr)"/>
+  <line x1="423" y1="80" x2="423" y2="98" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#rb-arr)"/>
+  <line x1="423" y1="156" x2="423" y2="174" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#rb-arr)"/>
+  <line x1="498" y1="48" x2="550" y2="48" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#rb-arr)"/>
+  <line x1="498" y1="126" x2="550" y2="126" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#rb-arr)"/>
+  <line x1="423" y1="232" x2="423" y2="276" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#rb-arr)"/>
+  <line x1="621" y1="276" x2="621" y2="232" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#rb-arr)"/>
+  <text x="430" y="352" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Strict Rule: Offer locks expire automatically (TTL 15s) to prevent stuck drivers</text>
+</svg>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Microservice</th>
+        <th>Owned Data Store</th>
+        <th>Scaling / Partitioning Strategy</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Trip Service</strong></td>
+        <td>PostgreSQL / Distributed SQL (trips + outbox)</td>
+        <td>Sharded by <code>city_id</code>; optimistic version column on state</td>
+      </tr>
+      <tr>
+        <td><strong>Geo Location Index</strong></td>
+        <td>In-memory H3/Redis Geo (hot, TTL 30 s)</td>
+        <td>Partitioned by city/region; offline drivers auto-expire</td>
+      </tr>
+      <tr>
+        <td><strong>Matching Service</strong></td>
+        <td>Redis atomic lease locks + offer log DB</td>
+        <td>Single-writer consistent ring per geofenced cell group</td>
+      </tr>
+      <tr>
+        <td><strong>Dynamic Pricing</strong></td>
+        <td>Redis (surge multipliers, quote cache 120 s)</td>
+        <td>Streaming window aggregations (Flink/Kafka Streams) per H3 cell</td>
+      </tr>
+      <tr>
+        <td><strong>Trip Waypoint Trail</strong></td>
+        <td>Cassandra / Time-series store (append-only)</td>
+        <td>Partitioned by <code>trip_id</code> for distance audit &amp; dispute replay</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="api-data-comm"><span class="level-tag level-2">Level 2 – Technical</span> API Design, Surge Protection &amp; Telemetry</h2>
+
+<div class="deep-dive-only">
+  <h3>API Contracts</h3>
+  <ul>
+    <li><code>POST /v1/quotes</code>: Computes route distance, ETA, and locked surge multiplier; returns signed <code>quote_id</code> (expires in 120 s).</li>
+    <li><code>POST /v1/trips</code> (requires <code>Idempotency-Key</code> + <code>quote_id</code>): Verifies quote signature and TTL, persists <code>REQUESTED</code> trip, triggers async matching, returns <code>202 Accepted</code>.</li>
+    <li><code>POST /v1/drivers/offers/{offerId}/accept</code>: Atomically transitions trip to <code>ACCEPTED</code> only if offer has not expired and driver still holds the lock.</li>
+    <li><code>WSS /v1/telemetry</code>: Persistent multiplexed WebSocket pushing live GPS updates to matched riders only (not broadcast globally).</li>
+  </ul>
+
+  <h3>Communication, Caching &amp; Scaling</h3>
+  <ul>
+    <li><strong>Sync vs Async:</strong> Quote lookups and driver accept mutations are synchronous for instant UX confirmation. High-volume GPS streams, surge calculations, analytics, and receipts flow asynchronously over Kafka.</li>
+    <li><strong>Caching &amp; Surge Protection:</strong> Cache base road-segment speeds and surge multipliers (10–30 s TTL) in Redis. Apply exponential moving average smoothing + max surge caps to prevent erratic price jumps between neighboring blocks.</li>
+    <li><strong>Load Balancing &amp; WebSockets:</strong> Use stateless L7 routing for REST. WebSocket gateways register <code>user_id → pod_endpoint</code> in Redis so the telemetry router publishes directly to the exact pod holding the rider's open socket.</li>
+  </ul>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — TripStateMachineService.java (Optimistic Guarded Transitions)</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>@Service
+public class TripStateMachineService {
+    public enum TripStatus { REQUESTED, MATCHING, ACCEPTED, ARRIVING, IN_PROGRESS, COMPLETED, CANCELLED }
+
+    private static final Map&lt;TripStatus, Set&lt;TripStatus&gt;&gt; ALLOWED = Map.of(
+            TripStatus.REQUESTED, Set.of(TripStatus.MATCHING, TripStatus.CANCELLED),
+            TripStatus.MATCHING, Set.of(TripStatus.ACCEPTED, TripStatus.CANCELLED),
+            TripStatus.ACCEPTED, Set.of(TripStatus.ARRIVING, TripStatus.CANCELLED),
+            TripStatus.ARRIVING, Set.of(TripStatus.IN_PROGRESS, TripStatus.CANCELLED),
+            TripStatus.IN_PROGRESS, Set.of(TripStatus.COMPLETED)
+    );
+
+    private final TripRepository tripRepo;
+    private final OutboxRepository outboxRepo;
+    private final DriverLockClient lockClient;
+
+    public TripStateMachineService(TripRepository tripRepo,
+                                   OutboxRepository outboxRepo,
+                                   DriverLockClient lockClient) {
+        this.tripRepo = tripRepo;
+        this.outboxRepo = outboxRepo;
+        this.lockClient = lockClient;
+    }
+
+    @Transactional
+    public TripEntity acceptOffer(UUID tripId, UUID driverId, String offerId) {
+        TripEntity trip = tripRepo.findById(tripId).orElseThrow();
+        if (trip.getStatus() == TripStatus.ACCEPTED &amp;&amp; driverId.equals(trip.getDriverId())) {
+            return trip; // Idempotent retry
+        }
+        if (!ALLOWED.getOrDefault(trip.getStatus(), Set.of()).contains(TripStatus.ACCEPTED)) {
+            throw new ConflictException("Invalid transition from " + trip.getStatus());
+        }
+        if (!lockClient.verifyAndExtendLock(driverId, tripId, offerId)) {
+            throw new ConflictException("Offer expired or driver reassigned");
+        }
+        // Uses JPA @Version optimistic lock to block racing accept/cancel requests
+        trip.assignDriver(driverId, TripStatus.ACCEPTED);
+        tripRepo.saveAndFlush(trip);
+        outboxRepo.save(OutboxEvent.of("trip.state", tripId, "TripAccepted"));
+        return trip;
+    }
+}</code></pre>
+</div>
+
+<h2 id="ops-security-cost"><span class="level-tag level-3">Level 3 – Advanced</span> Deployment, Security, Observability, Failures &amp; Cost</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Deployment:</strong> Roll out by city ring (small test city → mid-size → Tier-1 metro) using canary deployments so bugs never affect global fleet dispatch at once. Graceful WebSocket pod draining staggers disconnects over 60–90 s with jittered client reconnect backoff.</li>
+    <li><strong>Security:</strong> OAuth 2.0 / JWT with role scopes, mTLS between services, spoofed-GPS anomaly checks (impossible jump speeds &gt; 200 km/h), and anonymized phone masking for rider-driver calls.</li>
+    <li><strong>Observability:</strong> Track <em>match success rate</em>, <em>median time-to-match</em>, <em>GPS ingest lag</em>, <em>WebSocket fan-out p99</em>, and <em>driver lock contention rate</em> in Prometheus/Grafana + OpenTelemetry traces keyed by <code>trip_id</code>.</li>
+    <li><strong>Cost Considerations:</strong> Persistent WebSocket fleet memory, GPS telemetry storage, and routing graph APIs dominate spend. Downsample GPS points before archiving cold trip history and drop non-critical pings when a driver is idle vs on an active trip.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Failure Scenario</th>
+        <th>Impact</th>
+        <th>Graceful Degradation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>New Year's Eve / concert surge</strong></td>
+        <td>Massive matching &amp; quote storm</td>
+        <td>Per-city rate limiting, shed non-critical promos/ratings, prioritize active trips over idle map refreshes.</td>
+      </tr>
+      <tr>
+        <td><strong>WebSocket gateway restart</strong></td>
+        <td>Lost live map connection</td>
+        <td>Clients reconnect with jitter + exponential backoff and pull latest trip snapshot via REST.</td>
+      </tr>
+      <tr>
+        <td><strong>Dynamic pricing stream lag</strong></td>
+        <td>Outdated surge values</td>
+        <td>Fall back to last known valid multiplier capped at a conservative safe ceiling (e.g., 1.0–1.5×).</td>
+      </tr>
+      <tr>
+        <td><strong>Driver phone loses signal mid-trip</strong></td>
+        <td>Frozen GPS marker</td>
+        <td>Dead-reckoning interpolation on client UI; trip remains <code>IN_PROGRESS</code> until driver/rider reconnects or closes.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Key Architectural Trade-Offs</h3>
+  <ul>
+    <li><strong>Sequential vs Batched Broadcast Offers:</strong> Sequential offers guarantee one clean lock and lower noise for drivers; batched offers (top 3 drivers) match faster during severe scarcity at the cost of handling "offer already taken" responses gracefully.</li>
+    <li><strong>City-Cell Isolation vs Global Pool:</strong> City cells dramatically contain blast radius and improve cache locality, while adding slight operational complexity for cross-border metro trips.</li>
+    <li><strong>Signed Upfront Quote vs Post-Trip Metering:</strong> Signed quotes boost rider trust and reduce disputes; however, severe detours/stops require clear policy thresholds to recalculate fairly.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qas">Top Interview Follow-Ups &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is a driver-accept race condition so critical to prevent with optimistic locking?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Two things can happen at the exact same millisecond: a rider taps <em>Cancel</em> while the driver taps <em>Accept</em>, or two overlapping dispatch retries offer the trip to two drivers. A DB <code>@Version</code> optimistic lock ensures only one state transition wins cleanly while the loser receives a deterministic <code>409 Conflict</code>.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you stop clients from triggering a thundering herd after a WebSocket gateway crashes?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Add <strong>randomized jitter</strong> to exponential backoff (e.g., <code>rand(0, min(30s, base * 2^attempt))</code>) inside the mobile SDK, shed non-essential background pings first, and keep active-trip connections prioritized over idle browse sockets.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you guarantee the surge price a rider sees matches the price they get charged?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When returning a fare estimate, the Pricing Service issues an HMAC-signed <code>quote_id</code> containing the cell, route estimate, surge multiplier, and short expiration timestamp (e.g., 120 s). The Trip Service validates the signature and expiry during booking and attaches that exact quote snapshot to the trip record.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why shouldn't you store live driver GPS pings in PostgreSQL with row updates?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>At 125K updates/sec, MVCC bloat, WAL amplification, and B-tree index churn would overwhelm a relational database instantly. Keep ephemeral live coordinates in memory (Redis Geo / H3 index with short TTL) and append historical trip waypoints asynchronously to a time-series or wide-column store.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-case-ride-booking">
+  <script type="application/json">
+    {
+      "title": "Ride Booking Platform Architecture Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why does a ride booking platform isolate services or shards into city-level cells?",
+          "options": ["To prevent HTTPS certificates from working", "To keep latency low and contain outages or concert surges inside one city", "To merge all global trips into one database row", "To disable WebSockets"],
+          "answer": 1,
+          "explanation": "City-cell isolation limits blast radius and keeps geospatial queries localized."
+        },
+        {
+          "type": "Scenario",
+          "question": "A rider cancels at the exact instant a driver accepts the offer. How does the Trip Service guarantee a valid final state?",
+          "options": ["Accept both states simultaneously", "Use an optimistic @Version lock and allowed state-transition table so exactly one mutation commits", "Drop the message on Kafka", "Wait 24 hours before deciding"],
+          "answer": 1,
+          "explanation": "Atomic state-transition checks ensure Cancel and Accept cannot corrupt the trip lifecycle."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why are driver offer locks given a short TTL (e.g., 15 seconds)?",
+          "options": ["So drivers automatically stay locked forever if their app crashes", "To automatically release the driver and re-match the rider if no response arrives", "To increase database storage costs", "To bypass authentication"],
+          "answer": 1,
+          "explanation": "TTL leases prevent deadlocked dispatch queues when mobile apps disconnect."
+        },
+        {
+          "type": "MCQ",
+          "question": "What protects riders from sudden surge price jumps between viewing a fare estimate and tapping Book?",
+          "options": ["Storing prices in browser cookies only", "A signed short-lived fare quote token (e.g., 120 s TTL) locked at booking", "Recomputing surge randomly after delivery", "Turning off TLS"],
+          "answer": 1,
+          "explanation": "Signed expiring quotes preserve UX fairness while preventing stale-price abuse."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/case-payment-platform" class="btn btn-outline">← Previous: Case Study — Payment Processing Platform</a>
+  <a href="#/chapter/microservices/case-multitenant-saas" class="btn btn-primary">Next: Case Study — Multi-Tenant SaaS Platform →</a>
+</div>

@@ -1,0 +1,1138 @@
+<!-- Phase 7 Distributed Systems — Project 1: Distributed Order Management (Spring Boot 3) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Project 1: Distributed Order Service — Quick Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Creating an order in PostgreSQL while publishing <code>OrderCreated</code> to Kafka is a <strong>dual-write hazard</strong>. Network retries also risk creating duplicate orders.</li>
+      <li><strong>Transactional Outbox:</strong> Persist the <code>orders</code> row, <code>idempotency_keys</code> row, and <code>outbox_events</code> row inside <strong>one local <code>@Transactional</code> DB commit</strong>. A relay scheduler (or Debezium CDC) publishes <code>PENDING</code> outbox rows to Kafka.</li>
+      <li><strong>Idempotency Key:</strong> Require <code>Idempotency-Key</code> HTTP header backed by a <code>UNIQUE</code> database constraint. Replayed requests return the original response payload instead of charging or creating duplicates.</li>
+      <li><strong>Saga Orchestration Hooks:</strong> The Order starts as <code>PENDING</code> (semantic lock). Downstream Inventory and Payment services reply via callbacks/events; failures invoke <code>POST /api/v1/orders/{id}/compensate</code> to transition the order to <code>COMPENSATED</code> / <code>CANCELLED</code> idempotently.</li>
+      <li><strong>Key Guarantees:</strong> Atomic local persistence, at-least-once event publication, duplicate-safe API creation, and safe reverse compensation.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <p>By building and running this Java 17 / Spring Boot 3 project, you will learn how to:</p>
+  <ul>
+    <li>Eliminate the DB + Kafka dual-write bug using the <strong>Transactional Outbox pattern</strong> with JPA and PostgreSQL.</li>
+    <li>Guarantee duplicate-safe order creation with an <strong>Idempotency Key table</strong> and <code>UNIQUE</code> constraint.</li>
+    <li>Model a <strong>Saga Orchestration state machine</strong> (<code>PENDING → RESERVED → CONFIRMED</code> and compensating <code>CANCELLED</code> transitions) with explicit compensation endpoints.</li>
+    <li>Implement a safe outbox relay worker using <code>@Scheduled</code> and <code>SKIP LOCKED</code> row claiming so multiple pods never double-publish the same row concurrently.</li>
+    <li>Write isolated JUnit 5 + Mockito tests covering happy paths, idempotent replays, and Saga compensations.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🍽️ Real-World Analogy — Restaurant Kitchen Ticket Rail</div>
+  <p>Imagine a waiter taking your order. Instead of running to the kitchen, calling the bartender, and updating the cash register separately (risking losing your order if they trip halfway), the waiter writes your order on a <strong>carbon-copy pad</strong>: one copy goes into the permanent ledger (<code>orders</code>), a stub records your ticket number so they don't re-enter it if you ask twice (<code>idempotency_keys</code>), and the kitchen ticket goes onto the <strong>outbox rail</strong> (<code>outbox_events</code>) all in one pen stroke. A dedicated runner (the Outbox Relay / Debezium) continuously grabs tickets off the rail and calls out to the grill and bar stations. If the grill runs out of steak, the waiter cancels the ticket and refunds the drink tab — a compensating action.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 1. PROJECT OVERVIEW & ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="overview-architecture"><span class="level-tag level-1">Architecture</span> 1. Project Overview &amp; Architecture</h2>
+
+<p>This project implements a production-style <strong>Order Service</strong> using <strong>Java 17, Spring Boot 3.2, Spring Data JPA, PostgreSQL, and Apache Kafka</strong>. Rather than executing fragile cross-service HTTP calls inside a database transaction, it combines three core patterns from <a href="#/chapter/distributed-systems/distributed-transactions">Module 6: Distributed Transactions, 2PC &amp; Saga</a>:</p>
+<ul>
+  <li><strong>Idempotency Key Guard</strong> — Prevents duplicate order creation when clients or API gateways retry timed-out <code>POST /api/v1/orders</code> requests.</li>
+  <li><strong>Transactional Outbox</strong> — Writes domain state and domain events atomically into PostgreSQL, then relays unpublished events to Kafka via a <code>FOR UPDATE SKIP LOCKED</code> poller (ready to swap for Debezium CDC).</li>
+  <li><strong>Saga Orchestration Hooks &amp; Compensation API</strong> — Tracks order state transitions and exposes idempotent endpoints to advance or compensate an in-flight order when Inventory or Payment fails.</li>
+</ul>
+
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 800 320" width="100%" style="max-width:800px; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="ord-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="ord-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-emerald)"/>
+      </marker>
+      <marker id="ord-rose" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-rose)"/>
+      </marker>
+    </defs>
+
+    <text x="400" y="26" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Distributed Order Service — Transactional Outbox + Idempotency + Saga</text>
+
+    <!-- Client -->
+    <rect x="20" y="100" width="110" height="64" rx="10" fill="none" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="75" y="128" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Client / Gateway</text>
+    <text x="75" y="146" text-anchor="middle" fill="var(--text-muted)" font-size="9">Idempotency-Key</text>
+
+    <line x1="130" y1="132" x2="168" y2="132" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#ord-cyan)"/>
+
+    <!-- Order Service -->
+    <rect x="172" y="70" width="150" height="124" rx="10" fill="var(--accent-cyan)" fill-opacity="0.08" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="247" y="96" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">OrderController</text>
+    <text x="247" y="114" text-anchor="middle" fill="var(--text-muted)" font-size="9">POST /api/v1/orders</text>
+    <line x1="190" y1="126" x2="304" y2="126" stroke="var(--border-strong)" stroke-width="1"/>
+    <text x="247" y="148" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">OrderSagaService</text>
+    <text x="247" y="166" text-anchor="middle" fill="var(--text-muted)" font-size="9">@Transactional</text>
+    <text x="247" y="180" text-anchor="middle" fill="var(--accent-emerald)" font-size="9">1 Atomic Local Commit</text>
+
+    <!-- Arrow to Postgres -->
+    <line x1="322" y1="132" x2="365" y2="132" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#ord-em)"/>
+
+    <!-- PostgreSQL -->
+    <rect x="369" y="55" width="168" height="154" rx="10" fill="var(--accent-emerald)" fill-opacity="0.08" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="453" y="78" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">PostgreSQL (order_db)</text>
+    <rect x="383" y="90" width="140" height="30" rx="5" fill="none" stroke="var(--border-strong)" stroke-width="1.2"/>
+    <text x="453" y="109" text-anchor="middle" fill="var(--text-primary)" font-size="10">orders (PENDING)</text>
+    <rect x="383" y="128" width="140" height="30" rx="5" fill="none" stroke="var(--border-strong)" stroke-width="1.2"/>
+    <text x="453" y="147" text-anchor="middle" fill="var(--text-primary)" font-size="10">idempotency_keys</text>
+    <rect x="383" y="166" width="140" height="30" rx="5" fill="none" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="453" y="185" text-anchor="middle" fill="var(--text-primary)" font-size="10">outbox_events</text>
+
+    <!-- Arrow from outbox_events to Relay -->
+    <path d="M 453 209 L 453 248 L 535 248" fill="none" stroke="var(--accent-emerald)" stroke-width="2" marker-end="url(#ord-em)"/>
+    <text x="400" y="242" text-anchor="middle" fill="var(--text-muted)" font-size="9">SKIP LOCKED</text>
+
+    <!-- Outbox Relay -->
+    <rect x="539" y="222" width="118" height="52" rx="8" fill="none" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="598" y="245" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">OutboxRelay</text>
+    <text x="598" y="261" text-anchor="middle" fill="var(--text-muted)" font-size="9">@Scheduled Worker</text>
+
+    <!-- Relay to Kafka -->
+    <line x1="598" y1="222" x2="598" y2="178" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#ord-cyan)"/>
+
+    <!-- Kafka -->
+    <rect x="572" y="102" width="106" height="72" rx="10" fill="none" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="625" y="130" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Apache Kafka</text>
+    <text x="625" y="148" text-anchor="middle" fill="var(--text-muted)" font-size="9">order.events</text>
+    <text x="625" y="162" text-anchor="middle" fill="var(--text-muted)" font-size="9">at-least-once</text>
+
+    <!-- Downstream Saga Services -->
+    <line x1="678" y1="124" x2="704" y2="95" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#ord-cyan)"/>
+    <line x1="678" y1="150" x2="704" y2="175" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#ord-cyan)"/>
+
+    <rect x="706" y="68" width="76" height="44" rx="6" fill="none" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="744" y="88" text-anchor="middle" fill="var(--text-primary)" font-size="9" font-weight="700">Inventory</text>
+    <text x="744" y="101" text-anchor="middle" fill="var(--text-muted)" font-size="8">Service</text>
+
+    <rect x="706" y="152" width="76" height="44" rx="6" fill="none" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="744" y="172" text-anchor="middle" fill="var(--text-primary)" font-size="9" font-weight="700">Payment</text>
+    <text x="744" y="185" text-anchor="middle" fill="var(--text-muted)" font-size="8">Service</text>
+
+    <!-- Compensation Callback -->
+    <path d="M 744 196 L 744 295 L 247 295 L 247 198" fill="none" stroke="var(--accent-rose)" stroke-width="1.8" stroke-dasharray="5,4" marker-end="url(#ord-rose)"/>
+    <text x="495" y="290" text-anchor="middle" fill="var(--accent-rose)" font-size="9" font-weight="700">Failure → POST /api/v1/orders/{id}/compensate (Cancel + Outbox OrderCompensated)</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 2. PROJECT FOLDER STRUCTURE -->
+<!-- ====================================================================== -->
+<h2 id="folder-structure"><span class="level-tag level-1">Structure</span> 2. Project Folder Structure</h2>
+
+<div class="code-block" data-lang="text">
+<pre>order-service/
+├── pom.xml
+├── docker-compose.yml
+└── src/
+    ├── main/
+    │   ├── java/com/academy/order/
+    │   │   ├── OrderServiceApplication.java
+    │   │   ├── controller/
+    │   │   │   └── OrderController.java
+    │   │   ├── dto/
+    │   │   │   ├── CreateOrderRequest.java
+    │   │   │   ├── CompensateOrderRequest.java
+    │   │   │   └── OrderResponse.java
+    │   │   ├── entity/
+    │   │   │   ├── OrderEntity.java
+    │   │   │   ├── OrderStatus.java
+    │   │   │   ├── IdempotencyKeyEntity.java
+    │   │   │   └── OutboxEventEntity.java
+    │   │   ├── repository/
+    │   │   │   ├── OrderRepository.java
+    │   │   │   ├── IdempotencyKeyRepository.java
+    │   │   │   └── OutboxEventRepository.java
+    │   │   └── service/
+    │   │       ├── OrderSagaService.java
+    │   │       └── OutboxRelayScheduler.java
+    │   └── resources/
+    │       ├── application.yml
+    │       └── db/migration/V1__init_order_schema.sql
+    └── test/
+        └── java/com/academy/order/service/
+            └── OrderSagaServiceTest.java</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 3. MAVEN DEPENDENCIES & CONFIGURATION -->
+<!-- ====================================================================== -->
+<h2 id="dependencies-config"><span class="level-tag level-2">Setup</span> 3. Maven Dependencies &amp; Configuration</h2>
+
+<h3><code>pom.xml</code> (excerpt)</h3>
+<div class="code-block" data-lang="xml">
+<pre>&lt;properties&gt;
+    &lt;java.version&gt;17&lt;/java.version&gt;
+    &lt;spring-boot.version&gt;3.2.5&lt;/spring-boot.version&gt;
+&lt;/properties&gt;
+
+&lt;dependencies&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-web&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-data-jpa&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-validation&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.kafka&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-kafka&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.postgresql&lt;/groupId&gt;
+        &lt;artifactId&gt;postgresql&lt;/artifactId&gt;
+        &lt;scope&gt;runtime&lt;/scope&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.flywaydb&lt;/groupId&gt;
+        &lt;artifactId&gt;flyway-core&lt;/artifactId&gt;
+    &lt;/dependency&gt;
+    &lt;dependency&gt;
+        &lt;groupId&gt;org.springframework.boot&lt;/groupId&gt;
+        &lt;artifactId&gt;spring-boot-starter-test&lt;/artifactId&gt;
+        &lt;scope&gt;test&lt;/scope&gt;
+    &lt;/dependency&gt;
+&lt;/dependencies&gt;</pre>
+</div>
+
+<h3><code>src/main/resources/application.yml</code></h3>
+<div class="code-block" data-lang="yaml">
+<pre>server:
+  port: 8081
+
+spring:
+  application:
+    name: order-service
+  datasource:
+    url: jdbc:postgresql://localhost:5432/order_db
+    username: order_user
+    password: order_pass
+  jpa:
+    hibernate:
+      ddl-auto: validate
+    open-in-view: false
+  kafka:
+    bootstrap-servers: localhost:9092
+    producer:
+      acks: all
+      enable-idempotence: true
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+
+order:
+  outbox:
+    topic: order.events
+    poll-interval-ms: 1000
+    batch-size: 50</pre>
+</div>
+
+<h3><code>V1__init_order_schema.sql</code></h3>
+<div class="code-block" data-lang="sql">
+<pre>CREATE TABLE orders (
+    id              UUID PRIMARY KEY,
+    customer_id     VARCHAR(64) NOT NULL,
+    sku             VARCHAR(64) NOT NULL,
+    quantity        INT NOT NULL CHECK (quantity &gt; 0),
+    total_amount    NUMERIC(12, 2) NOT NULL,
+    status          VARCHAR(32) NOT NULL,
+    failure_reason  VARCHAR(255),
+    version         BIGINT NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE idempotency_keys (
+    idempotency_key VARCHAR(128) PRIMARY KEY,
+    order_id        UUID NOT NULL REFERENCES orders(id),
+    response_json   TEXT NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE outbox_events (
+    id              UUID PRIMARY KEY,
+    aggregate_type  VARCHAR(64) NOT NULL,
+    aggregate_id    UUID NOT NULL,
+    event_type      VARCHAR(64) NOT NULL,
+    payload         TEXT NOT NULL,
+    status          VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+    retry_count     INT NOT NULL DEFAULT 0,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    published_at    TIMESTAMPTZ
+);
+
+CREATE INDEX idx_outbox_pending ON outbox_events (status, created_at) WHERE status = 'PENDING';</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 4. COMPLETE JAVA 17 / SPRING BOOT SOURCE CODE -->
+<!-- ====================================================================== -->
+<h2 id="source-code"><span class="level-tag level-3">Source Code</span> 4. Complete Java 17 / Spring Boot Source Code</h2>
+
+<h3>Application Entry Point &amp; Domain Models</h3>
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
+
+@SpringBootApplication
+@EnableScheduling
+public class OrderServiceApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(OrderServiceApplication.class, args);
+    }
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.entity;
+
+public enum OrderStatus {
+    PENDING,
+    INVENTORY_RESERVED,
+    PAYMENT_COMPLETED,
+    CONFIRMED,
+    CANCELLED
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.entity;
+
+import jakarta.persistence.*;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.UUID;
+
+@Entity
+@Table(name = "orders")
+public class OrderEntity {
+
+    @Id
+    private UUID id;
+
+    @Column(name = "customer_id", nullable = false, length = 64)
+    private String customerId;
+
+    @Column(nullable = false, length = 64)
+    private String sku;
+
+    @Column(nullable = false)
+    private int quantity;
+
+    @Column(name = "total_amount", nullable = false, precision = 12, scale = 2)
+    private BigDecimal totalAmount;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 32)
+    private OrderStatus status;
+
+    @Column(name = "failure_reason", length = 255)
+    private String failureReason;
+
+    @Version
+    private long version;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "updated_at", nullable = false)
+    private Instant updatedAt;
+
+    protected OrderEntity() {}
+
+    public OrderEntity(UUID id, String customerId, String sku, int quantity, BigDecimal totalAmount) {
+        this.id = id;
+        this.customerId = customerId;
+        this.sku = sku;
+        this.quantity = quantity;
+        this.totalAmount = totalAmount;
+        this.status = OrderStatus.PENDING;
+        this.createdAt = Instant.now();
+        this.updatedAt = this.createdAt;
+    }
+
+    public void advanceTo(OrderStatus next) {
+        this.status = next;
+        this.updatedAt = Instant.now();
+    }
+
+    public void compensate(String reason) {
+        this.status = OrderStatus.CANCELLED;
+        this.failureReason = reason;
+        this.updatedAt = Instant.now();
+    }
+
+    public UUID getId() { return id; }
+    public String getCustomerId() { return customerId; }
+    public String getSku() { return sku; }
+    public int getQuantity() { return quantity; }
+    public BigDecimal getTotalAmount() { return totalAmount; }
+    public OrderStatus getStatus() { return status; }
+    public String getFailureReason() { return failureReason; }
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.entity;
+
+import jakarta.persistence.*;
+import java.time.Instant;
+import java.util.UUID;
+
+@Entity
+@Table(name = "idempotency_keys")
+public class IdempotencyKeyEntity {
+
+    @Id
+    @Column(name = "idempotency_key", length = 128)
+    private String idempotencyKey;
+
+    @Column(name = "order_id", nullable = false)
+    private UUID orderId;
+
+    @Column(name = "response_json", nullable = false, columnDefinition = "TEXT")
+    private String responseJson;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    protected IdempotencyKeyEntity() {}
+
+    public IdempotencyKeyEntity(String idempotencyKey, UUID orderId, String responseJson) {
+        this.idempotencyKey = idempotencyKey;
+        this.orderId = orderId;
+        this.responseJson = responseJson;
+        this.createdAt = Instant.now();
+    }
+
+    public String getIdempotencyKey() { return idempotencyKey; }
+    public UUID getOrderId() { return orderId; }
+    public String getResponseJson() { return responseJson; }
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.entity;
+
+import jakarta.persistence.*;
+import java.time.Instant;
+import java.util.UUID;
+
+@Entity
+@Table(name = "outbox_events")
+public class OutboxEventEntity {
+
+    @Id
+    private UUID id;
+
+    @Column(name = "aggregate_type", nullable = false, length = 64)
+    private String aggregateType;
+
+    @Column(name = "aggregate_id", nullable = false)
+    private UUID aggregateId;
+
+    @Column(name = "event_type", nullable = false, length = 64)
+    private String eventType;
+
+    @Column(nullable = false, columnDefinition = "TEXT")
+    private String payload;
+
+    @Column(nullable = false, length = 16)
+    private String status;
+
+    @Column(name = "retry_count", nullable = false)
+    private int retryCount;
+
+    @Column(name = "created_at", nullable = false, updatable = false)
+    private Instant createdAt;
+
+    @Column(name = "published_at")
+    private Instant publishedAt;
+
+    protected OutboxEventEntity() {}
+
+    public OutboxEventEntity(String aggregateType, UUID aggregateId, String eventType, String payload) {
+        this.id = UUID.randomUUID();
+        this.aggregateType = aggregateType;
+        this.aggregateId = aggregateId;
+        this.eventType = eventType;
+        this.payload = payload;
+        this.status = "PENDING";
+        this.retryCount = 0;
+        this.createdAt = Instant.now();
+    }
+
+    public void markPublished() {
+        this.status = "PUBLISHED";
+        this.publishedAt = Instant.now();
+    }
+
+    public void recordFailure(int maxRetries) {
+        this.retryCount++;
+        if (this.retryCount &gt;= maxRetries) {
+            this.status = "FAILED";
+        }
+    }
+
+    public UUID getId() { return id; }
+    public String getAggregateType() { return aggregateType; }
+    public UUID getAggregateId() { return aggregateId; }
+    public String getEventType() { return eventType; }
+    public String getPayload() { return payload; }
+    public String getStatus() { return status; }
+    public int getRetryCount() { return retryCount; }
+}</pre>
+</div>
+
+<h3>DTOs &amp; Spring Data Repositories</h3>
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.dto;
+
+import jakarta.validation.constraints.*;
+import java.math.BigDecimal;
+
+public record CreateOrderRequest(
+        @NotBlank String customerId,
+        @NotBlank String sku,
+        @Min(1) int quantity,
+        @NotNull @DecimalMin("0.01") BigDecimal totalAmount
+) {}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.dto;
+
+import jakarta.validation.constraints.NotBlank;
+
+public record CompensateOrderRequest(
+        @NotBlank String failedStep,
+        @NotBlank String reason
+) {}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.dto;
+
+import com.academy.order.entity.OrderEntity;
+import com.academy.order.entity.OrderStatus;
+import java.math.BigDecimal;
+import java.util.UUID;
+
+public record OrderResponse(
+        UUID orderId,
+        String customerId,
+        String sku,
+        int quantity,
+        BigDecimal totalAmount,
+        OrderStatus status,
+        String failureReason,
+        boolean replayed
+) {
+    public static OrderResponse from(OrderEntity order, boolean replayed) {
+        return new OrderResponse(
+                order.getId(),
+                order.getCustomerId(),
+                order.getSku(),
+                order.getQuantity(),
+                order.getTotalAmount(),
+                order.getStatus(),
+                order.getFailureReason(),
+                replayed
+        );
+    }
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.repository;
+
+import com.academy.order.entity.OrderEntity;
+import com.academy.order.entity.IdempotencyKeyEntity;
+import com.academy.order.entity.OutboxEventEntity;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.data.jpa.repository.Query;
+import org.springframework.data.repository.query.Param;
+import java.util.List;
+import java.util.UUID;
+
+public interface OrderRepository extends JpaRepository&lt;OrderEntity, UUID&gt; {}
+
+public interface IdempotencyKeyRepository extends JpaRepository&lt;IdempotencyKeyEntity, String&gt; {}
+
+public interface OutboxEventRepository extends JpaRepository&lt;OutboxEventEntity, UUID&gt; {
+
+    @Query(value = """
+            SELECT * FROM outbox_events
+            WHERE status = 'PENDING'
+            ORDER BY created_at ASC
+            LIMIT :batchSize
+            FOR UPDATE SKIP LOCKED
+            """, nativeQuery = true)
+    List&lt;OutboxEventEntity&gt; lockPendingBatch(@Param("batchSize") int batchSize);
+}</pre>
+</div>
+
+<h3>OrderSagaService — Atomic Order + Outbox + Idempotency + Compensation</h3>
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.service;
+
+import com.academy.order.dto.*;
+import com.academy.order.entity.*;
+import com.academy.order.repository.*;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.UUID;
+
+@Service
+public class OrderSagaService {
+
+    private final OrderRepository orderRepo;
+    private final IdempotencyKeyRepository idempotencyRepo;
+    private final OutboxEventRepository outboxRepo;
+    private final ObjectMapper objectMapper;
+
+    public OrderSagaService(
+            OrderRepository orderRepo,
+            IdempotencyKeyRepository idempotencyRepo,
+            OutboxEventRepository outboxRepo,
+            ObjectMapper objectMapper
+    ) {
+        this.orderRepo = orderRepo;
+        this.idempotencyRepo = idempotencyRepo;
+        this.outboxRepo = outboxRepo;
+        this.objectMapper = objectMapper;
+    }
+
+    @Transactional
+    public OrderResponse createOrder(String idempotencyKey, CreateOrderRequest request) {
+        var existing = idempotencyRepo.findById(idempotencyKey);
+        if (existing.isPresent()) {
+            OrderResponse cached = readJson(existing.get().getResponseJson(), OrderResponse.class);
+            return new OrderResponse(
+                    cached.orderId(), cached.customerId(), cached.sku(),
+                    cached.quantity(), cached.totalAmount(), cached.status(),
+                    cached.failureReason(), true
+            );
+        }
+
+        UUID orderId = UUID.randomUUID();
+        OrderEntity order = new OrderEntity(
+                orderId, request.customerId(), request.sku(),
+                request.quantity(), request.totalAmount()
+        );
+        orderRepo.save(order);
+
+        String eventPayload = writeJson(Map.of(
+                "eventType", "OrderCreated",
+                "orderId", orderId.toString(),
+                "customerId", request.customerId(),
+                "sku", request.sku(),
+                "quantity", request.quantity(),
+                "totalAmount", request.totalAmount().toPlainString()
+        ));
+        outboxRepo.save(new OutboxEventEntity("ORDER", orderId, "OrderCreated", eventPayload));
+
+        OrderResponse response = OrderResponse.from(order, false);
+        idempotencyRepo.save(new IdempotencyKeyEntity(idempotencyKey, orderId, writeJson(response)));
+        return response;
+    }
+
+    @Transactional
+    public OrderResponse confirmStep(UUID orderId, OrderStatus targetStatus) {
+        OrderEntity order = findOrder(orderId);
+        if (order.getStatus() == OrderStatus.CANCELLED) {
+            throw new IllegalStateException("Cannot advance cancelled order " + orderId);
+        }
+        order.advanceTo(targetStatus);
+        orderRepo.save(order);
+
+        if (targetStatus == OrderStatus.CONFIRMED) {
+            String payload = writeJson(Map.of(
+                    "eventType", "OrderConfirmed",
+                    "orderId", orderId.toString()
+            ));
+            outboxRepo.save(new OutboxEventEntity("ORDER", orderId, "OrderConfirmed", payload));
+        }
+        return OrderResponse.from(order, false);
+    }
+
+    @Transactional
+    public OrderResponse compensateOrder(UUID orderId, CompensateOrderRequest request) {
+        OrderEntity order = findOrder(orderId);
+        // Compensation MUST be idempotent across retried Saga callbacks
+        if (order.getStatus() == OrderStatus.CANCELLED) {
+            return OrderResponse.from(order, true);
+        }
+        order.compensate(request.failedStep() + ": " + request.reason());
+        orderRepo.save(order);
+
+        String payload = writeJson(Map.of(
+                "eventType", "OrderCompensated",
+                "orderId", orderId.toString(),
+                "failedStep", request.failedStep(),
+                "reason", request.reason()
+        ));
+        outboxRepo.save(new OutboxEventEntity("ORDER", orderId, "OrderCompensated", payload));
+        return OrderResponse.from(order, false);
+    }
+
+    @Transactional(readOnly = true)
+    public OrderResponse getOrder(UUID orderId) {
+        return OrderResponse.from(findOrder(orderId), false);
+    }
+
+    private OrderEntity findOrder(UUID orderId) {
+        return orderRepo.findById(orderId)
+                .orElseThrow(() -&gt; new NoSuchElementException("Order not found: " + orderId));
+    }
+
+    private String writeJson(Object value) {
+        try {
+            return objectMapper.writeValueAsString(value);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize JSON", e);
+        }
+    }
+
+    private &lt;T&gt; T readJson(String json, Class&lt;T&gt; type) {
+        try {
+            return objectMapper.readValue(json, type);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to deserialize JSON", e);
+        }
+    }
+}</pre>
+</div>
+
+<h3>OutboxRelayScheduler &amp; OrderController</h3>
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.service;
+
+import com.academy.order.entity.OutboxEventEntity;
+import com.academy.order.repository.OutboxEventRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.scheduling.annotation.Scheduled;
+import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+@Component
+public class OutboxRelayScheduler {
+
+    private static final Logger log = LoggerFactory.getLogger(OutboxRelayScheduler.class);
+    private static final int MAX_RETRIES = 5;
+
+    private final OutboxEventRepository outboxRepo;
+    private final KafkaTemplate&lt;String, String&gt; kafkaTemplate;
+    private final String topic;
+    private final int batchSize;
+
+    public OutboxRelayScheduler(
+            OutboxEventRepository outboxRepo,
+            KafkaTemplate&lt;String, String&gt; kafkaTemplate,
+            @Value("${order.outbox.topic:order.events}") String topic,
+            @Value("${order.outbox.batch-size:50}") int batchSize
+    ) {
+        this.outboxRepo = outboxRepo;
+        this.kafkaTemplate = kafkaTemplate;
+        this.topic = topic;
+        this.batchSize = batchSize;
+    }
+
+    @Scheduled(fixedDelayString = "${order.outbox.poll-interval-ms:1000}")
+    @Transactional
+    public void publishPendingEvents() {
+        List&lt;OutboxEventEntity&gt; events = outboxRepo.lockPendingBatch(batchSize);
+        for (OutboxEventEntity event : events) {
+            try {
+                kafkaTemplate.send(topic, event.getAggregateId().toString(), event.getPayload())
+                        .get(5, TimeUnit.SECONDS);
+                event.markPublished();
+            } catch (Exception ex) {
+                log.warn("Outbox publish failed for event {} (attempt {})",
+                        event.getId(), event.getRetryCount() + 1, ex);
+                event.recordFailure(MAX_RETRIES);
+            }
+        }
+        if (!events.isEmpty()) {
+            outboxRepo.saveAll(events);
+        }
+    }
+}</pre>
+</div>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.controller;
+
+import com.academy.order.dto.*;
+import com.academy.order.entity.OrderStatus;
+import com.academy.order.service.OrderSagaService;
+import jakarta.validation.Valid;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+import java.util.UUID;
+
+@RestController
+@RequestMapping("/api/v1/orders")
+public class OrderController {
+
+    private final OrderSagaService sagaService;
+
+    public OrderController(OrderSagaService sagaService) {
+        this.sagaService = sagaService;
+    }
+
+    @PostMapping
+    public ResponseEntity&lt;OrderResponse&gt; create(
+            @RequestHeader("Idempotency-Key") String idempotencyKey,
+            @Valid @RequestBody CreateOrderRequest request
+    ) {
+        OrderResponse response = sagaService.createOrder(idempotencyKey, request);
+        HttpStatus status = response.replayed() ? HttpStatus.OK : HttpStatus.CREATED;
+        return ResponseEntity.status(status).body(response);
+    }
+
+    @GetMapping("/{orderId}")
+    public ResponseEntity&lt;OrderResponse&gt; get(@PathVariable UUID orderId) {
+        return ResponseEntity.ok(sagaService.getOrder(orderId));
+    }
+
+    @PostMapping("/{orderId}/advance")
+    public ResponseEntity&lt;OrderResponse&gt; advance(
+            @PathVariable UUID orderId,
+            @RequestParam OrderStatus status
+    ) {
+        return ResponseEntity.ok(sagaService.confirmStep(orderId, status));
+    }
+
+    @PostMapping("/{orderId}/compensate")
+    public ResponseEntity&lt;OrderResponse&gt; compensate(
+            @PathVariable UUID orderId,
+            @Valid @RequestBody CompensateOrderRequest request
+    ) {
+        return ResponseEntity.ok(sagaService.compensateOrder(orderId, request));
+    }
+}</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 5. REST API DOCUMENTATION -->
+<!-- ====================================================================== -->
+<h2 id="rest-api"><span class="level-tag level-2">API</span> 5. REST API Documentation</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Method</th><th>Endpoint</th><th>Headers</th><th>Purpose</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>POST</code></td><td><code>/api/v1/orders</code></td><td><code>Idempotency-Key</code></td><td>Creates order, saves idempotency record &amp; outbox row atomically. Returns <code>201</code> on first call, <code>200</code> on replay.</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/v1/orders/{orderId}</code></td><td>—</td><td>Fetches current order state in the Saga.</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/v1/orders/{orderId}/advance?status=CONFIRMED</code></td><td>—</td><td>Advances Saga state when downstream services succeed.</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/v1/orders/{orderId}/compensate</code></td><td>—</td><td>Idempotently cancels order and emits <code>OrderCompensated</code> via outbox.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Sample Create Order Request &amp; Response</h3>
+<div class="code-block" data-lang="json">
+<pre>// POST /api/v1/orders
+// Header: Idempotency-Key: req-9f81c2b0-44ab
+{
+  "customerId": "cust-1042",
+  "sku": "SKU-LAPTOP-14",
+  "quantity": 1,
+  "totalAmount": 1299.00
+}
+
+// 201 Created (first call) — 200 OK with "replayed": true on retry
+{
+  "orderId": "c6f0e58c-823a-4be6-96ab-13c18c29e10e",
+  "customerId": "cust-1042",
+  "sku": "SKU-LAPTOP-14",
+  "quantity": 1,
+  "totalAmount": 1299.00,
+  "status": "PENDING",
+  "failureReason": null,
+  "replayed": false
+}</pre>
+</div>
+
+<h3>Sample Compensation Request &amp; Response</h3>
+<div class="code-block" data-lang="json">
+<pre>// POST /api/v1/orders/c6f0e58c-823a-4be6-96ab-13c18c29e10e/compensate
+{
+  "failedStep": "PAYMENT",
+  "reason": "Insufficient funds"
+}
+
+// 200 OK
+{
+  "orderId": "c6f0e58c-823a-4be6-96ab-13c18c29e10e",
+  "customerId": "cust-1042",
+  "sku": "SKU-LAPTOP-14",
+  "quantity": 1,
+  "totalAmount": 1299.00,
+  "status": "CANCELLED",
+  "failureReason": "PAYMENT: Insufficient funds",
+  "replayed": false
+}</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 6. LOCAL SETUP & RUN INSTRUCTIONS -->
+<!-- ====================================================================== -->
+<h2 id="local-setup"><span class="level-tag level-1">Runbook</span> 6. Local Setup &amp; Run Instructions</h2>
+
+<div class="code-block" data-lang="bash">
+<pre># 1. Start PostgreSQL and Kafka locally with Docker Compose
+docker compose up -d postgres kafka
+
+# 2. Build and run the Spring Boot 3 service
+./mvnw clean spring-boot:run
+
+# 3. Create an order with an idempotency key
+curl -i -X POST http://localhost:8081/api/v1/orders \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: demo-key-001" \
+  -d '{"customerId":"cust-1042","sku":"SKU-LAPTOP-14","quantity":1,"totalAmount":1299.00}'
+
+# 4. Retry the exact same request (returns 200 OK, replayed: true, same orderId)
+curl -i -X POST http://localhost:8081/api/v1/orders \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: demo-key-001" \
+  -d '{"customerId":"cust-1042","sku":"SKU-LAPTOP-14","quantity":1,"totalAmount":1299.00}'</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 7. REQUEST FLOW WALKTHROUGH -->
+<!-- ====================================================================== -->
+<h2 id="flow-walkthrough"><span class="level-tag level-2">Trace</span> 7. Request Flow Walkthrough</h2>
+
+<ol>
+  <li><strong>Client submits order:</strong> Sends <code>POST /api/v1/orders</code> with <code>Idempotency-Key: req-9f81</code>.</li>
+  <li><strong>Idempotency lookup:</strong> Inside <code>@Transactional</code>, <code>OrderSagaService</code> checks <code>idempotency_keys</code>. If present, it immediately returns the cached <code>OrderResponse</code> with <code>replayed = true</code> and skips DB inserts and outbox writes.</li>
+  <li><strong>Atomic local commit:</strong> For a new key, Spring executes three <code>INSERT</code>s in one PostgreSQL transaction: <code>orders</code> (<code>PENDING</code>), <code>outbox_events</code> (<code>OrderCreated</code>, <code>PENDING</code>), and <code>idempotency_keys</code>. Either all three commit or none do.</li>
+  <li><strong>Outbox relay:</strong> Every 1 second, <code>OutboxRelayScheduler</code> runs <code>FOR UPDATE SKIP LOCKED</code> to claim up to 50 pending rows across competing pods, publishes each to Kafka topic <code>order.events</code> keyed by <code>orderId</code> (preserving partition ordering), and marks the row <code>PUBLISHED</code>.</li>
+  <li><strong>Saga compensation on downstream failure:</strong> If Payment rejects the charge, the Saga orchestrator calls <code>POST /api/v1/orders/{orderId}/compensate</code>. The order becomes <code>CANCELLED</code> and an <code>OrderCompensated</code> event is atomically written to <code>outbox_events</code> so Inventory releases its reservation.</li>
+</ol>
+
+<!-- ====================================================================== -->
+<!-- 8. UNIT / INTEGRATION TESTS -->
+<!-- ====================================================================== -->
+<h2 id="unit-tests"><span class="level-tag level-2">Testing</span> 8. Unit / Integration Tests (JUnit 5 + Mockito)</h2>
+
+<div class="code-block" data-lang="java">
+<pre>package com.academy.order.service;
+
+import com.academy.order.dto.*;
+import com.academy.order.entity.*;
+import com.academy.order.repository.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.Mock;
+import org.mockito.junit.jupiter.MockitoExtension;
+
+import java.math.BigDecimal;
+import java.util.Optional;
+import java.util.UUID;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.*;
+
+@ExtendWith(MockitoExtension.class)
+class OrderSagaServiceTest {
+
+    @Mock OrderRepository orderRepo;
+    @Mock IdempotencyKeyRepository idempotencyRepo;
+    @Mock OutboxEventRepository outboxRepo;
+
+    private OrderSagaService service;
+    private final ObjectMapper mapper = new ObjectMapper();
+
+    @BeforeEach
+    void setUp() {
+        service = new OrderSagaService(orderRepo, idempotencyRepo, outboxRepo, mapper);
+    }
+
+    @Test
+    void createOrder_persistsOrderOutboxAndIdempotencyKey() {
+        when(idempotencyRepo.findById("key-1")).thenReturn(Optional.empty());
+
+        OrderResponse res = service.createOrder("key-1",
+                new CreateOrderRequest("cust-1", "SKU-1", 2, new BigDecimal("50.00")));
+
+        assertEquals(OrderStatus.PENDING, res.status());
+        assertFalse(res.replayed());
+        verify(orderRepo).save(any(OrderEntity.class));
+        verify(outboxRepo).save(any(OutboxEventEntity.class));
+        verify(idempotencyRepo).save(any(IdempotencyKeyEntity.class));
+    }
+
+    @Test
+    void createOrder_replaysCachedResponseWhenKeyExists() throws Exception {
+        UUID existingId = UUID.randomUUID();
+        OrderResponse cached = new OrderResponse(
+                existingId, "cust-1", "SKU-1", 2, new BigDecimal("50.00"),
+                OrderStatus.PENDING, null, false
+        );
+        when(idempotencyRepo.findById("key-1"))
+                .thenReturn(Optional.of(new IdempotencyKeyEntity("key-1", existingId, mapper.writeValueAsString(cached))));
+
+        OrderResponse res = service.createOrder("key-1",
+                new CreateOrderRequest("cust-1", "SKU-1", 2, new BigDecimal("50.00")));
+
+        assertTrue(res.replayed());
+        assertEquals(existingId, res.orderId());
+        verify(orderRepo, never()).save(any());
+        verify(outboxRepo, never()).save(any());
+    }
+
+    @Test
+    void compensateOrder_isIdempotentWhenAlreadyCancelled() {
+        UUID id = UUID.randomUUID();
+        OrderEntity order = new OrderEntity(id, "cust-1", "SKU-1", 1, new BigDecimal("25.00"));
+        order.compensate("PAYMENT: Declined");
+        when(orderRepo.findById(id)).thenReturn(Optional.of(order));
+
+        OrderResponse res = service.compensateOrder(id, new CompensateOrderRequest("PAYMENT", "Declined"));
+
+        assertTrue(res.replayed());
+        assertEquals(OrderStatus.CANCELLED, res.status());
+        verify(outboxRepo, never()).save(any());
+    }
+}</pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 9. PRODUCTION HARDENING & NEXT STEPS -->
+<!-- ====================================================================== -->
+<h2 id="production-hardening"><span class="level-tag level-3">Operations</span> 9. Production Hardening &amp; Next Steps</h2>
+
+<ul>
+  <li><strong>Upgrade Polling to Debezium CDC:</strong> Replace <code>OutboxRelayScheduler</code> with Debezium streaming PostgreSQL's WAL into Kafka to cut event latency from ~1 s to sub-50 ms with zero polling load.</li>
+  <li><strong>Key Retention &amp; Payload Verification:</strong> Add a nightly cleanup job to expire <code>idempotency_keys</code> after 24–72 hours, and store a SHA-256 request hash to return <code>409 Conflict</code> if a client reuses a key with a different payload.</li>
+  <li><strong>Concurrent Duplicate Race Handling:</strong> Catch <code>DataIntegrityViolationException</code> on the <code>idempotency_keys</code> primary key and retry the read so two simultaneous retries with the exact same key return the same <code>orderId</code>.</li>
+  <li><strong>Outbox Table Archiving:</strong> Partition <code>outbox_events</code> by day or purge <code>PUBLISHED</code> rows regularly so the partial index stays small.</li>
+  <li><strong>Observability:</strong> Attach OpenTelemetry trace context (<code>traceparent</code>) to <code>outbox_events</code> rows so Kafka consumers continue the same distributed trace. See <a href="#/chapter/distributed-systems/observability-distributed">Module 12: Observability, Tracing &amp; SLOs</a>.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 10. INTERVIEW DISCUSSION -->
+<!-- ====================================================================== -->
+<h2 id="interview-discussion"><span class="level-tag level-3">Interviews</span> 10. Interview Discussion</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why does the Outbox relay query use <code>FOR UPDATE SKIP LOCKED</code>?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>When you deploy multiple replicas of the Order Service for high availability, every pod runs the scheduled poller. Without row locking, two pods read and publish the same <code>PENDING</code> row. <code>FOR UPDATE SKIP LOCKED</code> lets each pod claim a disjoint batch immediately without blocking behind other pods.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Can a message still be published twice to Kafka with the Transactional Outbox?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Yes! If the relay successfully sends the message to Kafka and crashes <em>before</em> committing <code>status = 'PUBLISHED'</code> in PostgreSQL, the next run re-publishes it. Outbox guarantees <strong>at-least-once</strong> delivery — downstream consumers must deduplicate using the event's <code>id</code> or <code>orderId</code>.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why must <code>POST /api/v1/orders/{id}/compensate</code> be idempotent?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Saga coordinators retry compensation calls when they hit network timeouts. Checking <code>if (order.getStatus() == OrderStatus.CANCELLED)</code> before updating state and emitting <code>OrderCompensated</code> prevents duplicate refund or stock-release events from firing downstream.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 11. KNOWLEDGE CHECK QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-project-distributed-order">
+  <script type="application/json">
+    {
+      "title": "Project 1: Distributed Order Service (Outbox, Idempotency & Saga)",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why are the orders, idempotency_keys, and outbox_events rows written in a single @Transactional method?",
+          "options": [
+            "To reduce HTTP header size.",
+            "To guarantee atomic local persistence so an order is never saved without its event and idempotency record.",
+            "To enable two-phase commit with Kafka.",
+            "To bypass PostgreSQL indexes."
+          ],
+          "answer": 1,
+          "explanation": "A single local ACID transaction eliminates the dual-write inconsistency between PostgreSQL and Kafka."
+        },
+        {
+          "type": "MCQ",
+          "question": "What happens in OutboxRelayScheduler if Kafka succeeds but the DB crashes before marking the row PUBLISHED?",
+          "options": [
+            "The message is permanently deleted from Kafka.",
+            "The event will be re-published on recovery, so downstream consumers must be idempotent.",
+            "PostgreSQL automatically rolls back the Kafka offset.",
+            "The order status changes to CONFIRMED."
+          ],
+          "answer": 1,
+          "explanation": "Outbox guarantees at-least-once delivery; consumers must handle occasional duplicate events safely."
+        },
+        {
+          "type": "True / False",
+          "question": "Using FOR UPDATE SKIP LOCKED allows multiple Order Service pods to poll the outbox table concurrently without blocking on the same rows.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "SKIP LOCKED skips rows already locked by another transaction so each pod claims a separate batch."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Related Chapters</h2>
+<div class="card">
+  <ul>
+    <li><a href="#/chapter/distributed-systems/distributed-transactions">Module 6: Distributed Transactions, 2PC &amp; Saga</a></li>
+    <li><a href="#/chapter/distributed-systems/messaging-kafka-internals">Module 9: Messaging &amp; Kafka Distributed Internals</a></li>
+    <li><a href="#/chapter/distributed-systems/case-distributed-payment">Case Study: Distributed Payment Processing</a></li>
+    <li><a href="#/chapter/distributed-systems/project-distributed-cache">Next Project → Project 2: Distributed Cache (Consistent Hashing)</a></li>
+  </ul>
+</div>

@@ -1,0 +1,362 @@
+<div class="revision-only">
+  <div class="callout callout-tip">
+    <div class="callout-title">Module 2 Cheat Sheet — Application Scalability</div>
+    <ul>
+      <li><strong>Stateless Tier:</strong> Keep zero per-user state in JVM heap — externalize sessions to Redis or use short-lived JWTs.</li>
+      <li><strong>Sticky Sessions:</strong> Quick migration hack, but causes uneven load and drops users on pod restarts.</li>
+      <li><strong>Java Baseline:</strong> Core examples target <strong>Java 17 LTS</strong> (bounded platform thread pools). <strong>Virtual Threads require Java 21+</strong> (NOT Java 17!).</li>
+      <li><strong>Async vs Reactive:</strong> <code>@Async</code> / <code>CompletableFuture</code> decouple work on thread pools; Spring WebFlux uses non-blocking event loops with Reactor backpressure.</li>
+      <li><strong>Pools &amp; Pagination:</strong> Size HikariCP carefully (not huge!), prefer <strong>keyset/cursor pagination</strong> over deep <code>OFFSET</code>, and batch N+1 calls.</li>
+      <li><strong>JVM &amp; GC:</strong> Use G1GC (default in Java 17), set explicit container heap limits (<code>-XX:MaxRAMPercentage=75.0</code>), and beware naive micro-benchmarks.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives</div>
+  <ul>
+    <li>Design stateless Spring Boot APIs using Redis-backed sessions and stateless JWT authentication.</li>
+    <li>Size database connection pools, HTTP client pools, and Java <code>ExecutorService</code> thread pools safely.</li>
+    <li>Compare Java 17 platform threads vs. <strong>Java 21+ Virtual Threads</strong> side-by-side without conflating runtime versions.</li>
+    <li>Apply async execution (<code>CompletableFuture</code>, <code>@Async</code>) and reactive non-blocking I/O (Spring WebFlux + backpressure).</li>
+    <li>Eliminate API bottlenecks with request batching, keyset pagination, payload optimization, and disciplined JVM/GC tuning.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">Real-World Analogy: Restaurant Waiters (Blocking vs. Non-Blocking)</div>
+  <p>In a <strong>blocking (thread-per-request)</strong> kitchen, a waiter takes your order, walks into the kitchen, and stands frozen beside the stove for 12 minutes until your pasta finishes — serving zero other tables. In a <strong>non-blocking event loop</strong> (WebFlux), one waiter drops the ticket at the window and immediately serves 20 other tables while the chef works. With <strong>Virtual Threads (Java 21+)</strong>, the restaurant magically assigns a whisper-light assistant per table who automatically yields their chair the instant they wait on the stove.</p>
+</div>
+
+<h2 id="stateless-vs-stateful">1. Stateless vs. Stateful Application Architecture &amp; Session Management</h2>
+<p>Before you can scale a Spring Boot tier horizontally from 2 pods to 50 pods, your application servers must become <strong>stateless</strong>: no user session objects, shopping carts, uploaded temp files, or sticky authentication state stored inside local JVM heap memory.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Session Strategy</th><th>Where State Lives</th><th>Pros</th><th>Cons / Failure Mode</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>In-Memory (Sticky Sessions)</strong></td><td>Individual pod's JVM heap</td><td>Fast local lookup, zero network hop</td><td>Pod crash logs users out; hot-pod imbalance; blocks clean autoscaling/drains</td></tr>
+      <tr><td><strong>Externalized (Spring Session + Redis)</strong></td><td>Central Redis cluster</td><td>Any pod serves any request; instant server-side revocation; graceful drains</td><td>Adds 0.5–2 ms network hop; Redis becomes a critical HA dependency</td></tr>
+      <tr><td><strong>Stateless Auth (Signed JWT)</strong></td><td>Client header (cryptographically verified)</td><td>Zero session store lookup per request; easy across microservices</td><td>Hard to revoke before expiry (use short TTL + refresh tokens / deny-list)</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Interactive Lab: Sticky Sessions vs. Redis Stateless Scaling</h3>
+<p>Toggle between Sticky Sessions and Stateless Redis sessions, then kill a node or spike traffic to observe blast radius and failover behavior:</p>
+<div data-widget="p8-stateless-sim"></div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Spring Boot 3 (Java 17) — Stateless JWT Security + Redis Session Option</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>@Configuration
+@EnableWebSecurity
+public class SecurityConfig {
+
+    @Bean
+    public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+        return http
+            .csrf(AbstractHttpConfigurer::disable)
+            // Enforce stateless API tier: zero HttpSession created in JVM heap
+            .sessionManagement(sm -&gt;
+                sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
+            .authorizeHttpRequests(auth -&gt; auth
+                .requestMatchers("/actuator/health/**", "/api/v1/auth/**").permitAll()
+                .anyRequest().authenticated())
+            .oauth2ResourceServer(oauth2 -&gt; oauth2.jwt(Customizer.withDefaults()))
+            .build();
+    }
+}
+/* Need instant server-side session revocation? Switch to Spring Session Redis:
+   spring.session.store-type: redis
+   spring.data.redis.host: redis-primary.internal
+   server.servlet.session.timeout: 30m
+*/</code></pre>
+</div>
+
+<h2 id="pools-and-concurrency">2. Connection Pooling, Thread Pools &amp; Java Concurrency</h2>
+<p>Opening a brand-new TCP + TLS + PostgreSQL handshake per HTTP request adds 20–80 ms of overhead and destroys throughput. Always reuse pooled resources — and bound every queue so a slow dependency cannot trigger an <code>OutOfMemoryError</code>:</p>
+<ul>
+  <li><strong>Database Connection Pool (HikariCP):</strong> Keep pools compact (often <code>10–30</code> connections per pod depending on total pods and DB cores). Huge pools cause lock thrashing inside the database.</li>
+  <li><strong>HTTP Client Connection Pool:</strong> Configure Apache HttpClient 5 / WebClient Reactor Netty with explicit <code>maxConnections</code>, <code>connectTimeout</code>, and <code>readTimeout</code>.</li>
+  <li><strong>Java <code>ExecutorService</code> &amp; Thread Pools:</strong> Avoid <code>Executors.newFixedThreadPool()</code> blindly — it uses an <strong>unbounded</strong> <code>LinkedBlockingQueue</code>! Prefer explicit <code>ThreadPoolExecutor</code> with bounded queue capacity and a deliberate <code>RejectedExecutionHandler</code> (such as <code>CallerRunsPolicy</code> or fast-fail <code>AbortPolicy</code>).</li>
+</ul>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Safe Bounded Thread Pool (Java 17 / Spring Boot 3)</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>@Configuration
+public class AsyncPoolConfig {
+
+    @Bean(name = "notificationExecutor")
+    public ThreadPoolExecutor notificationExecutor() {
+        int cores = Runtime.getRuntime().availableProcessors();
+        return new ThreadPoolExecutor(
+            cores * 2,                        // core threads
+            cores * 4,                        // max threads
+            60L, TimeUnit.SECONDS,            // idle keep-alive
+            new ArrayBlockingQueue&lt;&gt;(500),    // BOUNDED queue prevents OOM!
+            new ThreadFactoryBuilder().setNameFormat("notify-%d").build(),
+            new ThreadPoolExecutor.AbortPolicy() // Fail fast &amp; expose metric/429
+        );
+    }
+}</code></pre>
+</div>
+
+<h2 id="virtual-threads-comparison">3. Java 17 Platform Threads vs. Virtual Threads (Java 21+ Only)</h2>
+<div class="callout callout-warning">
+  <div class="callout-title">Runtime Version Notice: Virtual Threads Require Java 21+ (NOT Java 17!)</div>
+  <p>Virtual Threads (JEP 444, Project Loom) are a production feature starting in <strong>Java 21 LTS</strong>. They are <strong>NOT available in Java 17</strong>. If your production fleet runs Java 17 LTS, you scale I/O-bound concurrency using bounded platform thread pools, <code>CompletableFuture</code>, or reactive Spring WebFlux.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Characteristic</th>
+        <th>Platform Threads (Java 17 Baseline)</th>
+        <th>Virtual Threads (Java 21+ ONLY)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>OS Mapping</strong></td><td>1:1 mapped to heavy OS kernel threads</td><td>M:N scheduled by JVM onto small carrier thread pool</td></tr>
+      <tr><td><strong>Memory Overhead</strong></td><td>~1 MB reserved stack per thread</td><td>A few KB on heap; grows dynamically on demand</td></tr>
+      <tr><td><strong>Max Practical Count</strong></td><td>Hundreds to a few thousand per JVM</td><td>Hundreds of thousands to millions per JVM</td></tr>
+      <tr><td><strong>Blocking I/O Cost</strong></td><td>Pins OS thread while waiting on socket/DB</td><td>Unmounts automatically, freeing carrier thread</td></tr>
+      <tr><td><strong>Code Style</strong></td><td>Imperative (hits pool ceiling) OR Reactive (complex)</td><td>Simple imperative blocking code at massive concurrency</td></tr>
+      <tr><td><strong>Key Gotchas</strong></td><td>Context-switching &amp; pool exhaustion</td><td>Watch for pinning (<code>synchronized</code> + I/O in Java 21–23) &amp; DB pool limits!</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Side-by-Side: Java 17 ExecutorService vs. Java 21+ Virtual Threads</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>// JAVA 17 LTS (Bounded platform pool — safe baseline)
+ExecutorService pool17 = Executors.newFixedThreadPool(100);
+
+// JAVA 21+ ONLY (Do NOT compile/run on Java 17!)
+// Requires Spring Boot 3.2+ and JDK 21+: spring.threads.virtual.enabled=true
+try (ExecutorService vPool21 = Executors.newVirtualThreadPerTaskExecutor()) {
+    vPool21.submit(() -&gt; callDownstreamInventoryApi());
+}</code></pre>
+</div>
+<p><strong>Crucial caveat:</strong> Even on Java 21+, virtual threads do <em>not</em> make your PostgreSQL database handle more concurrent queries! You still must bound downstream DB/API concurrency with HikariCP or semaphores.</p>
+
+<h2 id="async-and-reactive">4. Async Processing, Reactive Programming &amp; Backpressure</h2>
+<p>When an endpoint must fan out to multiple independent I/O calls or trigger non-critical side effects (emails, analytics, audit events), avoid chaining them sequentially on the request thread:</p>
+<ul>
+  <li><strong><code>CompletableFuture</code>:</strong> Compose parallel calls with explicit executor pools and timeouts (<code>orTimeout(250, TimeUnit.MILLISECONDS)</code>). Never rely on the shared <code>ForkJoinPool.commonPool()</code> for blocking I/O!</li>
+  <li><strong>Spring <code>@Async</code>:</strong> Offload fire-and-forget work to a named bounded executor (remember it requires calling through a Spring proxy — self-invocation bypasses it!).</li>
+  <li><strong>Blocking vs. Non-Blocking I/O &amp; Spring WebFlux:</strong> WebFlux runs on Netty's small event loop (typically 1 thread per CPU core) using Project Reactor (<code>Mono</code> / <code>Flux</code>). It shines for high-concurrency gateways, streaming SSE, and I/O fan-out — <em>provided</em> every downstream driver is non-blocking (R2DBC, WebClient, reactive Redis). One blocking JDBC call on a Netty event loop freezes all concurrent requests!</li>
+  <li><strong>Backpressure:</strong> In reactive streams, downstream consumers explicitly signal how many items they can process (<code>request(n)</code>), preventing fast producers from flooding memory.</li>
+</ul>
+
+<svg viewBox="0 0 800 220" width="100%" role="img" aria-label="Blocking Thread-per-Request vs Non-Blocking Event Loop" style="background: var(--bg-surface-2); border: 1px solid var(--border-strong); border-radius: 12px; margin: 16px 0;">
+  <!-- Blocking -->
+  <rect x="20" y="20" width="365" height="180" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="2"/>
+  <text x="202" y="46" text-anchor="middle" fill="var(--accent-rose)" font-size="12" font-weight="700">BLOCKING I/O (TOMCAT SERVLET)</text>
+  <rect x="46" y="70" width="84" height="28" rx="5" fill="var(--bg-surface-2)" stroke="var(--text-muted)"/>
+  <text x="88" y="88" text-anchor="middle" fill="var(--text-primary)" font-size="10">Thread 1</text>
+  <rect x="142" y="70" width="170" height="28" rx="5" fill="var(--accent-rose)" fill-opacity="0.18" stroke="var(--accent-rose)"/>
+  <text x="227" y="88" text-anchor="middle" fill="var(--accent-rose)" font-size="10">WAIT ON DB (idle)</text>
+  <rect x="46" y="108" width="84" height="28" rx="5" fill="var(--bg-surface-2)" stroke="var(--text-muted)"/>
+  <text x="88" y="126" text-anchor="middle" fill="var(--text-primary)" font-size="10">Thread 2</text>
+  <rect x="142" y="108" width="170" height="28" rx="5" fill="var(--accent-rose)" fill-opacity="0.18" stroke="var(--accent-rose)"/>
+  <text x="227" y="126" text-anchor="middle" fill="var(--accent-rose)" font-size="10">WAIT ON HTTP (idle)</text>
+  <text x="202" y="168" text-anchor="middle" fill="var(--text-muted)" font-size="10">1 MB stack/thread • 200 max threads fill fast during lag</text>
+
+  <!-- Non-blocking -->
+  <rect x="415" y="20" width="365" height="180" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2"/>
+  <text x="597" y="46" text-anchor="middle" fill="var(--accent-emerald)" font-size="12" font-weight="700">NON-BLOCKING (WEBFLUX / NETTY)</text>
+  <rect x="444" y="84" width="108" height="44" rx="6" fill="var(--accent-emerald)" fill-opacity="0.18" stroke="var(--accent-emerald)" stroke-width="2"/>
+  <text x="498" y="104" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">Event Loop</text>
+  <text x="498" y="119" text-anchor="middle" fill="var(--text-muted)" font-size="9">4–8 threads</text>
+
+  <line x1="552" y1="96" x2="608" y2="78" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+  <line x1="552" y1="106" x2="608" y2="106" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+  <line x1="552" y1="116" x2="608" y2="134" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+
+  <rect x="610" y="66" width="142" height="24" rx="4" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)"/>
+  <text x="681" y="82" text-anchor="middle" fill="var(--text-primary)" font-size="10">Req A → Async DB</text>
+  <rect x="610" y="94" width="142" height="24" rx="4" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)"/>
+  <text x="681" y="110" text-anchor="middle" fill="var(--text-primary)" font-size="10">Req B → Async Redis</text>
+  <rect x="610" y="122" width="142" height="24" rx="4" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)"/>
+  <text x="681" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="10">Req C → Async HTTP</text>
+
+  <text x="597" y="168" text-anchor="middle" fill="var(--text-muted)" font-size="10">Backpressure-aware • Tiny memory • Zero blocking allowed</text>
+</svg>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Parallel Fan-Out with CompletableFuture + Timeout (Java 17)</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>public ProductPageDto loadProductPage(long productId) {
+    CompletableFuture&lt;Product&gt; productF = CompletableFuture
+        .supplyAsync(() -&gt; productClient.get(productId), ioExecutor)
+        .orTimeout(200, TimeUnit.MILLISECONDS);
+
+    CompletableFuture&lt;List&lt;Review&gt;&gt; reviewsF = CompletableFuture
+        .supplyAsync(() -&gt; reviewClient.getTop(productId), ioExecutor)
+        .orTimeout(200, TimeUnit.MILLISECONDS)
+        .exceptionally(ex -&gt; List.of()); // Graceful fallback on non-critical reviews
+
+    return productF.thenCombine(reviewsF, ProductPageDto::new).join();
+}</code></pre>
+</div>
+
+<h2 id="api-optimization">5. Request Batching, Keyset Pagination &amp; API Response Optimization</h2>
+<ul>
+  <li><strong>Request Batching:</strong> Replace 50 individual <code>GET /users/{id}</code> calls with one <code>POST /users/batch</code> accepting an ID array (capped at e.g. 100 IDs). Cuts round-trip latency and header overhead dramatically.</li>
+  <li><strong>Keyset (Cursor) Pagination vs. OFFSET:</strong> <code>OFFSET 100000 LIMIT 20</code> forces the database to scan and discard 100,000 rows every page! Keyset pagination uses an indexed cursor (<code>WHERE created_at &lt; :cursor ORDER BY created_at DESC LIMIT 20</code>) for constant <strong>O(log N)</strong> speed even at page 50,000, and avoids duplicate/missing items during live inserts.</li>
+  <li><strong>API Response Optimization:</strong> Enable gzip/Brotli compression (for payloads &gt; 1 KB), return lean DTOs instead of bloated JPA entities, use <code>ETag</code> / <code>If-None-Match</code> (<code>304 Not Modified</code>), and avoid deep nested serialization.</li>
+</ul>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Keyset Pagination Query in Spring Data JPA (Java 17)</span>
+    <span class="code-lang">java</span>
+  </div>
+  <pre><code>// Index required: CREATE INDEX idx_orders_user_cursor ON orders(user_id, created_at DESC, id DESC);
+@Query("""
+    SELECT o FROM Order o
+    WHERE o.userId = :userId
+      AND (o.createdAt &lt; :cursorTime OR (o.createdAt = :cursorTime AND o.id &lt; :cursorId))
+    ORDER BY o.createdAt DESC, o.id DESC
+    """)
+List&lt;Order&gt; findNextPage(@Param("userId") Long userId,
+                         @Param("cursorTime") Instant cursorTime,
+                         @Param("cursorId") Long cursorId,
+                         Pageable limitOnly); // PageRequest.of(0, 20)</code></pre>
+</div>
+
+<h2 id="jvm-tuning-and-benchmarks">6. JVM / GC Tuning &amp; Benchmark Caveats</h2>
+<p>In containerized Kubernetes environments, the JVM must be explicitly aware of container cgroup memory limits so the kernel doesn't <code>OOMKill</code> your pod:</p>
+<div class="code-block">
+  <div class="code-header">
+    <span>Production Java 17 Container JVM Flags</span>
+    <span class="code-lang">bash</span>
+  </div>
+  <pre><code>java \
+  -XX:+UseContainerSupport \
+  -XX:MaxRAMPercentage=75.0 \        # Leave 25% for metaspace, threads, Netty direct buffers
+  -XX:+UseG1GC \                    # Balanced throughput + pause times (default in Java 17)
+  -XX:MaxGCPauseMillis=200 \        # Target soft pause goal
+  -XX:+ExitOnOutOfMemoryError \     # Fail fast so K8s restarts cleanly instead of zombie pod
+  -Xlog:gc*:stdout:time,level,tags \
+  -jar app.jar</code></pre>
+</div>
+<p><strong>GC Selection Intuition:</strong> Use <strong>G1GC</strong> as the default balanced choice for Java 17 Spring Boot APIs. Consider <strong>ZGC</strong> (sub-millisecond pauses) for ultra-latency-sensitive services with large heaps (note: Generational ZGC arrived later in Java 21+). <strong>Avoid premature GC micro-tuning</strong> — eliminating unnecessary object allocations (giant JSON strings, Hibernate entity bloat) almost always beats tweaking ten JVM flags.</p>
+
+<div class="callout callout-tip">
+  <div class="callout-title">Benchmark Caveats: Why Synthetic Micro-Benchmarks Lie</div>
+  <ul>
+    <li><strong>JIT Warmup:</strong> Java runs interpreted until hot methods compile via C2 JIT. Always warm up before measuring (use <strong>JMH</strong> for micro-benchmarks).</li>
+    <li><strong>Unrealistic Data Distributions:</strong> Testing only 100 hot rows in RAM hides index misses, disk IOPS, and cache-eviction cliffs.</li>
+    <li><strong>Coordinated Omission:</strong> Naive load generators stop sending requests when the server slows down, wildly under-reporting p99 latency. Use open-loop arrival rates (k6 constant-arrival-rate).</li>
+    <li><strong>Cold Caches &amp; Network Hops:</strong> Localhost benchmarks miss TLS overhead, cross-AZ latency (1–2 ms), and GC pressure from concurrent real payloads.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qa">7. Interview Questions &amp; Answers</h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Can we use Java Virtual Threads in our Java 17 Spring Boot 3.1 service?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>No. Virtual Threads (JEP 444) were finalized in <strong>Java 21 LTS</strong> and supported out-of-the-box in Spring Boot 3.2+. On Java 17, you must use bounded platform thread pools, <code>CompletableFuture</code>, or non-blocking reactive Spring WebFlux.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why do sticky sessions hurt horizontal scalability and deployments?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Sticky sessions pin a user's traffic to one specific pod. During rolling updates or pod crashes, pinned users lose their sessions and may be forced to re-login or lose cart state. Newly autoscaled pods also remain idle until new users arrive, skewing load unevenly.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Why is keyset pagination preferred over OFFSET pagination for large feeds?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><code>OFFSET N</code> requires the database to scan and throw away <code>N</code> rows on every request, turning deep pages into <code>O(N)</code> work. Keyset pagination jumps straight into a B-tree index using the last seen tuple (e.g., <code>(created_at, id)</code>), keeping reads <code>O(log N)</code> and immune to duplicate/skipped rows when new records arrive.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What happens if you run a blocking JDBC query inside a Spring WebFlux controller?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Because Netty uses only a tiny event-loop thread pool (typically matching CPU core count), a single blocking JDBC call stalls an entire event-loop thread and freezes dozens of unrelated concurrent requests. You must either use a truly non-blocking driver (R2DBC) or isolate blocking work onto <code>Schedulers.boundedElastic()</code>.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. Why shouldn't you set -XX:MaxRAMPercentage=98.0 in a Kubernetes pod?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The JVM consumes substantial <em>off-heap</em> memory: Metaspace, thread stacks, JIT code cache, GC metadata, and Netty direct buffers. Capping heap at ~70–75% of container RAM reserves safe headroom so the Linux OOM killer doesn't terminate the pod abruptly.</p>
+    </div>
+  </div>
+</div>
+
+<div data-quiz-id="p8-m2-application-scalability">
+  <script type="application/json">
+    {
+      "title": "Application Scalability Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which Java version introduced production-ready Virtual Threads (Project Loom, JEP 444)?",
+          "options": ["Java 11", "Java 17 LTS", "Java 21 LTS", "Java 8"],
+          "answer": 2,
+          "explanation": "Virtual Threads became a finalized standard feature in Java 21 LTS — they are NOT available in Java 17."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why is Executors.newFixedThreadPool() risky in high-load production services?",
+          "options": ["It cannot run on Linux", "It uses an unbounded LinkedBlockingQueue that can exhaust heap memory under slow downstream I/O", "It disables garbage collection", "It forces TLS 1.0"],
+          "answer": 1,
+          "explanation": "An unbounded queue allows tasks to pile up indefinitely during a downstream slowdown, eventually causing OutOfMemoryError."
+        },
+        {
+          "type": "True / False",
+          "question": "Setting a huge HikariCP pool size (e.g., 200 connections per pod across 20 pods) usually improves database throughput.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! 4,000 concurrent connections overwhelm DB CPU cores with context switching and lock contention, degrading throughput and p99 latency."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which pagination strategy keeps database query latency near-constant even on page 10,000?",
+          "options": ["OFFSET 200000 LIMIT 20", "Keyset (cursor) pagination using an indexed tuple", "Loading all rows into JVM memory and slicing", "Random sorting per page"],
+          "answer": 1,
+          "explanation": "Keyset pagination seeks directly into the index using the previous row's sort key rather than scanning and discarding prior rows."
+        },
+        {
+          "type": "Scenario",
+          "question": "You want instant server-side session invalidation when a user clicks 'Log out everywhere' across 30 stateless Spring Boot pods. What is the cleanest choice?",
+          "options": ["In-memory HashMap with sticky sessions", "Spring Session backed by a central Redis cluster (or short-lived JWT + deny-list)", "Storing passwords in cookies", "Restarting all 30 pods"],
+          "answer": 1,
+          "explanation": "Redis-backed sessions allow immediate deletion/revocation visible to all 30 pods without breaking statelessness."
+        }
+      ]
+    }
+  </script>
+</div>

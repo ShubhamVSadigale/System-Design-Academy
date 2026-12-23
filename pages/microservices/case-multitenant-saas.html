@@ -1,0 +1,363 @@
+<!-- Phase 8 Scalability & Microservices — Case Study: Multi-Tenant SaaS Platform (Reference Architecture) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Multi-Tenant SaaS Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Reference Framing:</strong> Production-grade educational reference architecture for a B2B multi-tenant SaaS platform serving Free, Growth, and Enterprise customers under one control plane.</li>
+      <li><strong>Three Data Isolation Models:</strong> <strong>Pool</strong> (shared tables + <code>tenant_id</code> + Postgres RLS — lowest cost), <strong>Bridge</strong> (shared cluster, schema-per-tenant), <strong>Silo</strong> (dedicated DB/cluster — max isolation for Enterprise).</li>
+      <li><strong>Core Control vs Data Plane:</strong> Control Plane handles tenant onboarding, billing, plans, SSO/OIDC, feature flags, and routing metadata; Data Plane serves tenant traffic with strict context propagation.</li>
+      <li><strong>Noisy-Neighbor Defense:</strong> Per-tenant token-bucket rate limits, fair-queued Kafka/worker pools (shuffle sharding), connection-pool quotas, and automatic tier promotion for whales.</li>
+      <li><strong>Never Trust Client <code>tenant_id</code>:</strong> Extract <code>tenant_id</code> strictly from a verified JWT/session claim at the API Gateway, propagate via request context, and enforce DB Row-Level Security (RLS) as defense in depth.</li>
+      <li><strong>Key Trade-Off:</strong> Pool maximizes gross margin and operational simplicity; Silo maximizes blast-radius isolation, custom encryption keys (CMEK), and enterprise compliance at higher infra cost.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>This chapter provides a <strong>production-grade educational reference architecture</strong> for a B2B multi-tenant SaaS platform. By the end, you will be able to:</p>
+  <ul>
+    <li>Choose intelligently between <strong>Silo, Bridge, and Pool</strong> multi-tenant data isolation models (and hybrid tiering).</li>
+    <li>Separate the <strong>Control Plane</strong> (onboarding, billing, quotas) from the <strong>Data Plane</strong> (tenant workloads).</li>
+    <li>Defend against <strong>noisy neighbors and cross-tenant data leaks</strong> using rate limits, shuffle sharding, and Postgres RLS.</li>
+    <li>Evaluate <strong>per-tenant cost attribution (FinOps), observability, zero-downtime migrations, and trade-offs</strong>.</li>
+  </ul>
+</div>
+
+<h2 id="business-requirements"><span class="level-tag level-1">Level 1 – Beginner</span> Business Context, FR &amp; NFR</h2>
+
+<div class="deep-dive-only">
+  <p>A B2B SaaS platform hosts thousands of independent companies ("tenants") on shared infrastructure—ranging from 2-seat free trials to 50,000-seat regulated enterprises. The central challenge is balancing <strong>strict security isolation</strong> and <strong>predictable performance</strong> against <strong>healthy unit economics</strong>.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Apartment Building vs Townhouse vs Private Estate</div>
+    <p><strong>Pool</strong> is an apartment building: shared plumbing and walls, separate locked front doors (RLS), super affordable per resident. <strong>Bridge</strong> is a townhouse row: separate interior utility meters (schemas) on shared land. <strong>Silo</strong> is a gated private estate (dedicated DB/cluster): expensive to maintain, zero noisy upstairs neighbors, and custom security locks (customer-managed encryption keys).</p>
+  </div>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>Tenant Onboarding &amp; Plans:</strong> Self-serve provisioning, subscription tiers (Free / Pro / Enterprise), feature flags, and usage metering.</li>
+    <li><strong>Identity &amp; Access:</strong> Per-tenant SSO (SAML/OIDC), RBAC roles, API keys, and audit logs.</li>
+    <li><strong>Isolated Workloads:</strong> Core CRUD APIs, background exports/reports, webhooks, and full-text search strictly scoped to one tenant.</li>
+    <li><strong>Data Residency &amp; Offboarding:</strong> Region pinning for EU/US compliance and verifiable tenant data deletion ("right to be forgotten").</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR — Educational Scale Targets)</h3>
+  <ul>
+    <li><strong>Security &amp; Isolation:</strong> <strong>Zero cross-tenant data leakage</strong> (hard invariant verified by automated isolation tests + DB RLS).</li>
+    <li><strong>Availability:</strong> 99.9% for Free/Pro; 99.99% SLA option for Enterprise Silo tenants.</li>
+    <li><strong>Noisy-Neighbor SLA:</strong> A single tenant spiking 20× its quota must NOT raise p95 latency by &gt; 10% for other tenants sharing the pool.</li>
+    <li><strong>Scale:</strong> 50,000 tenants (95% small/free, 4% mid-market, 1% enterprise whales generating ~40% of total traffic).</li>
+  </ul>
+</div>
+
+<h2 id="service-boundaries-architecture"><span class="level-tag level-2">Level 2 – Technical</span> Service Boundaries &amp; Reference Architecture</h2>
+
+<svg viewBox="0 0 860 365" width="100%" style="max-width:860px;display:block;margin:20px auto;" role="img" aria-label="Multi-tenant SaaS platform control plane and data plane reference architecture">
+  <defs>
+    <marker id="mt-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary)"/>
+    </marker>
+  </defs>
+
+  <!-- Tenants -->
+  <rect x="16" y="42" width="136" height="44" rx="8" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="84" y="61" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Free / Pro Tenants</text>
+  <text x="84" y="76" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Pool Tier (Shared)</text>
+
+  <rect x="16" y="122" width="136" height="44" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="84" y="141" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Enterprise Tenant</text>
+  <text x="84" y="156" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Silo Tier + SSO/CMEK</text>
+
+  <!-- Edge Gateway -->
+  <rect x="188" y="34" width="128" height="142" rx="10" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="2"/>
+  <text x="252" y="70" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Tenant-Aware</text>
+  <text x="252" y="85" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">API Gateway</text>
+  <text x="252" y="108" text-anchor="middle" fill="var(--text-secondary)" font-size="9">JWT → tenant_id</text>
+  <text x="252" y="123" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Per-Tenant Quota</text>
+  <text x="252" y="138" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Cell / Tier Router</text>
+
+  <!-- Data Plane -->
+  <rect x="356" y="18" width="268" height="174" rx="10" fill="var(--accent)" fill-opacity="0.06" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="490" y="36" text-anchor="middle" fill="var(--accent)" font-size="10" font-weight="700">DATA PLANE (TENANT WORKLOADS)</text>
+
+  <rect x="374" y="48" width="110" height="58" rx="8" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="429" y="72" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Core App (Pool)</text>
+  <text x="429" y="88" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Shuffle Shards</text>
+
+  <rect x="498" y="48" width="110" height="58" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="553" y="72" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Core App (Silo)</text>
+  <text x="553" y="88" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Dedicated K8s</text>
+
+  <rect x="374" y="122" width="110" height="56" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="429" y="146" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Postgres Pool</text>
+  <text x="429" y="162" text-anchor="middle" fill="var(--text-secondary)" font-size="9">RLS Enforced</text>
+
+  <rect x="498" y="122" width="110" height="56" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="553" y="146" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Postgres Silo</text>
+  <text x="553" y="162" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Isolated + CMEK</text>
+
+  <!-- Fair Queue -->
+  <rect x="656" y="48" width="188" height="130" rx="10" fill="var(--bg-elevated)" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="750" y="78" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Fair-Queue Workers</text>
+  <text x="750" y="96" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Exports / Webhooks / Jobs</text>
+  <text x="750" y="114" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Weighted Round-Robin</text>
+  <text x="750" y="130" text-anchor="middle" fill="var(--text-secondary)" font-size="9">by tenant_tier</text>
+  <text x="750" y="152" text-anchor="middle" fill="#f59e0b" font-size="9">Stops whale starvation</text>
+
+  <!-- Control Plane -->
+  <rect x="188" y="232" width="656" height="96" rx="10" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.8" stroke-dasharray="5 3"/>
+  <text x="516" y="252" text-anchor="middle" fill="#10b981" font-size="10" font-weight="700">CONTROL PLANE (SHARED MANAGEMENT PLANE)</text>
+
+  <rect x="210" y="264" width="142" height="50" rx="7" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="281" y="286" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Tenant Provisioner</text>
+  <text x="281" y="301" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Tier &amp; Routing Map</text>
+
+  <rect x="368" y="264" width="142" height="50" rx="7" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="439" y="286" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Identity &amp; SSO</text>
+  <text x="439" y="301" text-anchor="middle" fill="var(--text-secondary)" font-size="9">OIDC / SAML / RBAC</text>
+
+  <rect x="526" y="264" width="142" height="50" rx="7" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="597" y="286" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Metering &amp; Billing</text>
+  <text x="597" y="301" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Usage Events + FinOps</text>
+
+  <rect x="684" y="264" width="142" height="50" rx="7" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="755" y="286" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Quota &amp; Flags</text>
+  <text x="755" y="301" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Redis Plan Limits</text>
+
+  <!-- Arrows -->
+  <line x1="152" y1="64" x2="188" y2="82" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#mt-arr)"/>
+  <line x1="152" y1="144" x2="188" y2="128" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#mt-arr)"/>
+  <line x1="316" y1="80" x2="374" y2="77" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#mt-arr)"/>
+  <line x1="316" y1="130" x2="498" y2="88" stroke="#10b981" stroke-width="1.5" marker-end="url(#mt-arr)"/>
+  <line x1="429" y1="106" x2="429" y2="122" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#mt-arr)"/>
+  <line x1="553" y1="106" x2="553" y2="122" stroke="#10b981" stroke-width="1.4" marker-end="url(#mt-arr)"/>
+  <line x1="624" y1="112" x2="656" y2="112" stroke="#f59e0b" stroke-width="1.4" marker-end="url(#mt-arr)"/>
+  <line x1="252" y1="176" x2="252" y2="232" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#mt-arr)"/>
+  <text x="430" y="352" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Defense in Depth: Verified JWT Claim → Thread/Request Context → PostgreSQL Row-Level Security</text>
+</svg>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Isolation Model</th>
+        <th>Database Setup</th>
+        <th>Pros</th>
+        <th>Cons / Best For</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Pool (Shared)</strong></td>
+        <td>Shared DB + shared tables + <code>tenant_id</code> + RLS</td>
+        <td>Lowest cost, fastest onboarding, single schema migration</td>
+        <td>Higher noisy-neighbor risk · Best for Free/SMB</td>
+      </tr>
+      <tr>
+        <td><strong>Bridge (Schema)</strong></td>
+        <td>Shared DB cluster, one schema per tenant</td>
+        <td>Clean backup/restore per tenant, logical separation</td>
+        <td>Thousands of schemas strain PG catalog &amp; migrations · Mid-market</td>
+      </tr>
+      <tr>
+        <td><strong>Silo (Dedicated)</strong></td>
+        <td>Dedicated DB / compute cluster per tenant</td>
+        <td>Max blast-radius isolation, CMEK, custom region pinning</td>
+        <td>Highest infra cost &amp; ops · Regulated Enterprise</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="api-data-comm"><span class="level-tag level-2">Level 2 – Technical</span> API Design, Context Propagation &amp; Caching</h2>
+
+<div class="deep-dive-only">
+  <h3>Tenant-Safe API &amp; Routing Strategy</h3>
+  <ul>
+    <li><strong>Never trust request payloads for tenant identity:</strong> API Gateway validates the OAuth2/JWT signature, extracts <code>tenant_id</code> and <code>plan_tier</code>, looks up the tenant's shard/cell route (cached in Redis + local L1 caffeine cache), and forwards signed internal headers.</li>
+    <li><strong>Key namespacing in Redis:</strong> Prefix every cache key with <code>t:{tenantId}:...</code> (e.g., <code>t:acme:dashboard:v2</code>) and apply per-tenant memory quotas/eviction so one huge tenant cannot flush everyone else's hot cache.</li>
+    <li><strong>Async Event Isolation:</strong> Every Kafka message carries <code>tenant_id</code> in headers; consumers restore tenant context before touching any database or logger, and use weighted fair queues so a 500K-row CSV export for Tenant A never starves Tenant B's password-reset email.</li>
+  </ul>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — TenantRlsAspect.java (Defense-in-Depth Postgres RLS Binding)</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>@Component
+public class TenantConnectionConfigurer {
+    private static final String SET_TENANT_SQL = "SELECT set_config('app.current_tenant_id', ?, true)";
+
+    private final DataSource dataSource;
+
+    public TenantConnectionConfigurer(DataSource dataSource) {
+        this.dataSource = dataSource;
+    }
+
+    // Runs inside an active @Transactional boundary; 'true' scopes setting to current transaction only
+    public void bindCurrentTenant(String tenantId) {
+        if (tenantId == null || tenantId.isBlank()) {
+            throw new SecurityException("Missing verified tenant context — refusing DB access");
+        }
+        try (Connection conn = DataSourceUtils.getConnection(dataSource);
+             PreparedStatement ps = conn.prepareStatement(SET_TENANT_SQL)) {
+            ps.setString(1, tenantId);
+            ps.execute();
+        } catch (SQLException ex) {
+            throw new IllegalStateException("Failed to bind tenant RLS context", ex);
+        }
+    }
+}
+/*
+-- PostgreSQL Row-Level Security Policy (enforced even if a developer forgets WHERE tenant_id = ?)
+ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_isolation ON projects
+    USING (tenant_id = current_setting('app.current_tenant_id', true)::uuid);
+*/</code></pre>
+</div>
+
+<h2 id="ops-security-cost"><span class="level-tag level-3">Level 3 – Advanced</span> Deployment, Security, Observability, Failures &amp; Cost</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Deployment &amp; Schema Migrations:</strong> Pool databases run a single expand-and-contract migration pipeline. Bridge/Silo fleets use a staged wave orchestrator (canary tenants → wave 1 → wave 2 → enterprise opt-in maintenance windows).</li>
+    <li><strong>Security:</strong> Automated cross-tenant integration tests run in CI (Tenant A attempts to read Tenant B's IDs across every endpoint). Enterprise tenants optionally bring customer-managed encryption keys (CMEK) and IP allowlists.</li>
+    <li><strong>Observability (Watch Cardinality!):</strong> Do <em>not</em> dump 50,000 raw <code>tenant_id</code> values into Prometheus metric labels—that causes metric-cardinality explosions! Track aggregate metrics by <code>tier</code>/<code>cell</code> in Prometheus and store per-tenant telemetry in high-cardinality stores (logs, traces, OpenTelemetry, or ClickHouse).</li>
+    <li><strong>Cost Attribution (FinOps):</strong> Emit lightweight usage events (API calls, storage GB-month, job CPU-sec) tagged by <code>tenant_id</code> to identify unprofitable "whale" tenants on flat-rate plans and price Enterprise tiers sustainably.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Failure Scenario</th>
+        <th>Impact</th>
+        <th>Mitigation Strategy</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Noisy neighbor DDoS / runaway script</strong></td>
+        <td>Pool latency spike</td>
+        <td>Token-bucket rate limit at gateway (returns <code>429 Too Many Requests</code>) + shuffle sharding limits affected subset.</td>
+      </tr>
+      <tr>
+        <td><strong>Developer omits <code>WHERE tenant_id = ?</code></strong></td>
+        <td>Catastrophic data leak</td>
+        <td>Postgres RLS enforces isolation at the storage layer; missing context returns zero rows or throws.</td>
+      </tr>
+      <tr>
+        <td><strong>Connection pool exhaustion</strong></td>
+        <td>Requests queue up</td>
+        <td>Per-tenant max-concurrency semaphores + PgBouncer transaction pooling + dedicated Silo pools for whales.</td>
+      </tr>
+      <tr>
+        <td><strong>Enterprise tenant outgrows Pool tier</strong></td>
+        <td>Persistent contention</td>
+        <td>Live tenant migration tool: dual-write / CDC sync from Pool to new Silo DB, verify checksums, flip Control Plane route.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Key Architectural Trade-Offs</h3>
+  <ul>
+    <li><strong>Hybrid Tiering vs One-Size-Fits-All:</strong> Supporting both Pool and Silo adds Control Plane routing complexity, but lets you profitably serve thousands of small startups while still closing regulated Enterprise deals.</li>
+    <li><strong>Transaction-Scoped RLS vs Connection-Per-Tenant:</strong> <code>set_config(..., true)</code> works seamlessly with shared PgBouncer transaction pools, avoiding thousands of idle DB connections while staying completely leak-free between pooled requests.</li>
+    <li><strong>Fair-Queue Workers vs Dedicated Queues:</strong> Weighted fair queueing scales to 50K tenants without spinning up 50K Kafka topics.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qas">Top Interview Follow-Ups &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why is putting tenant_id as a Prometheus metric label a classic production mistake?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Every unique label combination creates a separate time series in Prometheus. With 50,000 tenants × 20 endpoints × status codes, cardinality explodes into millions of series and OOM-crashes the monitoring stack. Put low-cardinality labels (<code>tier</code>, <code>cell</code>, <code>route</code>) in Prometheus and record exact <code>tenant_id</code> in structured logs, traces, or ClickHouse.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you safely use Postgres RLS with a shared connection pool (HikariCP / PgBouncer)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Always set the tenant variable with <code>is_local = true</code> (<code>SELECT set_config('app.current_tenant_id', ?, true)</code> or <code>SET LOCAL</code>) <em>inside</em> an explicit transaction. When the transaction commits or rolls back, PostgreSQL automatically clears the setting before the connection returns to the pool—eliminating cross-request tenant bleed.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. What is Shuffle Sharding and how does it reduce noisy-neighbor blast radius?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Instead of putting every tenant on the same fixed shard, assign each tenant a random subset (e.g., 2 out of 10 workers/nodes). If one tenant misbehaves and knocks out its 2 assigned workers, other tenants only share <em>at most</em> one worker in most cases and keep running cleanly on their healthy worker—exponentially reducing shared blast radius.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How do you migrate a fast-growing tenant from Pool to Silo with minimal downtime?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Provision the new Silo DB, backfill historical rows filtered by <code>tenant_id</code>, stream ongoing deltas via CDC or dual-writes, verify row-count and checksum parity, briefly pause writes (seconds) for final catch-up, flip the tenant's routing entry in the Control Plane, and later delete the old rows from the Pool database.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-case-multitenant-saas">
+  <script type="application/json">
+    {
+      "title": "Multi-Tenant SaaS Platform Architecture Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which multi-tenant data model offers the strongest blast-radius isolation and easiest support for Customer-Managed Encryption Keys (CMEK)?",
+          "options": ["Shared Pool with no RLS", "Bridge (schema-per-tenant)", "Silo (dedicated DB/cluster per tenant)", "Local browser storage"],
+          "answer": 2,
+          "explanation": "Silo gives regulated Enterprise tenants dedicated storage, keys, and failure isolation."
+        },
+        {
+          "type": "Scenario",
+          "question": "A bug causes a Free-tier tenant to send 100x its normal background export jobs. What prevents it from stalling Enterprise email notifications?",
+          "options": ["One global FIFO queue shared by all tenants", "Per-tenant rate limiting and weighted fair-queue worker pools", "Increasing JVM heap indefinitely", "Removing authentication"],
+          "answer": 1,
+          "explanation": "Fair queuing and rate quotas guarantee no single tenant monopolizes shared worker capacity."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why must tenant_id NEVER be accepted solely from an untrusted JSON request body?",
+          "options": ["JSON does not support UUID strings", "A malicious user could swap tenant_id to read or modify another company's data", "It disables GZIP compression", "It prevents CDN caching of CSS"],
+          "answer": 1,
+          "explanation": "Always derive tenant_id from a cryptographically verified auth token and enforce it via DB RLS."
+        },
+        {
+          "type": "MCQ",
+          "question": "What does the 'true' flag in PostgreSQL set_config('app.current_tenant_id', ?, true) guarantee?",
+          "options": ["The value is broadcast to all other databases", "The setting is scoped strictly to the current transaction so it cannot leak across pooled connections", "Row-Level Security is disabled", "Queries skip all indexes"],
+          "answer": 1,
+          "explanation": "Transaction-local scoping makes RLS safe with HikariCP and PgBouncer transaction pooling."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/case-ride-booking" class="btn btn-outline">← Previous: Case Study — Ride Booking Platform</a>
+  <a href="#/chapter/microservices/project-ecommerce-platform" class="btn btn-primary">Next: Project 1 — E-Commerce Microservices Platform →</a>
+</div>

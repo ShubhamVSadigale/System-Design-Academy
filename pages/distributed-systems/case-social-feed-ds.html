@@ -1,0 +1,366 @@
+<!-- Case Study: Distributed Social Media Feed (Distributed Systems Deep Dive) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Case Study: Distributed Social Media Feed — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Pattern:</strong> <strong>Hybrid Fan-Out</strong> — fan-out-on-write (push) for normal accounts (&lt;50K followers) and fan-out-on-read (pull) for celebrities (&ge;50K followers), merged at read time.</li>
+      <li><strong>Skew Mitigation:</strong> Celebrity posts bypass the Kafka fan-out workers so one viral post never triggers 50M Redis writes or thundering-herd hot partitions.</li>
+      <li><strong>Storage Split:</strong> Post objects &amp; media metadata in wide-column/document store (Cassandra/DynamoDB), precomputed user timelines in Redis Cluster sorted sets (<code>ZADD</code>), social graph in sharded graph/adjacency store.</li>
+      <li><strong>CAP / PACELC:</strong> <strong>AP / PA/EL</strong> for timeline reads &amp; likes; <strong>session Read-Your-Writes</strong> for the author right after publishing so their own post never disappears on refresh.</li>
+      <li><strong>Failure Strategy:</strong> Stale-while-revalidate feed cache, degraded chronological fallback when ML ranker times out, and background backfill from the durable post log on Redis shard loss.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Architect a globally replicated social feed using <strong>hybrid fan-out-on-write / fan-out-on-read</strong> to eliminate celebrity write amplification.</li>
+    <li>Design sharding, replication, and caching layers that tolerate hot partitions and Redis shard failures without dropping timeline reads.</li>
+    <li>Select and justify <strong>PA/EL eventual consistency</strong> paired with author <strong>read-your-writes</strong> semantics.</li>
+    <li>Implement a <strong>Java 17 hybrid timeline assembler</strong> merging precomputed push feeds with live celebrity pull streams.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📰 Real-World Analogy — Local Mailboxes vs. Airport Billboards</div>
+  <p>Imagine delivering newsletters. For a neighborhood book club with 40 subscribers, dropping a printed copy into each member's mailbox (<strong>fan-out-on-write</strong>) is fast and makes morning reading instant. But if a global pop star with 80 million fans sends an announcement, mailing 80 million envelopes would jam every sorting center in the country. Instead, the pop star posts on a few replicated <strong>airport billboards</strong> (<strong>fan-out-on-read</strong>), and readers simply glance at the billboards for the celebrities they follow while opening their mailbox.</p>
+</div>
+
+<h2 id="problem-statement"><span class="level-tag level-1">1. Problem Statement</span></h2>
+<p>Design a distributed home timeline service capable of ingesting new posts (text, image/video pointers, hashtags) from hundreds of millions of users and serving ranked, paginated feeds in under 200 ms p99 globally. The core distributed systems challenge is <strong>extreme power-law skew</strong>: 99.9% of users have fewer than 1,000 followers, while a tiny fraction of celebrity and news accounts have tens of millions of followers whose simultaneous reads and writes saturate naive partitioning and replication pipelines.</p>
+
+<h2 id="functional-requirements"><span class="level-tag level-1">2. Functional Requirements</span></h2>
+<ul>
+  <li><strong>Publish Post:</strong> Authenticated user creates a post (up to 4 KB payload plus CDN media URLs); returns post ID immediately with author visibility.</li>
+  <li><strong>Home Timeline Read:</strong> Fetch top 20–50 posts from followed accounts, cursor-paginated (<code>nextCursor</code>), ranked by relevance or reverse chronology.</li>
+  <li><strong>Follow / Unfollow Graph:</strong> Update directional edges (<code>followerId → followeeId</code>); followees crossing the celebrity threshold transition dynamically between push and pull routing.</li>
+  <li><strong>Delete / Edit Propagation:</strong> Soft-delete or tombstone a post so it disappears from timelines and caches within a bounded staleness window.</li>
+  <li><strong>Out of Scope:</strong> Video transcoding pipelines, ad auctions, and direct messaging (covered in <a href="#/chapter/distributed-systems/case-distributed-chat">Distributed Chat</a>).</li>
+</ul>
+
+<h2 id="non-functional-requirements"><span class="level-tag level-1">3. Non-Functional Requirements</span></h2>
+<ul>
+  <li><strong>Latency:</strong> Home feed read p95 &lt; 100 ms, p99 &lt; 200 ms; post publish ack p99 &lt; 150 ms.</li>
+  <li><strong>Availability:</strong> 99.99% read availability (&lt; 52.6 min downtime/year); graceful degradation to chronological feed if ML ranking fails.</li>
+  <li><strong>Throughput:</strong> Heavy read-to-write ratio (~100:1) with spiky write bursts during breaking news and live sports.</li>
+  <li><strong>Freshness:</strong> Normal user posts visible in followers' timelines within 2–5 seconds (p99); celebrity posts visible within 1–2 seconds via pull cache.</li>
+  <li><strong>Durability:</strong> Zero lost committed posts (durable quorum write before Kafka fan-out event).</li>
+</ul>
+
+<h2 id="capacity-estimation"><span class="level-tag level-1">4. Capacity Estimation (Illustrative Estimates)</span></h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Illustrative Estimate</th><th>Engineering Implication</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>DAU / Registered Users</td><td>300M DAU / 1B total</td><td>Requires multi-region read replicas and aggressive caching.</td></tr>
+      <tr><td>New Posts / sec</td><td>~5,000 avg / 25,000 peak</td><td>500M posts/day ÷ 86,400 ≈ 5.8K/s; Kafka absorbs 5x spikes.</td></tr>
+      <tr><td>Feed Reads / sec</td><td>~500,000 avg / 1.5M peak</td><td>Cannot execute SQL JOINs on read; must precompute push feeds.</td></tr>
+      <tr><td>Avg Fan-Out (Normal)</td><td>~200 followers</td><td>25K peak × 200 ≈ 5M inbox writes/s across sharded Redis Cluster.</td></tr>
+      <tr><td>Celebrity Fan-Out Avoided</td><td>1 post × 50M followers</td><td>Push would trigger 50M Redis ops per post; pull avoids write storms.</td></tr>
+      <tr><td>Hot Timeline Cache Size</td><td>300M × 800 IDs × 16 B ≈ 3.8 TB</td><td>Store only <code>(postId, score)</code> in Redis; hydrate bodies separately.</td></tr>
+      <tr><td>Post Metadata Storage</td><td>500M/day × 1 KB ≈ 500 GB/day</td><td>~182 TB/year replicated 3x (~546 TB raw) in wide-column store.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="high-level-architecture"><span class="level-tag level-2">5. High-Level Architecture</span></h2>
+<p>Writes enter the <strong>Post Service</strong>, persist durably to the regional Post Store via a transactional outbox, and emit a <code>PostCreated</code> event to Kafka. A <strong>Fan-Out Router</strong> checks the author's follower tier from the Social Graph Service: normal accounts fan out asynchronously into followers' Redis timeline sorted sets, while celebrity posts are written only to the author's own pull-cache bucket. On read, the <strong>Timeline Service</strong> merges the caller's precomputed inbox with a parallel fan-in of followed celebrity buckets, hydrates post payloads from cache/store, and optionally ranks them.</p>
+
+<div style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 920 360" width="100%" style="max-width:920px; display:block; margin:0 auto; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;" role="img" aria-label="Distributed Social Media Feed Hybrid Fan-Out Architecture">
+    <defs>
+      <marker id="sfArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+    </defs>
+    <text x="460" y="28" text-anchor="middle" fill="var(--text-primary)" font-size="15" font-weight="700">Hybrid Fan-Out Architecture (Push for Normal, Pull for Celebrities)</text>
+
+    <!-- Client & Gateway -->
+    <rect x="24" y="130" width="110" height="84" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"></rect>
+    <text x="79" y="164" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Clients</text>
+    <text x="79" y="182" text-anchor="middle" fill="var(--text-muted)" font-size="10">API Gateway</text>
+    <text x="79" y="198" text-anchor="middle" fill="var(--accent-cyan)" font-size="10">Edge / CDN</text>
+
+    <!-- Write Path -->
+    <rect x="176" y="56" width="136" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"></rect>
+    <text x="244" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Post Service</text>
+    <text x="244" y="101" text-anchor="middle" fill="var(--text-muted)" font-size="10">Write + Outbox</text>
+
+    <rect x="356" y="56" width="136" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.6"></rect>
+    <text x="424" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Kafka Bus</text>
+    <text x="424" y="101" text-anchor="middle" fill="var(--text-muted)" font-size="10">PostCreated Topic</text>
+
+    <rect x="536" y="56" width="150" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"></rect>
+    <text x="611" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Fan-Out Workers</text>
+    <text x="611" y="101" text-anchor="middle" fill="var(--text-muted)" font-size="10">Tier Check (&lt;50K)</text>
+
+    <!-- Celebrity Pull Bucket -->
+    <rect x="728" y="56" width="166" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"></rect>
+    <text x="811" y="81" text-anchor="middle" fill="var(--accent-rose)" font-size="12" font-weight="700">Celebrity Outbox</text>
+    <text x="811" y="99" text-anchor="middle" fill="var(--text-muted)" font-size="10">Redis Pull Cache (&ge;50K)</text>
+
+    <!-- Read Path -->
+    <rect x="176" y="216" width="136" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"></rect>
+    <text x="244" y="244" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Timeline Service</text>
+    <text x="244" y="262" text-anchor="middle" fill="var(--text-muted)" font-size="10">K-Way Merge + RYW</text>
+
+    <rect x="356" y="216" width="136" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"></rect>
+    <text x="424" y="244" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">ML Ranker</text>
+    <text x="424" y="262" text-anchor="middle" fill="var(--text-muted)" font-size="10">Timeout Fallback</text>
+
+    <!-- Storage Layer -->
+    <rect x="536" y="160" width="150" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"></rect>
+    <text x="611" y="185" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Inbox Cache</text>
+    <text x="611" y="203" text-anchor="middle" fill="var(--text-muted)" font-size="10">Redis Sorted Sets</text>
+
+    <rect x="536" y="244" width="150" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"></rect>
+    <text x="611" y="269" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Social Graph DB</text>
+    <text x="611" y="287" text-anchor="middle" fill="var(--text-muted)" font-size="10">Sharded Edges</text>
+
+    <rect x="728" y="160" width="166" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"></rect>
+    <text x="811" y="185" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Post Store</text>
+    <text x="811" y="203" text-anchor="middle" fill="var(--text-muted)" font-size="10">Cassandra / DynamoDB</text>
+
+    <rect x="728" y="244" width="166" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"></rect>
+    <text x="811" y="269" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Post Body Cache</text>
+    <text x="811" y="287" text-anchor="middle" fill="var(--text-muted)" font-size="10">Replicated Memcached</text>
+
+    <!-- Arrows -->
+    <line x1="134" y1="150" x2="176" y2="87" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="134" y1="196" x2="176" y2="249" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="312" y1="87" x2="356" y2="87" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="492" y1="87" x2="536" y2="87" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="686" y1="87" x2="728" y2="87" stroke="var(--accent-rose)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="611" y1="118" x2="611" y2="160" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="312" y1="249" x2="356" y2="249" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="492" y1="230" x2="536" y2="190" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="492" y1="262" x2="536" y2="273" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="686" y1="189" x2="728" y2="189" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="686" y1="273" x2="728" y2="273" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#sfArr)"></line>
+    <line x1="811" y1="118" x2="811" y2="160" stroke="var(--text-muted)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#sfArr)"></line>
+    <text x="460" y="336" text-anchor="middle" fill="var(--text-muted)" font-size="11">Writes acked after Post Store quorum + Outbox; reads merge Redis inbox + celebrity pull buckets with parallel hydration.</text>
+  </svg>
+</div>
+
+<h2 id="core-services"><span class="level-tag level-2">6. Core Services</span></h2>
+<ul>
+  <li><strong>Post Service:</strong> Validates payloads, assigns Snowflake-style time-sortable <code>postId</code> values, writes to the Post Store and outbox table atomically, and updates the author's own Redis bucket immediately for read-your-writes.</li>
+  <li><strong>Fan-Out Service:</strong> Consumes <code>PostCreated</code> events from Kafka, queries follower lists in batches (skipping inactive users who haven't opened the app in 30+ days), and pipelines <code>ZADD</code>/<code>ZREMRANGEBYRANK</code> commands to trim each inbox to the newest 800 items.</li>
+  <li><strong>Social Graph Service:</strong> Stores <code>followers</code> and <code>following</code> adjacency lists plus a <code>isCelebrity</code> bit flag refreshed asynchronously whenever follower count crosses hysteresis thresholds (promote at 50K, demote at 40K to avoid flapping).</li>
+  <li><strong>Timeline Service:</strong> Performs a bounded k-way merge of the precomputed inbox and the user's followed celebrities (usually &lt;100 edges), filters tombstoned IDs, hydrates post bodies via batched <code>MGET</code>, and invokes the ML Ranker with a strict 40 ms deadline.</li>
+</ul>
+
+<h2 id="storage-design"><span class="level-tag level-2">7. Storage Design</span></h2>
+<ul>
+  <li><strong>Post Store (Cassandra / DynamoDB):</strong> Partition key <code>authorId</code>, clustering key <code>postId DESC</code> (Snowflake ID). Fast range scans for user profile pages and celebrity pull reads; separate lookup table keyed by <code>postId</code> for direct hydration.</li>
+  <li><strong>Inbox Cache (Redis Cluster):</strong> Key <code>inbox:{userId}</code> as a sorted set scored by <code>postId</code> timestamp; stores compact 8–16 byte references only—never full JSON bodies—to cut memory footprint 50x and simplify post edits/deletes.</li>
+  <li><strong>Post Body Cache (Replicated Memcached/Redis):</strong> Key <code>post:{postId}</code> holding immutable post content; celebrity posts are replicated across multiple local cache shards with random key salting (<code>post:{id}#0..7</code>) to prevent single-node read saturation.</li>
+  <li><strong>Deletion Tombstones:</strong> Soft deletes write a lightweight tombstone key with TTL matching the max cache retention so fan-out race conditions cannot resurrect deleted posts.</li>
+</ul>
+
+<h2 id="replication-strategy"><span class="level-tag level-2">8. Replication Strategy</span></h2>
+<p>Each region maintains a full read-local replica of the Post Store (RF=3 across AZs, <code>LOCAL_QUORUM</code> writes) and asynchronous cross-region replication for global feeds. Redis timeline caches are <strong>region-local</strong> with primary-replica failover inside the region; cross-region replication of millions of ephemeral inbox writes would waste inter-region bandwidth. When a user travels to a new region or experiences failover, their inbox is lazily rebuilt from regional Post Store replicas on the first miss.</p>
+
+<h2 id="partitioning-sharding"><span class="level-tag level-2">9. Partitioning / Sharding</span></h2>
+<ul>
+  <li><strong>Inbox Sharding:</strong> Hash-partitioned by <code>userId</code> across Redis Cluster's 16,384 hash slots with virtual-node-style balance.</li>
+  <li><strong>Hot-Key Mitigation for Celebrities:</strong> A celebrity's outbox read key receives 100K+ RPS during a viral drop. Mitigate with <strong>two-level caching</strong>: a tiny 3-second local in-process LRU cache inside every Timeline Service instance plus salted cache replicas across multiple Redis nodes.</li>
+  <li><strong>Kafka Partitioning:</strong> Partition <code>PostCreated</code> by <code>authorId</code> to preserve per-author ordering (create before edit/delete) while splitting mega-authors onto a dedicated low-volume <code>celebrity-posts</code> topic so they never block normal fan-out lag.</li>
+</ul>
+
+<h2 id="consistency-model"><span class="level-tag level-2">10. Consistency Model (CAP / PACELC)</span></h2>
+<p>Social feeds are classic <strong>AP / PA/EL</strong> systems (see <a href="#/chapter/distributed-systems/cap-pacelc-consistency">CAP &amp; PACELC</a>): during a partition or normal operation, serving a slightly stale timeline in 80 ms beats returning <code>503</code> or blocking on cross-region quorums. The one exception is <strong>author Read-Your-Writes</strong>: immediately after publishing, the Post Service writes the new post ID to the author's own profile/outbox cache synchronously so refreshing always shows their post. Counter metrics (likes, reposts) use eventually consistent sharded counters or CRDTs.</p>
+
+<h2 id="communication-protocols"><span class="level-tag level-2">11. Communication &amp; Protocols</span></h2>
+<ul>
+  <li><strong>Client ↔ Edge:</strong> HTTPS/HTTP/3 with cursor-based pagination (never SQL <code>OFFSET</code>, which drifts under real-time inserts) and Brotli compression.</li>
+  <li><strong>Internal RPC:</strong> gRPC with HTTP/2 multiplexing and Protobuf between Timeline Service, Social Graph, Hydration Cache, and ML Ranker, enforcing propagated deadlines (<code>DeadlineExceeded</code> triggers fallback).</li>
+  <li><strong>Async Backbone:</strong> Kafka with <code>acks=all</code> for durable post events and idempotent consumer deduplication via Redis <code>ZADD</code> (naturally idempotent for the same <code>postId</code> member!).</li>
+</ul>
+
+<h2 id="failure-scenarios"><span class="level-tag level-3">12. Failure Scenarios</span></h2>
+<ul>
+  <li><strong>Kafka Fan-Out Lag Spike:</strong> Breaking news overwhelms fan-out workers; normal users see delayed posts. Mitigate by autoscaling consumer pods, shedding inactive-user fan-out first, and allowing readers to pull recent posts from active friends if lag exceeds SLA.</li>
+  <li><strong>Redis Inbox Shard Crash:</strong> A Redis primary dies with cold memory; promoting a replica or losing volatile keys forces cache rebuilds that can stampede the Post Store.</li>
+  <li><strong>Celebrity Hot Partition:</strong> One viral post pins a single Memcached/Post Store shard at 100% CPU, elevating tail latency for co-located keys.</li>
+  <li><strong>ML Ranker Outage:</strong> Ranker latency spikes from 25 ms to 500 ms, exhausting Timeline Service threads.</li>
+</ul>
+
+<h2 id="recovery-failover"><span class="level-tag level-3">13. Recovery &amp; Failover</span></h2>
+<ul>
+  <li><strong>Cache Rebuild With Singleflight:</strong> On Redis inbox miss, coalesce concurrent rebuild requests per <code>userId</code>, fetch the user's top followed accounts' latest posts within a strict 24-hour bound, and repopulate asynchronously with rate-limited concurrency.</li>
+  <li><strong>Circuit Breaker + Reverse-Chronological Fallback:</strong> If the ML Ranker trips its circuit breaker or breaches its 40 ms budget, Timeline Service returns the pre-sorted Snowflake <code>postId DESC</code> feed seamlessly.</li>
+  <li><strong>Regional Failover:</strong> DNS/Anycast routes traffic to a healthy secondary region where posts are already replicated asynchronously; empty regional inboxes warm lazily using the hybrid pull path.</li>
+</ul>
+
+<h2 id="observability-slos"><span class="level-tag level-3">14. Observability &amp; SLOs</span></h2>
+<ul>
+  <li><strong>Key SLIs / SLOs:</strong> Read availability &ge; 99.99%, feed p99 latency &lt; 200 ms, fan-out freshness p99 &lt; 5 s, non-empty feed ratio &ge; 99.95%.</li>
+  <li><strong>Distributed Tracing:</strong> OpenTelemetry spans across <code>inbox_read</code>, <code>celebrity_pull</code>, <code>hydrate_batch</code>, and <code>ml_rank</code> to pinpoint tail-latency stragglers.</li>
+  <li><strong>Skew Metrics:</strong> Track top-N hottest <code>postId</code> and <code>authorId</code> keys, Kafka consumer lag per topic (normal vs. celebrity), and Redis shard CPU imbalance ratio.</li>
+</ul>
+
+<h2 id="key-tradeoffs"><span class="level-tag level-3">15. Key Trade-Offs</span></h2>
+<ul>
+  <li><strong>Push vs. Pull:</strong> Pure push gives O(1) reads but dies on celebrity write amplification; pure pull has zero write amplification but expensive O(F) read fan-in. Hybrid captures 99% of both benefits at the cost of a two-path codebase.</li>
+  <li><strong>Inactive-User Pruning:</strong> Skipping push fan-out to dormant accounts saves ~60–70% of Redis memory and writes, at the cost of a 150 ms lazy rebuild when a dormant user finally returns.</li>
+  <li><strong>ID-Only Inboxes vs. Denormalized Bodies:</strong> Storing only IDs requires one extra batched hydration hop (~10 ms), yet slashes RAM cost drastically and guarantees edits/deletes never leave stale full-text copies across millions of inboxes.</li>
+</ul>
+
+<h3>Java 17 Implementation — Hybrid Timeline Assembler</h3>
+<div class="code-block">
+<pre><code>import java.util.*;
+import java.util.concurrent.*;
+
+public final class HybridTimelineAssembler {
+    public record PostRef(long postId, long authorId, long createdAtMs) {}
+
+    public interface PushInboxClient { List&lt;PostRef&gt; getInbox(long userId, int limit); }
+    public interface CelebrityPullClient { List&lt;PostRef&gt; getRecentPosts(long celebId, int limit); }
+    public interface GraphClient { List&lt;Long&gt; getFollowedCelebrities(long userId); }
+
+    private final PushInboxClient inboxClient;
+    private final CelebrityPullClient celebClient;
+    private final GraphClient graphClient;
+    private final ExecutorService executor;
+
+    public HybridTimelineAssembler(PushInboxClient inboxClient,
+                                   CelebrityPullClient celebClient,
+                                   GraphClient graphClient,
+                                   ExecutorService executor) {
+        this.inboxClient = inboxClient;
+        this.celebClient = celebClient;
+        this.graphClient = graphClient;
+        this.executor = executor;
+    }
+
+    public List&lt;PostRef&gt; fetchHomeTimeline(long userId, int pageSize, long timeoutMs) {
+        CompletableFuture&lt;List&lt;PostRef&gt;&gt; pushFuture = CompletableFuture.supplyAsync(
+            () -&gt; inboxClient.getInbox(userId, pageSize * 2), executor);
+
+        CompletableFuture&lt;List&lt;PostRef&gt;&gt; pullFuture = CompletableFuture.supplyAsync(() -&gt; {
+            List&lt;Long&gt; celebs = graphClient.getFollowedCelebrities(userId);
+            List&lt;CompletableFuture&lt;List&lt;PostRef&gt;&gt;&gt; calls = celebs.stream()
+                .map(id -&gt; CompletableFuture.supplyAsync(
+                    () -&gt; celebClient.getRecentPosts(id, pageSize), executor)
+                    .exceptionally(ex -&gt; List.of())) // graceful partial failure
+                .toList();
+            return calls.stream()
+                .map(CompletableFuture::join)
+                .flatMap(List::stream)
+                .toList();
+        }, executor);
+
+        List&lt;PostRef&gt; merged = new ArrayList&lt;&gt;();
+        try {
+            merged.addAll(pushFuture.get(timeoutMs, TimeUnit.MILLISECONDS));
+        } catch (Exception ignored) { /* serve available pull items */ }
+        try {
+            merged.addAll(pullFuture.get(timeoutMs, TimeUnit.MILLISECONDS));
+        } catch (Exception ignored) { /* degrade gracefully to push inbox */ }
+
+        // Deduplicate by postId and return newest first (Snowflake ID descending).
+        Map&lt;Long, PostRef&gt; dedup = new HashMap&lt;&gt;();
+        for (PostRef ref : merged) {
+            dedup.putIfAbsent(ref.postId(), ref);
+        }
+        return dedup.values().stream()
+            .sorted(Comparator.comparingLong(PostRef::postId).reversed())
+            .limit(pageSize)
+            .toList();
+    }
+}</code></pre>
+</div>
+
+<h2 id="interview-discussion"><span class="level-tag level-3">16. Interview Discussion</span></h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you handle a user transitioning from 49,999 to 50,000 followers without losing posts?</button>
+    <div class="accordion-content">
+      <p>Use hysteresis (promote to celebrity pull at 50K, demote back to push at 40K) so flapping doesn't cause thrashing. Keep writing every post to the author's outbox/Post Store regardless of tier; during promotion, simply flip the flag after a short dual-write overlap window so existing push inboxes and new pull reads both see posts, with deduplication by <code>postId</code> at read time.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why store only post IDs in Redis timelines instead of full post objects?</button>
+    <div class="accordion-content">
+      <p>Full JSON posts (1–4 KB) multiplied across 300M users × 800 entries would consume terabytes-to-petabytes of RAM and amplify edit/delete propagation across millions of copies. Storing 8–16 byte <code>(postId, score)</code> references slashes memory ~50x and lets edits or deletions take effect immediately by updating or tombstoning a single canonical hydration entry.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you prevent a Redis shard crash from cascading into a Post Store outage?</button>
+    <div class="accordion-content">
+      <p>Combine replica promotion with <strong>singleflight request coalescing</strong> per user, bounded concurrency semaphores on cache rebuilds, jittered TTLs, and graceful partial feed rendering (e.g., pulling from the user's top 10 most-active followed accounts instead of all 500) so database read QPS stays strictly capped.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">What happens if a user blocks or unfollows someone after posts were already fanned out?</button>
+    <div class="accordion-content">
+      <p>Avoid scanning millions of Redis inboxes synchronously on unfollow. Instead, cache the user's small mute/block set in Timeline Service and filter at read time, while asynchronously emitting a background cleanup event for Redis inbox trimming.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="follow-up-questions"><span class="level-tag level-3">17. Follow-up Questions &amp; Self-Check Quiz</span></h2>
+<ul>
+  <li>How would you redesign cursor pagination when an ML ranker reorders the top 200 candidate items on every pull-to-refresh?</li>
+  <li>How do you support multi-region users who follow accounts primarily in another continent while keeping p99 latency under 200 ms?</li>
+  <li>What changes if every post also requires real-time reply-thread preview counts without hammering the Post Store?</li>
+</ul>
+
+<div data-quiz-id="ds-social-feed-quiz">
+  <script type="application/json">
+  {
+    "title": "Distributed Social Media Feed Assessment",
+    "questions": [
+      {
+        "question": "Why does a large-scale social feed use hybrid fan-out instead of pure fan-out-on-write?",
+        "options": [
+          "Pure fan-out-on-write cannot store timestamps in Redis sorted sets",
+          "Celebrity accounts with tens of millions of followers trigger massive write amplification and hot partitions on every post",
+          "Pure fan-out-on-write requires strong ACID transactions across all followers",
+          "Pull reads are always faster than reading a precomputed inbox"
+        ],
+        "correct": 1,
+        "explanation": "A single viral post from a celebrity with 50M followers would require 50M inbox writes in pure push mode, saturating queues and Redis shards. Hybrid mode pulls celebrity posts at read time instead."
+      },
+      {
+        "question": "Which consistency model best fits home timeline reads paired with posting your own update?",
+        "options": [
+          "Linearizability globally for all reads and writes",
+          "CA (consistency and availability without partition tolerance)",
+          "AP / PA/EL eventual consistency with author Read-Your-Writes",
+          "Strict two-phase commit across every follower inbox"
+        ],
+        "correct": 2,
+        "explanation": "Slightly stale follower feeds are acceptable during partitions or load spikes, while updating the author's own cache ensures they immediately see the post they just published."
+      },
+      {
+        "question": "What is the primary benefit of keeping Redis inbox keys as postId references rather than full JSON payloads?",
+        "options": [
+          "Redis cannot store JSON strings",
+          "Dramatically lower RAM footprint and single-source edits/deletes during hydration",
+          "Eliminates the need for Kafka entirely",
+          "Prevents network partitions between availability zones"
+        ],
+        "correct": 1,
+        "explanation": "Storing compact postId references reduces memory dramatically and guarantees post updates/tombstones apply centrally at hydration time without rewriting millions of inbox copies."
+      },
+      {
+        "question": "Why are celebrity posts routed to a separate Kafka topic during fan-out?",
+        "options": [
+          "To encrypt celebrity posts with a different TLS version",
+          "To prevent head-of-line blocking so viral accounts never delay normal users' fan-out lag",
+          "To force synchronous 2PC writes for celebrities",
+          "Because Kafka limits topics to 10,000 messages per day"
+        ],
+        "correct": 1,
+        "explanation": "Isolating celebrity traffic prevents a single huge fan-out burst from starving normal users' consumer partitions and blowing freshness SLOs."
+      }
+    ]
+  }
+  </script>
+</div>

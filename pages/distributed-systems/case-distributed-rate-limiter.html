@@ -1,0 +1,358 @@
+<!-- Case Study: Distributed Rate Limiter (Distributed Systems Deep Dive) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Case Study: Distributed Rate Limiter — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Algorithms:</strong> <strong>Token Bucket</strong> (smooth bursts, low memory), <strong>Sliding Window Log</strong> (exact, high memory), <strong>Sliding Window Counter</strong> (compact hybrid approximation).</li>
+      <li><strong>Atomicity:</strong> Execute read-compute-write inside a single <strong>Redis Lua script</strong> (or Redis Functions) to eliminate check-then-act race conditions across stateless gateways.</li>
+      <li><strong>Scaling / Multi-Region:</strong> Pair tiny <strong>local in-process token batching</strong> (sync every 50–200 ms) with Redis Cluster to cut cross-AZ RTT and handle 1M+ RPS.</li>
+      <li><strong>Failure Policy:</strong> Explicit per-route choice — <strong>Fail-Open</strong> for user browsing/read APIs (availability wins) vs. <strong>Fail-Closed</strong> for login/payment/abuse endpoints (security wins).</li>
+      <li><strong>CAP / PACELC:</strong> <strong>AP / PA/EL</strong> for global edge rate limiting — slight temporary over-admission during partitions beats blocking every legitimate user.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Compare <strong>Token Bucket, Leaky Bucket, Sliding Window Log, and Sliding Window Counter</strong> in memory cost, burst behavior, and distributed accuracy.</li>
+    <li>Eliminate distributed read-modify-write race conditions using <strong>atomic Redis Lua scripts</strong>.</li>
+    <li>Architect <strong>local batching + asynchronous multi-region synchronization</strong> to balance global accuracy against sub-millisecond gateway overhead.</li>
+    <li>Implement a <strong>Java 17 Redis Lua token-bucket client with fail-open/closed policy</strong>.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏟️ Real-World Analogy — Stadium Turnstiles With Shared Ticket Allocations</div>
+  <p>A stadium has 20 entrance gates (<strong>stateless API gateways</strong>) enforcing a cap of 10,000 fans per minute. If every gate phones one central manager for every single person, the line stops dead (<strong>sync global Redis RTT per request</strong>). Instead, the manager hands each gate a small batch of 50 wristband tokens at a time (<strong>local token batching</strong>) and reconciles counts asynchronously. If the phone line breaks, a concert gate might let a few fans in (<strong>fail-open</strong>), while a bank vault door locks shut (<strong>fail-closed</strong>).</p>
+</div>
+
+<h2 id="problem-statement"><span class="level-tag level-1">1. Problem Statement</span></h2>
+<p>Design a distributed rate limiter sitting at the API gateway edge across multiple cloud regions, protecting downstream microservices from DDoS floods, noisy tenants, and runaway client retries. It must enforce flexible rules (per IP, per user, per API key, per route) at millions of requests per second while adding less than 1–2 ms overhead at p99 and surviving Redis shard failures or cross-region network partitions gracefully.</p>
+
+<h2 id="functional-requirements"><span class="level-tag level-1">2. Functional Requirements</span></h2>
+<ul>
+  <li><strong>Rule Evaluation:</strong> Allow or reject incoming requests based on configurable keys (e.g., <code>tenant:acme:POST:/orders</code>) and limits (e.g., 100 req/sec, burst 200).</li>
+  <li><strong>Standard Headers:</strong> Return <code>429 Too Many Requests</code> with <code>Retry-After</code>, <code>X-RateLimit-Limit</code>, <code>X-RateLimit-Remaining</code>, and <code>X-RateLimit-Reset</code>.</li>
+  <li><strong>Dynamic Rule Updates:</strong> Propagate limit changes from a control plane to edge gateways within seconds without restarts.</li>
+  <li><strong>Fail-Open / Fail-Closed Flag:</strong> Configurable per rule/route when the backing Redis cluster is unreachable.</li>
+  <li><strong>Shadow Mode:</strong> Evaluate and log "would-block" decisions before enforcing new rules in production.</li>
+</ul>
+
+<h2 id="non-functional-requirements"><span class="level-tag level-1">3. Non-Functional Requirements</span></h2>
+<ul>
+  <li><strong>Ultra-Low Latency:</strong> Added gateway overhead p95 &lt; 1 ms, p99 &lt; 3 ms (0.05 ms when served from local token batch).</li>
+  <li><strong>Availability:</strong> 99.999% effective API availability (must never become a single point of failure).</li>
+  <li><strong>High Accuracy (Bounded Drift):</strong> Within 1–2% of the configured limit under normal intra-region load; bounded temporary over-admission (e.g., 5–15%) allowed during multi-region sync lag.</li>
+  <li><strong>Memory Efficiency:</strong> Sub-kilobyte footprint per active key so tens of millions of unique IPs/keys fit cheaply in RAM.</li>
+</ul>
+
+<h2 id="capacity-estimation"><span class="level-tag level-1">4. Capacity Estimation (Illustrative Estimates)</span></h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Illustrative Estimate</th><th>Engineering Implication</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Global Peak RPS</td><td>~1,000,000 RPS across 3 regions</td><td>Single Redis primary (~100K ops/s) cannot handle all traffic; must shard + batch.</td></tr>
+      <tr><td>Active Keys (per window)</td><td>~20M concurrent user/IP/route keys</td><td>Sliding window log (100 timestamps × 8 B) = 16 GB; Token bucket (~64 B) = 1.3 GB.</td></tr>
+      <tr><td>Memory Overhead (Bucket)</td><td>20M × 64 B ≈ 1.3 GB (+ Redis dict overhead ≈ 3 GB)</td><td>Fits easily in a small replicated Redis Cluster with TTL eviction.</td></tr>
+      <tr><td>Sync Batch Frequency</td><td>Every 50–200 ms or N tokens consumed</td><td>Cuts Redis RPC volume by 10x–50x on hot API keys.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="high-level-architecture"><span class="level-tag level-2">5. High-Level Architecture</span></h2>
+<p>Every stateless <strong>API Gateway / Envoy Proxy</strong> embeds a lightweight rate-limit middleware with a fast local L1 cache for hot-key token batches and rules fetched from the <strong>Rule Control Plane</strong>. For exact intra-region checks, gateways invoke an atomic <strong>Lua script</strong> on a hash-sharded <strong>Redis Cluster</strong>. For global multi-region limits, regional sync workers exchange delta counters asynchronously via gossip or a global event bus, accepting bounded drift to keep every request local.</p>
+
+<div style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 920 350" width="100%" style="max-width:920px; display:block; margin:0 auto; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;" role="img" aria-label="Distributed Rate Limiter Multi-Region Architecture">
+    <defs>
+      <marker id="rlArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+    </defs>
+    <text x="460" y="28" text-anchor="middle" fill="var(--text-primary)" font-size="15" font-weight="700">Two-Tier Distributed Rate Limiter (Local Batching + Redis Cluster + Global Sync)</text>
+
+    <!-- Region A -->
+    <rect x="24" y="54" width="420" height="232" rx="10" fill="none" stroke="var(--accent-cyan)" stroke-width="1.3" stroke-dasharray="5 4"></rect>
+    <text x="42" y="74" fill="var(--accent-cyan)" font-size="11" font-weight="700">Region A (US-East)</text>
+
+    <rect x="44" y="96" width="150" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"></rect>
+    <text x="119" y="124" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">API Gateways</text>
+    <text x="119" y="142" text-anchor="middle" fill="var(--text-muted)" font-size="10">L1 Local Token Batch</text>
+
+    <rect x="242" y="96" width="180" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"></rect>
+    <text x="332" y="124" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Redis Cluster (Shards)</text>
+    <text x="332" y="142" text-anchor="middle" fill="var(--accent-purple)" font-size="10">Atomic Lua Token Bucket</text>
+
+    <rect x="44" y="196" width="150" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"></rect>
+    <text x="119" y="224" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Upstream APIs</text>
+    <text x="119" y="242" text-anchor="middle" fill="var(--text-muted)" font-size="10">Allowed Requests</text>
+
+    <rect x="242" y="196" width="180" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"></rect>
+    <text x="332" y="224" text-anchor="middle" fill="var(--accent-amber)" font-size="12" font-weight="700">Region Sync Agent</text>
+    <text x="332" y="242" text-anchor="middle" fill="var(--text-muted)" font-size="10">Delta Batch (100 ms)</text>
+
+    <!-- Region B -->
+    <rect x="476" y="54" width="420" height="232" rx="10" fill="none" stroke="var(--accent-emerald)" stroke-width="1.3" stroke-dasharray="5 4"></rect>
+    <text x="494" y="74" fill="var(--accent-emerald)" font-size="11" font-weight="700">Region B (EU-West)</text>
+
+    <rect x="496" y="96" width="180" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"></rect>
+    <text x="586" y="124" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Redis Cluster (Shards)</text>
+    <text x="586" y="142" text-anchor="middle" fill="var(--accent-purple)" font-size="10">Atomic Lua Token Bucket</text>
+
+    <rect x="722" y="96" width="150" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"></rect>
+    <text x="797" y="124" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">API Gateways</text>
+    <text x="797" y="142" text-anchor="middle" fill="var(--text-muted)" font-size="10">L1 Local Token Batch</text>
+
+    <rect x="496" y="196" width="180" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"></rect>
+    <text x="586" y="224" text-anchor="middle" fill="var(--accent-amber)" font-size="12" font-weight="700">Region Sync Agent</text>
+    <text x="586" y="242" text-anchor="middle" fill="var(--text-muted)" font-size="10">Delta Batch (100 ms)</text>
+
+    <rect x="722" y="196" width="150" height="66" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"></rect>
+    <text x="797" y="224" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Control Plane</text>
+    <text x="797" y="242" text-anchor="middle" fill="var(--text-muted)" font-size="10">Rules → Push/Poll</text>
+
+    <!-- Arrows -->
+    <line x1="194" y1="129" x2="242" y2="129" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#rlArr)"></line>
+    <line x1="119" y1="162" x2="119" y2="196" stroke="var(--accent-emerald)" stroke-width="1.5" marker-end="url(#rlArr)"></line>
+    <line x1="332" y1="162" x2="332" y2="196" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#rlArr)"></line>
+    <line x1="722" y1="129" x2="676" y2="129" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#rlArr)"></line>
+    <line x1="586" y1="162" x2="586" y2="196" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#rlArr)"></line>
+    <line x1="422" y1="229" x2="496" y2="229" stroke="var(--accent-amber)" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#rlArr)" marker-start="url(#rlArr)"></line>
+    <text x="459" y="218" text-anchor="middle" fill="var(--accent-amber)" font-size="10" font-weight="700">Async</text>
+    <text x="460" y="320" text-anchor="middle" fill="var(--text-muted)" font-size="11">All rule checks complete inside the local region; cross-region gossip merges usage deltas asynchronously with bounded drift.</text>
+  </svg>
+</div>
+
+<h2 id="core-services"><span class="level-tag level-2">6. Core Services</span></h2>
+<ul>
+  <li><strong>Edge Rate-Limit Middleware:</strong> Runs inside the API gateway; extracts rule keys, checks the L1 local batch cache, enforces fail-open/closed policy, and emits <code>429</code> responses with standard headers.</li>
+  <li><strong>Rule Control Plane:</strong> Stores tenant tiers and endpoint limits in a strongly consistent DB (etcd/Postgres), compiling and broadcasting immutable versioned rule snapshots to gateways.</li>
+  <li><strong>Counter Store (Redis Cluster):</strong> Executes single-threaded atomic Lua scripts for token refills and sliding-window accounting.</li>
+  <li><strong>Cross-Region Sync Agent:</strong> Aggregates per-key consumption deltas every 50–200 ms and broadcasts them to peer regions (CRDT-style additive merge).</li>
+</ul>
+
+<h2 id="storage-design"><span class="level-tag level-2">7. Storage Design</span></h2>
+<p>Choosing the right algorithm directly shapes distributed RAM usage and accuracy:</p>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Algorithm</th><th>Redis Structure</th><th>Memory / Key</th><th>Pros &amp; Trade-Offs</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>Token Bucket</strong></td><td>Hash (<code>tokens</code>, <code>lastRefillMs</code>)</td><td>~64 B</td><td>Handles smooth bursts; minimal memory; ideal default for APIs.</td></tr>
+      <tr><td><strong>Sliding Window Log</strong></td><td>Sorted Set (timestamps)</td><td>O(limit)</td><td>Exact boundary accuracy; expensive RAM on high-RPS keys.</td></tr>
+      <tr><td><strong>Sliding Window Counter</strong></td><td>2 Integer Counters (prev, curr)</td><td>~48 B</td><td>Low memory; interpolates overlap smoothly (~99%+ accurate).</td></tr>
+      <tr><td><strong>Fixed Window</strong></td><td>Single Counter + TTL</td><td>~32 B</td><td>Fastest/simplest, but allows 2x burst spikes at window edges.</td></tr>
+    </tbody>
+  </table>
+</div>
+<p><strong>Crucial: Race Condition Defense.</strong> A naive client doing <code>GET</code> → compute in Java → <code>SET</code> loses updates under concurrency. Executing the entire check-and-decrement inside a single <strong>Redis Lua script</strong> guarantees atomicity because Redis executes scripts on one event-loop thread without interleaving other commands. Always rely on Redis's own <code>TIME</code> (or pass a monotonic gateway timestamp carefully) to avoid multi-gateway clock skew resetting tokens incorrectly.</p>
+
+<h2 id="replication-strategy"><span class="level-tag level-2">8. Replication Strategy</span></h2>
+<p>Each Redis Cluster shard has 1 primary + 1–2 replicas for intra-region HA. Replication is asynchronous, so a sudden primary failover can lose the last few milliseconds of increments (slightly over-allowing a few requests—acceptable for rate limiting). Cross-region replication uses <strong>eventual additive delta merging</strong> (PN-Counter / G-Counter semantics) rather than Redis active-active LWW, because LWW overwrites concurrent decrements from two regions!</p>
+
+<h2 id="partitioning-sharding"><span class="level-tag level-2">9. Partitioning / Sharding</span></h2>
+<ul>
+  <li><strong>Hash Slot Partitioning:</strong> Keys use Redis Cluster CRC16 slots. Use hash tags (e.g., <code>rl:{tenantId}:route</code>) only when a multi-key Lua script must co-locate related keys on the same shard.</li>
+  <li><strong>Hot-Key Mitigation:</strong> A DDoS target or giant enterprise API key hits a single Redis primary at 150K+ RPS. Mitigate with <strong>local L1 batching</strong> (request 20 tokens at once from Redis) or <strong>sharded bucket splitting</strong> (hash requests across <code>K</code> sub-buckets each holding <code>limit / K</code>).</li>
+</ul>
+
+<h2 id="consistency-model"><span class="level-tag level-2">10. Consistency Model (CAP / PACELC)</span></h2>
+<p>Rate limiting is strongly <strong>AP / PA/EL</strong> globally: blocking legitimate traffic for 150 ms cross-region RTT or failing closed on every catalog read violates user SLOs. Inside one region, Lua scripts give <strong>per-key linearizability</strong> on the Redis primary. Across regions, eventual consistency permits bounded over-admission during sync windows or partitions.</p>
+
+<h2 id="communication-protocols"><span class="level-tag level-2">11. Communication &amp; Protocols</span></h2>
+<ul>
+  <li><strong>Gateway ↔ Redis:</strong> RESP3/RESP2 pipelined TCP with preloaded Lua script SHA (<code>EVALSHA</code>) to avoid sending script bodies per call; strict 2–5 ms socket timeouts.</li>
+  <li><strong>Rule Propagation:</strong> gRPC server-streaming or CDN-cached signed JSON bundles polled with ETag/If-None-Match.</li>
+  <li><strong>Region Sync:</strong> Compact Protobuf delta batches over mTLS HTTP/2 or Kafka compacted/short-retention sync topic.</li>
+</ul>
+
+<h2 id="failure-scenarios"><span class="level-tag level-3">12. Failure Scenarios</span></h2>
+<ul>
+  <li><strong>Redis Shard Crash / Network Partition:</strong> Gateways time out waiting for <code>EVALSHA</code>. Without a strict timeout and fallback policy, gateway threads pile up and take down the entire API.</li>
+  <li><strong>NTP Clock Skew:</strong> Two gateways disagree by 400 ms on wall-clock time; passing client timestamps into a token bucket causes phantom refills or negative elapsed deltas.</li>
+  <li><strong>Hot-Key Saturation:</strong> One abusive IP sends 300K RPS, maxing out the CPU of a single Redis shard and hurting unrelated tenants hashed to the same slot.</li>
+  <li><strong>Global Sync Partition:</strong> US-East and EU-West lose connectivity; an attacker rotates traffic between both regions to get up to 2x their quota.</li>
+</ul>
+
+<h2 id="recovery-failover"><span class="level-tag level-3">13. Recovery &amp; Failover</span></h2>
+<ul>
+  <li><strong>Fail-Open vs. Fail-Closed Circuit Breaker:</strong> When Redis error/timeout rate trips the local breaker, read/browsing routes <strong>fail-open</strong> (optionally falling back to a conservative in-memory per-pod cap) while auth/OTP/payment routes <strong>fail-closed</strong> (<code>503</code> or strict low local cap).</li>
+  <li><strong>Redis Replica Promotion:</strong> Redis Cluster detects primary loss via gossip quorum and promotes a replica within seconds; new empty/slightly stale counters refill cleanly without manual intervention.</li>
+  <li><strong>Bounded Overflow Mitigation:</strong> Use server-side Redis <code>TIME</code> inside Lua scripts and split hot keys across sub-shards automatically once QPS crosses a threshold.</li>
+</ul>
+
+<h2 id="observability-slos"><span class="level-tag level-3">14. Observability &amp; SLOs</span></h2>
+<ul>
+  <li><strong>SLOs:</strong> Limiter overhead p99 &lt; 3 ms, limiter availability &ge; 99.999% (via fallback), false-positive 429 rate near 0% under normal traffic.</li>
+  <li><strong>Key Metrics:</strong> <code>ratelimit_allowed_total</code>, <code>ratelimit_blocked_total</code>, <code>ratelimit_fallback_total{mode=open|closed}</code>, Redis <code>EVALSHA</code> p99 latency, and sync lag between regions.</li>
+  <li><strong>Shadow Alerts:</strong> Always compare <code>would_block</code> metrics in shadow mode before enforcing a new rule to avoid accidentally throttling paying customers.</li>
+</ul>
+
+<h2 id="key-tradeoffs"><span class="level-tag level-3">15. Key Trade-Offs</span></h2>
+<ul>
+  <li><strong>Strict Global Accuracy vs. Latency:</strong> Checking one global primary guarantees zero over-admission but adds 50–150 ms per request. Local batching + async cross-region sync delivers &lt;1 ms latency with small bounded drift.</li>
+  <li><strong>Token Bucket vs. Sliding Window Log:</strong> Logs give exact per-millisecond enforcement but blow up memory under high RPS; Token Buckets handle real traffic bursts with tiny constant RAM.</li>
+  <li><strong>Fail-Open vs. Fail-Closed:</strong> Fail-open protects revenue and uptime during cache outages; fail-closed protects security-critical endpoints from credential stuffing and abuse.</li>
+</ul>
+
+<h3>Java 17 Implementation — Redis Lua Token Bucket With Fail-Open/Closed Policy</h3>
+<div class="code-block">
+<pre><code>import java.util.List;
+
+public final class DistributedRateLimiter {
+    // Executed atomically inside Redis (no GET/SET race condition).
+    // Uses Redis server TIME to eliminate gateway NTP clock skew.
+    public static final String TOKEN_BUCKET_LUA = """
+        local key = KEYS[1]
+        local capacity = tonumber(ARGV[1])
+        local refill_per_sec = tonumber(ARGV[2])
+        local requested = tonumber(ARGV[3])
+        local now_parts = redis.call('TIME')
+        local now_ms = (tonumber(now_parts[1]) * 1000) + math.floor(tonumber(now_parts[2]) / 1000)
+
+        local data = redis.call('HMGET', key, 'tokens', 'ts')
+        local tokens = tonumber(data[1])
+        local last_ts = tonumber(data[2])
+        if tokens == nil then
+            tokens = capacity
+            last_ts = now_ms
+        else
+            local elapsed_sec = math.max(0, (now_ms - last_ts) / 1000.0)
+            tokens = math.min(capacity, tokens + (elapsed_sec * refill_per_sec))
+            last_ts = now_ms
+        end
+
+        local allowed = 0
+        if tokens &gt;= requested then
+            tokens = tokens - requested
+            allowed = 1
+        end
+        redis.call('HMSET', key, 'tokens', tokens, 'ts', last_ts)
+        local ttl_sec = math.max(1, math.ceil((capacity / refill_per_sec) * 2))
+        redis.call('EXPIRE', key, ttl_sec)
+        return { allowed, math.floor(tokens) }
+        """;
+
+    public enum FailPolicy { FAIL_OPEN, FAIL_CLOSED }
+    public record Decision(boolean allowed, long remaining, boolean degradedFallback) {}
+    public interface RedisScriptRunner {
+        List&lt;Long&gt; evalSha(String script, List&lt;String&gt; keys, List&lt;String&gt; args);
+    }
+
+    private final RedisScriptRunner redis;
+
+    public DistributedRateLimiter(RedisScriptRunner redis) {
+        this.redis = redis;
+    }
+
+    public Decision check(String key, int capacity, double refillPerSec, int cost, FailPolicy policy) {
+        try {
+            List&lt;Long&gt; res = redis.evalSha(
+                TOKEN_BUCKET_LUA,
+                List.of("rl:" + key),
+                List.of(String.valueOf(capacity), String.valueOf(refillPerSec), String.valueOf(cost))
+            );
+            boolean allowed = res.get(0) == 1L;
+            return new Decision(allowed, res.get(1), false);
+        } catch (RuntimeException ex) {
+            // Redis unreachable or timed out: honor explicit per-route fail policy.
+            boolean allowFallback = (policy == FailPolicy.FAIL_OPEN);
+            return new Decision(allowFallback, allowFallback ? 1L : 0L, true);
+        }
+    }
+}</code></pre>
+</div>
+
+<h2 id="interview-discussion"><span class="level-tag level-3">16. Interview Discussion</span></h2>
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why does a naive Redis GET-then-SET rate limiter fail under concurrency?</button>
+    <div class="accordion-content">
+      <p>Two gateways can simultaneously read <code>tokens=1</code>, both decide the request is allowed, and both write back <code>tokens=0</code>—classic lost-update race condition. Running the entire refill-check-decrement inside a Redis Lua script guarantees atomic execution on Redis's single event-loop thread.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why is using Redis's <code>TIME</code> inside the Lua script safer than passing gateway timestamps?</button>
+    <div class="accordion-content">
+      <p>Even with NTP, edge servers drift by tens to hundreds of milliseconds. Out-of-order timestamps arriving from different gateways can either skip token refills or cause negative elapsed calculations. Reading <code>TIME</code> on the Redis primary provides a single consistent clock source per key.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">When should a route fail-open vs. fail-closed during a Redis outage?</button>
+    <div class="accordion-content">
+      <p>Fail-open for revenue-generating, idempotent read APIs (catalog, feed, search) where blocking all users hurts far more than temporarily losing rate enforcement—ideally backed by a coarse local per-pod cap. Fail-closed for high-risk endpoints (login/OTP, password reset, payments) where brute-force abuse creates severe financial or security exposure.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you scale a single abusive API key sending 500K RPS past one Redis shard's CPU limit?</button>
+    <div class="accordion-content">
+      <p>Combine two techniques: (1) local L1 batching inside gateways (fetching 20–50 tokens per Redis round-trip), and (2) adaptive bucket sharding, splitting the key into <code>K</code> sub-keys hashed across Redis Cluster slots, each holding <code>limit / K</code>.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="follow-up-questions"><span class="level-tag level-3">17. Follow-up Questions &amp; Self-Check Quiz</span></h2>
+<ul>
+  <li>How do you design a distributed rate limiter that charges variable <em>cost</em> per request (e.g., GraphQL query complexity or LLM token counts)?</li>
+  <li>How does Redis <code>TIME</code> behave if the Redis host VM itself experiences a backwards NTP clock jump?</li>
+  <li>How would you handle multi-level hierarchical quotas (e.g., per-user 10/s inside a per-organization 500/s cap) atomically?</li>
+</ul>
+
+<div data-quiz-id="ds-rate-limiter-quiz">
+  <script type="application/json">
+  {
+    "title": "Distributed Rate Limiter Assessment",
+    "questions": [
+      {
+        "question": "What problem does executing Token Bucket logic inside a Redis Lua script solve?",
+        "options": [
+          "It encrypts traffic between client browsers and the API gateway",
+          "It eliminates read-modify-write race conditions by making refill, check, and decrement atomic",
+          "It replicates data synchronously across all continents with 0 ms latency",
+          "It removes the need for TTL expiration on keys"
+        ],
+        "correct": 1,
+        "explanation": "Redis runs Lua scripts atomically on its single event-loop thread, preventing concurrent gateways from reading the same remaining count and both admitting requests."
+      },
+      {
+        "question": "Which rate-limiting algorithm handles bursts smoothly while using constant O(1) memory per key?",
+        "options": [
+          "Sliding Window Log",
+          "Token Bucket",
+          "Full Request Payload Archive",
+          "Unbounded Queue"
+        ],
+        "correct": 1,
+        "explanation": "Token Bucket only stores two small fields (tokens and lastRefillTimestamp) per key, unlike Sliding Window Log which stores every request timestamp in the window."
+      },
+      {
+        "question": "Why shouldn't cross-region rate-limit counters merge via Last-Write-Wins (LWW)?",
+        "options": [
+          "LWW overwrites concurrent decrements from another region, causing silent quota leaks",
+          "LWW cannot store integers",
+          "LWW always forces fail-closed behavior",
+          "LWW requires ZooKeeper on every API request"
+        ],
+        "correct": 0,
+        "explanation": "Additive delta merging (CRDT counter semantics) preserves every region's consumed count, whereas LWW discards concurrent updates."
+      },
+      {
+        "question": "Which endpoints should typically use a FAIL_CLOSED policy when Redis is unreachable?",
+        "options": [
+          "Public homepage CSS and image CDN fetches",
+          "Product catalog search",
+          "Login, OTP verification, and payment submission APIs",
+          "Health-check ping endpoints"
+        ],
+        "correct": 2,
+        "explanation": "Security- and cost-sensitive endpoints prioritize protection against brute-force and abuse over temporary availability during a limiter outage."
+      }
+    ]
+  }
+  </script>
+</div>

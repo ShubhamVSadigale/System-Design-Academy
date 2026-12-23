@@ -1,0 +1,524 @@
+<!-- Phase 7 Distributed Systems — Case Study 1: Distributed Inventory System (Flash Sales) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Distributed Inventory (Flash Sales) — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Invariant:</strong> <code>reserved + sold &lt;= total_stock</code> at all times — <strong>zero overselling</strong> even under 50,000 req/s hammering a single hot SKU.</li>
+      <li><strong>Fast Path (Reservation Lease):</strong> Redis Cluster executes an <strong>atomic Lua script</strong> to decrement available stock and record a TTL-bounded reservation lease (e.g., 10 min) so Redis handles burst contention without melting PostgreSQL.</li>
+      <li><strong>Source of Truth:</strong> Sharded PostgreSQL executes an <strong>atomic conditional update</strong> (<code>WHERE available_qty &gt;= :qty</code>) with a monotonic <strong>fencing token</strong> (<code>version</code>) to prevent stale workers or delayed Redis expirations from corrupting stock.</li>
+      <li><strong>Hot-Key Mitigation:</strong> Split a viral SKU across <strong>logical inventory buckets</strong> (e.g., <code>sku-42#b0..b15</code>) to spread lock contention across shards; rebalance asynchronously when a bucket runs dry.</li>
+      <li><strong>Saga Integration:</strong> Reserve (compensatable) → Capture Payment (pivot) → Commit Allocation (retriable). Payment failure triggers an <strong>idempotent compensating release</strong> keyed by <code>reservation_id</code>.</li>
+      <li><strong>CAP/PACELC:</strong> <strong>CP / PC/EC</strong> for stock deduction (never sell a unit you do not own); <strong>AP / PA/EL</strong> for product-page read displays (briefly stale badge count is acceptable).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By working through this case study, you will be able to:</p>
+  <ul>
+    <li>Prevent overselling during extreme flash-sale traffic spikes using <strong>atomic conditional updates</strong> and <strong>Redis Lua reservation leases</strong> with TTL expiry.</li>
+    <li>Protect the source-of-truth database from zombie processes and GC pauses using <strong>monotonic fencing tokens</strong> and optimistic version checks.</li>
+    <li>Eliminate single-row lock contention on viral SKUs through <strong>logical inventory bucket sharding</strong> and hierarchical warehouse allocation.</li>
+    <li>Coordinate inventory reservations with checkout and payment workflows via an <strong>orchestrated Saga</strong> with idempotent compensating releases.</li>
+    <li>Design failure recovery, lease-reaper reconciliation, and SLO alerts for a high-contention distributed inventory platform.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🎫 Real-World Analogy — Concert Ticket Hold Window</div>
+  <p>When a popular concert drops 500 front-row seats and 80,000 fans click Buy simultaneously, the venue does not physically mail 80,000 tickets and ask people to return them. Instead, a fast ticket clerk at the gate hands out a numbered <strong>10-minute hold voucher</strong> until stock hits zero. If you finish paying before the timer expires, your voucher converts into a permanent seat assignment stamped with an official ledger number. If your card declines or your timer runs out, the seat automatically goes back into the available pool.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 1. PROBLEM STATEMENT -->
+<!-- ====================================================================== -->
+<h2 id="problem-statement"><span class="level-tag level-1">Scope</span> 1. Problem Statement</h2>
+
+<p>Design a distributed inventory management system for a global e-commerce marketplace that supports both steady everyday shopping and extreme <strong>flash sales</strong> (for example, 500 limited-edition sneakers going live at 12:00:00 UTC with 60,000 concurrent buyers clicking <em>Add to Cart / Buy Now</em> within the first second).</p>
+
+<p>The fundamental difficulty is <strong>extreme write contention on a single logical key</strong> combined with multi-service coordination. A naive read-modify-write sequence (<code>SELECT qty → check qty &gt; 0 → UPDATE qty = qty - 1</code>) fails immediately under concurrency, selling 500 units to 1,200 buyers. Conversely, routing every burst request directly into a single PostgreSQL row lock stalls connection pools, triggers cascading timeouts across Checkout, and collapses unrelated SKUs sharing the same database shard.</p>
+
+<p>We need a system that guarantees <strong>strict non-negative stock invariants</strong> across crashes, network retries, duplicate Kafka deliveries, and expired carts while maintaining sub-100 ms reservation latency at flash-sale peaks.</p>
+
+<!-- ====================================================================== -->
+<!-- 2. FUNCTIONAL REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="functional-requirements"><span class="level-tag level-1">Requirements</span> 2. Functional Requirements</h2>
+
+<ul>
+  <li><strong>Real-Time Stock Availability:</strong> Serve SKU availability across regions and fulfillment warehouses (<code>in_stock</code>, <code>low_stock</code>, <code>out_of_stock</code>).</li>
+  <li><strong>Atomic Reservation (Hold):</strong> Temporarily reserve <code>quantity</code> units of a SKU for a specific <code>orderId</code> with a configurable TTL lease (default 10 minutes; 5 minutes during flash sales).</li>
+  <li><strong>Reservation Commit (Deduct):</strong> Permanently convert an active reservation into <code>sold</code> stock after Payment succeeds. Must be strictly idempotent.</li>
+  <li><strong>Reservation Release (Compensate):</strong> Return reserved units back to <code>available</code> when a customer cancels, Payment fails, or the TTL lease expires.</li>
+  <li><strong>Warehouse Restock &amp; Adjustments:</strong> Support audited stock increments from supply-chain ingestion, returns, and manual cycle-count corrections.</li>
+  <li><strong>Oversell Protection Guarantee:</strong> Reject excess reservation requests deterministically with a clear <code>OUT_OF_STOCK</code> domain error — never allow negative available inventory.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 3. NON-FUNCTIONAL REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="non-functional-requirements"><span class="level-tag level-1">Requirements</span> 3. Non-Functional Requirements</h2>
+
+<ul>
+  <li><strong>Zero Overselling (Strong Consistency on Writes):</strong> For every SKU and warehouse, <code>available &gt;= 0</code> and <code>available + reserved + sold == total_received</code> must hold on the authoritative ledger.</li>
+  <li><strong>Low Reservation Latency:</strong> p99 reservation response under 50 ms at peak flash-sale burst; p99 read availability under 20 ms from regional caches.</li>
+  <li><strong>High Availability:</strong> 99.99% uptime for catalog reads; 99.95% uptime for reservation writes (graceful degradation to queued admission control during extreme spikes).</li>
+  <li><strong>Idempotency &amp; Exactly-Once Effect:</strong> Retried HTTP calls and redelivered Kafka events must never double-reserve or double-release the same <code>orderId</code>.</li>
+  <li><strong>Auditability:</strong> Every stock state transition must append an immutable ledger entry recording actor, delta, reason, and monotonic fencing version.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 4. CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="capacity-estimation"><span class="level-tag level-2">Sizing</span> 4. Capacity Estimation (Illustrative Estimates)</h2>
+
+<p>These illustrative back-of-the-envelope numbers ground our partitioning, cache sizing, and database throughput targets:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Steady State</th>
+        <th>Flash-Sale Peak</th>
+        <th>Architectural Implication</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Active SKUs</td>
+        <td>10 million SKUs across 12 warehouses</td>
+        <td>1–50 hot SKUs receive 80% of traffic</td>
+        <td>Sharded DB for breadth + Redis bucketed hot keys for bursts</td>
+      </tr>
+      <tr>
+        <td>Stock Read QPS</td>
+        <td>40,000 req/s</td>
+        <td>250,000 req/s</td>
+        <td>CDN / regional Redis read replicas serve slightly stale reads</td>
+      </tr>
+      <tr>
+        <td>Reservation Write QPS</td>
+        <td>2,500 req/s</td>
+        <td>50,000 req/s (single hot SKU)</td>
+        <td>Redis Lua admission gate + 16–32 logical buckets per hot SKU</td>
+      </tr>
+      <tr>
+        <td>Storage per SKU Ledger Row</td>
+        <td>~250 bytes</td>
+        <td>~100M ledger events/month (~25 GB/mo)</td>
+        <td>Append-only partitioned ledger table with 90-day hot window</td>
+      </tr>
+      <tr>
+        <td>Reservation Lease Keys</td>
+        <td>~1.5M active leases (~450 MB RAM)</td>
+        <td>~5M peak leases (~1.5 GB RAM)</td>
+        <td>Easily fits in a small Redis Cluster with automatic TTL expiry</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 5. HIGH-LEVEL ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="high-level-architecture"><span class="level-tag level-2">Architecture</span> 5. High-Level Architecture</h2>
+
+<p>The architecture separates high-QPS admission control (Redis Cluster with atomic Lua scripts) from the durable, strongly consistent system of record (sharded PostgreSQL with conditional updates and fencing tokens). A transactional outbox + Debezium CDC pipeline publishes stock events to Kafka without dual-write risk.</p>
+
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 820 340" width="100%" style="max-width:820px; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;">
+    <defs>
+      <marker id="inv-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="inv-em" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-emerald)"/>
+      </marker>
+      <marker id="inv-amb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-amber, #f59e0b)"/>
+      </marker>
+    </defs>
+
+    <!-- Title -->
+    <text x="410" y="28" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Distributed Inventory — Flash-Sale Reservation &amp; Durable Ledger Flow</text>
+
+    <!-- API Gateway -->
+    <rect x="28" y="105" width="120" height="68" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="88" y="135" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">API Gateway</text>
+    <text x="88" y="153" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Rate Limit + Queue</text>
+
+    <!-- Inventory Service -->
+    <rect x="195" y="105" width="145" height="68" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="267" y="133" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Inventory Service</text>
+    <text x="267" y="151" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Buckets + Idempotency</text>
+
+    <!-- Redis Cluster -->
+    <rect x="400" y="55" width="175" height="72" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-amber, #f59e0b)" stroke-width="1.8"/>
+    <text x="487" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Redis Cluster (Lua)</text>
+    <text x="487" y="100" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Hot-SKU Buckets + TTL Leases</text>
+    <text x="487" y="114" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Atomic Check &amp; Decrement</text>
+
+    <!-- Sharded PostgreSQL -->
+    <rect x="400" y="155" width="175" height="78" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-cyan)" stroke-width="1.8"/>
+    <text x="487" y="183" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Sharded PostgreSQL</text>
+    <text x="487" y="200" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Conditional UPDATE + Fencing</text>
+    <text x="487" y="216" text-anchor="middle" fill="var(--text-secondary)" font-size="9">reservations + stock_ledger + outbox</text>
+
+    <!-- Debezium + Kafka -->
+    <rect x="630" y="155" width="160" height="78" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="710" y="183" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">CDC + Kafka</text>
+    <text x="710" y="200" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Debezium Outbox Relay</text>
+    <text x="710" y="216" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Stock Events &amp; Saga Replies</text>
+
+    <!-- Lease Reaper Worker -->
+    <rect x="195" y="245" width="145" height="62" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-amber, #f59e0b)" stroke-width="1.5"/>
+    <text x="267" y="272" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Lease Reaper Job</text>
+    <text x="267" y="289" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Reclaims Expired Holds</text>
+
+    <!-- Read Cache -->
+    <rect x="630" y="55" width="160" height="72" rx="8" fill="var(--bg-surface-3, #1e293b)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="710" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Regional Read Views</text>
+    <text x="710" y="100" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Product Page Availability</text>
+    <text x="710" y="114" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Eventual (1–3s lag ok)</text>
+
+    <!-- Connectors -->
+    <line x1="148" y1="139" x2="195" y2="139" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#inv-arr)"/>
+    <line x1="340" y1="125" x2="400" y2="95" stroke="var(--accent-amber, #f59e0b)" stroke-width="1.8" marker-end="url(#inv-amb)"/>
+    <line x1="340" y1="152" x2="400" y2="188" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#inv-arr)"/>
+    <line x1="575" y1="194" x2="630" y2="194" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#inv-em)"/>
+    <line x1="710" y1="155" x2="710" y2="127" stroke="var(--accent-emerald)" stroke-width="1.6" marker-end="url(#inv-em)"/>
+    <line x1="267" y1="245" x2="267" y2="173" stroke="var(--accent-amber, #f59e0b)" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#inv-amb)"/>
+    <line x1="340" y1="276" x2="400" y2="215" stroke="var(--accent-amber, #f59e0b)" stroke-width="1.5" stroke-dasharray="4,3" marker-end="url(#inv-amb)"/>
+
+    <!-- Legend -->
+    <text x="410" y="325" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Hot-path admission in Redis Lua (atomic) → Durable commit &amp; fencing token in PostgreSQL → Async outbox events to Kafka</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 6. CORE SERVICES -->
+<!-- ====================================================================== -->
+<h2 id="core-services"><span class="level-tag level-2">Services</span> 6. Core Services</h2>
+
+<ul>
+  <li><strong>Reservation Admission Service (Redis Gate):</strong> Executes atomic Lua scripts against hot-SKU buckets to shed 99% of excess flash-sale traffic in microseconds and issue short-lived <code>RESERVE_PENDING</code> leases.</li>
+  <li><strong>Inventory Ledger Service (Source of Truth):</strong> Persists reservations, commits, releases, and restocks inside PostgreSQL transactions using conditional updates, fencing tokens, and an outbox table.</li>
+  <li><strong>Lease Reaper &amp; Reconciliation Worker:</strong> Periodically scans expired <code>ACTIVE</code> leases in PostgreSQL (<code>expires_at &lt; NOW()</code>), transitions them to <code>EXPIRED</code> with a fencing check, restores stock, and repairs any Redis-to-DB drift.</li>
+  <li><strong>Availability Projection Service:</strong> Consumes Kafka stock change events to update regional read replicas and product-page caches with approximate stock badges.</li>
+  <li><strong>Saga Coordinator Integration:</strong> Responds to Checkout/Order Saga commands (<code>ReserveStock</code>, <code>CommitStock</code>, <code>ReleaseStock</code>) idempotently using <code>(order_id, operation)</code> keys.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 7. STORAGE DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="storage-design"><span class="level-tag level-2">Storage</span> 7. Storage Design &amp; Atomic Reservation Code</h2>
+
+<p>We keep three primary relational tables inside each PostgreSQL shard:</p>
+<ul>
+  <li><code>inventory_balances(sku_id, bucket_id, warehouse_id, available_qty, reserved_qty, sold_qty, fencing_version, updated_at)</code> with a database <code>CHECK (available_qty &gt;= 0)</code> constraint as the last line of defense against bugs.</li>
+  <li><code>inventory_reservations(reservation_id PK, order_id UNIQUE, sku_id, bucket_id, qty, status, fencing_token, expires_at, created_at)</code> tracking lease state transitions: <code>ACTIVE → COMMITTED</code>, <code>ACTIVE → RELEASED</code>, or <code>ACTIVE → EXPIRED</code>.</li>
+  <li><code>inventory_ledger(ledger_id, sku_id, bucket_id, reservation_id, delta_available, delta_reserved, reason, fencing_token, created_at)</code> — immutable append-only audit log for reconciliation.</li>
+</ul>
+
+<h3>Java 17: Redis Lua Lease + Conditional PostgreSQL Update with Fencing Token</h3>
+<p>The fast path runs an atomic Lua script inside Redis Cluster to acquire a TTL lease, while the durable path executes an atomic conditional update in PostgreSQL guarded by a strictly increasing <code>fencing_version</code>. A delayed worker carrying an older token is rejected harmlessly.</p>
+
+<pre class="code-block"><code class="language-java">import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.data.redis.core.script.DefaultRedisScript;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+
+@Service
+public class FlashSaleInventoryService {
+
+    private static final String RESERVE_LUA = """
+        local stockKey = KEYS[1]
+        local leaseKey = KEYS[2]
+        local qty = tonumber(ARGV[1])
+        local ttlSeconds = tonumber(ARGV[2])
+        if redis.call('EXISTS', leaseKey) == 1 then
+            return 2 -- Idempotent hit: already reserved
+        end
+        local available = tonumber(redis.call('GET', stockKey) or '-1')
+        if available &lt; qty then
+            return 0 -- Out of stock
+        end
+        redis.call('DECRBY', stockKey, qty)
+        redis.call('SET', leaseKey, tostring(qty), 'EX', ttlSeconds)
+        return 1 -- Reserved
+        """;
+
+    private final StringRedisTemplate redis;
+    private final JdbcTemplate jdbc;
+    private final DefaultRedisScript&lt;Long&gt; reserveScript;
+
+    public FlashSaleInventoryService(StringRedisTemplate redis, JdbcTemplate jdbc) {
+        this.redis = redis;
+        this.jdbc = jdbc;
+        this.reserveScript = new DefaultRedisScript&lt;&gt;(RESERVE_LUA, Long.class);
+    }
+
+    public boolean tryAcquireLease(String skuId, int bucketId, String reservationId, int qty, Duration ttl) {
+        String stockKey = "inv:{" + skuId + "#b" + bucketId + "}:avail";
+        String leaseKey = "inv:{" + skuId + "#b" + bucketId + "}:lease:" + reservationId;
+        Long result = redis.execute(
+                reserveScript,
+                List.of(stockKey, leaseKey),
+                String.valueOf(qty),
+                String.valueOf(ttl.toSeconds())
+        );
+        return result != null &amp;&amp; (result == 1L || result == 2L);
+    }
+
+    @Transactional
+    public long commitReservationDurable(String skuId, int bucketId, String reservationId, long expectedToken, int qty) {
+        int updated = jdbc.update("""
+            UPDATE inventory_balances
+               SET reserved_qty = reserved_qty - ?,
+                   sold_qty = sold_qty + ?,
+                   fencing_version = fencing_version + 1,
+                   updated_at = ?
+             WHERE sku_id = ?
+               AND bucket_id = ?
+               AND reserved_qty &gt;= ?
+               AND fencing_version = ?
+            """, qty, qty, Instant.now(), skuId, bucketId, qty, expectedToken);
+
+        if (updated == 0) {
+            throw new IllegalStateException("Stale fencing token or insufficient reserved stock for " + reservationId);
+        }
+        jdbc.update("""
+            UPDATE inventory_reservations
+               SET status = 'COMMITTED'
+             WHERE reservation_id = ?
+               AND status = 'ACTIVE'
+            """, reservationId);
+        return expectedToken + 1;
+    }
+}</code></pre>
+
+<!-- ====================================================================== -->
+<!-- 8. REPLICATION STRATEGY -->
+<!-- ====================================================================== -->
+<h2 id="replication-strategy"><span class="level-tag level-2">Replication</span> 8. Replication Strategy</h2>
+
+<ul>
+  <li><strong>PostgreSQL Primary + Synchronous Standby (Same Region):</strong> Every inventory shard uses a single leader with <strong>synchronous replication</strong> (<code>synchronous_commit = on</code>) to one standby in a second Availability Zone so acknowledged reservations survive single-AZ loss with RPO = 0.</li>
+  <li><strong>Asynchronous Cross-Region Read Replicas:</strong> Secondary regions host async replicas strictly for product-page browsing and analytics; all stock mutations route to the SKU's home region primary.</li>
+  <li><strong>Redis Cluster Replication:</strong> Each Redis shard runs one primary and two replicas; because Redis serves as a fast-path admission buffer backed by PostgreSQL, failover never sacrifices correctness — after any failover, a reconciler resyncs hot bucket counts from PostgreSQL.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 9. PARTITIONING / SHARDING -->
+<!-- ====================================================================== -->
+<h2 id="partitioning-sharding"><span class="level-tag level-3">Sharding</span> 9. Partitioning / Sharding &amp; Hot-Key Splitting</h2>
+
+<p>Normal SKUs hash cleanly by <code>sku_id</code> across PostgreSQL shards. However, during a flash sale, hashing by <code>sku_id</code> sends 50,000 req/s to a single shard and a single row lock. To defeat this hotspot:</p>
+
+<ul>
+  <li><strong>Logical Inventory Buckets:</strong> Pre-split a viral SKU's 1,000 units into 16 logical buckets (<code>sku-42#b0</code> through <code>sku-42#b15</code>), each holding ~62 units and mapped onto different Redis hash slots and DB shards.</li>
+  <li><strong>Random + Fallback Routing:</strong> Clients pick a random bucket index <code>b = hash(requestId) % 16</code>; if that bucket returns <code>0</code>, the service probes a neighbor bucket (up to 2 hops) before declaring <code>OUT_OF_STOCK</code>.</li>
+  <li><strong>Redis Hash Tags:</strong> Notice the curly braces <code>{skuId#bN}</code> in the Lua keys above — Redis Cluster guarantees both <code>stockKey</code> and <code>leaseKey</code> land on the exact same slot so the multi-key Lua script stays strictly atomic.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 10. CONSISTENCY MODEL -->
+<!-- ====================================================================== -->
+<h2 id="consistency-model"><span class="level-tag level-3">Consistency</span> 10. Consistency Model (CAP / PACELC)</h2>
+
+<p>The system applies <strong>workload-split consistency</strong> rather than one global policy:</p>
+
+<ul>
+  <li><strong>Writes (Reserve / Commit / Release):</strong> <strong>CP / PC/EC</strong>. Under a network partition, we refuse to accept mutations on an isolated minority replica — returning a fast <code>503 Retryable</code> is vastly better than selling phantom inventory.</li>
+  <li><strong>Product-Page Reads:</strong> <strong>AP / PA/EL</strong>. Serving availability badges from regional caches with 1–3 seconds of replication lag preserves ultra-low latency and availability during traffic surges.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 11. COMMUNICATION & PROTOCOLS -->
+<!-- ====================================================================== -->
+<h2 id="communication-protocols"><span class="level-tag level-3">Protocols</span> 11. Communication &amp; Protocols</h2>
+
+<ul>
+  <li><strong>Checkout → Inventory (Sync gRPC):</strong> Low-overhead binary RPC with strict 80 ms deadline and idempotency key header so Checkout learns immediately whether stock was held.</li>
+  <li><strong>Inventory → Kafka (Async Events):</strong> Emitted strictly via the <strong>Transactional Outbox + Debezium CDC</strong> pattern for <code>InventoryReserved</code>, <code>InventoryCommitted</code>, and <code>InventoryReleased</code>.</li>
+  <li><strong>Saga Orchestrator Commands:</strong> Compensation commands (<code>ReleaseStock</code>) arrive over Kafka with at-least-once semantics and exponential backoff retries; DLQ captures poison messages after 5 attempts.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 12. FAILURE SCENARIOS -->
+<!-- ====================================================================== -->
+<h2 id="failure-scenarios"><span class="level-tag level-3">Resilience</span> 12. Failure Scenarios</h2>
+
+<ul>
+  <li><strong>Redis Primary Crash Mid-Flash-Sale:</strong> In-flight Lua leases not yet replicated may vanish. Mitigation: PostgreSQL remains the source of truth; on failover, the service pauses admission for that SKU briefly (~2 s), runs reconciliation comparing DB <code>available_qty</code> against Redis, and resumes.</li>
+  <li><strong>Worker GC Pause / Zombie Commit:</strong> Worker A reads reservation state, pauses for 15 seconds while the Lease Reaper expires the hold and Worker B reserves the same unit, then Worker A wakes up to commit. Mitigation: <strong>Fencing token mismatch</strong> in PostgreSQL rejects Worker A's stale update cleanly.</li>
+  <li><strong>Duplicate ReleaseStock Event:</strong> Kafka redelivers a Saga compensation event twice. Mitigation: Updating <code>WHERE reservation_id = ? AND status = 'ACTIVE'</code> matches zero rows on the second delivery, making double-restock impossible.</li>
+  <li><strong>Bucket Imbalance (Skewed Sold-Out):</strong> Bucket #3 hits zero while Bucket #9 still has 18 units. Mitigation: Probe-next-bucket fallback plus periodic background rebalancer.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 13. RECOVERY & FAILOVER -->
+<!-- ====================================================================== -->
+<h2 id="recovery-failover"><span class="level-tag level-3">Recovery</span> 13. Recovery &amp; Failover</h2>
+
+<ul>
+  <li><strong>PostgreSQL Automated Failover:</strong> Patroni / managed RDS promotes the synchronous standby within 15–30 seconds while preserving every committed reservation (zero data loss).</li>
+  <li><strong>Redis Key Rebuild:</strong> Treat Redis stock counters as derived fast-path state. If a shard is wiped, rebuild <code>available_qty</code> from PostgreSQL <code>inventory_balances WHERE available_qty &gt; 0</code> in seconds before reopening the SKU.</li>
+  <li><strong>Reconciliation Sweep:</strong> An hourly invariant job verifies <code>SUM(ledger deltas) == current balance</code> and flags any discrepancy above zero immediately to on-call.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 14. OBSERVABILITY & SLOS -->
+<!-- ====================================================================== -->
+<h2 id="observability-slos"><span class="level-tag level-3">Observability</span> 14. Observability &amp; SLOs</h2>
+
+<ul>
+  <li><strong>Primary SLOs:</strong> Oversell count = <strong>0</strong> (zero-tolerance invariant); Reservation write availability ≥ 99.95%; Reservation p99 latency ≤ 50 ms; Expired-lease reclamation lag ≤ 30 s.</li>
+  <li><strong>Key Metrics:</strong> <code>inventory_oversell_attempts_total</code>, <code>inventory_fencing_rejections_total</code>, <code>inventory_lease_expiry_lag_seconds</code>, <code>redis_lua_latency_ms</code>, and <code>bucket_hot_skew_ratio</code>.</li>
+  <li><strong>Distributed Tracing:</strong> Propagate W3C <code>traceparent</code> from API Gateway → Inventory Service → Redis → PostgreSQL → Kafka outbox headers to diagnose flash-sale tail latency end-to-end.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- 15. KEY TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="key-tradeoffs"><span class="level-tag level-3">Trade-offs</span> 15. Key Trade-offs</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Benefit</th>
+        <th>Cost / Downside</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Redis Lua Gate + PostgreSQL Ledger</td>
+        <td>Absorbs 50k req/s spikes without crushing DB row locks</td>
+        <td>Dual-layer state requires TTL reaper &amp; periodic drift reconciliation</td>
+      </tr>
+      <tr>
+        <td>Logical SKU Bucket Splitting</td>
+        <td>16× write throughput on viral flash-sale items</td>
+        <td>Slight fragmentation risk when final units remain across buckets</td>
+      </tr>
+      <tr>
+        <td>Fencing Tokens + Optimistic Version</td>
+        <td>Eliminates zombie-worker corruption without distributed locks</td>
+        <td>Callers must handle occasional retryable version conflicts</td>
+      </tr>
+      <tr>
+        <td>TTL Reservation Leases</td>
+        <td>Prevents abandoned carts from locking scarce stock forever</td>
+        <td>Customer could lose item if payment takes longer than lease TTL</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 16. INTERVIEW DISCUSSION -->
+<!-- ====================================================================== -->
+<h2 id="interview-discussion"><span class="level-tag level-3">Interview Prep</span> 16. Interview Discussion</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-header">Why not just use a distributed lock (like Redlock) around stock updates?</button>
+    <div class="accordion-body">
+      <p>Distributed locks add extra network round-trips, serialize every request on a single key, and are still vulnerable to long GC pauses if the lock lease expires before the holder writes to PostgreSQL. Atomic conditional updates with <strong>fencing tokens</strong> inside PostgreSQL provide stronger correctness with far higher throughput and no global lock bottleneck.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-header">What happens if a user completes payment 2 seconds after their 10-minute reservation lease expired?</button>
+    <div class="accordion-body">
+      <p>The Lease Reaper has already reclaimed the unit and potentially sold it to another buyer. When the late <code>CommitStock</code> arrives, the conditional update on <code>status = 'ACTIVE'</code> fails. The Saga handles this deterministically by issuing an automatic <strong>payment refund</strong> (compensating action) and notifying the user that the reservation expired.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-header">How do you decide how many logical buckets to split a hot SKU into?</button>
+    <div class="accordion-body">
+      <p>Only split SKUs with high expected write contention (e.g., scheduled flash sales). A practical rule of thumb is 1 bucket per 2,000–3,000 expected req/s, capped at 32 buckets. Normal catalog SKUs stay at 1 bucket to avoid unnecessary cross-bucket probing overhead.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-header">Why use a Redis Lua script instead of WATCH/MULTI optimistic transactions?</button>
+    <div class="accordion-body">
+      <p>Under 50,000 req/s contending on a single SKU, <code>WATCH/MULTI</code> aborts and retries repeatedly — creating a retry storm that degrades throughput. A Redis Lua script executes atomically in a single step on Redis's event loop with zero client retry overhead.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- 17. FOLLOW-UP QUESTIONS & QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="follow-up-questions"><span class="level-tag level-3">Check</span> 17. Follow-up Questions &amp; Knowledge Check</h2>
+
+<p>To deepen this design in a follow-up round, consider how you would handle <strong>multi-item cart reservations</strong> (avoiding partial holds when item A succeeds and item B is out of stock), <strong>geo-fenced warehouse stock</strong> (shipping from the nearest fulfillment center without violating global stock counts), and <strong>bot mitigation</strong> before requests ever touch Redis.</p>
+
+<div data-quiz-id="ds-case-distributed-inventory">
+  <script type="application/json">
+    {
+      "title": "Case Study: Distributed Inventory System (Flash Sales)",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why are logical inventory buckets (e.g., sku-42#b0..b15) used during a flash sale?",
+          "options": [
+            "To compress product images across CDN regions.",
+            "To distribute write contention across multiple shards and eliminate single-row lock bottlenecks.",
+            "To allow negative inventory during peak traffic.",
+            "To bypass the need for PostgreSQL durability."
+          ],
+          "answer": 1,
+          "explanation": "Splitting a hot SKU into multiple buckets spreads high write QPS across distinct Redis slots and DB rows, preventing a single lock from stalling the system."
+        },
+        {
+          "type": "MCQ",
+          "question": "What specific distributed failure does a monotonic fencing token protect against when committing a reservation?",
+          "options": [
+            "Slow DNS resolution on client browsers.",
+            "A zombie worker waking up after a GC pause and overwriting stock with a stale update.",
+            "Duplicate product descriptions in the catalog cache.",
+            "TLS certificate expiration on the API gateway."
+          ],
+          "answer": 1,
+          "explanation": "Checking fencing_version in the SQL WHERE clause ensures a delayed worker carrying an older token cannot corrupt newer state changes."
+        },
+        {
+          "type": "True / False",
+          "question": "Redis Lua scripts can execute atomically across two keys on different Redis Cluster hash slots without hash tags.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Redis Cluster requires all keys accessed by a multi-key Lua script to reside in the same hash slot, enforced via curly-brace hash tags like {sku#b0}."
+        },
+        {
+          "type": "Scenario",
+          "question": "Kafka delivers a ReleaseStock Saga compensation message twice due to consumer rebalance. What keeps stock counts accurate?",
+          "options": [
+            "Ignoring all messages during a rebalance.",
+            "Guarding the DB update with WHERE reservation_id = ? AND status = 'ACTIVE' so the second delivery updates 0 rows.",
+            "Adding a 5-second Thread.sleep() before processing.",
+            "Storing processed IDs in an unpersisted JVM HashMap."
+          ],
+          "answer": 1,
+          "explanation": "A conditional state transition in PostgreSQL makes the release operation strictly idempotent under at-least-once delivery."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="card">
+  <ul>
+    <li><strong>Related Concepts:</strong> <a href="#/chapter/distributed-systems/distributed-transactions">Distributed Transactions &amp; Saga</a> · <a href="#/chapter/distributed-systems/coordination-locking">Coordination &amp; Locking (Fencing Tokens)</a> · <a href="#/chapter/distributed-systems/partitioning-sharding-hashing">Partitioning &amp; Sharding</a></li>
+    <li><strong>Next Case Study →</strong> <a href="#/chapter/distributed-systems/case-distributed-payment">Distributed Payment System</a></li>
+  </ul>
+</div>

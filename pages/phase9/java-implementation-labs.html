@@ -1,0 +1,583 @@
+<!-- Phase 9: Java 17 / Spring Boot 3 Implementation Labs -->
+<!-- 10 focused vertical-slice labs mapping HLD case studies to clean code -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ 10 Java Implementation Labs — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Messaging (Lab 1):</strong> Idempotent message save via unique <code>clientMessageId</code> + async broker dispatch + WS push.</li>
+      <li><strong>Geo &amp; Feeds (Labs 2–3):</strong> H3/geohash cell bucketing for O(1) neighbor lookup; hybrid fan-out merges precomputed Redis inbox with celebrity pulls.</li>
+      <li><strong>Media &amp; Writes (Labs 4–6):</strong> Chunked upload state machine; atomic conditional SQL/version check for inventory; <code>Idempotency-Key</code> + double-entry ledger for payments.</li>
+      <li><strong>Concurrency &amp; Async (Labs 7–10):</strong> Atomic seat lock with TTL lease; Kafka-backed notification dispatcher with retries; inverted index tokenization; bounded batch log buffer.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By working through these 10 Java 17 / Spring Boot 3 vertical slices, you will be able to:</p>
+  <ul>
+    <li>Translate high-level architecture boxes (caches, queues, conditional updates, ledgers) into clean, testable Java code.</li>
+    <li>Eliminate classic production bugs: duplicate payments, oversold inventory, double-booked seats, and unbounded memory buffers.</li>
+    <li>Clearly separate what belongs in a single vertical slice vs what production adds (distributed stores, Raft/Kafka durability, observability).</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🧱 Real-World Analogy — Architectural Blueprints vs Steel Beams</div>
+  <p>An HLD diagram is an architect's floor plan; these 10 Java labs are the zoomed-in structural joints showing how one steel beam actually bolts to another. Every lab is kept small and readable so you can trace the exact concurrency guard, idempotency check, or batching loop in under 60 seconds—without getting buried in framework boilerplate.</p>
+</div>
+
+<h2 id="vertical-slice-pattern">How Every Lab Maps HLD → Java 17</h2>
+<div class="card" style="padding:16px; margin:16px 0; overflow-x:auto;">
+  <svg viewBox="0 0 820 130" width="100%" role="img" aria-label="Vertical slice pattern from HTTP or WS controller to service logic, concurrency guard, and storage or broker" style="display:block; max-width:820px; margin:0 auto;">
+    <defs>
+      <marker id="jl-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+    <rect x="10" y="10" width="800" height="110" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-default)"/>
+
+    <rect x="30" y="34" width="160" height="62" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="110" y="60" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">1. Boundary</text>
+    <text x="110" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="10">Controller / Handler / DTO</text>
+
+    <line x1="190" y1="65" x2="228" y2="65" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#jl-arrow)"/>
+
+    <rect x="230" y="34" width="170" height="62" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+    <text x="315" y="60" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">2. Core Domain Guard</text>
+    <text x="315" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="10">Idempotency / Lock / Batch</text>
+
+    <line x1="400" y1="65" x2="438" y2="65" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#jl-arrow)"/>
+
+    <rect x="440" y="34" width="165" height="62" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-emerald)" stroke-width="1.6"/>
+    <text x="522.5" y="60" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">3. State Transition</text>
+    <text x="522.5" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="10">Repo / Ledger / Index</text>
+
+    <line x1="605" y1="65" x2="643" y2="65" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#jl-arrow)"/>
+
+    <rect x="645" y="34" width="145" height="62" rx="8" fill="var(--bg-elevated)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+    <text x="717.5" y="60" text-anchor="middle" fill="var(--text-primary)" font-size="11.5" font-weight="700">4. Async Fan-Out</text>
+    <text x="717.5" y="77" text-anchor="middle" fill="var(--text-muted)" font-size="10">Kafka / Push / Flush</text>
+  </svg>
+</div>
+
+<p><strong>Stack baseline:</strong> Java 17 (<code>record</code>, pattern matching, <code>Instant</code>, <code>java.util.concurrent</code>) and Spring Boot 3 stereotypes (<code>@Service</code>, <code>@RestController</code>, <code>@Transactional</code>, <code>KafkaTemplate</code>). Each lab explicitly lists <em>Implemented</em> vs <em>Simplified</em>.</p>
+
+<!-- LAB 1 -->
+<h2 id="lab-1-whatsapp">Lab 1 — WhatsApp Messaging Handler</h2>
+<p>Handles incoming chat messages with idempotency (preventing duplicates on flaky mobile retries), durable storage before ACK, and async fan-out to recipient sockets.</p>
+<pre><code class="language-java">package com.academy.labs.whatsapp;
+
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Service;
+import java.time.Instant;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Service
+public class ChatMessageService {
+
+    public record SendMessageCmd(String clientMessageId, String conversationId,
+                                 String senderId, String recipientId, String body) {}
+    public record ChatMessage(String messageId, String conversationId,
+                              String senderId, String recipientId, String body,
+                              Instant serverTimestamp, String status) {}
+
+    private final Map&lt;String, ChatMessage&gt; dedupeStore = new ConcurrentHashMap&lt;&gt;();
+    private final KafkaTemplate&lt;String, ChatMessage&gt; kafkaTemplate;
+
+    public ChatMessageService(KafkaTemplate&lt;String, ChatMessage&gt; kafkaTemplate) {
+        this.kafkaTemplate = kafkaTemplate;
+    }
+
+    public ChatMessage handleIncoming(SendMessageCmd cmd) {
+        // Atomic idempotency check: mobile retries return the original ACK
+        return dedupeStore.computeIfAbsent(cmd.clientMessageId(), id -&gt; {
+            var msg = new ChatMessage(
+                "msg-" + id, cmd.conversationId(), cmd.senderId(),
+                cmd.recipientId(), cmd.body(), Instant.now(), "SENT"
+            );
+            // Key by conversationId so partition preserves per-chat ordering
+            kafkaTemplate.send("chat.messages.v1", cmd.conversationId(), msg);
+            return msg;
+        });
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Atomic per-key deduplication via <code>computeIfAbsent</code>, server-assigned timestamp, and Kafka partition key by <code>conversationId</code> to guarantee ordering.</div>
+  <div class="card"><strong>Simplified:</strong> Uses in-memory <code>ConcurrentHashMap</code> instead of Cassandra/Redis TTL dedupe store; omits WebSocket session registry, offline push fallback, and E2E encryption envelopes.</div>
+</div>
+
+<!-- LAB 2 -->
+<h2 id="lab-2-uber">Lab 2 — Uber H3 / Geo Location Ingest</h2>
+<p>Ingests high-frequency driver coordinates, buckets each coordinate into a coarse spatial cell (simulating an H3 hex index), and queries the target cell plus immediate neighbors.</p>
+<pre><code class="language-java">package com.academy.labs.uber;
+
+import org.springframework.stereotype.Service;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Service
+public class DriverLocationService {
+
+    public record DriverPing(String driverId, double lat, double lng, Instant ts) {}
+
+    // cellKey -> (driverId -> latest ping)
+    private final Map&lt;String, Map&lt;String, DriverPing&gt;&gt; cellIndex = new ConcurrentHashMap&lt;&gt;();
+    private final Map&lt;String, String&gt; driverToCell = new ConcurrentHashMap&lt;&gt;();
+
+    public void ingest(DriverPing ping) {
+        String newCell = toCellKey(ping.lat(), ping.lng());
+        String prevCell = driverToCell.put(ping.driverId(), newCell);
+        if (prevCell != null &amp;&amp; !prevCell.equals(newCell)) {
+            cellIndex.getOrDefault(prevCell, Map.of()).remove(ping.driverId());
+        }
+        cellIndex.computeIfAbsent(newCell, k -&gt; new ConcurrentHashMap&lt;&gt;())
+                 .put(ping.driverId(), ping);
+    }
+
+    public List&lt;DriverPing&gt; findNearby(double lat, double lng, int radiusCells) {
+        int baseLat = (int) Math.floor(lat * 100);
+        int baseLng = (int) Math.floor(lng * 100);
+        List&lt;DriverPing&gt; result = new ArrayList&lt;&gt;();
+        for (int dy = -radiusCells; dy &lt;= radiusCells; dy++) {
+            for (int dx = -radiusCells; dx &lt;= radiusCells; dx++) {
+                var bucket = cellIndex.get((baseLat + dy) + ":" + (baseLng + dx));
+                if (bucket != null) result.addAll(bucket.values());
+            }
+        }
+        return result;
+    }
+
+    private String toCellKey(double lat, double lng) {
+        return ((int) Math.floor(lat * 100)) + ":" + ((int) Math.floor(lng * 100));
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Spatial cell bucketing, safe cell migration on driver movement (removes stale cell entry), and bounded neighbor-ring lookup.</div>
+  <div class="card"><strong>Simplified:</strong> Uses ~1.1 km lat/lng grid key instead of Uber's real H3 hexagonal library; omits Redis Geo TTL expiry for offline drivers and Haversine distance sorting.</div>
+</div>
+
+<!-- LAB 3 -->
+<h2 id="lab-3-instagram">Lab 3 — Instagram Hybrid Feed Assembler</h2>
+<p>Merges precomputed fan-out-on-write inbox items (normal accounts) with real-time fan-out-on-read pulls (celebrity accounts), deduplicates, and returns a cursor-friendly top-N page.</p>
+<pre><code class="language-java">package com.academy.labs.instagram;
+
+import org.springframework.stereotype.Service;
+import java.time.Instant;
+import java.util.*;
+
+@Service
+public class HybridFeedService {
+
+    public record PostSummary(String postId, String authorId, Instant createdAt, String caption) {}
+
+    public interface FeedRepository {
+        List&lt;PostSummary&gt; fetchInbox(String userId, int limit);
+        List&lt;String&gt; fetchFollowedCelebrities(String userId);
+        List&lt;PostSummary&gt; fetchRecentPostsByAuthors(List&lt;String&gt; authorIds, int limitPerAuthor);
+    }
+
+    private final FeedRepository repo;
+
+    public HybridFeedService(FeedRepository repo) {
+        this.repo = repo;
+    }
+
+    public List&lt;PostSummary&gt; assembleFeed(String userId, int pageSize) {
+        // 1. Pull precomputed timeline (fan-out-on-write)
+        List&lt;PostSummary&gt; merged = new ArrayList&lt;&gt;(repo.fetchInbox(userId, pageSize * 2));
+
+        // 2. Pull live posts from high-follower accounts (fan-out-on-read)
+        List&lt;String&gt; celebs = repo.fetchFollowedCelebrities(userId);
+        if (!celebs.isEmpty()) {
+            merged.addAll(repo.fetchRecentPostsByAuthors(celebs, 5));
+        }
+
+        // 3. Deduplicate, sort newest-first, and slice page
+        Map&lt;String, PostSummary&gt; unique = new LinkedHashMap&lt;&gt;();
+        merged.stream()
+              .sorted(Comparator.comparing(PostSummary::createdAt).reversed())
+              .forEach(p -&gt; unique.putIfAbsent(p.postId(), p));
+
+        return unique.values().stream().limit(pageSize).toList();
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Hybrid push/pull merge strategy, duplicate post elimination, deterministic newest-first ordering, and bounded page slicing.</div>
+  <div class="card"><strong>Simplified:</strong> Sorts purely by timestamp instead of ML engagement ranking; omits parallel fan-out futures (<code>CompletableFuture</code>) and opaque keyset cursor pagination tokens.</div>
+</div>
+
+<!-- LAB 4 -->
+<h2 id="lab-4-youtube">Lab 4 — YouTube Chunked Upload Metadata</h2>
+<p>Tracks multi-part resumable uploads so large videos can retry individual chunks without restarting the entire transfer, then flips state to <code>READY_FOR_TRANSCODE</code> once all parts arrive.</p>
+<pre><code class="language-java">package com.academy.labs.youtube;
+
+import org.springframework.stereotype.Service;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Service
+public class ChunkedUploadService {
+
+    public enum UploadStatus { INITIATED, UPLOADING, READY_FOR_TRANSCODE }
+    public record UploadSession(String uploadId, String ownerId, int totalChunks,
+                                Set&lt;Integer&gt; receivedChunks, UploadStatus status) {}
+
+    private final Map&lt;String, UploadSession&gt; sessions = new ConcurrentHashMap&lt;&gt;();
+
+    public UploadSession initiate(String uploadId, String ownerId, int totalChunks) {
+        if (totalChunks &lt;= 0) throw new IllegalArgumentException("totalChunks must be &gt; 0");
+        var session = new UploadSession(
+            uploadId, ownerId, totalChunks, ConcurrentHashMap.newKeySet(), UploadStatus.INITIATED
+        );
+        sessions.put(uploadId, session);
+        return session;
+    }
+
+    public UploadSession recordChunkAck(String uploadId, int chunkIndex) {
+        return sessions.compute(uploadId, (id, current) -&gt; {
+            if (current == null) throw new NoSuchElementException("Unknown uploadId: " + id);
+            if (chunkIndex &lt; 0 || chunkIndex &gt;= current.totalChunks()) {
+                throw new IllegalArgumentException("Chunk index out of bounds: " + chunkIndex);
+            }
+            current.receivedChunks().add(chunkIndex);
+            boolean complete = current.receivedChunks().size() == current.totalChunks();
+            return new UploadSession(
+                current.uploadId(), current.ownerId(), current.totalChunks(),
+                current.receivedChunks(),
+                complete ? UploadStatus.READY_FOR_TRANSCODE : UploadStatus.UPLOADING
+            );
+        });
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Resumable chunk ACK tracking, atomic state transition via <code>ConcurrentHashMap.compute</code>, bounds validation, and idempotent duplicate chunk ACKs.</div>
+  <div class="card"><strong>Simplified:</strong> Metadata kept in memory instead of PostgreSQL; omits S3/GCS presigned URL generation, SHA-256 chunk checksum verification, and transcode job enqueueing.</div>
+</div>
+
+<!-- LAB 5 -->
+<h2 id="lab-5-amazon">Lab 5 — Amazon Conditional Inventory Reserve</h2>
+<p>Prevents overselling during flash sales using an atomic conditional decrement (<code>available &gt;= requested</code>) rather than a racy read-then-write.</p>
+<pre><code class="language-java">package com.academy.labs.amazon;
+
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+@Service
+public class InventoryReservationService {
+
+    public record ReserveResult(boolean reserved, String skuId, int quantity, String message) {}
+
+    private final JdbcTemplate jdbc;
+
+    public InventoryReservationService(JdbcTemplate jdbc) {
+        this.jdbc = jdbc;
+    }
+
+    @Transactional
+    public ReserveResult reserveStock(String skuId, int qty, String orderId) {
+        if (qty &lt;= 0) throw new IllegalArgumentException("Quantity must be positive");
+
+        // Atomic conditional UPDATE: zero rows affected means insufficient stock
+        int updated = jdbc.update(
+            "UPDATE inventory SET available = available - ?, reserved = reserved + ?, version = version + 1 " +
+            "WHERE sku_id = ? AND available &gt;= ?",
+            qty, qty, skuId, qty
+        );
+        if (updated == 0) {
+            return new ReserveResult(false, skuId, qty, "OUT_OF_STOCK");
+        }
+
+        jdbc.update(
+            "INSERT INTO inventory_reservations (order_id, sku_id, qty, status) VALUES (?, ?, ?, 'HELD')",
+            orderId, skuId, qty
+        );
+        return new ReserveResult(true, skuId, qty, "RESERVED");
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Atomic DB-level conditional update inside <code>@Transactional</code>, optimistic version bump, and reservation ledger row preventing double oversells.</div>
+  <div class="card"><strong>Simplified:</strong> Single-warehouse row instead of sharded multi-warehouse stock allocation; omits reservation expiry sweeper job to release abandoned carts.</div>
+</div>
+
+<!-- LAB 6 -->
+<h2 id="lab-6-payment">Lab 6 — Payment Idempotency Key + Double-Entry Ledger</h2>
+<p>Ensures a retried payment request charges the customer exactly once and always produces balanced debit and credit ledger entries summing to zero.</p>
+<pre><code class="language-java">package com.academy.labs.payment;
+
+import org.springframework.stereotype.Service;
+import java.math.BigDecimal;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Service
+public class PaymentLedgerService {
+
+    public record ChargeRequest(String idempotencyKey, String payerAccount,
+                                String merchantAccount, BigDecimal amount, String currency) {}
+    public record LedgerEntry(String entryId, String txId, String account,
+                              BigDecimal delta, String currency, Instant ts) {}
+    public record ChargeResponse(String txId, String status, List&lt;LedgerEntry&gt; entries) {}
+
+    private final Map&lt;String, ChargeResponse&gt; idempotencyCache = new ConcurrentHashMap&lt;&gt;();
+    private final List&lt;LedgerEntry&gt; ledger = Collections.synchronizedList(new ArrayList&lt;&gt;());
+
+    public ChargeResponse charge(ChargeRequest req) {
+        if (req.amount() == null || req.amount().signum() &lt;= 0) {
+            throw new IllegalArgumentException("Amount must be positive");
+        }
+        return idempotencyCache.computeIfAbsent(req.idempotencyKey(), key -&gt; {
+            String txId = "tx-" + UUID.randomUUID();
+            Instant now = Instant.now();
+            // Balanced double-entry pair: payer (-amount) + merchant (+amount) = 0
+            var debit = new LedgerEntry(UUID.randomUUID().toString(), txId,
+                req.payerAccount(), req.amount().negate(), req.currency(), now);
+            var credit = new LedgerEntry(UUID.randomUUID().toString(), txId,
+                req.merchantAccount(), req.amount(), req.currency(), now);
+            ledger.add(debit);
+            ledger.add(credit);
+            return new ChargeResponse(txId, "CAPTURED", List.of(debit, credit));
+        });
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Atomic <code>Idempotency-Key</code> deduplication returning the original result, immutable balanced double-entry debit/credit pair, and <code>BigDecimal</code> money math.</div>
+  <div class="card"><strong>Simplified:</strong> In-memory store instead of ACID Postgres unique constraint + append-only ledger table; omits PSP gateway call, payload hash mismatch check, and reconciliation job.</div>
+</div>
+
+<!-- LAB 7 -->
+<h2 id="lab-7-tickets">Lab 7 — Ticket Booking Atomic Seat Lock</h2>
+<p>Acquires a time-bounded exclusive lease on a seat using an atomic check against expiry, allowing another user to claim the seat automatically if checkout times out.</p>
+<pre><code class="language-java">package com.academy.labs.tickets;
+
+import org.springframework.stereotype.Service;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Service
+public class SeatLockService {
+
+    public record SeatLease(String seatId, String holderId, Instant expiresAt) {
+        boolean isActive(Instant now) { return expiresAt.isAfter(now); }
+    }
+
+    private final Map&lt;String, SeatLease&gt; leases = new ConcurrentHashMap&lt;&gt;();
+
+    public boolean tryHoldSeat(String seatId, String userId, Duration ttl) {
+        Instant now = Instant.now();
+        boolean[] acquired = {false};
+        leases.compute(seatId, (id, existing) -&gt; {
+            if (existing == null || !existing.isActive(now) || existing.holderId().equals(userId)) {
+                acquired[0] = true;
+                return new SeatLease(seatId, userId, now.plus(ttl));
+            }
+            return existing;
+        });
+        return acquired[0];
+    }
+
+    public boolean releaseSeat(String seatId, String userId) {
+        boolean[] released = {false};
+        leases.computeIfPresent(seatId, (id, existing) -&gt; {
+            if (existing.holderId().equals(userId)) {
+                released[0] = true;
+                return null;
+            }
+            return existing;
+        });
+        return released[0];
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Atomic hold-with-TTL lease acquisition, owner-verified release (prevents releasing another user's lock), and safe expiry takeover.</div>
+  <div class="card"><strong>Simplified:</strong> Single-JVM map instead of Redis Lua <code>SET NX PX</code> / DB fencing token; omits multi-seat all-or-nothing transaction and payment confirmation callback.</div>
+</div>
+
+<!-- LAB 8 -->
+<h2 id="lab-8-notification">Lab 8 — Kafka Notification Dispatcher</h2>
+<p>Consumes notification events from Kafka, routes to the proper channel adapter (Push, Email, SMS), retries transient failures with a bounded counter, and parks poison events on a DLQ topic.</p>
+<pre><code class="language-java">package com.academy.labs.notifications;
+
+import org.springframework.kafka.annotation.KafkaListener;
+import org.springframework.kafka.core.KafkaTemplate;
+import org.springframework.stereotype.Service;
+import java.util.Map;
+
+@Service
+public class NotificationDispatcher {
+
+    public enum Channel { EMAIL, SMS, PUSH }
+    public record NotificationEvent(String eventId, String userId, Channel channel,
+                                    String payload, int attempt) {}
+    public interface ChannelSender { void send(NotificationEvent event); }
+
+    private static final int MAX_ATTEMPTS = 3;
+    private final Map&lt;Channel, ChannelSender&gt; senders;
+    private final KafkaTemplate&lt;String, NotificationEvent&gt; kafkaTemplate;
+
+    public NotificationDispatcher(Map&lt;Channel, ChannelSender&gt; senders,
+                                  KafkaTemplate&lt;String, NotificationEvent&gt; kafkaTemplate) {
+        this.senders = senders;
+        this.kafkaTemplate = kafkaTemplate;
+    }
+
+    @KafkaListener(topics = "notifications.outbound.v1", groupId = "notif-dispatcher")
+    public void onEvent(NotificationEvent event) {
+        ChannelSender sender = senders.get(event.channel());
+        if (sender == null) {
+            kafkaTemplate.send("notifications.dlq.v1", event.userId(), event);
+            return;
+        }
+        try {
+            sender.send(event);
+        } catch (RuntimeException ex) {
+            if (event.attempt() + 1 &gt;= MAX_ATTEMPTS) {
+                kafkaTemplate.send("notifications.dlq.v1", event.userId(), event);
+            } else {
+                var retry = new NotificationEvent(event.eventId(), event.userId(),
+                    event.channel(), event.payload(), event.attempt() + 1);
+                kafkaTemplate.send("notifications.retry.v1", event.userId(), retry);
+            }
+        }
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Strategy routing across channels, bounded retry hop to a dedicated retry topic, and Dead-Letter Queue (DLQ) isolation for poison messages.</div>
+  <div class="card"><strong>Simplified:</strong> Omits user opt-out/quiet-hours preference check, provider rate limiting, exponential backoff delay topics, and per-<code>eventId</code> delivery deduplication.</div>
+</div>
+
+<!-- LAB 9 -->
+<h2 id="lab-9-search">Lab 9 — Search Inverted-Index Builder</h2>
+<p>Normalizes text, tokenizes terms, updates an inverted index mapping <code>token → docIds</code>, and executes multi-term AND queries by intersecting posting sets starting from the smallest list.</p>
+<pre><code class="language-java">package com.academy.labs.search;
+
+import org.springframework.stereotype.Service;
+import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
+
+@Service
+public class InvertedIndexService {
+
+    private final Map&lt;String, Set&lt;String&gt;&gt; index = new ConcurrentHashMap&lt;&gt;();
+
+    public void indexDocument(String docId, String content) {
+        for (String token : tokenize(content)) {
+            index.computeIfAbsent(token, k -&gt; ConcurrentHashMap.newKeySet()).add(docId);
+        }
+    }
+
+    public List&lt;String&gt; searchAllTerms(String query) {
+        List&lt;String&gt; terms = tokenize(query);
+        if (terms.isEmpty()) return List.of();
+
+        // Fetch posting sets and sort smallest-first for fast intersection
+        List&lt;Set&lt;String&gt;&gt; postings = terms.stream()
+            .map(t -&gt; index.getOrDefault(t, Set.of()))
+            .sorted(Comparator.comparingInt(Set::size))
+            .toList();
+
+        if (postings.get(0).isEmpty()) return List.of();
+
+        Set&lt;String&gt; result = new HashSet&lt;&gt;(postings.get(0));
+        for (int i = 1; i &lt; postings.size(); i++) {
+            result.retainAll(postings.get(i));
+            if (result.isEmpty()) break;
+        }
+        return result.stream().sorted().toList();
+    }
+
+    private List&lt;String&gt; tokenize(String text) {
+        if (text == null || text.isBlank()) return List.of();
+        return Arrays.stream(text.toLowerCase(Locale.ROOT).split("[^a-z0-9]+"))
+            .filter(t -&gt; t.length() &gt;= 2)
+            .distinct()
+            .toList();
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Case-insensitive tokenization, concurrent inverted index insertion, and smallest-posting-first set intersection for fast AND queries.</div>
+  <div class="card"><strong>Simplified:</strong> Omits stop-word lists, stemming, BM25/TF-IDF relevance scoring, phrase positions, and immutable Lucene-style disk segments.</div>
+</div>
+
+<!-- LAB 10 -->
+<h2 id="lab-10-logging">Lab 10 — Distributed Logging Batch Ingestion Buffer</h2>
+<p>Protects the service under log storms using a bounded queue (backpressure via drop counter) and drains events in fixed-size batches before flushing downstream.</p>
+<pre><code class="language-java">package com.academy.labs.logging;
+
+import org.springframework.stereotype.Service;
+import java.time.Instant;
+import java.util.*;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.atomic.AtomicLong;
+
+@Service
+public class LogIngestionBuffer {
+
+    public record LogEntry(String service, String level, String message, Instant ts) {}
+    public interface LogSink { void writeBatch(List&lt;LogEntry&gt; batch); }
+
+    private final BlockingQueue&lt;LogEntry&gt; queue;
+    private final int batchSize;
+    private final LogSink sink;
+    private final AtomicLong droppedCount = new AtomicLong();
+
+    public LogIngestionBuffer(int capacity, int batchSize, LogSink sink) {
+        this.queue = new ArrayBlockingQueue&lt;&gt;(capacity);
+        this.batchSize = batchSize;
+        this.sink = sink;
+    }
+
+    public boolean offer(LogEntry entry) {
+        // Non-blocking: never stall caller threads when downstream slows down
+        boolean accepted = queue.offer(entry);
+        if (!accepted) {
+            droppedCount.incrementAndGet();
+        }
+        return accepted;
+    }
+
+    public int flushBatch() {
+        List&lt;LogEntry&gt; batch = new ArrayList&lt;&gt;(batchSize);
+        queue.drainTo(batch, batchSize);
+        if (batch.isEmpty()) return 0;
+        sink.writeBatch(batch);
+        return batch.size();
+    }
+
+    public long getDroppedCount() {
+        return droppedCount.get();
+    }
+}</code></pre>
+<div class="grid-2">
+  <div class="card"><strong>Implemented:</strong> Bounded <code>ArrayBlockingQueue</code> protecting heap memory, non-blocking <code>offer()</code> with explicit drop metric, and efficient bulk <code>drainTo()</code> flushing.</div>
+  <div class="card"><strong>Simplified:</strong> Caller/scheduler invokes <code>flushBatch()</code> manually; omits background time-triggered flush loop, gzip compression, disk WAL spillover, and Kafka/S3 sink retries.</div>
+</div>
+
+<h2 id="summary-matrix">Quick Comparison of All 10 Labs</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Lab</th><th>Core Pattern</th><th>Primary Guard / Data Structure</th><th>Production Upgrade</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>1. WhatsApp</td><td>Idempotent ingest + ordered publish</td><td><code>computeIfAbsent</code> + partition key</td><td>Cassandra + Redis presence + WS gateway</td></tr>
+      <tr><td>2. Uber Geo</td><td>Spatial bucketing + cell migration</td><td><code>cellIndex</code> + neighbor ring</td><td>H3 library + Redis Geo w/ TTL</td></tr>
+      <tr><td>3. Instagram</td><td>Hybrid push/pull feed merge</td><td>Deduplicated sorted merge</td><td>Async fan-out + ML ranker + cursor</td></tr>
+      <tr><td>4. YouTube</td><td>Resumable chunk state machine</td><td><code>compute()</code> + chunk ACK set</td><td>Postgres + S3 multipart + checksums</td></tr>
+      <tr><td>5. Amazon</td><td>Atomic conditional decrement</td><td><code>WHERE available &gt;= ?</code></td><td>Sharded inventory + lease sweeper</td></tr>
+      <tr><td>6. Payments</td><td>Idempotency key + double-entry</td><td>Balanced debit/credit pair</td><td>ACID DB unique constraint + PSP retry</td></tr>
+      <tr><td>7. Tickets</td><td>Exclusive expiring seat lease</td><td>TTL check + owner-verified release</td><td>Redis Lua <code>SET NX PX</code> + fencing</td></tr>
+      <tr><td>8. Notifications</td><td>Retry + DLQ isolation</td><td>Kafka strategy router + attempt cap</td><td>Backoff delay topics + opt-out check</td></tr>
+      <tr><td>9. Search</td><td>Inverted index intersection</td><td>Smallest-posting-first <code>retainAll</code></td><td>BM25 ranking + Lucene segments</td></tr>
+      <tr><td>10. Logging</td><td>Bounded batch buffer</td><td><code>ArrayBlockingQueue</code> + drop metric</td><td>Scheduled flush + compression + WAL</td></tr>
+    </tbody>
+  </table>
+</div>

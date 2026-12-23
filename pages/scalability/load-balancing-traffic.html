@@ -1,0 +1,471 @@
+<!-- Phase 8 Scalability & Microservices — Module 3: Load Balancing & Traffic Management -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(99,102,241,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Load Balancing &amp; Traffic Management — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>L4 vs L7 Load Balancing:</strong> <em>L4 (Transport)</em> routes on IP/TCP/UDP tuple with ultra-low latency and high throughput; <em>L7 (Application)</em> terminates TLS, inspects HTTP paths/headers/cookies, and enables canary routing, A/B splits, and WAF rules.</li>
+      <li><strong>Forward vs Reverse Proxy:</strong> <em>Forward proxy</em> sits in front of <strong>clients</strong> (egress filtering, anonymity, corp cache); <em>Reverse proxy</em> sits in front of <strong>servers</strong> (TLS termination, compression, caching, hiding backend IPs).</li>
+      <li><strong>Routing Algorithms:</strong> Round Robin (equal stateless servers), Weighted RR (heterogeneous hardware), Least Connections (variable request duration), IP Hash (simple stickiness, breaks on NAT), <strong>Consistent Hashing</strong> (minimal remapping on node add/remove using virtual nodes).</li>
+      <li><strong>Health Checks &amp; Failover:</strong> <em>Active</em> probes send synthetic pings (e.g., <code>/actuator/health/readiness</code>) on an interval; <em>Passive</em> checks eject nodes after consecutive live traffic failures (outlier detection). Pair with Multi-AZ failover.</li>
+      <li><strong>Session Persistence:</strong> Sticky cookies work for legacy stateful apps but cause hot-spotting and lost sessions on pod restart. Prefer stateless JWT or externalized Redis sessions.</li>
+      <li><strong>GSLB:</strong> DNS GeoDNS, latency-based routing, or BGP Anycast directs users to the nearest healthy region before regional L4/L7 balancers take over.</li>
+      <li><strong>Progressive Delivery:</strong> <em>Blue-Green</em> (instant 100% cutover + instant rollback, 2× infra), <em>Canary</em> (1%→5%→25%→100% with automated SLO gates), <em>Traffic Splitting</em> (header/weight/user-segment routing).</li>
+      <li><strong>Overload Protection:</strong> Gateway rate limiting (token bucket/sliding window → <code>429</code>), <strong>Load Shedding</strong> (drop low-priority traffic early → <code>503</code>), and adaptive concurrency limits (Little's Law) stop retry storms and tail-latency collapse.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 3 (23 core topics), you will be able to:</p>
+  <ul>
+    <li>Explain <strong>load balancing fundamentals</strong>, compare <strong>L4 vs L7 load balancers</strong>, and distinguish <strong>forward vs reverse proxies</strong>.</li>
+    <li>Choose and implement routing algorithms: <strong>Round Robin, Weighted Round Robin, Least Connections, IP Hash, and Consistent Hashing</strong> with virtual nodes.</li>
+    <li>Design resilient <strong>active and passive health checks</strong>, automatic failover, and trade off <strong>session persistence (sticky sessions)</strong> vs stateless design.</li>
+    <li>Architect global traffic flow with <strong>GSLB (GeoDNS / Anycast)</strong> and fine-grained <strong>traffic routing</strong> rules.</li>
+    <li>Plan zero-downtime releases using <strong>Blue-Green, Canary, and weighted Traffic Splitting</strong> deployments.</li>
+    <li>Protect backends from traffic spikes with <strong>gateway rate limiting, load shedding, and overload protection</strong> in Java 17 / Spring Boot.</li>
+  </ul>
+</div>
+
+<h2 id="lb-fundamentals-l4-l7"><span class="level-tag level-1">Level 1 – Beginner</span> Load Balancing Fundamentals, L4 vs L7 &amp; Proxies</h2>
+
+<div class="deep-dive-only">
+  <p>A <strong>load balancer (LB)</strong> distributes incoming network traffic across a pool of healthy backend servers so no single machine becomes a bottleneck or a Single Point of Failure (SPOF). Beyond spreading CPU and I/O load, modern load balancers handle TLS termination, health-aware failover, HTTP/2 multiplexing, request buffering, connection pooling, and zero-downtime deployments.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — The Airport Terminal Dispatch Desk</div>
+    <p>Imagine an international airport with 12 immigration desks. An <strong>L4 load balancer</strong> is like a queue marshal who only glances at your flight lane and points you to the next open desk without opening your passport. An <strong>L7 load balancer</strong> reads the passport visa, airline tier, and destination—sending VIP flyers, families, and visa-on-arrival travelers to specialized lanes. And a <strong>reverse proxy</strong> acts as the single glass front door so travelers never walk onto the secure tarmac.</p>
+  </div>
+
+  <h3>L4 (Transport Layer) vs L7 (Application Layer)</h3>
+  <p>In real production topologies, teams rarely choose <em>only</em> L4 or L7—they layer them. An L4 network load balancer (such as AWS NLB, HAProxy TCP mode, or Maglev/LVS) sits at the edge to absorb millions of packets per second and balance TCP connections across a fleet of L7 reverse proxies/gateways (Envoy, Nginx, AWS ALB, Spring Cloud Gateway). The L7 tier then inspects URLs, headers, JWT claims, and cookies to route intelligently to microservices.</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>L4 Load Balancer (TCP/UDP)</th>
+        <th>L7 Load Balancer (HTTP/HTTPS/gRPC)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>OSI Layer &amp; Visibility</strong></td>
+        <td>Transport layer — sees source/dest IP, port, protocol</td>
+        <td>Application layer — sees URL path, HTTP method, headers, cookies, body</td>
+      </tr>
+      <tr>
+        <td><strong>TLS Termination</strong></td>
+        <td>Optional passthrough (backend terminates TLS)</td>
+        <td>Terminates TLS at LB to inspect decrypted HTTP traffic</td>
+      </tr>
+      <tr>
+        <td><strong>Latency &amp; Throughput</strong></td>
+        <td>Ultra-low overhead (packet/connection forwarding); 10M+ RPS</td>
+        <td>Slightly higher CPU/memory overhead; parses HTTP &amp; manages keep-alive pools</td>
+      </tr>
+      <tr>
+        <td><strong>Smart Routing</strong></td>
+        <td>None (cannot route <code>/api/orders</code> differently from <code>/api/search</code>)</td>
+        <td>Path, host, header, cookie, canary weight, gRPC method routing</td>
+      </tr>
+      <tr>
+        <td><strong>Security &amp; Edge Features</strong></td>
+        <td>Basic L3/L4 SYN-flood &amp; IP allowlists</td>
+        <td>WAF, CORS, JWT validation, per-user rate limiting, compression</td>
+      </tr>
+      <tr>
+        <td><strong>Typical Examples</strong></td>
+        <td>AWS NLB, Google Maglev, IPVS/LVS, HAProxy TCP</td>
+        <td>AWS ALB, Envoy, Nginx, HAProxy HTTP, Traefik, Spring Cloud Gateway</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Forward Proxy vs Reverse Proxy</h3>
+  <p>Both proxies act as intermediaries, which is why candidates often swap them in interviews. Track <em>who they represent</em>:</p>
+  <ul>
+    <li><strong>Forward Proxy (Client-Side Intermediary):</strong> Deployed on behalf of <strong>clients</strong> leaving a private network. Target servers see the proxy's IP, not the individual employee or browser IP. Used for corporate egress filtering, URL blocking, malware scanning, outbound caching, and privacy/VPN tunneling.</li>
+    <li><strong>Reverse Proxy (Server-Side Intermediary):</strong> Deployed in front of <strong>backend servers</strong> facing the internet. Clients think they are talking directly to the origin server. Used for TLS termination, hiding internal topology/IPs, static-asset caching, gzip/Brotli compression, request buffering (protecting slow app threads from slow mobile uploads), and load balancing.</li>
+  </ul>
+</div>
+
+<svg viewBox="0 0 820 230" width="100%" style="max-width:820px;display:block;margin:20px auto;" role="img" aria-label="Forward Proxy vs Reverse Proxy architecture diagram">
+  <rect x="8" y="8" width="390" height="214" rx="12" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="203" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Forward Proxy (Protects Clients)</text>
+  <rect x="26" y="68" width="84" height="38" rx="7" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.5"/>
+  <text x="68" y="92" text-anchor="middle" fill="var(--text-primary)" font-size="12">Client A</text>
+  <rect x="26" y="128" width="84" height="38" rx="7" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.5"/>
+  <text x="68" y="152" text-anchor="middle" fill="var(--text-primary)" font-size="12">Client B</text>
+  <rect x="150" y="86" width="108" height="62" rx="8" fill="var(--accent)" fill-opacity="0.16" stroke="var(--accent)" stroke-width="2"/>
+  <text x="204" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Forward Proxy</text>
+  <text x="204" y="132" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Egress / ACL / Cache</text>
+  <rect x="298" y="96" width="82" height="42" rx="7" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="339" y="121" text-anchor="middle" fill="var(--text-primary)" font-size="12">Internet</text>
+  <line x1="110" y1="87" x2="150" y2="108" stroke="var(--text-secondary)" stroke-width="1.6"/>
+  <line x1="110" y1="147" x2="150" y2="126" stroke="var(--text-secondary)" stroke-width="1.6"/>
+  <line x1="258" y1="117" x2="298" y2="117" stroke="var(--accent)" stroke-width="2"/>
+  <text x="203" y="198" text-anchor="middle" fill="var(--text-secondary)" font-size="11">Hides client IP from external servers</text>
+
+  <rect x="422" y="8" width="390" height="214" rx="12" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="617" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Reverse Proxy / LB (Protects Servers)</text>
+  <rect x="440" y="96" width="82" height="42" rx="7" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="481" y="121" text-anchor="middle" fill="var(--text-primary)" font-size="12">Clients</text>
+  <rect x="562" y="86" width="110" height="62" rx="8" fill="#10b981" fill-opacity="0.16" stroke="#10b981" stroke-width="2"/>
+  <text x="617" y="114" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Reverse Proxy</text>
+  <text x="617" y="132" text-anchor="middle" fill="var(--text-secondary)" font-size="10">TLS / L7 Route / Limit</text>
+  <rect x="710" y="60" width="84" height="36" rx="7" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.5"/>
+  <text x="752" y="83" text-anchor="middle" fill="var(--text-primary)" font-size="12">App Pod 1</text>
+  <rect x="710" y="106" width="84" height="36" rx="7" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.5"/>
+  <text x="752" y="129" text-anchor="middle" fill="var(--text-primary)" font-size="12">App Pod 2</text>
+  <rect x="710" y="152" width="84" height="36" rx="7" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.5"/>
+  <text x="752" y="175" text-anchor="middle" fill="var(--text-primary)" font-size="12">App Pod 3</text>
+  <line x1="522" y1="117" x2="562" y2="117" stroke="#10b981" stroke-width="2"/>
+  <line x1="672" y1="106" x2="710" y2="78" stroke="var(--text-secondary)" stroke-width="1.6"/>
+  <line x1="672" y1="117" x2="710" y2="124" stroke="var(--text-secondary)" stroke-width="1.6"/>
+  <line x1="672" y1="128" x2="710" y2="170" stroke="var(--text-secondary)" stroke-width="1.6"/>
+  <text x="617" y="198" text-anchor="middle" fill="var(--text-secondary)" font-size="11">Hides backend topology &amp; distributes load</text>
+</svg>
+
+<h2 id="routing-algorithms"><span class="level-tag level-2">Level 2 – Technical</span> Load Balancing Algorithms &amp; Consistent Hashing</h2>
+
+<div class="deep-dive-only">
+  <p>Selecting the right routing algorithm depends on two questions: (1) Are backend nodes homogeneous or heterogeneous? and (2) Are requests short and uniform, or long-lived and stateful?</p>
+  <ul>
+    <li><strong>Round Robin (RR):</strong> Cycles sequentially through healthy servers (<code>index = counter++ % N</code>). Ideal when all pods have identical CPU/RAM and request cost is roughly uniform.</li>
+    <li><strong>Weighted Round Robin (WRR):</strong> Assigns a numeric weight to each backend (e.g., <code>m5.4xlarge = 4</code>, <code>m5.large = 1</code>) so stronger machines absorb proportionally more traffic. Also powers gradual canary ramps (<code>95:5</code>).</li>
+    <li><strong>Least Connections:</strong> Sends the next request to the backend with the fewest active open connections. Dramatically outperforms Round Robin when requests vary widely in latency (e.g., fast cache hits mixed with 2-second report queries) or when one pod slows down due to GC pauses. (In distributed LB clusters, <em>Power of Two Choices (P2C)</em> picks two random nodes and routes to the less-loaded one—near-optimal with zero global synchronization!)</li>
+    <li><strong>IP Hash:</strong> Computes <code>hash(client_ip) % N</code> to keep a client pinned to the same server. Simple, but fails poorly under corporate NAT (thousands of users share one IP) and triggers massive cache remapping whenever <code>N</code> changes.</li>
+    <li><strong>Consistent Hashing Routing:</strong> Maps both servers (via multiple <em>virtual nodes</em> to prevent hot-spots) and request keys (e.g., <code>tenantId</code>, <code>roomId</code>, or <code>userId</code>) onto a circular hash ring <code>[0, 2^32 - 1]</code>. Each request routes clockwise to the first virtual node. When a server joins or fails, only roughly <code>K / N</code> keys remap instead of nearly 100%, preserving hot L1 in-memory caches and minimizing state thrashing.</li>
+  </ul>
+</div>
+
+<div data-widget="p8-lb-sim"></div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 — ConsistentHashRouter.java (Virtual Nodes + Minimal Remapping)</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.Collection;
+import java.util.Map;
+import java.util.NavigableMap;
+import java.util.TreeMap;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
+
+public class ConsistentHashRouter {
+    private final int virtualNodesPerServer;
+    private final NavigableMap&lt;Long, String&gt; ring = new TreeMap&lt;&gt;();
+    private final ReadWriteLock lock = new ReentrantReadWriteLock();
+
+    public ConsistentHashRouter(Collection&lt;String&gt; servers, int virtualNodesPerServer) {
+        this.virtualNodesPerServer = virtualNodesPerServer;
+        for (String server : servers) {
+            addServer(server);
+        }
+    }
+
+    public void addServer(String serverId) {
+        lock.writeLock().lock();
+        try {
+            for (int i = 0; i &lt; virtualNodesPerServer; i++) {
+                ring.put(hash(serverId + "#vnode-" + i), serverId);
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public void removeServer(String serverId) {
+        lock.writeLock().lock();
+        try {
+            for (int i = 0; i &lt; virtualNodesPerServer; i++) {
+                ring.remove(hash(serverId + "#vnode-" + i));
+            }
+        } finally {
+            lock.writeLock().unlock();
+        }
+    }
+
+    public String route(String routingKey) {
+        lock.readLock().lock();
+        try {
+            if (ring.isEmpty()) {
+                throw new IllegalStateException("No healthy backend nodes in ring");
+            }
+            long keyHash = hash(routingKey);
+            Map.Entry&lt;Long, String&gt; entry = ring.ceilingEntry(keyHash);
+            // Wrap around clockwise to the first node on the ring
+            return (entry != null ? entry : ring.firstEntry()).getValue();
+        } finally {
+            lock.readLock().unlock();
+        }
+    }
+
+    private long hash(String value) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(value.getBytes(StandardCharsets.UTF_8));
+            return ((long) (digest[0] &amp; 0xFF) &lt;&lt; 24)
+                 | ((long) (digest[1] &amp; 0xFF) &lt;&lt; 16)
+                 | ((long) (digest[2] &amp; 0xFF) &lt;&lt; 8)
+                 | (digest[3] &amp; 0xFFL);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+}</code></pre>
+</div>
+
+<h2 id="health-checks-failover-sessions"><span class="level-tag level-2">Level 2 – Technical</span> Health Checks, Failover &amp; Session Persistence</h2>
+
+<div class="deep-dive-only">
+  <h3>Active vs Passive Health Checks</h3>
+  <ul>
+    <li><strong>Active Health Checks:</strong> The load balancer proactively polls every backend on a timer (e.g., <code>GET /actuator/health/readiness</code> every 5 seconds with a 2-second timeout). After <em>unhealthy threshold</em> consecutive failures (e.g., 3), the node is ejected from rotation. After <em>healthy threshold</em> consecutive passes (e.g., 2), it re-enters. Always separate <strong>readiness</strong> (can accept traffic now) from <strong>liveness</strong> (process is alive, else restart).</li>
+    <li><strong>Passive Health Checks (Outlier Detection):</strong> The load balancer monitors <em>real user traffic</em>. If a pod suddenly returns 5 consecutive <code>502/503/504</code> responses or times out within 10 seconds, Envoy/Nginx temporarily ejects it for a backoff window (e.g., 30s) even before the next active probe runs. Best practice: combine both!</li>
+  </ul>
+
+  <h3>Automatic Failover &amp; Connection Draining</h3>
+  <p>When a backend is marked unhealthy or scheduled for shutdown during a rolling deploy, enable <strong>connection draining (graceful shutdown)</strong>: stop sending <em>new</em> requests immediately, allow in-flight requests up to 15–30 seconds to finish cleanly, and then terminate the socket. In Spring Boot 3, configure <code>server.shutdown=graceful</code> and <code>spring.lifecycle.timeout-per-shutdown-phase=25s</code>.</p>
+
+  <h3>Session Persistence (Sticky Sessions) — When &amp; Why to Avoid It</h3>
+  <p><strong>Session persistence</strong> pins a user's subsequent requests to the same backend server using a load balancer cookie (e.g., <code>AWSALB</code>) or application cookie (<code>JSESSIONID</code>). While occasionally helpful for legacy monoliths, sticky sessions violate horizontal scalability principles: they create uneven traffic hot-spots (one whale enterprise tenant overwhelms a single pod), break during rolling deployments, and lose user carts if a pod crashes. Modern scalable services remain <strong>stateless</strong> using signed JWTs or shared Redis sessions (see <a href="#/chapter/scalability/application-scalability">Module 2: Application-Level Scalability</a>).</p>
+</div>
+
+<h2 id="gslb-progressive-delivery"><span class="level-tag level-3">Level 3 – Advanced</span> GSLB, Traffic Routing &amp; Progressive Delivery</h2>
+
+<div class="deep-dive-only">
+  <h3>Global Server Load Balancing (GSLB)</h3>
+  <p>For multi-region applications, a single regional load balancer cannot protect against an entire cloud-region outage or serve users in Tokyo and Frankfurt with low RTT. <strong>GSLB</strong> routes clients across continents using:</p>
+  <ul>
+    <li><strong>GeoDNS / Latency-Based DNS:</strong> Authoritative DNS (Route 53, NS1, Cloudflare) returns the IP of the closest healthy region. Trade-off: DNS TTL caching (30–60s) slows down failover, and resolvers sometimes represent the ISP location rather than the user's device.</li>
+    <li><strong>BGP Anycast:</strong> Every global edge PoP announces the <em>exact same IP address</em>. Internet BGP routers automatically send packets to the topologically nearest PoP, enabling sub-second failover and massive DDoS absorption (used by Cloudflare, Google Front End, AWS Global Accelerator).</li>
+  </ul>
+
+  <h3>Zero-Downtime Traffic Routing: Blue-Green, Canary &amp; Traffic Splitting</h3>
+  <p>Decoupling <em>deployment</em> (starting new containers) from <em>release</em> (sending live users to them) turns terrifying midnight releases into routine daytime operations:</p>
+</div>
+
+<svg viewBox="0 0 820 215" width="100%" style="max-width:820px;display:block;margin:20px auto;" role="img" aria-label="Blue-Green vs Canary vs Traffic Splitting deployment diagrams">
+  <rect x="10" y="10" width="252" height="195" rx="10" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="136" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Blue-Green Switch</text>
+  <rect x="86" y="50" width="100" height="32" rx="6" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.5"/>
+  <text x="136" y="70" text-anchor="middle" fill="var(--text-primary)" font-size="11">L7 Router</text>
+  <rect x="28" y="118" width="90" height="44" rx="6" fill="var(--accent)" fill-opacity="0.18" stroke="var(--accent)" stroke-width="1.5"/>
+  <text x="73" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Blue v1</text>
+  <text x="73" y="153" text-anchor="middle" fill="var(--text-secondary)" font-size="10">0% (standby)</text>
+  <rect x="154" y="118" width="90" height="44" rx="6" fill="#10b981" fill-opacity="0.22" stroke="#10b981" stroke-width="2"/>
+  <text x="199" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Green v2</text>
+  <text x="199" y="153" text-anchor="middle" fill="var(--text-secondary)" font-size="10">100% live</text>
+  <line x1="118" y1="82" x2="73" y2="118" stroke="var(--border-color)" stroke-width="1.4" stroke-dasharray="4 4"/>
+  <line x1="154" y1="82" x2="199" y2="118" stroke="#10b981" stroke-width="2.5"/>
+  <text x="136" y="187" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Instant rollback · 2× compute cost</text>
+
+  <rect x="284" y="10" width="252" height="195" rx="10" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="410" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Canary Release</text>
+  <rect x="360" y="50" width="100" height="32" rx="6" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.5"/>
+  <text x="410" y="70" text-anchor="middle" fill="var(--text-primary)" font-size="11">L7 Router</text>
+  <rect x="302" y="118" width="90" height="44" rx="6" fill="var(--accent)" fill-opacity="0.22" stroke="var(--accent)" stroke-width="2"/>
+  <text x="347" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Stable v1</text>
+  <text x="347" y="153" text-anchor="middle" fill="var(--text-secondary)" font-size="10">95% traffic</text>
+  <rect x="428" y="118" width="90" height="44" rx="6" fill="#f59e0b" fill-opacity="0.22" stroke="#f59e0b" stroke-width="2"/>
+  <text x="473" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Canary v2</text>
+  <text x="473" y="153" text-anchor="middle" fill="var(--text-secondary)" font-size="10">5% → 25% → 100%</text>
+  <line x1="392" y1="82" x2="347" y2="118" stroke="var(--accent)" stroke-width="2.5"/>
+  <line x1="428" y1="82" x2="473" y2="118" stroke="#f59e0b" stroke-width="1.8"/>
+  <text x="410" y="187" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Tiny blast radius · SLO-gated</text>
+
+  <rect x="558" y="10" width="252" height="195" rx="10" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="684" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Header / Segment Split</text>
+  <rect x="634" y="50" width="100" height="32" rx="6" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.5"/>
+  <text x="684" y="70" text-anchor="middle" fill="var(--text-primary)" font-size="11">L7 Rules</text>
+  <rect x="576" y="118" width="90" height="44" rx="6" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="621" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Pool A</text>
+  <text x="621" y="153" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Standard users</text>
+  <rect x="698" y="118" width="94" height="44" rx="6" fill="#8b5cf6" fill-opacity="0.22" stroke="#8b5cf6" stroke-width="2"/>
+  <text x="745" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Pool B (beta)</text>
+  <text x="745" y="153" text-anchor="middle" fill="var(--text-secondary)" font-size="10">X-Beta: true</text>
+  <line x1="666" y1="82" x2="621" y2="118" stroke="var(--text-secondary)" stroke-width="1.8"/>
+  <line x1="702" y1="82" x2="745" y2="118" stroke="#8b5cf6" stroke-width="2"/>
+  <text x="684" y="187" text-anchor="middle" fill="var(--text-secondary)" font-size="10">A/B tests · Tenant isolation</text>
+</svg>
+
+<h2 id="rate-limiting-load-shedding"><span class="level-tag level-3">Level 3 – Advanced</span> Gateway Rate Limiting, Load Shedding &amp; Overload Protection</h2>
+
+<div class="deep-dive-only">
+  <p>Even with auto-scaling, new pods take 30–120 seconds to boot, warm caches, and open DB pools. During a flash sale or bot attack, traffic must be shaped <em>at the edge</em> before queues explode and latency snowballs:</p>
+  <ul>
+    <li><strong>Gateway Rate Limiting (HTTP <code>429 Too Many Requests</code>):</strong> Enforces per-client, per-tenant, or per-IP quotas (Token Bucket for bursty UX, Sliding Window Counter for accurate rolling limits) backed by Redis or Envoy local counters. Always return <code>Retry-After</code> headers so well-behaved clients back off.</li>
+    <li><strong>Load Shedding (HTTP <code>503 Service Unavailable</code>):</strong> Protects the <em>server's</em> global health even when individual callers are within quota. Classify traffic into priority tiers (e.g., <strong>Tier 0</strong>: checkout/auth, <strong>Tier 1</strong>: catalog search, <strong>Tier 2</strong>: analytics/recommendations). Under CPU &gt; 80% or queue depth saturation, immediately shed Tier 2 requests with <code>503</code> so Tier 0 stays fast and profitable.</li>
+    <li><strong>Adaptive Concurrency Limits (Overload Protection):</strong> Hardcoded static thread limits become outdated when downstream latency spikes. Inspired by TCP congestion control (e.g., Netflix <em>Concurrency Limits</em>), measure baseline RTT (<code>minRTT</code>) and current RTT/queue wait. When queue latency grows, dynamically shrink the allowed in-flight concurrency window before the pod hits OOM or GC death spirals.</li>
+  </ul>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — PriorityLoadSheddingFilter.java (Servlet Edge Protection)</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>import jakarta.servlet.FilterChain;
+import jakarta.servlet.ServletException;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import java.io.IOException;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.springframework.stereotype.Component;
+import org.springframework.web.filter.OncePerRequestFilter;
+
+@Component
+public class PriorityLoadSheddingFilter extends OncePerRequestFilter {
+    private static final int SOFT_LIMIT = 160; // shed low-priority traffic
+    private static final int HARD_LIMIT = 200; // shed even normal traffic to save JVM
+    private final AtomicInteger inFlight = new AtomicInteger(0);
+
+    @Override
+    protected void doFilterInternal(HttpServletRequest req, HttpServletResponse res, FilterChain chain)
+            throws ServletException, IOException {
+        int current = inFlight.incrementAndGet();
+        try {
+            String path = req.getRequestURI();
+            boolean isCritical = path.startsWith("/api/v1/checkout") || path.startsWith("/api/v1/auth");
+            boolean isOptional = path.startsWith("/api/v1/recommendations") || path.startsWith("/api/v1/analytics");
+
+            if (current &gt; HARD_LIMIT &amp;&amp; !isCritical) {
+                reject(res, "Server overloaded; retry shortly");
+                return;
+            }
+            if (current &gt; SOFT_LIMIT &amp;&amp; isOptional) {
+                reject(res, "Optional traffic shed to protect core latency");
+                return;
+            }
+            chain.doFilter(req, res);
+        } finally {
+            inFlight.decrementAndGet();
+        }
+    }
+
+    private void reject(HttpServletResponse res, String message) throws IOException {
+        res.setStatus(HttpServletResponse.SC_SERVICE_UNAVAILABLE);
+        res.setHeader("Retry-After", "2");
+        res.setContentType("application/json");
+        res.getWriter().write("{\"error\":\"" + message + "\"}");
+    }
+}</code></pre>
+</div>
+
+<h2 id="interview-qas">Top Interview Questions &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why use L4 in front of L7 load balancers instead of putting L7 directly on the public edge?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>An L4 balancer handles packet forwarding at kernel/hardware speed with minimal CPU per connection and exposes a stable static IP (great for BGP Anycast and firewall allowlists). Behind it, you can horizontally scale a fleet of stateless L7 Envoy/Nginx proxies that handle expensive TLS termination, HTTP parsing, JWT verification, and canary routing without becoming a single choke point.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. When does Least Connections dramatically beat Round Robin?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Whenever request durations are heterogeneous (e.g., 5 ms lookups mixed with 3 s PDF exports or WebSockets) or when one backend degrades subtly (e.g., long GC pauses or noisy neighbor CPU throttling). Round Robin blindly keeps piling equal requests onto the slow pod, worsening tail latency; Least Connections naturally shifts new work toward faster, freer pods.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do virtual nodes fix hot-spotting in Consistent Hashing?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>With only 1 position per physical server on the hash ring, random hash gaps easily assign 40% of keys to one unlucky server and 5% to another. By hashing 100–200 <em>virtual nodes</em> per physical server around the ring, ownership slices interleave evenly—cutting standard deviation of load dramatically and spreading a failed node's traffic smoothly across <em>all</em> survivors instead of slamming only its single clockwise neighbor.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What is the difference between Rate Limiting (429) and Load Shedding (503)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Rate limiting (<code>429</code>)</strong> is <em>client-centric</em>: it enforces a fairness quota on an individual user, API key, or tenant even if the cluster has plenty of spare capacity. <strong>Load shedding (<code>503</code>)</strong> is <em>server-centric</em>: when the backend approaches saturation, it intentionally drops lower-priority requests—even from well-behaved clients—so critical requests keep meeting their latency SLOs.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. Blue-Green vs Canary: which deployment strategy should you pick for a risky schema-backed release?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Pair an <strong>expand-and-contract</strong> backward-compatible database migration with a <strong>Canary</strong> release (e.g., 1% → 5% → 25% → 100%) monitored by automated error-rate and p99 latency gates. Blue-Green flips 100% of users instantaneously, exposing everyone to a hidden bug at once and requiring 2× full cluster capacity—though it remains useful when you want instant switchover on stateless frontends.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-load-balancing-traffic">
+  <script type="application/json">
+    {
+      "title": "Load Balancing & Traffic Management Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which load balancer layer is required to route /api/orders to Pool A and requests with header X-Beta: true to Pool B?",
+          "options": ["Layer 2 (MAC switching)", "Layer 3 (IP routing)", "Layer 4 (TCP/UDP)", "Layer 7 (HTTP/Application)"],
+          "answer": 3,
+          "explanation": "Inspecting URL paths and HTTP headers requires terminating/parsing the application protocol at Layer 7."
+        },
+        {
+          "type": "Scenario",
+          "question": "A stateful in-memory game server fleet scales from 4 to 5 nodes. Under modulo IP Hash, roughly what fraction of players remap? Under Consistent Hashing?",
+          "options": ["Both remap ~20%", "IP Hash remaps ~80%; Consistent Hashing remaps ~20% (1/N)", "IP Hash remaps ~20%; Consistent Hashing remaps ~80%", "Neither remaps any players"],
+          "answer": 1,
+          "explanation": "Changing the modulus from 4 to 5 reshuffles nearly all keys (~80%), whereas Consistent Hashing moves only about K/N (~20%) of keys to the new node."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which health check immediately reacts to live user traffic returning 5 consecutive HTTP 503 errors between scheduled polling intervals?",
+          "options": ["Startup probe", "Passive health check (outlier detection)", "DNS TTL check", "BGP Anycast"],
+          "answer": 1,
+          "explanation": "Passive health checks observe real request outcomes and eject failing backends immediately without waiting for the next active ping."
+        },
+        {
+          "type": "Scenario",
+          "question": "During a flash sale, checkout p99 spikes from 120ms to 9s because non-critical recommendation calls are saturating servlet threads. What is the best immediate protection?",
+          "options": ["Switch from L7 to IP Hash", "Enable sticky sessions", "Add priority-based load shedding returning 503 for optional endpoints under high concurrency", "Increase DB connection timeout to 60s"],
+          "answer": 2,
+          "explanation": "Shedding low-priority traffic early preserves thread pool and database capacity so critical checkout requests stay fast."
+        },
+        {
+          "type": "MCQ",
+          "question": "Why does BGP Anycast achieve faster global failover than GeoDNS?",
+          "options": ["DNS has no caching", "Anycast routes all users to the nearest healthy PoP announcing the same IP without waiting for client DNS TTL expiration", "Anycast only works at Layer 7", "GeoDNS requires sticky cookies"],
+          "answer": 1,
+          "explanation": "With Anycast, withdrawing a BGP route redirects traffic across internet routers in seconds rather than waiting for cached DNS records to expire."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/scalability/application-scalability" class="btn btn-outline">← Previous: Module 2 — Application-Level Scalability</a>
+  <a href="#/chapter/microservices/microservices-fundamentals" class="btn btn-primary">Next: Module 4 — Microservices Fundamentals &amp; DDD →</a>
+</div>

@@ -1,0 +1,437 @@
+<!-- Phase 7 Distributed Systems — Module 8: Time, Ordering & Logical Clocks -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Time, Ordering &amp; Logical Clocks — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Time Is Hard:</strong> Distributed nodes lack a shared global clock. Quartz oscillators drift with temperature, NTP sync is only accurate to milliseconds (and can jump <em>backward</em>), and network latency is asymmetric.</li>
+      <li><strong>Clock Skew vs. Drift:</strong> <em>Skew</em> is the instantaneous difference between two clocks. <em>Drift</em> is the rate at which a clock deviates from true time (ppm).</li>
+      <li><strong>Never Order by Wall Clock:</strong> <code>System.currentTimeMillis()</code> can move backward during NTP slew/step adjustments, silently breaking Last-Write-Wins (LWW). Use <code>System.nanoTime()</code> (monotonic) only for <em>local</em> durations.</li>
+      <li><strong>Happened-Before (<code>a → b</code>):</strong> Either same process order, send → receive message, or transitive closure. If neither <code>a → b</code> nor <code>b → a</code>, events are <strong>concurrent (<code>a || b</code>)</strong>.</li>
+      <li><strong>Lamport Clocks:</strong> Single integer counter (<code>c = max(c, msg) + 1</code>). Guarantee <code>a → b ⇒ L(a) &lt; L(b)</code>, but <em>cannot</em> detect concurrency from timestamps alone.</li>
+      <li><strong>Vector Clocks:</strong> Array of N counters. Capture causal history <em>bidirectionally</em>: <code>a → b ⇔ V(a) &lt; V(b)</code>. Detect true conflicts (incomparable vectors) at the cost of <code>O(N)</code> metadata.</li>
+      <li><strong>Stream &amp; DB Time:</strong> Kafka/Flink separate <em>event time</em> vs. <em>processing time</em> with <strong>watermarks</strong>. CockroachDB uses <strong>HLC</strong>; Google Spanner uses GPS + atomic clocks (<strong>TrueTime</strong>) exposing uncertainty intervals <code>[earliest, latest]</code>.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of this module, you will be able to:</p>
+  <ul>
+    <li>Explain why physical quartz clocks drift, how <strong>NTP</strong> synchronizes them, and why <strong>clock skew</strong> makes wall-clock event ordering unsafe.</li>
+    <li>Define the <strong>Happened-Before (<code>a → b</code>)</strong> causal relation and distinguish <strong>partial ordering</strong> from <strong>total ordering</strong>.</li>
+    <li>Implement <strong>Lamport Timestamps</strong> and <strong>Vector Clocks</strong> in Java 17 and know exactly what each can (and cannot) prove about causality and concurrency.</li>
+    <li>Design streaming pipelines that handle <strong>out-of-order events</strong> by separating <strong>event time</strong> from <strong>processing time</strong> using watermarks.</li>
+    <li>Compare how real-world systems — <strong>Amazon Dynamo</strong>, <strong>Google Spanner (TrueTime)</strong>, <strong>CockroachDB (HLC)</strong>, and <strong>Apache Kafka</strong> — solve ordering and conflict resolution at scale.</li>
+  </ul>
+</div>
+
+<h2 id="why-time-is-hard"><span class="level-tag level-1">Level 1 – Beginner</span> 1. Why Time Is Hard · 2. Synchronization · 3. Physical Clocks</h2>
+
+<div class="deep-dive-only">
+  <p>On a single server, time feels simple: Event A happened before Event B if A's CPU instruction executed earlier. In a distributed system spanning dozens of racks or continents, <strong>there is no single universal "now"</strong>. Because signals cannot travel faster than light and network delays fluctuate unpredictably, two machines cannot instantaneously inspect each other's clocks.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Postcards From Two Cities</div>
+    <p>Imagine two friends mailing handwritten postcards across the globe, each writing the time from their own wristwatch. One watch runs 3 minutes fast; the other runs 2 minutes slow. If Alice sends a card at 12:02 and Bob replies after reading it, Bob's watch might say 12:00! Judging causality by wristwatch timestamps makes the reply look <em>older</em> than the question. Numbering each conversation turn sequentially (<strong>logical clocks</strong>) guarantees the reply always carries a higher number than the message that caused it.</p>
+  </div>
+
+  <h3>Physical Clocks &amp; Quartz Oscillators</h3>
+  <p>Every server motherboard keeps time-of-day using a <strong>quartz crystal oscillator</strong> that vibrates at a target frequency (typically 32,768 Hz). A circuit counts vibrations and ticks the OS clock. However, quartz crystals are imperfect physical objects: temperature shifts, manufacturing tolerances, battery voltage, and aging make one server's crystal run slightly faster than another's. Over a single day, an unsynchronized server clock can easily diverge by several seconds.</p>
+</div>
+
+<h2 id="ntp-drift-skew"><span class="level-tag level-2">Level 2 – Technical</span> 4. NTP · 5. Clock Drift · 6. Clock Skew · 7. Why Wall Clocks Cannot Guarantee Ordering</h2>
+
+<h3>Clock Drift vs. Clock Skew</h3>
+<ul>
+  <li><strong>Clock Drift:</strong> The <em>rate</em> at which a clock gains or loses time relative to a reference UTC clock, usually measured in parts per million (ppm). A drift of 20 ppm means roughly 1.7 seconds of error per day.</li>
+  <li><strong>Clock Skew:</strong> The <em>instantaneous difference</em> between the readings of two clocks at the exact same physical moment (e.g., Node A reads <code>10:00:00.120</code> while Node B reads <code>10:00:00.285</code> — a skew of 165 ms).</li>
+</ul>
+
+<h3>Network Time Protocol (NTP)</h3>
+<p>Servers synchronize their physical clocks using <strong>NTP (Network Time Protocol)</strong>, which organizes time sources into hierarchical <strong>strata</strong> (Stratum 0 = atomic/GPS clocks; Stratum 1 = servers directly attached to Stratum 0; Stratum 2+ = peers syncing over the network). NTP estimates round-trip delay and adjusts the local clock. Crucially, if a server's clock is running fast, NTP may either <strong>slew</strong> it (gradually slow it down) or <strong>step</strong> it (jump the clock <em>backward</em> instantaneously). Over the public internet, NTP accuracy ranges from tens of milliseconds down to a few milliseconds inside a well-tuned datacenter — still far wider than a sub-millisecond database write!</p>
+
+<h3>Why Wall Clocks Fail for Ordering</h3>
+<p>Because wall-clock timestamps (<code>System.currentTimeMillis()</code> / UTC) are <strong>non-monotonic</strong> and subject to skew, using them for <strong>Last-Write-Wins (LWW)</strong> conflict resolution can silently drop acknowledged updates:</p>
+<ol>
+  <li>Client 1 writes <code>x = "A"</code> on Node 1 (whose clock is 50 ms <em>fast</em>), stamped <code>t = 100.050</code>.</li>
+  <li>Client 2 reads <code>"A"</code>, then writes <code>x = "B"</code> on Node 2 (whose clock is accurate), stamped <code>t = 100.015</code>.</li>
+  <li>When replicas reconcile using LWW, <code>100.050 &gt; 100.015</code> — so the newer write <code>"B"</code> is <strong>silently discarded</strong>!</li>
+</ol>
+<p>In Java, always use <strong>monotonic clocks</strong> (<code>System.nanoTime()</code>) for measuring elapsed durations inside a single JVM, and never assume wall clocks can establish causal order across machines.</p>
+
+<h2 id="happened-before-logical-clocks"><span class="level-tag level-3">Level 3 – Deep Dive</span> 8. Logical Clocks · 9. Lamport Timestamps · 10. Vector Clocks · 11. Happened-Before (<code>a → b</code>)</h2>
+
+<p>In 1978, <strong>Leslie Lamport</strong> realized that distributed systems rarely need exact physical time — they need to know <strong>which events could have causally influenced other events</strong>. He formalized this as the <strong>Happened-Before relation</strong>, written <code>a → b</code>:</p>
+<ol>
+  <li><strong>Program Order:</strong> If <code>a</code> and <code>b</code> occur on the same process and <code>a</code> executes before <code>b</code>, then <code>a → b</code>.</li>
+  <li><strong>Message Order:</strong> If <code>a</code> is the sending of a message and <code>b</code> is the receipt of that same message, then <code>a → b</code>.</li>
+  <li><strong>Transitivity:</strong> If <code>a → b</code> and <code>b → c</code>, then <code>a → c</code>.</li>
+</ol>
+<p>If neither <code>a → b</code> nor <code>b → a</code>, the two events are <strong>concurrent</strong>, written <code>a || b</code> — meaning neither could possibly have known about the other.</p>
+
+<h3>Lamport Timestamps</h3>
+<p>Each process maintains a single integer counter <code>L</code> initialized to 0:</p>
+<ul>
+  <li>Before each local event, increment: <code>L = L + 1</code>.</li>
+  <li>When sending a message, attach the current value <code>t = L</code>.</li>
+  <li>When receiving a message carrying timestamp <code>t</code>, update: <code>L = max(L, t) + 1</code>.</li>
+</ul>
+<p><strong>Crucial Property (One-Way Implication):</strong> If <code>a → b</code>, then <code>L(a) &lt; L(b)</code>. However, the converse is <strong>FALSE</strong>: seeing <code>L(a) = 2</code> and <code>L(b) = 5</code> does <em>not</em> prove <code>a → b</code>; they might be concurrent events on isolated nodes! Lamport clocks can also be promoted to a deterministic <strong>total order</strong> by breaking ties with node IDs: <code>(L, nodeId)</code>.</p>
+
+<h3>Vector Clocks</h3>
+<p>To detect <strong>true concurrency</strong> without guessing, each of the <code>N</code> nodes maintains an array (vector) of <code>N</code> logical counters <code>V[0..N-1]</code>:</p>
+<ul>
+  <li>On a local event at node <code>i</code>: <code>V[i] = V[i] + 1</code>.</li>
+  <li>On send: increment <code>V[i]</code> and attach the full vector <code>V</code> to the message.</li>
+  <li>On receive of vector <code>M</code> at node <code>i</code>: for every index <code>k</code>, set <code>V[k] = max(V[k], M[k])</code>, then increment <code>V[i] = V[i] + 1</code>.</li>
+</ul>
+<p><strong>Bidirectional Guarantee:</strong> <code>a → b ⇔ V(a) &lt; V(b)</code> (every element of <code>V(a)</code> is <code>≤</code> the corresponding element of <code>V(b)</code>, and at least one is strictly <code>&lt;</code>). If some entries are larger and others are smaller — e.g., <code>[2, 1, 0]</code> vs. <code>[1, 2, 0]</code> — the events are <strong>provably concurrent (conflict!)</strong>. The tradeoff is metadata size: <code>O(N)</code> per message, which grows costly if <code>N</code> is thousands of ephemeral clients.</p>
+
+<svg viewBox="0 0 820 290" width="100%" style="max-width:820px; display:block; margin:20px auto; border-radius:12px; background:var(--bg-surface-2); border:1px solid var(--border-strong);" role="img" aria-label="Space-Time Diagram of Happened-Before and Vector Clocks">
+  <defs>
+    <marker id="ds-clk-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+    </marker>
+    <marker id="ds-clk-arrow-p" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-purple)"/>
+    </marker>
+  </defs>
+  <text x="410" y="28" text-anchor="middle" fill="var(--text-primary)" font-size="14" font-weight="700">Space-Time Diagram: Lamport &amp; Vector Clocks (a → b vs. a || c)</text>
+
+  <!-- Process timelines -->
+  <text x="58" y="88" text-anchor="end" fill="var(--accent-cyan)" font-size="12" font-weight="700">Node A</text>
+  <line x1="75" y1="84" x2="770" y2="84" stroke="var(--border-strong)" stroke-width="2"/>
+
+  <text x="58" y="168" text-anchor="end" fill="var(--accent-emerald)" font-size="12" font-weight="700">Node B</text>
+  <line x1="75" y1="164" x2="770" y2="164" stroke="var(--border-strong)" stroke-width="2"/>
+
+  <text x="58" y="248" text-anchor="end" fill="var(--accent-amber)" font-size="12" font-weight="700">Node C</text>
+  <line x1="75" y1="244" x2="770" y2="244" stroke="var(--border-strong)" stroke-width="2"/>
+
+  <!-- Node A events -->
+  <circle cx="150" cy="84" r="9" fill="var(--accent-cyan)"/>
+  <text x="150" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">e1: L=1 [1,0,0]</text>
+
+  <circle cx="430" cy="84" r="9" fill="var(--accent-cyan)"/>
+  <text x="430" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">e4: L=2 [2,0,0]</text>
+
+  <circle cx="670" cy="84" r="9" fill="var(--accent-cyan)"/>
+  <text x="670" y="64" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">e6: L=4 [3,2,0]</text>
+
+  <!-- Node B events -->
+  <circle cx="290" cy="164" r="9" fill="var(--accent-emerald)"/>
+  <text x="290" y="144" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">e2: L=2 [1,1,0]</text>
+
+  <circle cx="520" cy="164" r="9" fill="var(--accent-emerald)"/>
+  <text x="520" y="190" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">e5: L=3 [1,2,0]</text>
+
+  <!-- Node C events -->
+  <circle cx="290" cy="244" r="9" fill="var(--accent-amber)"/>
+  <text x="290" y="270" text-anchor="middle" fill="var(--text-primary)" font-size="10.5" font-weight="700">e3: L=1 [0,0,1]</text>
+
+  <!-- Messages -->
+  <line x1="158" y1="89" x2="282" y2="158" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#ds-clk-arrow)"/>
+  <line x1="528" y1="158" x2="662" y2="89" stroke="var(--accent-purple)" stroke-width="1.8" marker-end="url(#ds-clk-arrow-p)"/>
+
+  <!-- Concurrency annotation -->
+  <rect x="445" y="218" width="318" height="44" rx="7" fill="rgba(244,63,94,0.12)" stroke="var(--accent-rose)"/>
+  <text x="604" y="236" text-anchor="middle" fill="var(--accent-rose)" font-size="10.5" font-weight="700">e4 [2,0,0] || e5 [1,2,0] → Concurrent Conflict!</text>
+  <text x="604" y="252" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">Neither vector dominates • e1 → e2 → e5 → e6</text>
+</svg>
+
+<h2 id="ordering-event-processing-time"><span class="level-tag level-3">Level 3 – Deep Dive</span> 12. Event Ordering · 13. Total vs. Partial Ordering · 14. Event Time vs. Processing Time · 15. Out-of-Order Events</h2>
+
+<h3>Partial Order vs. Total Order</h3>
+<ul>
+  <li><strong>Partial Ordering (Causal Order):</strong> Guarantees that if <code>a → b</code>, every replica observes <code>a</code> before <code>b</code>. Concurrent events <code>a || b</code> may be applied in different orders on different replicas (good for collaborative editing, chat threads, and CRDTs).</li>
+  <li><strong>Total Ordering:</strong> Guarantees <em>every single node</em> sees <em>all</em> events in the exact same sequence — including concurrent ones. Achieved via consensus (Raft/Paxos), a single leader/sequencer, or deterministic tie-breaking like <code>(Lamport, nodeId)</code>.</li>
+</ul>
+
+<h3>Event Time vs. Processing Time &amp; Watermarks</h3>
+<p>In streaming pipelines (Apache Flink, Kafka Streams, Spark Structured Streaming), every record has two crucial timestamps:</p>
+<ul>
+  <li><strong>Event Time:</strong> When the event actually occurred at the producer (e.g., mobile user tapped "Pay" while inside a subway tunnel at <code>10:00:05</code>).</li>
+  <li><strong>Processing Time:</strong> When the stream processor received the event (e.g., <code>10:02:18</code> once the phone regained LTE signal).</li>
+</ul>
+<p>Because networks delay, batch, and retry packets, <strong>out-of-order events</strong> are the norm, not an edge case. Stream engines handle them with <strong>watermarks</strong>: a monotonically advancing heuristic timestamp <code>W(t)</code> asserting <em>"we believe all events with event time &lt; t have now arrived"</em>. Windows close when the watermark passes the window end; late events arriving afterward are either updated via allowed lateness or routed to a dead-letter/side output.</p>
+
+<h2 id="interactive-clocks-sim"><span class="level-tag level-4">Interactive Lab</span> Live Lamport &amp; Vector Clocks Simulator</h2>
+<p>Step through local events and cross-node messages across multiple processes. Watch how Lamport counters advance monotonically while Vector Clocks pinpoint exact causal chains and concurrent conflicts.</p>
+<div data-widget="ds-clocks-sim"></div>
+
+<h2 id="java-clocks-impl"><span class="level-tag level-5">Level 5 – Code</span> Java 17 Implementation: <code>LamportClock</code> &amp; <code>VectorClock</code></h2>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 — LamportClock.java</span>
+    <span class="lang">java</span>
+  </div>
+  <pre><code>package com.academy.ds.clocks;
+
+import java.util.concurrent.atomic.AtomicLong;
+
+public final class LamportClock {
+
+    private final String nodeId;
+    private final AtomicLong counter = new AtomicLong(0);
+
+    public LamportClock(String nodeId) {
+        this.nodeId = nodeId;
+    }
+
+    /** Record a local event or prepare a send timestamp. */
+    public long tick() {
+        return counter.incrementAndGet();
+    }
+
+    /** Advance clock on message receive: L = max(L, received) + 1. */
+    public long onReceive(long receivedTimestamp) {
+        return counter.updateAndGet(current -&gt; Math.max(current, receivedTimestamp) + 1);
+    }
+
+    public long current() {
+        return counter.get();
+    }
+
+    /** Deterministic total-order tie-breaker: (lamport, nodeId). */
+    public record TotalOrderKey(long lamport, String nodeId)
+            implements Comparable&lt;TotalOrderKey&gt; {
+        @Override
+        public int compareTo(TotalOrderKey other) {
+            int cmp = Long.compare(this.lamport, other.lamport);
+            return cmp != 0 ? cmp : this.nodeId.compareTo(other.nodeId);
+        }
+    }
+
+    public TotalOrderKey nextTotalOrderKey() {
+        return new TotalOrderKey(tick(), nodeId);
+    }
+}</code></pre>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 — VectorClock.java</span>
+    <span class="lang">java</span>
+  </div>
+  <pre><code>package com.academy.ds.clocks;
+
+import java.util.Arrays;
+
+public final class VectorClock {
+
+    public enum Order { BEFORE, AFTER, EQUAL, CONCURRENT }
+
+    private final int nodeIndex;
+    private final long[] vector;
+
+    public VectorClock(int nodeIndex, int clusterSize) {
+        this.nodeIndex = nodeIndex;
+        this.vector = new long[clusterSize];
+    }
+
+    private VectorClock(int nodeIndex, long[] copy) {
+        this.nodeIndex = nodeIndex;
+        this.vector = copy;
+    }
+
+    /** Increment local component on internal event or send. */
+    public synchronized long[] tick() {
+        vector[nodeIndex]++;
+        return Arrays.copyOf(vector, vector.length);
+    }
+
+    /** Element-wise max merge on receive, then increment local component. */
+    public synchronized long[] onReceive(long[] incoming) {
+        for (int i = 0; i &lt; vector.length; i++) {
+            vector[i] = Math.max(vector[i], incoming[i]);
+        }
+        vector[nodeIndex]++;
+        return Arrays.copyOf(vector, vector.length);
+    }
+
+    public synchronized VectorClock snapshot() {
+        return new VectorClock(nodeIndex, Arrays.copyOf(vector, vector.length));
+    }
+
+    /** Bidirectional causal comparison: BEFORE, AFTER, EQUAL, or CONCURRENT. */
+    public static Order compare(long[] a, long[] b) {
+        boolean aLessOrEq = true;
+        boolean bLessOrEq = true;
+        boolean strictlyLess = false;
+        boolean strictlyGreater = false;
+
+        for (int i = 0; i &lt; a.length; i++) {
+            if (a[i] &lt; b[i]) {
+                bLessOrEq = false;
+                strictlyLess = true;
+            } else if (a[i] &gt; b[i]) {
+                aLessOrEq = false;
+                strictlyGreater = true;
+            }
+        }
+        if (aLessOrEq &amp;&amp; bLessOrEq) return Order.EQUAL;
+        if (aLessOrEq &amp;&amp; strictlyLess) return Order.BEFORE;
+        if (bLessOrEq &amp;&amp; strictlyGreater) return Order.AFTER;
+        return Order.CONCURRENT;
+    }
+}</code></pre>
+</div>
+
+<h2 id="hlc-truetime-real-world"><span class="level-tag level-4">Level 4 – Architecture</span> 16. Conflict Resolution, HLC &amp; TrueTime · 17. Real-World Applications</h2>
+
+<p>When two clients write to an AP system simultaneously during a partition, vector clocks (or version vectors) tell the server <em>"these two writes are concurrent siblings — do not silently discard either."</em> Resolution happens either at read time (e.g., merging two shopping-cart item sets) or automatically using conflict-free replicated data types (<strong>CRDTs</strong>).</p>
+
+<p>To get causal ordering <em>without</em> <code>O(N)</code> vector arrays, modern distributed SQL databases turn to two landmark techniques:</p>
+<ul>
+  <li><strong>Hybrid Logical Clocks (HLC):</strong> Combines physical UTC time <code>pt</code> with a tiny logical counter <code>lc</code> as a tuple <code>(pt, lc)</code>. It stays close to wall-clock time for human-friendly queries while guaranteeing monotonicity and causal order even under clock skew.</li>
+  <li><strong>Google TrueTime:</strong> Equips every Spanner datacenter with dual GPS receivers and atomic clocks, returning a <em>time interval</em> <code>[earliest, latest]</code> with typical uncertainty <code>ε ≈ 1–7 ms</code>. To ensure strict external consistency (linearizability), Spanner waits out the uncertainty window (<em>commit-wait</em>) before acknowledging a write, guaranteeing that any later transaction observes a strictly higher timestamp.</li>
+</ul>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>System</th>
+        <th>Clock / Ordering Mechanism</th>
+        <th>Ordering Guarantee</th>
+        <th>Key Engineering Tradeoff</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Amazon Dynamo / Riak</strong></td>
+        <td>Vector Clocks (Version Vectors) / Dotted Version Vectors</td>
+        <td>Causal history + concurrent sibling detection</td>
+        <td>App must resolve siblings; metadata must be pruned</td>
+      </tr>
+      <tr>
+        <td><strong>Google Spanner</strong></td>
+        <td>TrueTime (GPS + Atomic Clocks)</td>
+        <td>External consistency (strict serializability)</td>
+        <td>Custom datacenter hardware + ~1–7 ms commit-wait latency</td>
+      </tr>
+      <tr>
+        <td><strong>CockroachDB</strong></td>
+        <td>Hybrid Logical Clocks (HLC) + NTP</td>
+        <td>Serializable isolation without atomic clocks</td>
+        <td>Commodity hardware; may retry read on excessive clock offset</td>
+      </tr>
+      <tr>
+        <td><strong>Apache Kafka</strong></td>
+        <td>Per-partition monotonic offsets + event/log timestamps</td>
+        <td>Total order <em>within</em> each partition only</td>
+        <td>No global cross-partition order without a single partition</td>
+      </tr>
+      <tr>
+        <td><strong>Apache Cassandra</strong></td>
+        <td>Wall-clock microsecond timestamp (LWW)</td>
+        <td>Last-Write-Wins per column</td>
+        <td>Fast &amp; simple; vulnerable to NTP skew silently dropping writes</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-qa">Interview Q&amp;A (Deep Scenarios)</h2>
+
+<div class="accordion accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why can two events satisfy <code>L(a) &lt; L(b)</code> in Lamport timestamps yet still be concurrent?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>A single integer counter collapses the whole system's causal history into one number. If Node A runs 5 isolated local events (<code>L = 5</code>) and Node B runs 1 isolated event (<code>L = 1</code>), then <code>L(b) &lt; L(a)</code> even though neither node ever communicated. Lamport timestamps satisfy <code>a → b ⇒ L(a) &lt; L(b)</code>, but not the reverse. Use <strong>Vector Clocks</strong> when you need exact concurrency detection.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do Vector Clocks detect a write conflict between two shopping-cart updates?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Compare the two vectors element by element. Suppose Replica 1 has <code>[2, 1, 0]</code> and Replica 2 has <code>[1, 2, 0]</code>. Because index 0 is larger in Replica 1 while index 1 is larger in Replica 2, neither vector dominates the other. They are provably <strong>concurrent</strong>, so the store preserves both versions as siblings and merges them (e.g., set union of cart items) instead of dropping one.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How does Google Spanner's TrueTime guarantee linearizability despite physical clock uncertainty?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>TrueTime reports an explicit uncertainty bound <code>[earliest, latest]</code> rather than a point timestamp. Spanner assigns a transaction commit timestamp <code>s = latest</code> and waits (<em>commit-wait</em>) until real time is guaranteed to have passed <code>s</code> (i.e., <code>TT.now().earliest &gt; s</code>) before releasing locks or returning success. This makes the uncertainty explicit and enforces real-time causal ordering globally.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. In stream processing, what is the difference between event time and processing time, and why do we need watermarks?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>Event time</strong> is when the action actually happened at the source; <strong>processing time</strong> is when the stream engine received it. Mobile buffering, retries, and network delays cause events to arrive out of order. A <strong>watermark</strong> tracks progress in event time so windowed aggregations know when it is safe to emit results while balancing completeness against latency.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. Why does Cassandra's Last-Write-Wins (LWW) risk silent data loss even with NTP enabled?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>NTP only bounds clock skew to milliseconds (or worse during VM pauses and leap seconds). Two causally ordered writes occurring 2 ms apart on servers whose clocks differ by 15 ms can receive inverted timestamps, causing LWW to treat the newer write as older and silently discard it. Systems needing strong protection switch to HLC, vector clocks, or consensus-ordered logs.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-time-ordering-clocks">
+  <script type="application/json">
+    {
+      "title": "Time, Ordering & Logical Clocks Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Which clock should you use in Java 17 to safely measure the elapsed latency of a single HTTP call on one server?",
+          "options": ["System.currentTimeMillis()", "System.nanoTime()", "NTP stratum 2 wall clock", "VectorClock"],
+          "answer": 1,
+          "explanation": "System.nanoTime() uses a monotonic clock source that is immune to NTP backward jumps, making it the right choice for local elapsed-duration measurements."
+        },
+        {
+          "type": "MCQ",
+          "question": "Given two Vector Clocks A = [3, 1, 0] and B = [2, 2, 0], what is their causal relationship?",
+          "options": ["A happened-before B (A -> B)", "B happened-before A (B -> A)", "They are equal", "They are concurrent (A || B)"],
+          "answer": 3,
+          "explanation": "A[0] > B[0] (3 > 2) while A[1] < B[1] (1 < 2), so neither vector is element-wise <= the other. They are provably concurrent."
+        },
+        {
+          "type": "MCQ",
+          "question": "What does Lamport's algorithm guarantee for two events a and b?",
+          "options": ["a -> b if and only if L(a) < L(b)", "If a -> b, then L(a) < L(b), but L(a) < L(b) does not prove a -> b", "Physical UTC accuracy within 1 ms", "Automatic conflict resolution for concurrent writes"],
+          "answer": 1,
+          "explanation": "Lamport timestamps provide a one-way implication: causal order guarantees strictly increasing counters, but counters alone cannot distinguish causal order from concurrency."
+        },
+        {
+          "type": "Scenario",
+          "question": "A mobile banking app queues a transaction while offline for 3 minutes and uploads it when connectivity returns. Which concept lets Flink place the transaction in the correct 1-minute tumbling window?",
+          "options": ["Clock skew", "Event time with watermarks", "Bully election", "Singleflight mutex"],
+          "answer": 1,
+          "explanation": "Event time reflects when the transaction actually occurred, and watermarks inform the windowing engine how long to wait for delayed out-of-order records."
+        },
+        {
+          "type": "MCQ",
+          "question": "How does CockroachDB avoid relying on atomic clocks and GPS receivers like Google Spanner?",
+          "options": ["By disabling timestamps completely", "By using Hybrid Logical Clocks (HLC) combining physical time with a logical counter", "By using a single global coordinator node", "By dropping concurrent writes randomly"],
+          "answer": 1,
+          "explanation": "Hybrid Logical Clocks (HLC) preserve causality and monotonicity across commodity servers with NTP while staying closely bounded to physical UTC time."
+        }
+      ]
+    }
+  </script>
+</div>

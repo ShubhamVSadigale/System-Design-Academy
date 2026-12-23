@@ -1,0 +1,527 @@
+<!-- Phase 7 Core Module 2: CAP, PACELC & Consistency Models (All 20 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M2: CAP, PACELC &amp; Consistency Models — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>CAP Theorem:</strong> During a <strong>Network Partition (P)</strong>, a distributed data store must choose between <strong>Consistency (C = linearizability)</strong> and <strong>Availability (A = every non-failing node responds)</strong>.</li>
+      <li><strong>CA Is a Myth:</strong> Networks partition in the real world. You cannot simply "drop P" in a multi-node distributed system—you can only choose CP or AP when a partition occurs.</li>
+      <li><strong>PACELC Extension:</strong> <strong>If P</strong> (partition), trade <strong>A vs. C</strong>; <strong>Else (E)</strong> (normal operation), trade <strong>Latency (L) vs. Consistency (C)</strong>.</li>
+      <li><strong>Real Examples:</strong> Banking ledgers &amp; inventory → <strong>CP / PC/EC</strong> (etcd, ZooKeeper, Spanner). Social feeds, DNS, carts → <strong>AP / PA/EL</strong> (Cassandra, DynamoDB default).</li>
+      <li><strong>Consistency Spectrum (Strong → Weak):</strong> Linearizability (strong) → Sequential → Causal → Session guarantees (Read-Your-Writes, Monotonic Reads) → Eventual → Weak.</li>
+      <li><strong>Interview Golden Rule:</strong> Always specify <em>which operation</em> needs which guarantee—a single e-commerce app uses CP for payment/stock deduction and AP for product views and reviews.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 2, you will be able to:</p>
+  <ul>
+    <li>Define <strong>CAP</strong> precisely—especially why <em>C</em> means <strong>linearizability</strong> (not ACID consistency) and why <em>CA</em> does not exist in distributed systems.</li>
+    <li>Classify real-world systems and product flows as <strong>CP vs. AP</strong> and analyze normal-case trade-offs using <strong>PACELC</strong>.</li>
+    <li>Distinguish <strong>strong (linearizable), sequential, causal, eventual, and weak consistency</strong> along with practical session guarantees (<strong>read-your-writes</strong> and <strong>monotonic reads</strong>).</li>
+    <li>Implement a <strong>Java 17 session-consistent read router</strong> that eliminates stale reads for users right after they write.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="interactive-cap-sim"><span class="level-tag level-1">Interactive Lab</span> Live CAP &amp; PACELC Partition Simulator</h2>
+<p>Trigger a network partition between replicas below, write new values, and read from both sides to experience the difference between <strong>CP</strong> (rejecting minority writes/reads to prevent divergence) and <strong>AP</strong> (accepting writes on both sides and serving stale data).</p>
+
+<div data-widget="ds-cap-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-5: CAP THEOREM CORE -->
+<!-- ====================================================================== -->
+<h2 id="cap-theorem-core"><span class="level-tag level-1">Topics 1–5</span> The CAP Theorem: Definitions &amp; Why Partitions Matter</h2>
+
+<h3>1. What Is the CAP Theorem?</h3>
+<p>Conjectured by Eric Brewer (2000) and formally proved by Seth Gilbert and Nancy Lynch (2002), the <strong>CAP theorem</strong> states that in a distributed read/write data store, it is mathematically impossible to simultaneously guarantee all three properties during an arbitrary network partition:</p>
+<ul>
+  <li><strong>C — Consistency</strong> (specifically <em>linearizability</em>)</li>
+  <li><strong>A — Availability</strong> (specifically <em>total availability of every non-failing node</em>)</li>
+  <li><strong>P — Partition Tolerance</strong> (continuing to operate despite dropped or delayed messages between nodes)</li>
+</ul>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🏦 Real-World Analogy — Two Bank Branches With a Cut Phone Line</div>
+  <p>Imagine two branches of the same bank share a customer's account balance (currently <strong>$100</strong>). Suddenly, a storm cuts the phone line between Branch A and Branch B (a <strong>network partition</strong>). A customer walks into Branch A and asks to withdraw $100. Branch A now faces the exact CAP dilemma:</p>
+  <ul>
+    <li><strong>Choose C (CP):</strong> Refuse the withdrawal until the phone line is repaired and both branches agree. Zero overdrafts (consistent), but the customer is turned away (unavailable).</li>
+    <li><strong>Choose A (AP):</strong> Let the customer withdraw $100 right away. Great customer experience (available), but if an accomplice simultaneously withdraws $100 at Branch B, the bank ends up at <strong>-$100</strong> (inconsistent until reconciled).</li>
+  </ul>
+</div>
+
+<h3>2. Consistency (Linearizability) in CAP</h3>
+<p>The single biggest source of interview confusion is that <strong>C in CAP is NOT the C in ACID</strong>. In ACID, consistency means application invariants (e.g., foreign keys hold, balances aren't negative). In CAP, <strong>C means Linearizability</strong> (strong consistency): every read sees the value of the most recent completed write, and all operations appear to execute atomically at a single point in time as if there were only one copy of the data.</p>
+
+<h3>3. Availability in CAP</h3>
+<p>CAP's definition of Availability is surprisingly strict: <em>every request received by a non-failing node must receive a non-error response</em>—without guaranteeing it contains the most recent write. Crucially, returning a <code>503 Service Unavailable</code> or timing out while waiting for an unreachable quorum counts as <strong>sacrificing Availability</strong>.</p>
+
+<h3>4. Partition Tolerance</h3>
+<p><strong>Partition tolerance</strong> means the system continues operating even when an arbitrary number of messages are lost or delayed by the network between nodes. Because real networks drop packets, experience switch reboots, and suffer fiber cuts, partitions are not a theoretical edge case—they are a physical certainty.</p>
+
+<h3>5. Why Partitions Matter (Even Inside One Datacenter)</h3>
+<p>Even if your entire cluster sits in one AWS Availability Zone, a partition still happens when: (a) a top-of-rack switch drops traffic, (b) a VM experiences noisy-neighbor CPU starvation, or (c) a JVM hits a 12-second stop-the-world garbage collection pause—making that node indistinguishable from a severed network link to its peers.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 6-10: CP, AP, CA MYTH, MISCONCEPTIONS, REAL APPS -->
+<!-- ====================================================================== -->
+<h2 id="cp-ap-and-real-apps"><span class="level-tag level-2">Topics 6–10</span> CP vs. AP, The CA Myth &amp; Real-World Applications</h2>
+
+<h3>6. CP Systems (Consistency + Partition Tolerance)</h3>
+<p>When a partition splits the cluster, a <strong>CP system</strong> prioritizes linearizable correctness over availability on the minority side. Only the partition containing a <em>majority quorum</em> (e.g., 2 of 3 or 3 of 5 nodes) accepts writes and strongly consistent reads; isolated minority nodes reject requests with errors or timeouts to avoid split-brain divergence. Examples: <strong>etcd, ZooKeeper, Apache HBase, MongoDB (with majority write/read concern), Google Spanner, CockroachDB</strong>.</p>
+
+<h3>7. AP Systems (Availability + Partition Tolerance)</h3>
+<p>When a partition occurs, an <strong>AP system</strong> lets both sides keep serving reads and accepting writes independently. Data temporarily diverges across partitions and is later reconciled using mechanisms like Last-Write-Wins (LWW), vector clocks, read repair, anti-entropy Merkle trees, or CRDTs. Examples: <strong>Amazon DynamoDB (default eventual reads), Apache Cassandra (with <code>ONE</code> consistency), DNS, CouchDB</strong>.</p>
+
+<h3>8. The CA Myth</h3>
+<p>Many outdated blog posts draw a three-circle Venn diagram claiming relational databases like PostgreSQL are "CA systems." In a multi-node distributed system, <strong>CA does not exist</strong>. You cannot opt out of network partitions—you do not control whether a backhoe cuts a fiber cable. A single-node PostgreSQL instance avoids partitions only because it is <em>not distributed</em> (a single node crashing loses availability anyway). The moment you replicate PostgreSQL across two nodes, a partition forces a choice: fail over with possible data loss (favoring A), or pause writes until quorum is restored (favoring C).</p>
+
+<h3>9. Common CAP Misconceptions</h3>
+<ul>
+  <li><strong>"CP systems are never available":</strong> False! CP systems are fully available whenever a quorum is reachable (99.9%+ of the time). They sacrifice availability <em>only on the isolated side during a partition</em>.</li>
+  <li><strong>"AP means no consistency ever":</strong> False! Most AP systems converge quickly (milliseconds to seconds) under normal operation and offer <em>tunable consistency</em> (e.g., Cassandra <code>LOCAL_QUORUM</code>).</li>
+  <li><strong>"A system is strictly CP or AP for all endpoints":</strong> False! You pick consistency per <em>use case or query</em>. A single e-commerce platform chooses CP for stock decrement and AP for product catalog views.</li>
+</ul>
+
+<h3>10. CAP in Real Applications</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Application / Flow</th>
+        <th>CAP Choice</th>
+        <th>Why This Choice Wins</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Banking Ledger / Transfers</strong></td>
+        <td><strong>CP</strong></td>
+        <td>Preventing double-spend and phantom balances outweighs briefly returning "try again later."</td>
+      </tr>
+      <tr>
+        <td><strong>Payment Charging</strong></td>
+        <td><strong>CP</strong></td>
+        <td>Duplicate or lost charges break financial trust and trigger legal/chargeback penalties.</td>
+      </tr>
+      <tr>
+        <td><strong>Flash-Sale Inventory</strong></td>
+        <td><strong>CP</strong></td>
+        <td>Overselling the last 10 concert tickets creates broken promises and manual refunds.</td>
+      </tr>
+      <tr>
+        <td><strong>Social Media Feed / Likes</strong></td>
+        <td><strong>AP</strong></td>
+        <td>Showing a slightly stale like count (1,042 vs. 1,043) for 500 ms is invisible; downtime loses engagement.</td>
+      </tr>
+      <tr>
+        <td><strong>Shopping Cart (Dynamo style)</strong></td>
+        <td><strong>AP</strong></td>
+        <td>Always accept "Add to Cart" even during partial failures; merge conflicting carts later instead of dropping items.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 11-12: PACELC THEOREM -->
+<!-- ====================================================================== -->
+<h2 id="pacelc-theorem"><span class="level-tag level-2">Topics 11–12</span> PACELC: Extending CAP to Everyday Normal Operation</h2>
+
+<h3>11. The PACELC Theorem</h3>
+<p>CAP's biggest blind spot is that it says <em>nothing</em> about what a system trades off when the network is healthy—which is 99.9% of the time! Daniel Abadi's <strong>PACELC theorem</strong> completes the picture:</p>
+<blockquote>
+  <p><strong>If there is a Partition (P)</strong>, how does the system trade off <strong>Availability (A)</strong> and <strong>Consistency (C)</strong>?<br>
+  <strong>Else (E)</strong>—when running normally without partitions—how does the system trade off <strong>Latency (L)</strong> and <strong>Consistency (C)</strong>?</p>
+</blockquote>
+
+<h3>12. CAP vs. PACELC Comparison</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>System</th>
+        <th>CAP Label</th>
+        <th>PACELC Classification</th>
+        <th>Normal-Case Trade-off (E)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>DynamoDB (default) / Cassandra</strong></td>
+        <td>AP</td>
+        <td><strong>PA / EL</strong></td>
+        <td>Returns fast from local replicas; accepts slight staleness for low latency</td>
+      </tr>
+      <tr>
+        <td><strong>MongoDB (default write=majority)</strong></td>
+        <td>CP</td>
+        <td><strong>PA / EC</strong> or <strong>PC / EC</strong></td>
+        <td>Default primary reads keep strong consistency; waits for replication ack</td>
+      </tr>
+      <tr>
+        <td><strong>Google Spanner / CockroachDB</strong></td>
+        <td>CP</td>
+        <td><strong>PC / EC</strong></td>
+        <td>Waits for Raft quorum &amp; commit-wait even when healthy to guarantee external consistency</td>
+      </tr>
+      <tr>
+        <td><strong>PNUTS (Yahoo)</strong></td>
+        <td>—</td>
+        <td><strong>PC / EL</strong></td>
+        <td>Preserves consistency under partition, yet serves fast local async reads when healthy</td>
+      </tr>
+      <tr>
+        <td><strong>etcd / ZooKeeper</strong></td>
+        <td>CP</td>
+        <td><strong>PC / EC</strong></td>
+        <td>Leader coordinates quorum commit on writes so cluster metadata never splits</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- VISUAL DIAGRAM: CONSISTENCY SPECTRUM & PACELC -->
+<!-- ====================================================================== -->
+<div style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 920 310" width="100%" style="max-width:920px; display:block; margin:0 auto; background:var(--bg-surface-2); border:1px solid var(--border-strong); border-radius:12px;" role="img" aria-label="Consistency Spectrum and PACELC Decision Flow">
+    <defs>
+      <marker id="dsCapArr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+    </defs>
+
+    <!-- Part A: Consistency Spectrum -->
+    <text x="460" y="28" text-anchor="middle" fill="var(--text-primary)" font-size="15" font-weight="700">The Distributed Consistency Spectrum (Strongest → Weakest)</text>
+
+    <!-- Gradient bar simulated via 5 segments -->
+    <rect x="44" y="48" width="160" height="52" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.6"></rect>
+    <text x="124" y="70" text-anchor="middle" fill="var(--accent-rose)" font-size="12" font-weight="700">Linearizability</text>
+    <text x="124" y="88" text-anchor="middle" fill="var(--text-muted)" font-size="10">Real-time single-copy</text>
+
+    <rect x="212" y="48" width="160" height="52" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.6"></rect>
+    <text x="292" y="70" text-anchor="middle" fill="var(--accent-amber)" font-size="12" font-weight="700">Sequential</text>
+    <text x="292" y="88" text-anchor="middle" fill="var(--text-muted)" font-size="10">One global order</text>
+
+    <rect x="380" y="48" width="160" height="52" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"></rect>
+    <text x="460" y="70" text-anchor="middle" fill="var(--accent-purple)" font-size="12" font-weight="700">Causal</text>
+    <text x="460" y="88" text-anchor="middle" fill="var(--text-muted)" font-size="10">Preserves happens-before</text>
+
+    <rect x="548" y="48" width="160" height="52" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"></rect>
+    <text x="628" y="70" text-anchor="middle" fill="var(--accent-cyan)" font-size="12" font-weight="700">Session (RYW/MR)</text>
+    <text x="628" y="88" text-anchor="middle" fill="var(--text-muted)" font-size="10">Per-user guarantees</text>
+
+    <rect x="716" y="48" width="160" height="52" rx="7" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.6"></rect>
+    <text x="796" y="70" text-anchor="middle" fill="var(--accent-emerald)" font-size="12" font-weight="700">Eventual / Weak</text>
+    <text x="796" y="88" text-anchor="middle" fill="var(--text-muted)" font-size="10">Converges over time</text>
+
+    <line x1="60" y1="116" x2="860" y2="116" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#dsCapArr)"></line>
+    <text x="60" y="132" fill="var(--accent-rose)" font-size="10" font-weight="600">Higher Latency · Lower Availability Under Faults</text>
+    <text x="860" y="132" text-anchor="end" fill="var(--accent-emerald)" font-size="10" font-weight="600">Lower Latency · Higher Availability &amp; Throughput</text>
+
+    <!-- Part B: PACELC Decision Flow -->
+    <text x="460" y="168" text-anchor="middle" fill="var(--text-primary)" font-size="15" font-weight="700">PACELC Decision Tree</text>
+
+    <rect x="355" y="184" width="210" height="36" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"></rect>
+    <text x="460" y="206" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Network Partition? (P vs E)</text>
+
+    <!-- Left branch: P -->
+    <line x1="400" y1="220" x2="235" y2="246" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#dsCapArr)"></line>
+    <text x="295" y="232" fill="var(--accent-rose)" font-size="11" font-weight="700">YES (P)</text>
+    <rect x="70" y="248" width="330" height="44" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="1.4"></rect>
+    <text x="235" y="267" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Trade Availability (A) vs. Consistency (C)</text>
+    <text x="235" y="283" text-anchor="middle" fill="var(--text-muted)" font-size="10">PA: stay writable &amp; diverge  |  PC: reject minority</text>
+
+    <!-- Right branch: E -->
+    <line x1="520" y1="220" x2="685" y2="246" stroke="var(--text-muted)" stroke-width="1.5" marker-end="url(#dsCapArr)"></line>
+    <text x="612" y="232" fill="var(--accent-emerald)" font-size="11" font-weight="700">NO — ELSE (E)</text>
+    <rect x="520" y="248" width="330" height="44" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.4"></rect>
+    <text x="685" y="267" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Trade Latency (L) vs. Consistency (C)</text>
+    <text x="685" y="283" text-anchor="middle" fill="var(--text-muted)" font-size="10">EL: fast local read  |  EC: sync quorum ack</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 13-20: CONSISTENCY MODELS & TRADE-OFFS -->
+<!-- ====================================================================== -->
+<h2 id="consistency-models"><span class="level-tag level-3">Topics 13–20</span> Consistency Models &amp; Practical Trade-Offs</h2>
+
+<h3>13. Strong Consistency (Linearizability)</h3>
+<p>Gives the illusion of a <strong>single copy of the data</strong> updated atomically in real wall-clock time. Once a write returns success at time <em>t</em>, every subsequent read anywhere in the cluster starting after <em>t</em> must return that value (or a newer one). Essential for distributed locks, leader election, unique username registration, and bank account balances. Cost: requires quorum round-trips (higher latency) and stalls on minority partitions.</p>
+
+<h3>14. Eventual Consistency</h3>
+<p>Guarantees that <em>if no new updates are made</em> to a given key, all replicas will <strong>eventually converge</strong> to the same value. It makes no promise on <em>how soon</em> convergence happens—it could be 5 ms or 5 minutes during a partition. Ideal for DNS propagation, CDN invalidation, view counters, and analytics dashboards.</p>
+
+<h3>15. Weak Consistency</h3>
+<p>Makes <em>no strict guarantee</em> that subsequent reads reflect recent writes, nor even a formal convergence window. Example: live VoIP audio, multiplayer game position packets over UDP, or a best-effort in-memory cache that skips updates when overloaded—if a frame is dropped, the next frame replaces it anyway.</p>
+
+<h3>16. Causal Consistency</h3>
+<p>Captures real human expectations without paying for global linearizability. If operation <em>A</em> causally precedes operation <em>B</em> (e.g., posting a question, then posting a reply to that question), <strong>every node sees <em>A</em> before <em>B</em></strong>. Concurrent, unrelated operations (two strangers posting on different threads) may be observed in different orders on different replicas. Requires tracking causality via logical timestamps or vector clocks.</p>
+
+<h3>17. Sequential Consistency</h3>
+<p>All processes agree on <strong>one single total order</strong> of all operations, and each individual process's operations appear in its own program order—<em>without</em> requiring alignment to real wall-clock time. It is strictly weaker than linearizability: a read on Node B might briefly miss a write that just finished on Node A, as long as all nodes observe the exact same sequence globally.</p>
+
+<h3>18. Read-Your-Writes Consistency (Read-After-Write)</h3>
+<p>The #1 UX fix in replicated databases. If a user updates their profile photo and refreshes the page 100 ms later, they <em>must</em> see their new photo—even if an asynchronous follower replica is lagging by 2 seconds. Common implementations: (a) route a user's reads to the <strong>leader</strong> for their own modified records (or for a short TTL window after writing), or (b) track the write's replication log offset/timestamp in the client session and ensure the chosen replica has caught up to at least that position.</p>
+
+<h3>19. Monotonic Reads</h3>
+<p>Prevents time from appearing to move backward for a single user. Imagine a user reads a comment thread from Replica 1 (up-to-date, sees 5 comments), refreshes, and hits Replica 2 (lagging, sees only 3 comments)—the comments appear to vanish! Guaranteeing <strong>monotonic reads</strong> ensures a user never observes an older state than one they already read, typically via <strong>sticky routing</strong> (hashing <code>userId</code> to the same replica) or passing the highest seen version token on subsequent reads.</p>
+
+<h3>20. Consistency vs. Availability Trade-Offs (Summary Matrix)</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Model</th>
+        <th>Staleness Risk</th>
+        <th>Latency</th>
+        <th>Fault Tolerance</th>
+        <th>Classic Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Linearizable (Strong)</strong></td>
+        <td>None</td>
+        <td>High (quorum RTT)</td>
+        <td>CP (blocks minority)</td>
+        <td>Balances, locks, unique constraints</td>
+      </tr>
+      <tr>
+        <td><strong>Sequential</strong></td>
+        <td>Brief lag (ordered)</td>
+        <td>Medium–High</td>
+        <td>Moderate</td>
+        <td>Replicated state machines / logs</td>
+      </tr>
+      <tr>
+        <td><strong>Causal</strong></td>
+        <td>Unrelated writes may reorder</td>
+        <td>Low–Medium</td>
+        <td>High (works under P)</td>
+        <td>Chat replies, comment threads</td>
+      </tr>
+      <tr>
+        <td><strong>Read-Your-Writes</strong></td>
+        <td>Other users may see lag</td>
+        <td>Low (sticky/windowed)</td>
+        <td>High</td>
+        <td>User profile edits, post creation</td>
+      </tr>
+      <tr>
+        <td><strong>Monotonic Reads</strong></td>
+        <td>May lag, never regresses</td>
+        <td>Low</td>
+        <td>High</td>
+        <td>Activity feeds, inbox lists</td>
+      </tr>
+      <tr>
+        <td><strong>Eventual</strong></td>
+        <td>Temporary divergence</td>
+        <td>Very Low</td>
+        <td>Maximum (AP)</td>
+        <td>DNS, likes, product recommendations</td>
+      </tr>
+      <tr>
+        <td><strong>Weak</strong></td>
+        <td>Updates may be missed</td>
+        <td>Minimal</td>
+        <td>Maximum</td>
+        <td>Live video/audio, game telemetry</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- JAVA 17 LAB: READ-YOUR-WRITES & MONOTONIC READS -->
+<!-- ====================================================================== -->
+<h2 id="java-session-consistency"><span class="level-tag level-3">Java 17 Lab</span> Read-Your-Writes &amp; Monotonic Read Router</h2>
+
+<p>The class below implements a clean, production-style session consistency router in Java 17. Each user session tracks the highest committed replication offset (LSN/version) it has written or observed; reads automatically route to a replica caught up to at least that offset, falling back to the primary leader if replicas lag behind.</p>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <span>SessionConsistentRouter.java — Read-Your-Writes &amp; Monotonic Reads (Java 17)</span>
+    <button class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>package com.academy.ds.consistency;
+
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+public final class SessionConsistentRouter {
+
+    public record ReadResult&lt;T&gt;(T data, long replicaVersion, String servedBy) {}
+
+    public interface DataReplica&lt;T&gt; {
+        String id();
+        long currentVersion();
+        T read(String key);
+    }
+
+    public interface PrimaryLeader&lt;T&gt; extends DataReplica&lt;T&gt; {
+        long write(String key, T value);
+    }
+
+    private final PrimaryLeader&lt;String&gt; leader;
+    private final List&lt;DataReplica&lt;String&gt;&gt; followers;
+    // Maps userId -&gt; highest LSN/version written or observed in this user's session.
+    private final Map&lt;String, Long&gt; sessionHighWaterMark = new ConcurrentHashMap&lt;&gt;();
+
+    public SessionConsistentRouter(PrimaryLeader&lt;String&gt; leader,
+                                   List&lt;DataReplica&lt;String&gt;&gt; followers) {
+        this.leader = leader;
+        this.followers = List.copyOf(followers);
+    }
+
+    /** Writes always hit the leader and advance the user's session watermark. */
+    public long write(String userId, String key, String value) {
+        long committedVersion = leader.write(key, value);
+        sessionHighWaterMark.merge(userId, committedVersion, Math::max);
+        return committedVersion;
+    }
+
+    /**
+     * Guarantees BOTH:
+     * 1) Read-Your-Writes: replica has applied at least the user's latest write.
+     * 2) Monotonic Reads: replica never moves backward relative to previous reads.
+     */
+    public ReadResult&lt;String&gt; read(String userId, String key) {
+        long minRequiredVersion = sessionHighWaterMark.getOrDefault(userId, 0L);
+
+        // Try sticky follower selection first for cache locality &amp; lower load on leader.
+        int startIdx = Math.floorMod(userId.hashCode(), Math.max(1, followers.size()));
+        for (int i = 0; i &lt; followers.size(); i++) {
+            DataReplica&lt;String&gt; candidate = followers.get((startIdx + i) % followers.size());
+            long version = candidate.currentVersion();
+            if (version &gt;= minRequiredVersion) {
+                String value = candidate.read(key);
+                sessionHighWaterMark.merge(userId, version, Math::max);
+                return new ReadResult&lt;&gt;(value, version, candidate.id());
+            }
+        }
+
+        // All followers lag behind this user's watermark — safely fall back to leader.
+        long leaderVersion = leader.currentVersion();
+        String value = leader.read(key);
+        sessionHighWaterMark.merge(userId, leaderVersion, Math::max);
+        return new ReadResult&lt;&gt;(value, leaderVersion, leader.id());
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="interview-qas"><span class="level-tag level-3">Interview Check</span> CAP, PACELC &amp; Consistency Q&amp;As</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why do interviewers say "CA doesn't exist" when a candidate mentions CA systems?</button>
+    <div class="accordion-content">
+      <p>In any distributed system spanning multiple machines over a network, partitions (dropped or delayed packets, switch resets, GC pauses) are inevitable. Choosing "CA" implies assuming the network never partitions—which is impossible. A single-node database avoids partitions only because it is not distributed (and lacks node redundancy).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">What is the difference between Consistency in CAP and Consistency in ACID?</button>
+    <div class="accordion-content">
+      <p><strong>ACID Consistency</strong> is an application-level integrity guarantee: a transaction transitions the database from one valid state satisfying all invariants/constraints to another. <strong>CAP Consistency</strong> specifically means <strong>linearizability</strong>—every read across any replica sees the most recent completed write as if there were a single atomic copy.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">Why is PACELC often more useful than CAP during architecture reviews?</button>
+    <div class="accordion-content">
+      <p>Partitions are relatively rare, whereas normal operation happens 99.9%+ of the time. CAP only tells you what happens <em>during a partition</em>. PACELC additionally forces you to state what you trade off during <em>normal operation</em>: paying higher latency for synchronous consistency (<code>EC</code>, like Spanner) versus serving low-latency slightly stale reads (<code>EL</code>, like Cassandra or DynamoDB default).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How do you give users a strongly consistent experience on an eventually consistent replicated database?</button>
+    <div class="accordion-content">
+      <p>Combine two session guarantees: <strong>Read-Your-Writes</strong> (route a user's reads to the leader or a replica caught up to their last write timestamp/LSN) and <strong>Monotonic Reads</strong> (sticky replica routing or high-water-mark version checks). Users never see their own edits vanish or time jump backward, while the cluster still enjoys high read throughput and low global latency.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button class="accordion-trigger">How does Causal Consistency differ from Linearizability?</button>
+    <div class="accordion-content">
+      <p>Linearizability establishes a <strong>single total order</strong> of all operations aligned with real wall-clock time—requiring costly cross-node coordination. Causal consistency only orders operations linked by a <strong>happens-before relationship</strong> (like a reply following a comment). Concurrent, unrelated writes may appear in different orders on different nodes, allowing causal stores to remain highly available even under partitions.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="cap-quiz"><span class="level-tag level-1">Self-Check</span> Module 2 Quiz</h2>
+
+<div data-quiz-id="ds-cap-pacelc-quiz">
+  <script type="application/json">
+  {
+    "title": "CAP, PACELC & Consistency Models Assessment",
+    "questions": [
+      {
+        "question": "In the CAP theorem, what does the letter 'C' specifically mean?",
+        "options": [
+          "Foreign keys and schema constraints always pass (ACID consistency)",
+          "Linearizability — every read returns the most recent completed write as if there is one copy",
+          "Eventual convergence within 1 second after traffic stops",
+          "Encryption checksums on every replicated message"
+        ],
+        "correct": 1,
+        "explanation": "CAP's C stands for linearizability (strong single-copy consistency), which is distinct from ACID's application-level consistency invariants."
+      },
+      {
+        "question": "In PACELC, what do the letters 'E', 'L', and 'C' represent?",
+        "options": [
+          "Encryption, Load balancing, Caching",
+          "Eventual, Linearizable, Causal",
+          "Else (no partition), Latency, Consistency",
+          "Epoch, Leader, Consensus"
+        ],
+        "correct": 2,
+        "explanation": "PACELC states: if there is a Partition (P), trade Availability vs. Consistency; Else (E, normal operation), trade Latency (L) vs. Consistency (C)."
+      },
+      {
+        "question": "A user posts a comment, refreshes the page, and hits a lagging read replica where the comment is missing. Which guarantee was violated?",
+        "options": [
+          "Monotonic Writes",
+          "Read-Your-Writes (Read-After-Write) consistency",
+          "Byzantine fault tolerance",
+          "Causal conflict resolution"
+        ],
+        "correct": 1,
+        "explanation": "Read-your-writes guarantees a user always observes their own recent mutations, typically by routing their reads to the leader or a replica caught up to their write watermark."
+      },
+      {
+        "question": "Which system design pairing is most accurate for a global e-commerce platform?",
+        "options": [
+          "Use AP for payment charges and CP for viewing product star ratings",
+          "Use CP for inventory deduction/payments and AP for social reviews/catalog browsing",
+          "Use Weak consistency for everything to minimize latency",
+          "Force CA everywhere by disabling network timeouts"
+        ],
+        "correct": 1,
+        "explanation": "Consistent systems match consistency strength to business risk: CP prevents overselling and double-charges, while AP keeps browsing and reviews blazing fast and always available."
+      },
+      {
+        "question": "A user sees 5 messages in an inbox, refreshes, hits a lagging replica, and sees only 3 messages. Which guarantee fixes this regression?",
+        "options": [
+          "Monotonic Reads",
+          "Write-Through Caching",
+          "Two-Phase Commit",
+          "Consistent Hashing"
+        ],
+        "correct": 0,
+        "explanation": "Monotonic reads guarantee a user never sees data move backward in time (from a newer replica state to an older one), solved via sticky routing or session version watermarks."
+      }
+    ]
+  }
+  </script>
+</div>

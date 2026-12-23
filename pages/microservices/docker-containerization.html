@@ -1,0 +1,432 @@
+<!-- Phase 8 Module 10: Docker & Containerization (All 20 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M10: Docker &amp; Containerization — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>VMs vs Containers:</strong> VMs virtualize hardware + run a full guest OS (GBs, seconds to boot). Containers share the <strong>host Linux kernel</strong> using <strong>namespaces</strong> (isolation) + <strong>cgroups</strong> (CPU/RAM limits) — MBs, milliseconds to start.</li>
+      <li><strong>Docker Architecture:</strong> <code>docker</code> CLI → <code>dockerd</code> daemon → <code>containerd</code> → <code>runc</code> (OCI runtime).</li>
+      <li><strong>Multi-Stage Builds:</strong> Build with JDK/Maven in Stage 1; copy only extracted Spring Boot layers into a tiny JRE/distroless Stage 2 — shrinks images by <strong>60–75%</strong> and removes build tools from production.</li>
+      <li><strong>JVM in Containers:</strong> Always set <code>-XX:MaxRAMPercentage=75.0</code> (never hardcode <code>-Xmx</code> larger than the cgroup memory limit) and use <strong>EXEC form</strong> <code>ENTRYPOINT ["java", ...]</code> so <code>SIGTERM</code> reaches PID 1 for graceful shutdown.</li>
+      <li><strong>Security Baseline:</strong> Run as a <strong>non-root <code>USER</code></strong>, add a thorough <code>.dockerignore</code>, never bake secrets into <code>ENV</code>/layers, pin digest/minor tags, and scan with <strong>Trivy</strong> in CI.</li>
+      <li><strong>Local Stack:</strong> Use <code>docker-compose.yml</code> with named volumes, bridge DNS service names, and <code>condition: service_healthy</code> health checks.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 10, you will be able to:</p>
+  <ul>
+    <li>Explain how <strong>namespaces, cgroups, OverlayFS layers, and OCI runtimes</strong> power containers compared to Virtual Machines.</li>
+    <li>Write optimized, secure <strong>multi-stage Dockerfiles</strong> for Spring Boot 17 using layered JARs, non-root users, and container-aware JVM flags.</li>
+    <li>Orchestrate multi-container stacks locally with <strong>Docker Compose</strong> (networking, named volumes, health checks, resource limits, and secrets).</li>
+    <li>Optimize image size, caching, structured logging, security scanning, and <strong>container registry workflows</strong> for production CI/CD.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="interactive-docker-sim"><span class="level-tag level-1">Interactive Lab</span> Live Docker Layer, Cache &amp; Container Runtime Simulator</h2>
+<p>Toggle between a naive single-stage Dockerfile and a layered multi-stage build, inspect layer cache invalidation when code changes, and observe container cgroup memory limits and health checks.</p>
+
+<div data-widget="p8-docker-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-5: FUNDAMENTALS, VMS VS CONTAINERS, ARCHITECTURE -->
+<!-- ====================================================================== -->
+<h2 id="docker-fundamentals"><span class="level-tag level-1">Topics 1–5</span> Containerization Fundamentals &amp; Docker Architecture</h2>
+
+<h3>1. Why Containerization?</h3>
+<p>Containers package your application binary, runtime (JDK 17), libraries, and config into a single immutable artifact that runs identically on a laptop, CI runner, and Kubernetes cluster—eliminating <em>"it works on my machine"</em> drift and enabling fast horizontal scaling.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🚢 Real-World Analogy — Intermodal Shipping Containers</div>
+  <p>Before standardized shipping containers, dockworkers packed bananas, pianos, and steel coils differently onto every ship. Today, a crane lifts a sealed 40-foot steel box from a truck onto a train onto a cargo ship without ever opening it. <strong>Docker images</strong> are that standardized box; your laptop, AWS ECS, and Kubernetes are simply the trucks, trains, and ships.</p>
+</div>
+
+<h3>2. Virtual Machines vs. Containers</h3>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Aspect</th>
+        <th>Virtual Machine (VM)</th>
+        <th>Container (Docker / OCI)</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Isolation Layer</strong></td>
+        <td>Hardware-level via Hypervisor (KVM, VMware, Hyper-V)</td>
+        <td>OS-level via Linux <strong>namespaces</strong> (PID, NET, MNT, UTS, IPC, USER) + <strong>cgroups</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Guest OS</strong></td>
+        <td>Full separate kernel + OS per VM</td>
+        <td>Shares host Linux kernel (no guest kernel boot)</td>
+      </tr>
+      <tr>
+        <td><strong>Artifact Size</strong></td>
+        <td>Gigabytes (2–20 GB)</td>
+        <td>Tens to hundreds of megabytes (20–250 MB)</td>
+      </tr>
+      <tr>
+        <td><strong>Startup Time</strong></td>
+        <td>30–90 seconds</td>
+        <td>&lt; 1 second (JVM itself boots in 2–6 s)</td>
+      </tr>
+      <tr>
+        <td><strong>Density &amp; Overhead</strong></td>
+        <td>Lower density; noticeable RAM/CPU virtualization overhead</td>
+        <td>High density; near-native CPU and memory performance</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>3. Docker Architecture</h3>
+<p>The Docker engine is a layered client-server pipeline: your <strong><code>docker</code> CLI</strong> sends REST requests to the daemon <strong><code>dockerd</code></strong>, which manages image pulls, networks, and builds (via BuildKit). <code>dockerd</code> delegates container lifecycle to <strong><code>containerd</code></strong>, which spawns the lightweight OCI runtime <strong><code>runc</code></strong> to configure namespaces/cgroups and exec your process.</p>
+
+<h3>4–5. Images &amp; Containers</h3>
+<p>An <strong>image</strong> is a read-only, immutable stack of filesystem layers identified by a SHA-256 <strong>digest</strong>. A <strong>container</strong> is a running instance of an image with one thin writable layer mounted on top. Always use <strong>EXEC form</strong> (<code>ENTRYPOINT ["java", ...]</code>) rather than shell form (<code>ENTRYPOINT java ...</code>) so your Java process runs as <strong>PID 1</strong> and directly receives <code>SIGTERM</code> for graceful shutdown instead of being brutally <code>SIGKILL</code>ed after 10 seconds.</p>
+
+<!-- Inline SVG: Layered Image + Multi-Stage Build -->
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 820 220" width="100%" style="max-width:820px; background:var(--bg-surface-2); border:1px solid var(--border); border-radius:12px; padding:8px;" role="img" aria-label="Multi-stage Docker build transforming large builder image into minimal runtime image">
+    <defs>
+      <marker id="arr-dkr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+    <text x="410" y="26" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Multi-Stage Build: Fast Cached Layers &amp; Tiny Production Attack Surface</text>
+
+    <!-- Stage 1 -->
+    <rect x="40" y="46" width="290" height="152" rx="10" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="2"/>
+    <text x="185" y="68" text-anchor="middle" fill="var(--accent-amber)" font-size="12" font-weight="700">Stage 1: builder (~680 MB — discarded)</text>
+    <rect x="60" y="79" width="250" height="24" rx="4" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="185" y="95" text-anchor="middle" fill="var(--text-muted)" font-size="10">eclipse-temurin:17-jdk-alpine</text>
+    <rect x="60" y="108" width="250" height="24" rx="4" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="185" y="124" text-anchor="middle" fill="var(--text-muted)" font-size="10">pom.xml + mvn dependency:go-offline (cached!)</text>
+    <rect x="60" y="137" width="250" height="24" rx="4" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="185" y="153" text-anchor="middle" fill="var(--text-muted)" font-size="10">src/ → mvn package -DskipTests</text>
+    <rect x="60" y="166" width="250" height="24" rx="4" fill="rgba(16,185,129,0.14)" stroke="var(--accent-emerald)"/>
+    <text x="185" y="182" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">layertools extract (4 clean layers)</text>
+
+    <!-- Arrow -->
+    <line x1="330" y1="122" x2="466" y2="122" stroke="var(--accent-cyan)" stroke-width="2.5" marker-end="url(#arr-dkr)"/>
+    <text x="398" y="112" text-anchor="middle" fill="var(--accent-cyan)" font-size="10" font-weight="700">COPY --from=builder</text>
+
+    <!-- Stage 2 -->
+    <rect x="470" y="46" width="310" height="152" rx="10" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="625" y="68" text-anchor="middle" fill="var(--accent-emerald)" font-size="12" font-weight="700">Stage 2: runtime (~195 MB — shipped!)</text>
+    <rect x="490" y="79" width="270" height="22" rx="4" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="625" y="94" text-anchor="middle" fill="var(--text-muted)" font-size="10">eclipse-temurin:17-jre-alpine + non-root USER</text>
+    <rect x="490" y="106" width="270" height="20" rx="4" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="625" y="120" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">1. dependencies/ (changes rarely)</text>
+    <rect x="490" y="130" width="270" height="20" rx="4" fill="var(--bg-surface-2)" stroke="var(--border)"/>
+    <text x="625" y="144" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">2. spring-boot-loader/ &amp; snapshot-deps/</text>
+    <rect x="490" y="154" width="270" height="22" rx="4" fill="rgba(56,189,248,0.14)" stroke="var(--accent-cyan)"/>
+    <text x="625" y="169" text-anchor="middle" fill="var(--accent-cyan)" font-size="10" font-weight="700">3. application/ (~200 KB rebuilt per commit)</text>
+    <text x="625" y="190" text-anchor="middle" fill="var(--text-muted)" font-size="9">No Maven, no source code, no root shell!</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 6-11: DOCKERFILE, LAYERS, VOLUMES, NETWORKING, COMPOSE -->
+<!-- ====================================================================== -->
+<h2 id="dockerfile-networking-compose"><span class="level-tag level-2">Topics 6–11</span> Dockerfile, Layers, Volumes, Networking &amp; Compose</h2>
+
+<ul>
+  <li><strong>6. Dockerfile &amp; <code>.dockerignore</code>:</strong> Order instructions from least-frequently changed (base image, dependencies) to most-frequently changed (application classes). Exclude <code>.git</code>, <code>target/</code>, <code>node_modules/</code>, and <code>.env</code> via <code>.dockerignore</code> to speed up context uploads and prevent leaking secrets.</li>
+  <li><strong>7. Union Filesystem &amp; Layers (OverlayFS):</strong> Each <code>RUN</code>, <code>COPY</code>, or <code>ADD</code> creates an immutable layer cached by content checksum. Changing one line invalidates that layer <em>and every layer beneath it</em>. Combine related OS package installs and clean caches in the same <code>RUN</code> instruction.</li>
+  <li><strong>8. Volumes &amp; Persistence:</strong> Writable container layers vanish when a container is removed. Use <strong>Named Volumes</strong> for database files (managed by Docker), <strong>Bind Mounts</strong> for local dev live-reload, and <strong><code>tmpfs</code></strong> for ephemeral in-memory secrets/scratch data.</li>
+  <li><strong>9. Networking:</strong> Containers on the default bridge lack automatic DNS name resolution. On a <strong>user-defined bridge network</strong> (created automatically by Compose), containers discover each other by service name (<code>jdbc:postgresql://postgres:5432/orders</code>). Use <code>host</code> mode sparingly and <code>none</code> for air-gapped jobs.</li>
+  <li><strong>10. Docker Compose:</strong> Defines multi-container stacks declaratively in YAML with service discovery, volumes, resource limits, health-gated startup (<code>depends_on.condition: service_healthy</code>), and profiles (<code>profiles: ["debug"]</code>).</li>
+  <li><strong>11. Multi-Stage Builds:</strong> Separates compilation (JDK, Maven, Node) from execution (JRE, distroless) so build tools and source code never ship to production.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 12-16: LIMITS, HEALTH, SECRETS, LOGGING, SECURITY -->
+<!-- ====================================================================== -->
+<h2 id="runtime-hardening"><span class="level-tag level-2">Topics 12–16</span> Resource Limits, Health Checks, Secrets, Logging &amp; Security</h2>
+
+<ul>
+  <li><strong>12. Resource Limits:</strong> Always cap <code>memory</code> and <code>cpus</code> via cgroups so a memory leak cannot OOM-kill neighboring containers on the host. Modern JDK 17 is container-aware: configure <code>-XX:MaxRAMPercentage=75.0</code> leaving ~25% headroom for metaspace, thread stacks, and Netty/direct buffers so the kernel OOM-killer never shoots the JVM (exit code <code>137</code>).</li>
+  <li><strong>13. Health Checks:</strong> Define <code>HEALTHCHECK</code> targeting Spring Boot Actuator's <code>/actuator/health/readiness</code> (not an expensive DB-mutating endpoint). Orchestrators wait for healthy status before routing traffic or starting dependent services.</li>
+  <li><strong>14. Environment Variables &amp; Secrets:</strong> Never put passwords or API keys in <code>Dockerfile ENV</code> or <code>ARG</code> (they persist forever in <code>docker history</code>!). Inject runtime credentials via orchestrated secrets, Docker Compose <code>secrets:</code> mounted at <code>/run/secrets/</code>, or build-time BuildKit secret mounts (<code>--mount=type=secret</code>).</li>
+  <li><strong>15. Logging:</strong> Follow 12-Factor App rules: write structured JSON logs to <strong><code>stdout</code>/<code>stderr</code></strong>—never to local files inside the container. Set log-driver rotation (<code>max-size: "10m"</code>, <code>max-file: "3"</code>) so disks never fill up on long-running hosts.</li>
+  <li><strong>16. Container Security:</strong> Run as a dedicated non-root user (UID ≥ 1000), drop unnecessary Linux capabilities (<code>cap_drop: [ALL]</code>), consider read-only root filesystems with <code>tmpfs: /tmp</code>, minimize base images (Alpine or Google Distroless), and scan every CI image build with <strong>Trivy</strong> or <strong>Grype</strong>.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 17-20: SPRING BOOT 17, MULTI-CONTAINER, OPT & REGISTRIES -->
+<!-- ====================================================================== -->
+<h2 id="spring-boot-optimization-registries"><span class="level-tag level-3">Topics 17–20</span> Spring Boot 17, Image Optimization &amp; Registries</h2>
+
+<ul>
+  <li><strong>17. Dockerizing Spring Boot 17:</strong> Use Spring Boot's <code>layertools</code> extraction to separate stable third-party JARs (<code>dependencies/</code>) from your fast-changing code (<code>application/</code>). Enable <code>server.shutdown=graceful</code> so in-flight HTTP requests finish cleanly on <code>SIGTERM</code>.</li>
+  <li><strong>18. Multi-Container Applications:</strong> Combine your Spring Boot API with PostgreSQL, Redis, and Kafka inside a single reproducible Compose file so any new engineer boots the entire system with one <code>docker compose up --build</code>.</li>
+  <li><strong>19. Image Optimization:</strong> Enable BuildKit cache mounts (<code>--mount=type=cache,target=/root/.m2</code>) so Maven dependencies survive across builds, choose minimal JRE base images (Alpine/Distroless), and monitor image bloat in CI (target &lt; 220 MB for Spring Boot JRE images).</li>
+  <li><strong>20. Container Registries:</strong> Push versioned, immutable tags (<code>app:1.4.2-sha9f8a1c</code>—never deploy mutable <code>:latest</code> to production!) to Docker Hub, AWS ECR, GCP Artifact Registry, or GitHub Container Registry (GHCR). Sign images with <strong>Cosign / Sigstore</strong> and enforce lifecycle retention policies.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- ANNOTATED MULTI-STAGE DOCKERFILE -->
+<!-- ====================================================================== -->
+<h2 id="spring-dockerfile"><span class="level-tag level-3">Production Blueprint</span> Annotated Multi-Stage Spring Boot 17 Dockerfile</h2>
+
+<div class="code-block" data-lang="dockerfile">
+<pre><code># ---------- Stage 1: Build &amp; extract Spring Boot layers ----------
+FROM eclipse-temurin:17-jdk-alpine AS builder
+WORKDIR /workspace
+
+# 1. Copy only build descriptors first for optimal layer caching
+COPY pom.xml .
+COPY .mvn .mvn
+COPY mvnw .
+RUN --mount=type=cache,target=/root/.m2 ./mvnw dependency:go-offline -B
+
+# 2. Copy source and build fat JAR, then unpack into 4 cache-friendly layers
+COPY src src
+RUN --mount=type=cache,target=/root/.m2 ./mvnw package -DskipTests -B \
+    &amp;&amp; java -Djarmode=layertools -jar target/*.jar extract --destination target/extracted
+
+# ---------- Stage 2: Minimal, hardened JRE runtime ----------
+FROM eclipse-temurin:17-jre-alpine AS runtime
+WORKDIR /app
+
+# Create dedicated non-root user &amp; group (security best practice)
+RUN addgroup -S appgroup &amp;&amp; adduser -S appuser -G appgroup
+
+# Copy layers from least-frequently changed to most-frequently changed
+COPY --from=builder /workspace/target/extracted/dependencies/ ./
+COPY --from=builder /workspace/target/extracted/spring-boot-loader/ ./
+COPY --from=builder /workspace/target/extracted/snapshot-dependencies/ ./
+COPY --from=builder /workspace/target/extracted/application/ ./
+
+# Add minimal curl for health probe (or use actuator probe via distroless/k8s)
+RUN apk add --no-cache curl &amp;&amp; chown -R appuser:appgroup /app
+USER appuser
+
+EXPOSE 8080
+
+# Container-aware heap limit (leaves ~25% for metaspace, stacks &amp; native buffers)
+ENV JAVA_TOOL_OPTIONS="-XX:+UseContainerSupport -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=25s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8080/actuator/health/readiness || exit 1
+
+# EXEC form ensures Java is PID 1 and receives SIGTERM for graceful shutdown
+ENTRYPOINT ["java", "org.springframework.boot.loader.JarLauncher"]</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- MULTI-SERVICE DOCKER-COMPOSE.YML -->
+<!-- ====================================================================== -->
+<h2 id="spring-compose"><span class="level-tag level-3">Production Blueprint</span> Multi-Service <code>docker-compose.yml</code> (API + Postgres + Redis + Kafka)</h2>
+
+<div class="code-block" data-lang="yaml">
+<pre><code>services:
+  order-service:
+    build:
+      context: .
+      target: runtime
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/orders
+      SPRING_DATASOURCE_USERNAME: app
+      SPRING_DATASOURCE_PASSWORD_FILE: /run/secrets/db_password
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      SERVER_SHUTDOWN: graceful
+    secrets:
+      - db_password
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 768M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - backend
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: orders
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets:
+      - db_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U app -d orders"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - backend
+
+  redis:
+    image: redis:7.2-alpine
+    command: ["redis-server", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - backend
+
+  kafka:
+    image: apache/kafka:3.8.0
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - backend
+
+secrets:
+  db_password:
+    file: ./secrets/db_password.txt
+
+volumes:
+  pgdata:
+
+networks:
+  backend:
+    driver: bridge</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="docker-interviews"><span class="level-tag level-3">Interview Prep</span> Top 5 Docker &amp; Containerization Q&amp;As</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <div class="accordion-header">1. How do containers isolate processes without booting a separate guest OS?</div>
+    <div class="accordion-body">
+      <p>Containers share the host Linux kernel and combine two kernel features: <strong>namespaces</strong> (which control what a process can <em>see</em>—PIDs, network stack, mount points, hostnames) and <strong>cgroups</strong> (which control how much CPU, RAM, and I/O a process can <em>use</em>).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">2. Why does a Spring Boot container sometimes exit with code 137?</div>
+    <div class="accordion-body">
+      <p>Exit code <code>137</code> means <code>128 + 9 (SIGKILL)</code>—almost always the Linux <strong>OOM killer</strong> terminating the JVM for exceeding the container's cgroup memory limit. Fix it by setting <code>-XX:MaxRAMPercentage=75.0</code> so heap plus non-heap (metaspace, thread stacks, direct buffers) stays safely under the limit.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">3. Why should you use EXEC form ENTRYPOINT instead of SHELL form?</div>
+    <div class="accordion-body">
+      <p>Shell form wraps your command in <code>/bin/sh -c "..."</code>, making the shell PID 1. Many shells do not forward <code>SIGTERM</code> to the Java child process, so graceful shutdown hooks never run and Docker forcibly kills the container after the grace period. EXEC form runs Java directly as PID 1.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">4. Why shouldn't you pass production passwords via Dockerfile ENV or ARG?</div>
+    <div class="accordion-body">
+      <p>Values baked into <code>ENV</code> or <code>ARG</code> become part of the immutable image metadata/layers and can be read by anyone running <code>docker history</code> or <code>docker inspect</code>. Always inject secrets at runtime via mounted files (<code>/run/secrets/</code>), orchestrator secret managers, or Vault.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">5. How do Spring Boot layered JARs speed up CI/CD pushes and Kubernetes pulls?</div>
+    <div class="accordion-body">
+      <p>With a fat JAR, changing one line of Java forces Docker to rebuild and re-push the entire 80 MB JAR. Extracting via <code>layertools</code> puts rarely changing third-party dependencies in an earlier cached layer and your tiny ~200 KB <code>application/</code> code in the top layer, so registries only upload/download the delta.</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="docker-quiz"><span class="level-tag level-1">Self-Check</span> Module 10 Quiz</h2>
+
+<div data-quiz-id="p8-docker-quiz">
+  <script type="application/json">
+  {
+    "title": "Docker & Containerization Assessment",
+    "questions": [
+      {
+        "question": "Which pair of Linux kernel primitives provides container process isolation and resource limits?",
+        "options": [
+          "Hypervisors and BIOS virtualization",
+          "Namespaces and cgroups",
+          "Swap space and cron jobs",
+          "iptables and DNSSEC"
+        ],
+        "correct": 1,
+        "explanation": "Namespaces isolate what a container can see (PIDs, network, filesystem), while cgroups enforce CPU, memory, and I/O limits."
+      },
+      {
+        "question": "Why is multi-stage building recommended for Spring Boot Docker images?",
+        "options": [
+          "It eliminates the need for a JRE at runtime",
+          "It keeps Maven, JDK, and source code out of the final production image, cutting size and attack surface",
+          "It allows containers to run without a Linux kernel",
+          "It disables garbage collection inside containers"
+        ],
+        "correct": 1,
+        "explanation": "Multi-stage builds compile in a builder stage and copy only extracted runtime artifacts into a minimal JRE image."
+      },
+      {
+        "question": "A Java 17 container with a 512 MB memory limit repeatedly crashes with exit code 137. What is the best fix?",
+        "options": [
+          "Switch ENTRYPOINT to shell form",
+          "Configure -XX:MaxRAMPercentage=75.0 so heap + non-heap fits safely inside 512 MB",
+          "Disable Docker health checks",
+          "Remove .dockerignore"
+        ],
+        "correct": 1,
+        "explanation": "Exit code 137 indicates SIGKILL from the OOM killer. Capping heap at ~75% leaves room for metaspace, thread stacks, and native buffers."
+      },
+      {
+        "question": "How do two services named 'order-service' and 'postgres' reach each other inside a Docker Compose stack?",
+        "options": [
+          "Through 127.0.0.1:5432",
+          "By querying the host's public IP address",
+          "Via Compose's embedded DNS using the service name (postgres:5432) on the shared bridge network",
+          "By sharing the same container PID namespace"
+        ],
+        "correct": 2,
+        "explanation": "On a user-defined bridge network (which Compose creates automatically), containers resolve each other by service name."
+      },
+      {
+        "question": "Which tag strategy is safest for immutable production container deployments?",
+        "options": [
+          "Always deploy :latest",
+          "Pin semantic version + git SHA (or image digest sha256:...)",
+          "Omit tags completely",
+          "Use :dev and overwrite it on every commit"
+        ],
+        "correct": 1,
+        "explanation": "Immutable tags (version + commit SHA or digest) guarantee reproducible deployments and reliable rollbacks."
+      }
+    ]
+  }
+  </script>
+</div>

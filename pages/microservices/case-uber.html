@@ -1,0 +1,363 @@
+<!-- Phase 8 Scalability & Microservices — Case Study: Uber Microservices Architecture -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Uber Microservices — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Real-time two-sided marketplace matching moving drivers (supply) with riders (demand) across thousands of cities with strict geospatial latency targets.</li>
+      <li><strong>Geospatial Indexing:</strong> Earth divided into hierarchical cells (e.g., <strong>Google S2</strong> or Uber's open-source <strong>H3</strong> hexagonal grid) so nearest-driver queries scan only neighboring cells in memory rather than the entire planet.</li>
+      <li><strong>Sharding &amp; Scale:</strong> City/region-oriented partitioning and <strong>consistent hashing rings</strong> (documented historically in Ringpop) minimize blast radius and distribute hot driver-location streams across nodes.</li>
+      <li><strong>Storage Evolution:</strong> High-throughput sharded key-value/document storage (publicly documented <strong>Schemaless</strong> built on MySQL, plus <strong>Docstore</strong>) alongside Cassandra/Redis and <strong>Kafka</strong> for event streaming and analytics.</li>
+      <li><strong>Service Architecture:</strong> Evolved from a monolith to thousands of microservices, and later consolidated related fine-grained services into <strong>Domain-Oriented Microservice Architecture (DOMA)</strong> to tame cross-team coupling.</li>
+      <li><strong>Key Trade-Off:</strong> Location freshness and low-latency dispatch beat strict global linearizability; trip state transitions and billing still require strong durability and idempotency.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Model <strong>supply (drivers), demand (riders), dispatch matching, trip lifecycle, and dynamic pricing</strong> as decoupled bounded contexts.</li>
+    <li>Explain <strong>geospatial cell indexing (H3 / S2), city-level sharding, and consistent-hash routing</strong> for continuous GPS write streams.</li>
+    <li>Understand why Uber publicly evolved toward <strong>DOMA (Domain-Oriented Microservice Architecture)</strong> after experiencing microservice sprawl.</li>
+    <li>Apply <strong>idempotent dispatch state machines, backpressure, and multi-region failover</strong> in Java 17 / Spring Boot reference code.</li>
+  </ul>
+  <p><em>Accuracy Note:</em> This study draws on publicly documented Uber Engineering concepts (e.g., H3/S2 spatial indexing, DOMA, Schemaless/MySQL sharding, Kafka, Ringpop-era consistent hashing, and supply/demand dispatch separation). Internal service names, live QPS figures, proprietary pricing formulas, and exact topologies are not claimed; Java code is an <strong>educational reference design</strong>.</p>
+</div>
+
+<h2 id="business-requirements"><span class="level-tag level-1">Level 1 – Beginner</span> Business Context, FR &amp; NFR</h2>
+
+<div class="deep-dive-only">
+  <p>Uber connects millions of concurrent riders and drivers in physical space. Unlike a typical read-heavy social network, a ride-hailing backend is <strong>write-heavy on ephemeral location telemetry</strong> (drivers publishing GPS pings every few seconds) and <strong>latency-sensitive on geospatial read queries</strong> (matching a rider request to the best nearby driver within seconds).</p>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>Driver Location Ingestion:</strong> Continuously accept GPS updates (lat, lng, heading, availability state) from active drivers.</li>
+    <li><strong>ETA &amp; Upfront Pricing:</strong> Estimate pickup ETA and fare range based on road graph routing, live traffic, and local supply/demand ratio.</li>
+    <li><strong>Dispatch &amp; Matching:</strong> Find nearby available drivers, rank candidates, send ride offers with accept/reject timeouts, and handle retries.</li>
+    <li><strong>Trip Lifecycle Management:</strong> Track deterministic state transitions (<code>REQUESTED → MATCHED → ARRIVING → IN_PROGRESS → COMPLETED / CANCELLED</code>).</li>
+    <li><strong>Payments, Receipts &amp; Safety:</strong> Authorize/capture fares, calculate driver payouts, handle cancellations, and emit real-time trip sharing updates.</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR) — Educational Targets</h3>
+  <ul>
+    <li><strong>Availability:</strong> Continuous city-level availability; a single-zone or single-city issue must not take down unrelated cities.</li>
+    <li><strong>Low Dispatch Latency:</strong> Fast geospatial lookup and offer dispatch so riders aren't left waiting on a spinner.</li>
+    <li><strong>Correctness Where It Counts:</strong> Exactly one driver assigned per trip (no double-dispatch), and idempotent fare capture (no double-charging).</li>
+    <li><strong>Graceful Stale-Data Tolerance:</strong> A slightly stale GPS ping (2–5s) is acceptable for map pins; final trip billing requires durable exact records.</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Honeycomb Dispatch Boards</div>
+    <p>Imagine an air-traffic controller trying to track every taxi on Earth on a single giant whiteboard—it immediately jams. Instead, lay a <strong>honeycomb grid (H3)</strong> over each city. Each hexagon has its own small magnetic board listing only the taxis currently inside it. When a rider calls from hexagon #402, the dispatcher checks #402 and its 6 immediate neighbors in microseconds instead of calling drivers across the continent.</p>
+  </div>
+</div>
+
+<h2 id="service-boundaries"><span class="level-tag level-2">Level 2 – Technical</span> Service Boundaries &amp; DOMA</h2>
+
+<div class="deep-dive-only">
+  <p>A widely shared lesson from Uber Engineering is that decomposing into <em>too many</em> tiny microservices eventually causes cognitive overload, deep call fans, and cascading latency. Uber publicly introduced <strong>DOMA (Domain-Oriented Microservice Architecture)</strong>—grouping related microservices behind clear <strong>domain gateways</strong> and clean extension layers. In an educational reference design, key domains include:</p>
+  <ul>
+    <li><strong>Location / Supply Domain:</strong> High-throughput ingestion of driver pings, active/offline status, and H3/S2 spatial index updates.</li>
+    <li><strong>Demand &amp; Dispatch Domain:</strong> Rider requests, candidate driver ranking, offer timeouts, and single-winner match coordination.</li>
+    <li><strong>Trip Execution Domain:</strong> Durable trip state machine, route breadcrumbs, pickup/drop-off timestamps.</li>
+    <li><strong>Routing &amp; Pricing Domain:</strong> ETA computation, road-graph estimates, and local dynamic surge calculation.</li>
+    <li><strong>Identity &amp; Trust Domain:</strong> Rider/driver profiles, verification status, fraud signals.</li>
+    <li><strong>Payments &amp; Ledger Domain:</strong> Authorization, capture, payouts, refunds, and immutable accounting entries (strictly isolated).</li>
+  </ul>
+</div>
+
+<h2 id="architecture-diagram"><span class="level-tag level-2">Level 2 – Technical</span> Geospatial Dispatch Architecture (Reference Design)</h2>
+
+<svg viewBox="0 0 860 320" width="100%" style="max-width:860px;display:block;margin:20px auto;" role="img" aria-label="Uber-style geospatial dispatch and sharded microservices architecture diagram">
+  <rect x="10" y="10" width="840" height="300" rx="14" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.5"/>
+
+  <!-- Mobile Clients -->
+  <rect x="24" y="56" width="110" height="60" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="79" y="82" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Rider App</text>
+  <text x="79" y="100" text-anchor="middle" fill="var(--text-secondary)" font-size="10">HTTPS / WS</text>
+
+  <rect x="24" y="196" width="110" height="60" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="79" y="222" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Driver App</text>
+  <text x="79" y="240" text-anchor="middle" fill="var(--text-secondary)" font-size="10">GPS Ping (gRPC/WS)</text>
+
+  <!-- Edge -->
+  <rect x="168" y="88" width="112" height="140" rx="10" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.6"/>
+  <text x="224" y="138" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Edge Gateway</text>
+  <text x="224" y="156" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Auth · TLS</text>
+  <text x="224" y="172" text-anchor="middle" fill="var(--accent)" font-size="9">City / Cell Router</text>
+  <text x="224" y="188" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Rate Limiting</text>
+
+  <!-- Domain Gateways / Services -->
+  <rect x="316" y="34" width="290" height="252" rx="12" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6" stroke-dasharray="6 3"/>
+  <text x="334" y="56" fill="var(--accent)" font-size="10.5" font-weight="700">DOMAIN-ORIENTED SERVICES (City / Ring Sharded)</text>
+
+  <rect x="334" y="70" width="120" height="58" rx="8" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="1.4"/>
+  <text x="394" y="96" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Dispatch Service</text>
+  <text x="394" y="114" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5">Match &amp; Offer Lock</text>
+
+  <rect x="472" y="70" width="118" height="58" rx="8" fill="var(--bg-card)" stroke="#f59e0b" stroke-width="1.4"/>
+  <text x="531" y="96" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Pricing / ETA</text>
+  <text x="531" y="114" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5">Road Graph · Surge</text>
+
+  <rect x="334" y="142" width="120" height="58" rx="8" fill="var(--bg-card)" stroke="#10b981" stroke-width="1.4"/>
+  <text x="394" y="168" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Location Service</text>
+  <text x="394" y="186" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5">H3 / S2 Cell Index</text>
+
+  <rect x="472" y="142" width="118" height="58" rx="8" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="531" y="168" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Trip Service</text>
+  <text x="531" y="186" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5">State Machine</text>
+
+  <rect x="334" y="214" width="256" height="56" rx="8" fill="var(--bg-card)" stroke="var(--border-color)" stroke-width="1.4"/>
+  <text x="462" y="238" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Payments &amp; Payouts Domain (Isolated)</text>
+  <text x="462" y="256" text-anchor="middle" fill="var(--text-secondary)" font-size="9.5">Idempotent Auth/Capture · Ledger · Fraud Checks</text>
+
+  <!-- Data Layer -->
+  <rect x="642" y="42" width="188" height="48" rx="22" fill="#10b981" fill-opacity="0.14" stroke="#10b981" stroke-width="1.5"/>
+  <text x="736" y="70" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">In-Memory Geo Index / Redis</text>
+
+  <rect x="642" y="104" width="188" height="48" rx="22" fill="var(--accent)" fill-opacity="0.14" stroke="var(--accent)" stroke-width="1.5"/>
+  <text x="736" y="132" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Sharded DB (Schemaless / SQL)</text>
+
+  <rect x="642" y="166" width="188" height="48" rx="22" fill="#f59e0b" fill-opacity="0.14" stroke="#f59e0b" stroke-width="1.5"/>
+  <text x="736" y="194" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Kafka (Trips, GPS, Surge)</text>
+
+  <rect x="642" y="228" width="188" height="44" rx="22" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="736" y="254" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">OLAP / ML (Fraud, Pricing)</text>
+
+  <!-- Arrows -->
+  <line x1="134" y1="86" x2="168" y2="128" stroke="var(--accent)" stroke-width="2"/>
+  <line x1="134" y1="226" x2="168" y2="188" stroke="#10b981" stroke-width="2"/>
+  <line x1="280" y1="122" x2="334" y2="98" stroke="var(--text-secondary)" stroke-width="1.6"/>
+  <line x1="280" y1="168" x2="334" y2="171" stroke="var(--text-secondary)" stroke-width="1.6"/>
+  <line x1="454" y1="171" x2="642" y2="66" stroke="#10b981" stroke-width="1.6"/>
+  <line x1="590" y1="171" x2="642" y2="128" stroke="var(--accent)" stroke-width="1.6"/>
+  <line x1="590" y1="184" x2="642" y2="190" stroke="#f59e0b" stroke-width="1.6"/>
+  <line x1="736" y1="214" x2="736" y2="228" stroke="var(--text-secondary)" stroke-width="1.5"/>
+</svg>
+
+<h2 id="api-data-comm"><span class="level-tag level-2">Level 2 – Technical</span> API Design, Database Ownership &amp; Communication</h2>
+
+<div class="deep-dive-only">
+  <h3>API Design</h3>
+  <ul>
+    <li><code>POST /api/v1/trips/estimate</code> — Returns fare range, surge multiplier, and pickup ETA for pickup/drop-off coordinates.</li>
+    <li><code>POST /api/v1/trips</code> (requires <code>Idempotency-Key</code>) — Creates a trip request and initiates asynchronous matching.</li>
+    <li><code>POST /api/v1/dispatch/offers/{offerId}/accept</code> — Conditional state transition guaranteeing only one driver claims a trip.</li>
+    <li><code>PUT /api/v1/drivers/location</code> (or bidirectional gRPC/WebSocket stream) — Accepts GPS telemetry with short TTL.</li>
+  </ul>
+
+  <h3>Database Ownership</h3>
+  <ul>
+    <li><strong>Hot Geo Index (In-Memory / Redis Cluster):</strong> Stores only <em>currently online</em> drivers keyed by H3/S2 cell ID with TTL expiration (if a driver loses signal, they age out automatically).</li>
+    <li><strong>Sharded Trip Store (Schemaless / Sharded MySQL concept):</strong> Append-only/cell-based durable trip records partitioned by trip/city shard for high write availability and linear horizontal growth.</li>
+    <li><strong>Payments Ledger (Strongly Consistent Relational DB):</strong> Double-entry accounting with transactional outbox so payment captures never drift from trip completion events.</li>
+    <li><strong>Kafka Event Stream:</strong> Decouples live trip/location events from offline ETA calibration, surge analytics, fraud ML, and invoicing.</li>
+  </ul>
+
+  <h3>Communication Strategy</h3>
+  <p>Client-to-edge uses HTTPS for mutations and WebSockets/persistent streams for live driver pins. Internal calls rely on fast binary RPC (gRPC/Protobuf or historically TChannel/Thrift-style RPCs) for dispatch/ETA lookups, while trip state changes publish domain events over Kafka—see <a href="#/chapter/microservices/microservices-communication">Module 5: Inter-Service Communication</a>.</p>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — Educational Reference: Geospatial Cell Lookup &amp; Atomic Offer Accept</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>@Service
+public class DispatchService {
+    private final GeoCellIndex geoCellIndex;       // H3 / S2 k-ring wrapper
+    private final DriverLockStore driverLockStore; // Redis SET NX EX or optimistic DB lock
+    private final TripRepository tripRepository;
+
+    public DispatchService(GeoCellIndex geoCellIndex,
+                           DriverLockStore driverLockStore,
+                           TripRepository tripRepository) {
+        this.geoCellIndex = geoCellIndex;
+        this.driverLockStore = driverLockStore;
+        this.tripRepository = tripRepository;
+    }
+
+    public List&lt;String&gt; findCandidateDrivers(double lat, double lng, int kRings) {
+        // Expand from origin H3/S2 cell into immediate neighbor rings
+        List&lt;String&gt; cells = geoCellIndex.neighbors(lat, lng, kRings);
+        return cells.stream()
+                .flatMap(cell -&gt; geoCellIndex.activeDriversInCell(cell).stream())
+                .distinct()
+                .limit(20)
+                .toList();
+    }
+
+    public boolean acceptOffer(UUID tripId, String driverId) {
+        // Atomic lock prevents assigning the same driver to two trips simultaneously
+        if (!driverLockStore.tryReserveDriver(driverId, tripId, Duration.ofSeconds(20))) {
+            return false;
+        }
+        int updated = tripRepository.assignDriverIfUnmatched(tripId, driverId);
+        if (updated == 0) {
+            driverLockStore.releaseDriver(driverId, tripId);
+            return false;
+        }
+        return true;
+    }
+}</code></pre>
+</div>
+
+<h2 id="caching-lb-scale-deploy"><span class="level-tag level-3">Level 3 – Advanced</span> Caching, Load Balancing, Scaling &amp; Deployment</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Caching:</strong> Ephemeral driver locations stay in memory/Redis with tight TTLs (10–30s). Static map tiles, city configs, and surge boundaries cache at the edge and locally in service instances to keep dispatch reads sub-10ms.</li>
+    <li><strong>Load Balancing &amp; Ring Sharding:</strong> L7 edge gateways authenticate and route traffic toward the city's regional cluster. Consistent hashing rings route updates for a given cell/shard to its owning worker without hammering a single database node.</li>
+    <li><strong>Scaling Strategy:</strong> Partition compute and storage along <strong>city / geographic regions</strong>—a concert or storm surge in London shouldn't saturate Tokyo's dispatch ring. Horizontal stateless pools absorb API spikes; shard splitting grows storage capacity.</li>
+    <li><strong>Deployment Strategy:</strong> Progressive rollouts scoped by city/cohort (e.g., internal employees → small test city → canary percentage → global), backed by automated rollback on match-rate or latency regressions—see <a href="#/chapter/microservices/cicd-deployment-strategies">Module 12: CI/CD &amp; Deployment Strategies</a>.</li>
+  </ul>
+</div>
+
+<h2 id="security-observability-failures"><span class="level-tag level-3">Level 3 – Advanced</span> Security, Observability, Failures &amp; Cost</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Security:</strong> Short-lived OAuth/JWT tokens, RBAC separating rider/driver scopes, mTLS internally, encrypted PII/location traces with strict retention windows, and fraud/GPS-spoofing detection pipelines.</li>
+    <li><strong>Observability:</strong> End-to-end tracing across request → pricing → dispatch → trip, plus business SLIs like <em>eye-ball-to-match rate</em>, <em>dispatch offer latency</em>, and <em>driver location staleness p99</em>—see <a href="#/chapter/microservices/observability-production-ops">Module 14: Observability &amp; Prod Operations</a>.</li>
+    <li><strong>Failure Scenarios &amp; Resilience:</strong>
+      <ul>
+        <li><em>Driver GPS drops mid-request:</em> TTL expires stale entry from geo index; offer times out and dispatch automatically tries the next candidate driver.</li>
+        <li><em>Hot city shard (e.g., New Year's Eve):</em> Load-shed non-essential background calls, dynamically split hot H3 cells, and increase offer TTLs to prevent retry amplification.</li>
+        <li><em>Regional datacenter outage:</em> Active-active / warm-standby city failover routes traffic to backup region with graceful degraded surge/ETA defaults.</li>
+      </ul>
+    </li>
+    <li><strong>Cost Considerations:</strong> Continuous GPS writes and real-time map/routing calls are major cost drivers. Batching/compressing location pings when drivers are stationary, adjusting ping frequency by state (idle vs on-trip), and keeping ephemeral state out of expensive durable SSDs control unit economics.</li>
+  </ul>
+</div>
+
+<h2 id="tradeoffs"><span class="level-tag level-3">Level 3 – Advanced</span> Architectural Trade-Offs</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Decision</th>
+        <th>Benefit</th>
+        <th>Cost / Risk</th>
+        <th>Alternative</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>H3 / S2 Cell Indexing</strong></td>
+        <td>Fast O(1) neighbor lookup for dispatch</td>
+        <td>Boundary edge cases across neighboring cells</td>
+        <td>PostGIS / R-tree (simpler, harder to shard hot writes)</td>
+      </tr>
+      <tr>
+        <td><strong>City-Level Sharding</strong></td>
+        <td>Strong blast-radius isolation &amp; locality</td>
+        <td>Cross-city trips &amp; mega-city hot shards</td>
+        <td>Global uniform hashing (worse data locality)</td>
+      </tr>
+      <tr>
+        <td><strong>DOMA Consolidation</strong></td>
+        <td>Cleaner boundaries, lower cross-team coupling</td>
+        <td>Requires gateway governance &amp; migration effort</td>
+        <td>Unbounded fine-grained microservices sprawl</td>
+      </tr>
+      <tr>
+        <td><strong>Ephemeral TTL Geo Store</strong></td>
+        <td>Absorbs massive GPS write throughput cheaply</td>
+        <td>No durability for raw pings if cache restarts</td>
+        <td>Stream raw pings asynchronously to Kafka/OLAP</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="interview-qas">Interview Follow-Ups &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. Why use hexagonal (H3) or spherical (S2) cells instead of a SQL query with latitude/longitude bounding boxes?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Updating B-tree indexes in a relational database for millions of moving drivers every few seconds creates severe lock contention and write amplification. Hierarchical cell IDs (H3/S2) turn a 2D spatial lookup into simple string/integer key lookups (<code>cellId</code> + <code>k-ring neighbors</code>) inside fast in-memory shards. Hexagons (H3) also have uniform distance to all 6 neighbors, smoothing dispatch radius bias.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. How do you guarantee a driver isn't double-booked when two riders nearby request at the exact same millisecond?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use an atomic conditional reservation (compare-and-set / Redis <code>SET NX EX</code> with a fencing token, or an atomic <code>UPDATE ... WHERE state='AVAILABLE'</code>) keyed by <code>driverId</code> before confirming the match. If the second trip loses the atomic check, it immediately moves to the next ranked driver candidate.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. What lesson does Uber's move to DOMA teach about microservice granularity?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Over-splitting into thousands of tiny services pushes accidental complexity onto callers (deep fan-out, tracing noise, coordinated breaking changes). Grouping related services into cohesive domains behind explicit domain gateways restores encapsulation and lets teams evolve internals independently without breaking external consumers.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. How do you protect the backend during a sudden mega-event surge (e.g., stadium exit or New Year's Eve)?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Combine city-scoped rate limiting and load shedding (prioritize active trips over exploratory fare checks), exponential backoff on client retries, dynamically cached ETA/surge snapshots, and autoscaled dispatch workers isolated per city shard so one hot venue cannot exhaust global capacity.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-case-uber">
+  <script type="application/json">
+    {
+      "title": "Case Study: Uber Microservices Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why are hierarchical spatial indexes like H3 or S2 used for active driver lookups?",
+          "options": ["They encrypt rider credit card numbers", "They convert 2D geospatial radius queries into fast key-based lookups across neighboring cells", "They replace Kafka for event streaming", "They eliminate the need for database backups"],
+          "answer": 1,
+          "explanation": "Mapping lat/lng coordinates to discrete cell IDs lets dispatch query only the origin cell and immediate neighbors in memory."
+        },
+        {
+          "type": "Scenario",
+          "question": "A driver loses cellular connectivity inside a tunnel while marked ONLINE. What keeps dispatch from endlessly offering them rides?",
+          "options": ["Wait for a manual support ticket", "Store active driver presence with a short TTL so stale drivers automatically expire from the geo index", "Restart the entire city cluster", "Delete the driver's account"],
+          "answer": 1,
+          "explanation": "Short TTLs on ephemeral location entries remove silent drivers automatically when GPS heartbeats stop."
+        },
+        {
+          "type": "MCQ",
+          "question": "What problem did Uber's publicly discussed DOMA (Domain-Oriented Microservice Architecture) primarily address?",
+          "options": ["Replacing HTTP with FTP", "Reducing cross-team coupling and complexity caused by thousands of fine-grained microservices", "Running all services on a single laptop", "Eliminating the Payments service"],
+          "answer": 1,
+          "explanation": "DOMA groups related services behind cohesive domain gateways so callers integrate with stable domain APIs instead of dozens of internal services."
+        },
+        {
+          "type": "Scenario",
+          "question": "Which consistency model fits GPS pin updates versus trip fare capture?",
+          "options": ["Strong ACID serializability for GPS pins, best-effort lossy UDP for fares", "Eventual/TTL freshness for GPS pins; durable, idempotent strong consistency for trip fares", "Eventual lossy writes for both", "Global 2PC lock across all drivers on every ping"],
+          "answer": 1,
+          "explanation": "Location updates are ephemeral and self-healing; financial charges must be exact, durable, and idempotent."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/case-netflix" class="btn btn-outline">← Previous: Case Study — Netflix Microservices</a>
+  <a href="#/chapter/microservices/case-amazon-ecommerce" class="btn btn-primary">Next: Case Study — Amazon E-commerce →</a>
+</div>

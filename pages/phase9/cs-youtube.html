@@ -1,0 +1,655 @@
+<!-- Phase 9 Real-World Case Study 4: YouTube -->
+<!-- Complete 12-Part Architecture Blueprint (A–L) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Case Study 4: YouTube — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Three-Plane Split:</strong> <em>Upload &amp; Transcode Plane</em> (async, compute-heavy, resumable), <em>Playback &amp; Egress Plane</em> (CDN-first, tens of Tbps), and <em>Metadata / Discovery / Engagement Plane</em> (low-latency read/write).</li>
+      <li><strong>Resumable Uploads:</strong> Client requests presigned multipart URLs, uploads 5–8 MB chunks directly to object storage (bypassing app servers), tracks ETags, and commits completion to kick off a durable transcoding workflow.</li>
+      <li><strong>Parallel GOP Transcoding DAG:</strong> Split raw video along keyframe (GOP) boundaries → encode chunks in parallel into H.264/VP9/AV1 across 360p–4K → package 2–6 s CMAF/HLS/DASH segments + <code>.m3u8</code>/<code>.mpd</code> manifests → publish low-res renditions first for fast time-to-watch.</li>
+      <li><strong>Adaptive Bitrate (ABR):</strong> Player monitors throughput and buffer occupancy to switch quality chunk-by-chunk, minimizing stalls and rebuffer ratio.</li>
+      <li><strong>Analytics &amp; Viral Counts:</strong> Never run <code>UPDATE videos SET views = views + 1</code> per play. Stream playback heartbeats to Kafka → deduplicate bots/replays in stream processing → flush batched deltas to metadata storage.</li>
+      <li><strong>Real vs. Reference:</strong> Publicly known: Vitess (sharded MySQL origin), VP9/AV1 + custom VCUs, Google global edge/CDN, two-stage recommendation funnel. Reference additions here: S3/Kafka/Flink/Redis/OpenSearch mappings and hypothetical traffic numbers.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — YouTube Architecture</div>
+  <p>By completing this case study, you will be able to:</p>
+  <ul>
+    <li>Separate <strong>upload ingest</strong>, <strong>DAG-based transcoding</strong>, and <strong>global adaptive bitrate (ABR) egress</strong> into independently scalable planes.</li>
+    <li>Compute video storage growth, transcoding compute demand, and CDN egress bandwidth with explicit back-of-the-envelope formulas.</li>
+    <li>Design <strong>resumable multipart uploads</strong>, <strong>progressive rendition publishing</strong>, and <strong>idempotent per-chunk retry recovery</strong>.</li>
+    <li>Architect viral-safe <strong>view counting</strong>, <strong>two-stage recommendations</strong>, and <strong>signed edge delivery</strong> with clear trade-offs from MVP to 100× scale.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">🎬 Real-World Analogy — Studio Dock, Editing Floor &amp; Neighborhood Multiplexes</div>
+  <p>Uploading a 4K master is like delivering numbered film canisters straight to a studio warehouse dock (<strong>multipart upload to object storage</strong>) instead of crowding the front ticket booth (<strong>API servers</strong>). Editors slice the reel into 4-second scenes and cut pocket, standard, and IMAX versions simultaneously (<strong>parallel GOP transcoding DAG</strong>). Finished prints ship to neighborhood cinemas nationwide (<strong>CDN edge PoPs</strong>). When traffic hits a projector room, viewers seamlessly swap to a lighter reel for the next scene without ever pausing the movie (<strong>ABR streaming</strong>).</p>
+</div>
+
+<div class="callout callout-warn">
+  <div class="callout-title">📌 Publicly Documented vs. Educational Reference Architecture</div>
+  <p><strong>Publicly documented facts:</strong> YouTube originated <strong>Vitess</strong> to horizontally shard MySQL metadata, deploys custom video transcoding hardware (VCUs) alongside heavy VP9/AV1 adoption, serves traffic through Google’s global edge/CDN footprint, uses adaptive streaming (DASH/HLS/CMAF), and publishes papers on its two-stage neural recommendation funnel (candidate generation → ranking).</p>
+  <p><strong>Educational reference design:</strong> Specific cloud components below (S3-compatible object storage, Kafka, Flink, Redis, OpenSearch, ClickHouse) and all rounded traffic/storage numbers are <strong>generic reference architecture choices and hypothetical estimates</strong> so you can explain the design clearly without vendor lock-in.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART A: PROBLEM UNDERSTANDING & REQUIREMENTS -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-a">A. Problem Understanding &amp; Requirements</h2>
+<p>YouTube is an extreme <strong>bandwidth-and-storage distributed system</strong>. Unlike messaging or social timelines where payloads measure in bytes or kilobytes, a single 10-minute 1080p upload consumes hundreds of megabytes — and fans out into a multi-codec, multi-resolution bitrate ladder requiring minutes of parallel compute before global playback.</p>
+<p>At the same time, viewers expect <strong>&lt; 1.5 s Time-to-First-Frame (TTFF)</strong>, smooth scrubbing, and near-zero rebuffering across flaky cellular networks and 4K living-room TVs. That forces strict architectural separation between asynchronous write-heavy media pipelines and hyper-cached global read delivery.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Resumable Video Upload:</strong> Chunked upload up to multi-GB files with pause/resume, checksum verification, and live progress.</li>
+      <li><strong>Async Transcoding &amp; Packaging:</strong> Convert raw masters into 360p–4K renditions across H.264/VP9/AV1 as 2–6 s HLS/DASH/CMAF segments, plus thumbnails, storyboard sprites, and captions.</li>
+      <li><strong>Adaptive Playback:</strong> Instant start, mid-stream bitrate switching, random seek, audio/subtitle track selection.</li>
+      <li><strong>Metadata &amp; Social Graph:</strong> Video titles, descriptions, visibility (public/unlisted/private), channels, subscriptions, likes, comments.</li>
+      <li><strong>Discovery &amp; Analytics:</strong> Keyword search, personalized home feed, bot-filtered view counts, creator watch-time dashboards.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>Playback Availability:</strong> 99.99% availability on the streaming plane; upload/transcoding may remain eventually available ("Processing…").</li>
+      <li><strong>Startup Latency:</strong> TTFF &lt; 1.5 s P95; metadata API read latency &lt; 100 ms P99.</li>
+      <li><strong>Durability:</strong> 99.999999999% (11 nines) durability for committed raw masters and published segments.</li>
+      <li><strong>Cost Efficiency:</strong> Tiered edge caching, per-title bitrate optimization, and codec selection driven by expected view count.</li>
+      <li><strong>Asymmetric Scale:</strong> ~150:1 to 250:1 view-to-upload ratio with sudden 100× viral spikes on a single video ID.</li>
+    </ul>
+  </div>
+</div>
+
+<p><strong>Scope &amp; Explicit Assumptions:</strong> In scope are VOD upload, DAG transcoding, HLS/DASH delivery, metadata/sharding, view analytics, search, and conceptual recommendations. Out of scope are ultra-low-latency live ingest (RTMP/WebRTC), real-time ad auctions, and full payment/settlement pipelines for creator monetization.</p>
+
+<!-- ====================================================================== -->
+<!-- PART B: CAPACITY ESTIMATION -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-b">B. Capacity Estimation (Back-of-the-Envelope Formulas)</h2>
+<p><em>All figures below are hypothetical, rounded educational estimates for capacity-planning practice.</em></p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Metric</th>
+        <th>Formula &amp; Assumptions</th>
+        <th>Estimated Result</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Daily Active Users (DAU)</strong></td>
+        <td>Educational baseline for global VOD scale</td>
+        <td><strong>500M DAU</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Daily Video Views</strong></td>
+        <td>500M DAU × 5 views/day = 2.5B views/day ÷ 86,400 s</td>
+        <td><strong>~29K avg · ~87K peak view starts/s</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Daily Uploads</strong></td>
+        <td>Assume 1M new videos/day ÷ 86,400 s (3× peak factor)</td>
+        <td><strong>~12 avg · ~35 peak uploads/s</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Ingress Upload Bandwidth</strong></td>
+        <td>1M uploads × 500 MB avg raw ÷ 86,400 s × 8 bits</td>
+        <td><strong>~500 TB/day (~46 Gbps avg · ~140 Gbps peak)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Storage Growth (Transcoded)</strong></td>
+        <td>1M × (0.5 GB raw + 1.5 GB multi-codec/res ladder)</td>
+        <td><strong>~2 PB/day (~730 PB/year gross)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Global Streaming Egress</strong></td>
+        <td>2.5B views × 5 min watched × 2.5 Mbps avg (~18.75 MB/min)</td>
+        <td><strong>~234 PB/day (~21.7 Tbps avg · ~65 Tbps peak)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Metadata Storage (5 yr)</strong></td>
+        <td>1M × 365 × 5 videos × ~5 KB row + index overhead</td>
+        <td><strong>~10 TB logical (~30 TB replicated)</strong></td>
+      </tr>
+      <tr>
+        <td><strong>Cache Memory (Metadata)</strong></td>
+        <td>Top 20% of 100M active videos × 4 KB JSON = ~80 GB</td>
+        <td><strong>~256 GB–1 TB Redis cluster</strong></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p><strong>Key Engineering Insight:</strong> Metadata is trivial in size (~10 TB over 5 years), whereas <strong>egress bandwidth (~65 Tbps peak)</strong> and <strong>encoded storage (~730 PB/year)</strong> dominate total cost of ownership. Every 10% reduction in average bitrate via VP9/AV1 or smart caching saves petabytes of daily transfer.</p>
+
+<!-- ====================================================================== -->
+<!-- PART C: API DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-c">C. API Design</h2>
+<p>APIs follow REST/JSON over HTTPS at the external edge (with gRPC internally between microservices). Upload bytes <strong>never</strong> traverse application servers; control endpoints return short-lived presigned storage URLs.</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Endpoint</th>
+        <th>Purpose &amp; Key Request Fields</th>
+        <th>Response / Status / Guarantees</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><code>POST /v1/uploads</code></td>
+        <td>Init multipart upload: <code>title</code>, <code>sizeBytes</code>, <code>mimeType</code>, <code>sha256</code>, <code>Idempotency-Key</code></td>
+        <td><code>201 Created</code>: <code>videoId</code>, <code>uploadId</code>, chunk size (8 MB), presigned URLs per part</td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/uploads/{uploadId}/complete</code></td>
+        <td>Finalize upload with ordered list of <code>{partNumber, eTag}</code></td>
+        <td><code>202 Accepted</code>: status <code>PROCESSING</code>; enqueues durable transcode event (idempotent)</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/videos/{videoId}/playback</code></td>
+        <td>Fetch playback config: device capabilities (codecs, max res), client region</td>
+        <td><code>200 OK</code>: signed master manifest URLs (primary + backup CDN), sprites, caption tracks, DRM license URL</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/videos/{videoId}</code></td>
+        <td>Fetch metadata: title, channel, duration, like/view counts, processing state</td>
+        <td><code>200 OK</code> with ETag &amp; <code>Cache-Control: max-age=30</code> for edge/CDN caching</td>
+      </tr>
+      <tr>
+        <td><code>GET /v1/feed/home?cursor=&amp;limit=20</code></td>
+        <td>Cursor-paginated personalized home feed</td>
+        <td><code>200 OK</code>: ranked video cards + opaque <code>nextCursor</code></td>
+      </tr>
+      <tr>
+        <td><code>POST /v1/events/playback</code></td>
+        <td>Batched viewer heartbeat (every 15 s): <code>sessionId</code>, <code>videoId</code>, <code>watchMs</code>, <code>rebufferMs</code>, <code>bitrate</code></td>
+        <td><code>202 Accepted</code>: async ingest to Kafka for view counting &amp; QoE dashboards</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<p><strong>Pagination, Auth &amp; Rate Limits:</strong> Feeds and comments use keyset/cursor pagination (no slow <code>OFFSET</code>). Creator writes require OAuth2 JWT + per-channel upload quotas (token bucket in Redis). Error responses conform to RFC 7807 (<code>type</code>, <code>title</code>, <code>status</code>, <code>retryAfterMs</code>).</p>
+
+<!-- ====================================================================== -->
+<!-- PART D: DATABASE & STORAGE DESIGN -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-d">D. Database &amp; Storage Design</h2>
+<p>No single database fits video bytes, transactional metadata, time-series QoE, and full-text search. The reference architecture uses polyglot persistence:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Store / Engine</th>
+        <th>Data Owned</th>
+        <th>Primary Key / Partitioning</th>
+        <th>Why This Store?</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Sharded MySQL (Vitess-style)</strong></td>
+        <td><code>videos</code>, <code>channels</code>, <code>subscriptions</code>, <code>playlists</code></td>
+        <td>Sharded by <code>video_id</code> (or <code>channel_id</code> for creator lists)</td>
+        <td>Strong consistency for visibility/ACL edits, clean relational indexes, mature horizontal sharding.</td>
+      </tr>
+      <tr>
+        <td><strong>Wide-Column NoSQL (Cassandra / Bigtable-style)</strong></td>
+        <td><code>watch_history</code>, <code>transcode_chunks</code>, <code>video_comments</code></td>
+        <td><code>(user_id, watched_at DESC)</code> / <code>(video_id, chunk_idx)</code></td>
+        <td>High write throughput, predictable range scans, built-in TTLs and linear scale.</td>
+      </tr>
+      <tr>
+        <td><strong>Object Storage (S3-tier)</strong></td>
+        <td>Raw masters, HLS/DASH/CMAF segments, thumbnails, sprites</td>
+        <td>Hash-prefixed key: <code>{h2}/{video_id}/{codec}_{res}/seg_{i}.m4s</code></td>
+        <td>11-nines durability, lifecycle tiering (Hot → Infrequent → Archive), direct CDN origin.</td>
+      </tr>
+      <tr>
+        <td><strong>Redis Cluster</strong></td>
+        <td>Hot video metadata, playback ACL tokens, rate limits</td>
+        <td>Keyed by <code>vid:{video_id}</code> with TTL + singleflight locks</td>
+        <td>Sub-millisecond reads protecting SQL shards during viral spikes.</td>
+      </tr>
+      <tr>
+        <td><strong>OpenSearch / Elasticsearch</strong></td>
+        <td>Inverted index + metadata facets for video search</td>
+        <td>Sharded by hashed <code>video_id</code>; async CDC updates</td>
+        <td>Tokenization, fuzzy matching, recency/popularity scoring.</td>
+      </tr>
+      <tr>
+        <td><strong>OLAP (ClickHouse / Druid-style)</strong></td>
+        <td>QoE metrics, retention curves, creator analytics</td>
+        <td>Partitioned by <code>(event_date, video_id)</code></td>
+        <td>Columnar compression and sub-second group-by aggregations over billions of heartbeats.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART E: HIGH-LEVEL DESIGN (INLINE SVG) -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-e">E. High-Level Design</h2>
+<p>The diagram separates the <strong>upload/transcode pipeline</strong> (top), <strong>global playback &amp; CDN edge</strong> (bottom left), and <strong>metadata/search/analytics plane</strong> (middle/right).</p>
+
+<div class="diagram-container" style="margin:20px 0; overflow-x:auto;">
+  <svg viewBox="0 0 980 500" role="img" aria-label="YouTube Reference High-Level Architecture" style="width:100%; max-width:980px; height:auto; display:block; margin:0 auto; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:12px;">
+    <defs>
+      <marker id="p9yt-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)"></path>
+      </marker>
+      <marker id="p9yt-cyan" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"></path>
+      </marker>
+      <marker id="p9yt-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-amber)"></path>
+      </marker>
+    </defs>
+
+    <!-- Lane Labels -->
+    <text x="24" y="28" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">CLIENTS &amp; EDGE</text>
+    <text x="255" y="28" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">CONTROL &amp; API SERVICES</text>
+    <text x="515" y="28" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">ASYNC PIPELINES</text>
+    <text x="765" y="28" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:10px; font-weight:700;">PERSISTENCE &amp; INDEX</text>
+
+    <!-- Clients & Edge -->
+    <rect x="24" y="58" width="130" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+    <text x="89" y="84" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Creator Client</text>
+    <text x="89" y="102" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">8 MB Multipart</text>
+
+    <rect x="24" y="220" width="130" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.6"/>
+    <text x="89" y="246" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Viewer Player</text>
+    <text x="89" y="264" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">HLS/DASH/CMAF ABR</text>
+
+    <rect x="24" y="365" width="180" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.8"/>
+    <text x="114" y="394" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Global CDN Edge PoPs</text>
+    <text x="114" y="412" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Origin Shield + Multi-CDN</text>
+
+    <!-- Gateway -->
+    <rect x="175" y="135" width="58" height="70" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="204" y="166" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:10px; font-weight:700;">API</text>
+    <text x="204" y="182" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:8.5px;">GW/LB</text>
+
+    <!-- Services -->
+    <rect x="255" y="55" width="215" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="362" y="80" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Upload &amp; Metadata Svc</text>
+    <text x="362" y="97" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Presign URLs · ACL · CRUD</text>
+
+    <rect x="255" y="132" width="215" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="362" y="157" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Playback Control Svc</text>
+    <text x="362" y="174" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Signed Cookies · Manifests</text>
+
+    <rect x="255" y="209" width="215" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="362" y="234" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Search &amp; Rec Funnel</text>
+    <text x="362" y="251" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Candidate Gen → Ranker</text>
+
+    <rect x="255" y="286" width="215" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.4"/>
+    <text x="362" y="311" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Heartbeat Ingest Svc</text>
+    <text x="362" y="328" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">15s Views + QoE Beacons</text>
+
+    <!-- Async Pipelines -->
+    <rect x="515" y="55" width="205" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+    <text x="617" y="81" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Kafka Event Bus</text>
+    <text x="617" y="99" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">UploadDone · Views · CDC</text>
+
+    <rect x="515" y="140" width="205" height="72" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.6"/>
+    <text x="617" y="168" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">GOP Transcoding DAG</text>
+    <text x="617" y="185" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Split → Encode → Package</text>
+    <text x="617" y="200" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:8.5px;">H.264 / VP9 / AV1</text>
+
+    <rect x="515" y="236" width="205" height="58" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="617" y="261" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Stream Processor (Flink)</text>
+    <text x="617" y="278" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Bot Dedup · Batched Views</text>
+
+    <rect x="515" y="318" width="205" height="56" rx="8" fill="var(--bg-surface-2)" stroke="var(--text-muted)" stroke-width="1.4" stroke-dasharray="5 3"/>
+    <text x="617" y="343" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Trust &amp; Content ID</text>
+    <text x="617" y="360" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Fingerprint · Moderation</text>
+
+    <!-- Persistence -->
+    <rect x="765" y="55" width="190" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="860" y="81" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Raw Object Bucket</text>
+    <text x="860" y="99" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Lifecycle → Archive</text>
+
+    <rect x="765" y="138" width="190" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.6"/>
+    <text x="860" y="165" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Encoded Bucket</text>
+    <text x="860" y="183" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">CMAF/HLS/DASH + Sprites</text>
+
+    <rect x="765" y="224" width="190" height="62" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-blue)" stroke-width="1.5"/>
+    <text x="860" y="250" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">Vitess SQL + Redis</text>
+    <text x="860" y="268" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Sharded Metadata + Cache</text>
+
+    <rect x="765" y="308" width="190" height="64" rx="8" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="860" y="335" text-anchor="middle" style="fill:var(--text-primary); font-family:var(--font-sans); font-size:11px; font-weight:700;">OpenSearch + OLAP</text>
+    <text x="860" y="353" text-anchor="middle" style="fill:var(--text-muted); font-family:var(--font-mono); font-size:9px;">Search · ClickHouse QoE</text>
+
+    <!-- Arrows -->
+    <line x1="154" y1="89" x2="175" y2="152" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#p9yt-arrow)"/>
+    <line x1="154" y1="251" x2="175" y2="188" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#p9yt-arrow)"/>
+    <line x1="233" y1="150" x2="255" y2="85" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#p9yt-arrow)"/>
+    <line x1="233" y1="168" x2="255" y2="161" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#p9yt-cyan)"/>
+    <line x1="233" y1="184" x2="255" y2="238" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#p9yt-arrow)"/>
+    <line x1="233" y1="196" x2="255" y2="315" stroke="var(--text-muted)" stroke-width="1.3" marker-end="url(#p9yt-arrow)"/>
+
+    <!-- Upload direct to Raw Bucket -->
+    <path d="M 89 58 C 89 35, 860 35, 860 55" fill="none" stroke="var(--accent-amber)" stroke-width="1.6" stroke-dasharray="6 3" marker-end="url(#p9yt-amber)"/>
+    <text x="480" y="47" text-anchor="middle" style="fill:var(--accent-amber); font-family:var(--font-mono); font-size:9px; font-weight:700;">Presigned Direct Multipart PUT (bypasses API servers)</text>
+
+    <!-- Viewer <-> CDN <-> Encoded Bucket -->
+    <line x1="89" y1="282" x2="89" y2="365" stroke="var(--accent-cyan)" stroke-width="1.8" marker-end="url(#p9yt-cyan)"/>
+    <path d="M 204 405 L 860 405 L 860 202" fill="none" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#p9yt-cyan)"/>
+    <text x="530" y="422" text-anchor="middle" style="fill:var(--accent-cyan); font-family:var(--font-mono); font-size:9px; font-weight:700;">Cache Miss Pull via Origin Shield (95%+ hit rate stays at PoP)</text>
+
+    <!-- Services -> Async -->
+    <line x1="470" y1="84" x2="515" y2="84" stroke="var(--accent-amber)" stroke-width="1.4" marker-end="url(#p9yt-amber)"/>
+    <line x1="470" y1="315" x2="515" y2="265" stroke="var(--accent-emerald)" stroke-width="1.4" marker-end="url(#p9yt-arrow)"/>
+    <line x1="617" y1="117" x2="617" y2="140" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#p9yt-amber)"/>
+    <line x1="720" y1="176" x2="765" y2="170" stroke="var(--accent-amber)" stroke-width="1.5" marker-end="url(#p9yt-amber)"/>
+    <line x1="720" y1="265" x2="765" y2="338" stroke="var(--text-muted)" stroke-width="1.4" marker-end="url(#p9yt-arrow)"/>
+    <line x1="470" y1="161" x2="765" y2="245" stroke="var(--text-muted)" stroke-width="1.1" stroke-dasharray="4 3" marker-end="url(#p9yt-arrow)"/>
+    <line x1="470" y1="238" x2="765" y2="330" stroke="var(--text-muted)" stroke-width="1.1" stroke-dasharray="4 3" marker-end="url(#p9yt-arrow)"/>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART F: DEEP TECHNICAL DESIGN & INTERACTIVE SIMULATION -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-f">F. Deep Technical Design, Workflows &amp; Failure Recovery</h2>
+
+<h3>Interactive Simulation — Upload, Transcode &amp; CDN Playback</h3>
+<p>Explore how a creator upload splits into parallel GOP transcoding chunks, publishes progressive renditions, and serves viewers via tiered edge CDN caching:</p>
+<div data-widget="p9-sim-youtube"></div>
+
+<h3>Core Workflows</h3>
+<ol>
+  <li><strong>Resumable Upload &amp; Commit:</strong> Client requests presigned part URLs → uploads 8 MB chunks in parallel straight to the raw bucket → persists returned ETags locally so dropped LTE connections resume from the last missing part → calls <code>/complete</code> → Upload Service verifies checksums, writes status <code>QUEUED</code>, and uses the <strong>transactional outbox</strong> to publish <code>UploadCompleted</code> to Kafka.</li>
+  <li><strong>Progressive DAG Transcoding:</strong> Inspector/Splitter probes container headers and splits along GOP keyframes into 4 s chunks. High-priority workers encode <strong>360p &amp; 720p H.264 first</strong> so the video goes live within ~30–60 s while lower-priority preemptible workers finish 1080p/4K VP9/AV1, audio normalization, and sprite sheets.</li>
+  <li><strong>Playback &amp; ABR Switching:</strong> Viewer calls <code>/playback</code> → receives signed cookies + master manifest URL. Player buffers two initial 2 s chunks at a safe bitrate, then uses a hybrid throughput + buffer-based ABR algorithm to climb to 1080p/4K or step down before stalls occur.</li>
+  <li><strong>Failure Recovery (Preemptible Worker Death):</strong> Every chunk task is idempotent and writes to a deterministic key (<code>seg_{idx}.m4s</code>). When a spot GPU worker is reclaimed mid-encode, the DAG lease expires and only that 4-second chunk retries on another worker — never restarting the whole movie.</li>
+</ol>
+
+<h3>Java 17 Reference — Idempotent Transcoding DAG Scheduler</h3>
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">JAVA</span><span>Java 17 — Priority-Aware, Idempotent Transcoding Chunk Coordinator</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+  <pre><code>import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+
+public final class TranscodeDagCoordinator {
+
+    public enum Rendition {
+        H264_360P(1, "h264/360p"),
+        H264_720P(1, "h264/720p"),
+        VP9_1080P(2, "vp9/1080p"),
+        AV1_4K(3, "av1/4k");
+
+        public final int priority; // 1 = publish fast, 3 = background egress savings
+        public final String prefix;
+        Rendition(int priority, String prefix) {
+            this.priority = priority;
+            this.prefix = prefix;
+        }
+    }
+
+    public record ChunkTask(String videoId, Rendition rendition, int gopIndex, int attempt) {
+        public String taskKey() {
+            return videoId + ":" + rendition.prefix + ":seg_" + gopIndex;
+        }
+        public String deterministicObjectKey() {
+            return videoId + "/" + rendition.prefix + "/seg_" + gopIndex + ".m4s";
+        }
+    }
+
+    private final Set&lt;String&gt; completedKeys = ConcurrentHashMap.newKeySet();
+    private final Map&lt;String, Integer&gt; attempts = new ConcurrentHashMap&lt;&gt;();
+    private static final int MAX_ATTEMPTS = 3;
+
+    public List&lt;ChunkTask&gt; planNextTasks(String videoId, int totalGops, boolean expectedViral) {
+        List&lt;Rendition&gt; ladder = expectedViral
+            ? List.of(Rendition.H264_360P, Rendition.H264_720P, Rendition.VP9_1080P, Rendition.AV1_4K)
+            : List.of(Rendition.H264_360P, Rendition.H264_720P);
+
+        return ladder.stream()
+            .flatMap(r -&gt; java.util.stream.IntStream.range(0, totalGops)
+                .mapToObj(i -&gt; new ChunkTask(videoId, r, i, attempts.getOrDefault(
+                    videoId + ":" + r.prefix + ":seg_" + i, 0))))
+            .filter(task -&gt; !completedKeys.contains(task.taskKey()))
+            .filter(task -&gt; task.attempt() &lt; MAX_ATTEMPTS)
+            .sorted((a, b) -&gt; Integer.compare(a.rendition().priority, b.rendition().priority))
+            .toList();
+    }
+
+    public boolean markCompleted(ChunkTask task) {
+        // Idempotent ack: duplicate worker completions safely no-op.
+        return completedKeys.add(task.taskKey());
+    }
+
+    public boolean recordFailureShouldRetry(ChunkTask task) {
+        int next = attempts.merge(task.taskKey(), 1, Integer::sum);
+        return next &lt; MAX_ATTEMPTS; // Otherwise route chunk to dead-letter queue
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART G: SCALABILITY STRATEGY -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-g">G. Scalability Strategy</h2>
+<ul>
+  <li><strong>Multi-Tier CDN Caching:</strong> Top 10–20% popular videos absorb 80%+ of plays at edge PoPs (&lt; 20 ms RTT). Long-tail cold segments pull through an Origin Shield so concurrent cold misses coalesce into a single origin read.</li>
+  <li><strong>Elastic Compute Pools:</strong> Separate queues for fast-publish H.264 (guaranteed on-demand instances) vs. heavy AV1/VP9 re-encodes (cheap spot/preemptible autoscaling pools driven by queue lag).</li>
+  <li><strong>Hot-Key Protection:</strong> When a celebrity drops a viral video, singleflight request coalescing + local in-process micro-caching (1–2 s TTL) prevents Redis/Vitess stampedes.</li>
+  <li><strong>Storage Tiering &amp; Lazy Transcoding:</strong> Archive raw masters after QA verification. Only spend CPU on AV1/4K once a video crosses a predicted-view threshold — dramatically lowering compute and disk overhead.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- PART H: RELIABILITY & FAULT TOLERANCE -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-h">H. Reliability &amp; Fault Tolerance</h2>
+<ul>
+  <li><strong>SLO Targets:</strong> 99.99% playback manifest + segment delivery success; &lt; 0.5% rebuffer ratio; 99.9% of uploads playable at 720p within 3 minutes.</li>
+  <li><strong>Multi-CDN Failover:</strong> Control responses include primary and backup CDN base URLs; clients dynamically fail over when QoE beacons detect elevated error or stall rates in a region.</li>
+  <li><strong>Orphan Cleanup:</strong> Object-storage lifecycle rules abort incomplete multipart uploads after 7 days so abandoned uploads never leak petabytes.</li>
+  <li><strong>Graceful Degradation:</strong> If the recommendation ranker times out (&gt; 150 ms), return a precomputed regional trending feed. If comments fail, video playback continues unaffected.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- PART I: DISTRIBUTED SYSTEMS CHALLENGES -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-i">I. Distributed Systems Challenges</h2>
+<ul>
+  <li><strong>Hot Partition &amp; Viral View Contention:</strong> Aggregating views directly on a single SQL row serializes locks. Kafka partitioned by <code>(video_id, random_salt)</code> + Flink tumbling windows eliminates hot keys completely, flushing batched deltas every 10–30 s.</li>
+  <li><strong>Duplicate Events &amp; View Spam:</strong> Network retries duplicate heartbeat POSTs. Deduplicate by <code>(session_id, video_id, window_id)</code> using bounded Bloom filters/HyperLogLog + ML bot-traffic scoring.</li>
+  <li><strong>Eventual Consistency of Manifests:</strong> A newly published 1080p rendition should never cause 404s for viewers who fetched an older manifest. Segments are immutable and content-addressed; manifests update atomically via versioned pointers.</li>
+  <li><strong>Clock Skew on Client Beacons:</strong> Compute window boundaries using server ingest time for analytics freshness, while retaining client monotonic offsets solely to measure watch duration and rebuffers accurately.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- PART J: SECURITY & OBSERVABILITY -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-j">J. Security &amp; Observability</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Security &amp; Abuse Protection</h3>
+    <ul>
+      <li><strong>Signed CDN Cookies:</strong> Scope short-lived HMAC cookies to URL path prefix + expiry so private/unlisted/paid segments cannot be hotlinked.</li>
+      <li><strong>Sandboxed Media Parsing:</strong> Run FFmpeg/demuxers inside strict seccomp/gVisor sandboxes with CPU/RAM caps to contain container memory-corruption CVEs.</li>
+      <li><strong>DRM (Premium Tier):</strong> Encrypt segments with CENC/AES-128 and issue keys via external Widevine/FairPlay/PlayReady license services.</li>
+      <li><strong>Spam &amp; Content ID:</strong> Per-channel upload rate limits, automated perceptual audio/video fingerprinting before full monetization/public reach.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Observability &amp; Golden Signals</h3>
+    <ul>
+      <li><strong>Viewer QoE SLIs:</strong> Time-to-First-Frame (P50/P95/P99), Rebuffer Ratio, Video Start Failure Rate, Average Bitrate.</li>
+      <li><strong>Pipeline SLIs:</strong> Queue lag per codec tier, publish-to-360p latency, chunk retry/DLQ rate.</li>
+      <li><strong>Edge &amp; Cost Metrics:</strong> CDN cache hit ratio (PoP vs. Shield vs. Origin), egress bytes per view, codec distribution.</li>
+      <li><strong>Distributed Tracing:</strong> Propagate W3C trace IDs from <code>/uploads</code> through Kafka headers into DAG workers and manifest commits.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- PART K: TRADE-OFFS & EVOLUTION -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-k">K. Trade-Offs &amp; Evolution (MVP → 10× → 100×)</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Option A (Chosen)</th>
+        <th>Option B (Alternative)</th>
+        <th>Trade-Off Rationale</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Transcoding</strong></td>
+        <td>GOP-split parallel DAG</td>
+        <td>Single-node sequential encode</td>
+        <td>Higher orchestration complexity, 20–50× faster publish time and cheap per-chunk retries.</td>
+      </tr>
+      <tr>
+        <td><strong>Codecs</strong></td>
+        <td>Tiered (H.264 default, VP9/AV1 hot)</td>
+        <td>AV1 for every upload</td>
+        <td>AV1 costs far more CPU to encode; only popular videos recoup compute via egress savings.</td>
+      </tr>
+      <tr>
+        <td><strong>View Counts</strong></td>
+        <td>Async Kafka + Flink batching</td>
+        <td>Sync SQL <code>UPDATE</code></td>
+        <td>Seconds of display lag are invisible to users, while avoiding hot-row lock collapse.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<ul>
+  <li><strong>MVP (10K DAU):</strong> Single managed object bucket, one CDN, serverless/worker FFmpeg queue encoding H.264 360p/720p, single PostgreSQL primary + read replica.</li>
+  <li><strong>10× Scale (5M DAU):</strong> GOP-split DAG on spot workers, Redis hot cache, Kafka + ClickHouse heartbeats, separate search index, Origin Shield caching.</li>
+  <li><strong>100×+ Global Scale (500M+ DAU):</strong> Sharded metadata (Vitess-style), multi-CDN + ISP peering appliances, custom ASIC/VCU transcoders for AV1, two-stage ML recommendation ranking, multi-region active-active read planes.</li>
+</ul>
+
+<!-- ====================================================================== -->
+<!-- PART L: INTERVIEW PREPARATION -->
+<!-- ====================================================================== -->
+<h2 id="p9-yt-l">L. Interview Preparation — Deep Q&amp;As &amp; Quiz</h2>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why split videos into 2–6 second segments instead of serving one MP4 file?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Independent segments unlock (1) instant Adaptive Bitrate switching mid-playback when bandwidth dips, (2) high CDN cache efficiency (popular intros stay hot without caching unused endings), (3) fast random seeking, and (4) parallel GOP-level transcoding.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. How do you prevent a brand-new upload from blocking viewers for 20 minutes while 4K AV1 encodes?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Use <strong>progressive rendition publishing</strong>: prioritize 360p and 720p H.264 on dedicated on-demand workers so the video becomes watchable within ~30–60 s, then publish 1080p/4K VP9/AV1 asynchronously into a new atomic manifest version once spot workers finish.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. How do you make view counts accurate during viral spikes without killing the metadata database?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>Stream client heartbeats to Kafka using salted keys for hot videos, deduplicate repeat/bot events inside Flink tumbling windows, store full granularity in OLAP (ClickHouse), and flush summed deltas to Vitess/SQL every 10–30 s.</p>
+  </div>
+</div>
+
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q4. Why run AV1/VP9 primarily on popular videos instead of every single upload?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body">
+    <p>VP9/AV1 encoding requires substantially more compute than H.264, but shrinks bitrate by ~25–40%. On a video with 50M views, saved CDN egress repays encoding CPU dozens of times over. On a 10-view clip, universal H.264 minimizes total cost.</p>
+  </div>
+</div>
+
+<h3>Knowledge Check Quiz</h3>
+<div data-quiz-id="p9-cs-youtube">
+  <script type="application/json">
+    {
+      "title": "Phase 9 Case Study: YouTube Architecture Quiz",
+      "questions": [
+        {
+          "type": "Upload Plane",
+          "question": "Why should large video uploads use presigned multipart URLs instead of streaming raw bytes through API servers?",
+          "options": [
+            "API servers cannot parse JSON metadata.",
+            "It keeps API servers stateless and avoids saturating their memory/network while allowing resumable per-part retries directly to object storage.",
+            "Object storage automatically compresses video into AV1 during upload.",
+            "It bypasses TLS encryption for faster speeds."
+          ],
+          "answer": 1,
+          "explanation": "Presigned multipart uploads offload gigabytes of raw bytes directly to object storage and let clients resume failed chunks independently."
+        },
+        {
+          "type": "Transcoding",
+          "question": "What is the main reliability benefit of splitting a raw video along GOP boundaries inside a transcoding DAG?",
+          "options": [
+            "It eliminates the need for manifests.",
+            "Chunks encode in parallel, and a crashed worker retries only that 2–6 s chunk instead of the entire video.",
+            "It disables audio tracks automatically.",
+            "It guarantees 100% CDN cache hits on first view."
+          ],
+          "answer": 1,
+          "explanation": "GOP-level chunking shrinks failure blast radius to a few seconds of video and allows massive parallel speedup."
+        },
+        {
+          "type": "Analytics",
+          "question": "How does a YouTube-scale platform safely absorb 100K+ simultaneous plays on a single viral video without DB lock contention?",
+          "options": [
+            "By running SELECT FOR UPDATE on the video row before each play.",
+            "By streaming heartbeats into Kafka, deduplicating in a stream processor, and periodically flushing aggregated deltas.",
+            "By storing view counts inside DNS TXT records.",
+            "By disabling view counting on videos above 1M views."
+          ],
+          "answer": 1,
+          "explanation": "Asynchronous stream aggregation eliminates hot-row write locks and creates a stage for bot/replay filtering."
+        },
+        {
+          "type": "Cost & Egress",
+          "question": "Which resource dominates total operating cost at YouTube scale?",
+          "options": [
+            "Title/description SQL row storage.",
+            "Global streaming egress bandwidth (mitigated by tiered CDNs and modern codecs).",
+            "User JWT token signing CPU.",
+            "OpenSearch index header bytes."
+          ],
+          "answer": 1,
+          "explanation": "Metadata is only tens of TB over years, whereas video playback generates tens of Tbps of egress bandwidth."
+        }
+      ]
+    }
+  </script>
+</div>

@@ -1,0 +1,467 @@
+<!-- Phase 8 Module 8: Caching & Performance at Scale (All 27 Topics) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ M8: Caching &amp; Performance at Scale — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Latency Hierarchy:</strong> L1 Cache (1 ns) &lt; RAM (100 ns) &lt; Local Caffeine (~0.5 µs) &lt; Redis (~0.5–1 ms) &lt; SSD (100 µs) &lt; DB Query (5–50 ms) &lt; Cross-Region HTTP (80–200 ms).</li>
+      <li><strong>Hit Rate Math:</strong> <code>Avg Latency = H × T_cache + (1 − H) × T_db</code>. Dropping miss rate from 5% to 1% cuts database load by <strong>5×</strong>!</li>
+      <li><strong>5 Core Strategies:</strong> <strong>Cache-Aside</strong> (app owns read/miss), <strong>Read-Through</strong> (cache loads on miss), <strong>Write-Through</strong> (sync DB+cache), <strong>Write-Behind</strong> (async batched DB write), <strong>Refresh-Ahead</strong> (proactive pre-expiry refresh).</li>
+      <li><strong>3 Big Failure Modes:</strong> <strong>Stampede</strong> (hot key expires → single-flight/mutex + jitter), <strong>Penetration</strong> (missing keys hit DB → Bloom filter + null cache), <strong>Avalanche</strong> (many keys expire together → staggered TTL + circuit breaker).</li>
+      <li><strong>HTTP &amp; Edge:</strong> Use <code>Cache-Control: public, max-age=31536000, immutable</code> for hashed static assets, <code>ETag</code> + <code>If-None-Match</code> for <code>304 Not Modified</code>, and Brotli/Gzip compression.</li>
+      <li><strong>DB &amp; JVM Performance:</strong> Eliminate <strong>N+1 queries</strong> with <code>JOIN FETCH</code>/<code>@EntityGraph</code>, size HikariCP carefully (<code>~2 × cores + spindles</code>), verify indexes with <code>EXPLAIN ANALYZE</code>, and profile with JFR/async-profiler before optimizing.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives — What You Will Master</div>
+  <p>By the end of Module 8, you will be able to:</p>
+  <ul>
+    <li>Design <strong>multi-tier caching architectures</strong> combining browser/HTTP caching, CDNs, in-process Caffeine caches, and distributed Redis clusters.</li>
+    <li>Select and implement the right caching pattern (<strong>cache-aside, read-through, write-through, write-behind, refresh-ahead</strong>), invalidation strategy, and eviction policy (<strong>LRU/LFU/W-TinyLFU</strong>).</li>
+    <li>Defend production systems against <strong>cache stampede, penetration, and avalanche</strong> while using smart <strong>cache warming</strong> on deployments.</li>
+    <li>Diagnose and eliminate backend bottlenecks across <strong>HTTP/ETags, compression, SQL query plans, N+1 queries, HikariCP connection pools, and JVM profiling</strong>.</li>
+  </ul>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERACTIVE SIMULATOR -->
+<!-- ====================================================================== -->
+<h2 id="interactive-cache-sim"><span class="level-tag level-1">Interactive Lab</span> Live Multi-Tier Cache &amp; Failure-Mode Simulator</h2>
+<p>Experiment with hit rates, TTL jitter, stampede protection, and eviction policies below. Compare how <strong>Cache-Aside</strong>, <strong>Write-Through</strong>, and <strong>Write-Behind</strong> affect tail latency and database QPS under burst traffic.</p>
+
+<div data-widget="p8-cache-sim"></div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 1-5: CACHING FUNDAMENTALS & REDIS -->
+<!-- ====================================================================== -->
+<h2 id="caching-fundamentals"><span class="level-tag level-1">Topics 1–5</span> Caching Fundamentals, Tiers &amp; Redis Internals</h2>
+
+<h3>1. Caching Fundamentals &amp; Effective Latency Math</h3>
+<p><strong>Caching</strong> stores the result of an expensive computation or slow I/O lookup in a faster storage tier closer to the caller. A cache earns its keep only when data follows the <strong>80/20 Pareto rule</strong> (a small hot working set serves most reads) and the cost of staleness is acceptable.</p>
+<p>The two numbers every performance engineer computes first are <strong>Cache Hit Ratio</strong> (<code>H = hits / (hits + misses)</code>) and <strong>Database Amplification Reduction</strong>. If a DB handles 2,000 QPS and your cache achieves a 95% hit ratio, the DB sees only <strong>100 QPS</strong>. Improving from 95% to 99% does not just add "4% hit rate"—it drops DB misses from 5% to 1%, cutting database load by another <strong>5×</strong>.</p>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">📚 Real-World Analogy — A Librarian's Desk vs. the Underground Archive</div>
+  <p>Fetching a book from the underground archive (<strong>PostgreSQL</strong>) takes 20 minutes. A small bookshelf at the front desk (<strong>Redis</strong>) holds the 200 most requested books and takes 30 seconds. A sticky note on the librarian's monitor (<strong>in-process L1 Caffeine cache</strong>) answers the top 5 questions in 1 second. If a bestseller is on the sticky note, nobody even walks to the front shelf—and the archive stays calm even when 500 students arrive at once.</p>
+</div>
+
+<h3>2–4. Application-Level, Database-Level &amp; Distributed Caching</h3>
+<p>Production systems layer three complementary cache tiers, each trading <strong>freshness and sharing</strong> for <strong>raw speed</strong>:</p>
+<ul>
+  <li><strong>Application-Level (L1 / In-Process):</strong> Stored directly inside JVM heap memory (e.g., <strong>Caffeine</strong>). Zero network hop (~200–500 ns), ideal for hot configuration, feature flags, and immutable reference data. Downside: each pod has its own copy, so invalidation across a fleet requires pub/sub or short TTLs.</li>
+  <li><strong>Database-Level:</strong> Relational engines already maintain a <strong>buffer pool</strong> (InnoDB Buffer Pool, PostgreSQL <code>shared_buffers</code>) that caches hot 8 KB/16 KB data pages and B-Tree index nodes in RAM. Note that MySQL removed its legacy query cache in 8.0 because global mutex contention destroyed write throughput.</li>
+  <li><strong>Distributed Cache (L2):</strong> An external cluster such as <strong>Redis</strong> or <strong>Memcached</strong> shared by all stateless application instances. Sub-millisecond LAN lookups, survives pod restarts, and scales horizontally via consistent hashing / hash slots.</li>
+</ul>
+
+<h3>5. Redis Architecture Deep Dive</h3>
+<p><strong>Redis</strong> is the industry default for distributed caching because it combines rich atomic data structures with predictable single-threaded command execution:</p>
+<ul>
+  <li><strong>Rich Data Structures:</strong> <code>String</code> (JSON/bytes/counters), <code>Hash</code> (field-level object updates), <code>List</code> (queues/recent items), <code>Set</code> (unique membership), <code>Sorted Set / ZSet</code> (leaderboards, rate-limit sliding windows), <code>Bitmap</code>, <code>HyperLogLog</code> (cardinality), and <code>Streams</code>.</li>
+  <li><strong>Single-Threaded Event Loop:</strong> Commands execute sequentially in memory with I/O multiplexing (<code>epoll</code>/<code>kqueue</code>), eliminating lock contention. Modern Redis adds multi-threaded network I/O for socket parsing while keeping command execution atomic.</li>
+  <li><strong>Persistence Options:</strong> <strong>RDB</strong> (periodic point-in-time snapshots) gives fast restarts; <strong>AOF</strong> (append-only command log) gives tighter durability (<code>appendfsync everysec</code>). Pure caches often disable both to avoid fork memory spikes.</li>
+  <li><strong>Cluster Mode &amp; Sharding:</strong> Redis Cluster partitions keys across <strong>16,384 hash slots</strong> using <code>CRC16(key) % 16384</code>. Use <strong>hash tags</strong> like <code>user:{42}:profile</code> and <code>user:{42}:prefs</code> when multi-key atomic operations must land on the same shard.</li>
+  <li><strong>Pipelining &amp; Lua Scripts:</strong> Batch multiple independent commands into one network round-trip with pipelining, or execute atomic check-and-set logic server-side using Lua scripts (avoid long-running scripts that block the event loop).</li>
+</ul>
+
+<!-- Inline SVG: Multi-Tier Caching Architecture -->
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 820 230" width="100%" style="max-width:820px; background:var(--bg-surface-2); border:1px solid var(--border); border-radius:12px; padding:8px;" role="img" aria-label="Multi-tier caching architecture from browser to database">
+    <defs>
+      <marker id="arr-cache" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+    <!-- Tier Boxes -->
+    <rect x="20" y="65" width="115" height="90" rx="10" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="2"/>
+    <text x="77" y="96" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Browser</text>
+    <text x="77" y="114" text-anchor="middle" fill="var(--text-muted)" font-size="10">HTTP Cache / ETag</text>
+    <text x="77" y="132" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">~0 ms</text>
+
+    <rect x="175" y="65" width="120" height="90" rx="10" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="2"/>
+    <text x="235" y="96" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">CDN Edge</text>
+    <text x="235" y="114" text-anchor="middle" fill="var(--text-muted)" font-size="10">Static &amp; s-maxage</text>
+    <text x="235" y="132" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">~10–30 ms</text>
+
+    <rect x="335" y="65" width="125" height="90" rx="10" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="397" y="96" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">L1 Caffeine</text>
+    <text x="397" y="114" text-anchor="middle" fill="var(--text-muted)" font-size="10">JVM In-Process</text>
+    <text x="397" y="132" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="700">~0.5 µs</text>
+
+    <rect x="500" y="65" width="125" height="90" rx="10" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="2"/>
+    <text x="562" y="96" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">L2 Redis</text>
+    <text x="562" y="114" text-anchor="middle" fill="var(--text-muted)" font-size="10">Distributed Cluster</text>
+    <text x="562" y="132" text-anchor="middle" fill="var(--accent-amber)" font-size="11" font-weight="700">~0.5–2 ms</text>
+
+    <rect x="665" y="65" width="135" height="90" rx="10" fill="var(--bg-surface)" stroke="var(--accent-rose)" stroke-width="2"/>
+    <text x="732" y="96" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">PostgreSQL</text>
+    <text x="732" y="114" text-anchor="middle" fill="var(--text-muted)" font-size="10">Buffer Pool + Disk</text>
+    <text x="732" y="132" text-anchor="middle" fill="var(--accent-rose)" font-size="11" font-weight="700">~5–50 ms</text>
+
+    <!-- Forward miss arrows -->
+    <line x1="135" y1="110" x2="173" y2="110" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#arr-cache)"/>
+    <text x="154" y="102" text-anchor="middle" fill="var(--text-muted)" font-size="9">Miss</text>
+    <line x1="295" y1="110" x2="333" y2="110" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#arr-cache)"/>
+    <text x="314" y="102" text-anchor="middle" fill="var(--text-muted)" font-size="9">Miss</text>
+    <line x1="460" y1="110" x2="498" y2="110" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#arr-cache)"/>
+    <text x="479" y="102" text-anchor="middle" fill="var(--text-muted)" font-size="9">Miss</text>
+    <line x1="625" y1="110" x2="663" y2="110" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#arr-cache)"/>
+    <text x="644" y="102" text-anchor="middle" fill="var(--text-muted)" font-size="9">Miss</text>
+
+    <!-- Traffic shedding bar -->
+    <text x="410" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Multi-Tier Caching Funnel: Shedding 99%+ of Database Load</text>
+    <path d="M 77 175 L 732 175" stroke="var(--border)" stroke-width="1.5" stroke-dasharray="5,4"/>
+    <text x="77" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="10">100,000 RPS</text>
+    <text x="235" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="10">30,000 RPS</text>
+    <text x="397" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="10">12,000 RPS</text>
+    <text x="562" y="196" text-anchor="middle" fill="var(--text-muted)" font-size="10">4,000 RPS</text>
+    <text x="732" y="196" text-anchor="middle" fill="var(--accent-rose)" font-size="10" font-weight="700">~400 RPS to DB</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 6-10: CACHING PATTERNS -->
+<!-- ====================================================================== -->
+<h2 id="caching-patterns"><span class="level-tag level-2">Topics 6–10</span> The 5 Core Caching Strategies</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Pattern</th>
+        <th>Read / Write Flow</th>
+        <th>Pros</th>
+        <th>Cons / Risks</th>
+        <th>Best Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>6. Cache-Aside (Lazy Loading)</strong></td>
+        <td>App checks cache → on miss, reads DB and populates cache. On write, updates DB then deletes cache key.</td>
+        <td>Only requested data is cached; resilient if cache dies (falls back to DB).</td>
+        <td>Initial miss penalty (3 hops); race condition can leave stale key until TTL.</td>
+        <td>Default for general-purpose reads (profiles, catalogs, settings).</td>
+      </tr>
+      <tr>
+        <td><strong>7. Read-Through</strong></td>
+        <td>App always reads from cache; cache library/proxy loads from DB on miss transparently.</td>
+        <td>Simpler app code; centralizes loading &amp; coalescing logic.</td>
+        <td>Cache library must understand DB schema/repository; cold-start miss still exists.</td>
+        <td>ORM L2 caches, CDN origin pull, Spring/Caffeine <code>LoadingCache</code>.</td>
+      </tr>
+      <tr>
+        <td><strong>8. Write-Through</strong></td>
+        <td>App writes to cache; cache synchronously writes to DB before returning OK.</td>
+        <td>Cache and DB stay strongly aligned; no stale reads on subsequent lookups.</td>
+        <td>Higher write latency; pollutes cache with rarely read data.</td>
+        <td>Metadata/configs read immediately after write; banking session state.</td>
+      </tr>
+      <tr>
+        <td><strong>9. Write-Behind (Write-Back)</strong></td>
+        <td>App writes to cache and returns immediately; background workers batch-flush to DB asynchronously.</td>
+        <td>Ultra-low write latency; absorbs write bursts by coalescing updates.</td>
+        <td><strong>Data loss risk</strong> if cache node crashes before flush; complex retry logic.</td>
+        <td>Counters, likes, view metrics, gaming telemetry, IoT ingestion.</td>
+      </tr>
+      <tr>
+        <td><strong>10. Refresh-Ahead</strong></td>
+        <td>Cache proactively reloads hot keys in background before TTL expires.</td>
+        <td>Near-zero miss latency for hot keys; naturally prevents stampedes.</td>
+        <td>Wasted DB queries if predicted key is no longer popular.</td>
+        <td>Predictable hot keys (homepage banners, exchange rates, leaderboards).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 11-17: INVALIDATION, EVICTION & FAILURE MODES -->
+<!-- ====================================================================== -->
+<h2 id="invalidation-failure-modes"><span class="level-tag level-2">Topics 11–17</span> Invalidation, Eviction Policies &amp; Failure Defenses</h2>
+
+<h3>11. Cache Invalidation Strategies</h3>
+<p><em>"There are only two hard things in Computer Science: cache invalidation and naming things."</em> Prefer <strong>delete-on-write</strong> (<code>DEL key</code>) over <strong>update-on-write</strong> (<code>SET key newVal</code>) in cache-aside systems: two concurrent writers can overwrite each other out of order in the cache, leaving stale data permanently if there is no TTL. For distributed L1 Caffeine caches, publish an invalidation event on <strong>Redis Pub/Sub</strong> or <strong>Kafka</strong> so every pod evicts its local copy within milliseconds. For immutable versioned data, embed the version or content hash directly in the key (<code>product:42:v7</code>).</p>
+
+<h3>12. TTL (Time-To-Live) &amp; Jitter</h3>
+<p>Every cached key should have a <strong>TTL</strong> as a safety net against missed invalidations and memory leaks. Never assign the exact same TTL to thousands of keys created together; add random <strong>jitter</strong> (e.g., <code>baseTtl + random(0, 60s)</code>) so expirations spread smoothly over time.</p>
+
+<h3>13. Eviction Policies: LRU, LFU, FIFO &amp; W-TinyLFU</h3>
+<ul>
+  <li><strong>LRU (Least Recently Used):</strong> Evicts the item not accessed for the longest time. Great for temporal locality, but vulnerable to sequential full-table scans flushing out hot items.</li>
+  <li><strong>LFU (Least Frequently Used):</strong> Evicts the item with the lowest access count (Redis uses a probabilistic Morris counter with decay). Keeps truly hot items, but newly hot items can take time to beat legacy heavy hitters.</li>
+  <li><strong>FIFO / Random:</strong> Lowest metadata overhead; rarely optimal for skewed workloads.</li>
+  <li><strong>W-TinyLFU (Caffeine default):</strong> Combines a tiny LRU admission window with a Count-Min Sketch frequency filter and segmented LRU main space—achieving near-optimal hit rates with tiny memory overhead.</li>
+</ul>
+
+<h3>14–16. The Three Production Cache Failure Modes</h3>
+<ul>
+  <li><strong>14. Cache Stampede (Thundering Herd):</strong> A single ultra-hot key expires and 5,000 concurrent requests miss the cache and hammer PostgreSQL simultaneously. <strong>Fixes:</strong> (a) <strong>Distributed mutex / single-flight lock</strong> so only 1 thread rebuilds while others wait/retry briefly, (b) <strong>Probabilistic Early Expiration (PER / XFetch)</strong> to refresh slightly before TTL ends, (c) <strong>Stale-while-revalidate</strong> serving the old value while one background thread refreshes.</li>
+  <li><strong>15. Cache Penetration:</strong> Attackers or buggy clients repeatedly query IDs that <em>do not exist</em> in either Redis or PostgreSQL (<code>GET /users/-999</code>). Every request misses the cache and hits the DB. <strong>Fixes:</strong> (a) <strong>Cache null/sentinel values</strong> (e.g., <code>__NULL__</code> with a short 30–60 s TTL), (b) <strong>Bloom Filter</strong> in front of the cache to reject guaranteed-nonexistent keys in O(k) memory.</li>
+  <li><strong>16. Cache Avalanche:</strong> Either a Redis cluster goes down or 100,000 keys expire at the exact same second (e.g., midnight cron job), flooding the DB and causing cascading failure. <strong>Fixes:</strong> (a) <strong>TTL jitter</strong>, (b) <strong>Multi-AZ Redis Sentinel/Cluster HA</strong>, (c) <strong>L1 fallback cache + Resilience4j circuit breaker + rate limiter</strong> so the DB never collapses.</li>
+</ul>
+
+<!-- Inline SVG: Stampede vs Penetration vs Avalanche -->
+<div style="margin:20px 0; text-align:center;">
+  <svg viewBox="0 0 820 190" width="100%" style="max-width:820px; background:var(--bg-surface-2); border:1px solid var(--border); border-radius:12px; padding:8px;" role="img" aria-label="Three cache failure modes: stampede, penetration, and avalanche">
+    <rect x="20" y="25" width="245" height="145" rx="10" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="2"/>
+    <text x="142" y="50" text-anchor="middle" fill="var(--accent-amber)" font-size="13" font-weight="700">1. Cache Stampede</text>
+    <text x="142" y="72" text-anchor="middle" fill="var(--text-primary)" font-size="11">1 hot key expires</text>
+    <text x="142" y="92" text-anchor="middle" fill="var(--text-muted)" font-size="10">5,000 threads miss simultaneously</text>
+    <rect x="42" y="108" width="200" height="44" rx="6" fill="rgba(16,185,129,0.12)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="142" y="127" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">Fix: Single-Flight Lock</text>
+    <text x="142" y="142" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">+ Refresh-Ahead / PER</text>
+
+    <rect x="288" y="25" width="245" height="145" rx="10" fill="var(--bg-surface)" stroke="var(--accent-rose)" stroke-width="2"/>
+    <text x="410" y="50" text-anchor="middle" fill="var(--accent-rose)" font-size="13" font-weight="700">2. Cache Penetration</text>
+    <text x="410" y="72" text-anchor="middle" fill="var(--text-primary)" font-size="11">Non-existent keys queried</text>
+    <text x="410" y="92" text-anchor="middle" fill="var(--text-muted)" font-size="10">GET /user/-999 bypasses cache</text>
+    <rect x="310" y="108" width="200" height="44" rx="6" fill="rgba(16,185,129,0.12)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="410" y="127" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">Fix: Bloom Filter</text>
+    <text x="410" y="142" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">+ Short-TTL Null Caching</text>
+
+    <rect x="556" y="25" width="244" height="145" rx="10" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="2"/>
+    <text x="678" y="50" text-anchor="middle" fill="var(--accent-purple)" font-size="13" font-weight="700">3. Cache Avalanche</text>
+    <text x="678" y="72" text-anchor="middle" fill="var(--text-primary)" font-size="11">Mass expiry / cluster down</text>
+    <text x="678" y="92" text-anchor="middle" fill="var(--text-muted)" font-size="10">100k keys expire at 00:00:00</text>
+    <rect x="578" y="108" width="200" height="44" rx="6" fill="rgba(16,185,129,0.12)" stroke="var(--accent-emerald)" stroke-width="1"/>
+    <text x="678" y="127" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="700">Fix: Random TTL Jitter</text>
+    <text x="678" y="142" text-anchor="middle" fill="var(--text-muted)" font-size="9.5">+ HA Cluster + Circuit Breaker</text>
+  </svg>
+</div>
+
+<h3>17. Cache Warming</h3>
+<p>Deploying a brand-new Redis cluster or launching a flash sale with a cold cache triggers an instant avalanche. Mitigate with <strong>cache warming</strong>: run a pre-launch job that loads the top 10,000 SKUs from an offline snapshot, throttle traffic ramp-up via canary weights (<a href="#/chapter/scalability/load-balancing-traffic">Load Balancing &amp; Traffic Mgmt</a>), or mirror a fraction of production read traffic into the new cluster before cutover.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 18-22: CDN, HTTP CACHING, ETAGS & COMPRESSION -->
+<!-- ====================================================================== -->
+<h2 id="cdn-http-compression"><span class="level-tag level-2">Topics 18–22</span> CDN, HTTP Caching, ETags &amp; Payload Compression</h2>
+
+<h3>18. CDN Architecture (Edge Caching)</h3>
+<p>A <strong>Content Delivery Network (CDN)</strong> places reverse-proxy servers inside hundreds of geographically distributed <strong>Points of Presence (PoPs)</strong>. Users resolve to the nearest PoP via <strong>Anycast BGP</strong> or latency-based DNS. <strong>Pull CDNs</strong> fetch from origin on miss and cache; <strong>Push CDNs</strong> require you to upload assets upfront. To protect your origin during a global miss wave, enable an <strong>Origin Shield</strong>—a single mid-tier cache sitting between all edge PoPs and your backend.</p>
+
+<h3>19. Static vs. Dynamic Content Caching</h3>
+<p><strong>Static assets</strong> (JS bundles, CSS, images, fonts) should include a content hash in the filename (<code>app.9f8a2c.js</code>) so they can be cached aggressively for a year. <strong>Dynamic API responses</strong> can still be cached at the edge when they are public or semi-personalized: use <code>stale-while-revalidate</code> to serve slightly stale responses instantly while refreshing asynchronously, or <strong>Edge Side Includes (ESI)</strong> to stitch a cached page shell with a tiny uncached user-greeting fragment.</p>
+
+<h3>20–21. HTTP Caching Headers, ETags &amp; Conditional Requests</h3>
+<ul>
+  <li><code>Cache-Control: public, max-age=31536000, immutable</code> — Browser &amp; CDN cache for 1 year without revalidating.</li>
+  <li><code>Cache-Control: private, max-age=60</code> — Browser only (do NOT store user-specific data on a shared CDN).</li>
+  <li><code>Cache-Control: no-cache</code> — Allows storing, but <strong>must revalidate</strong> with origin before reusing (often confused with <code>no-store</code>, which forbids storing altogether).</li>
+  <li><code>s-maxage=300</code> — Overrides <code>max-age</code> specifically for shared CDN proxies.</li>
+  <li><code>Vary: Accept-Encoding, Origin</code> — Tells caches to key entries by these request headers so gzip and brotli clients never collide.</li>
+  <li><strong>ETags &amp; 304 Not Modified:</strong> Origin sends <code>ETag: "v42-9a1b"</code> (or <code>Last-Modified</code>). On expiry, the client sends <code>If-None-Match: "v42-9a1b"</code>. If unchanged, the server replies <strong><code>304 Not Modified</code></strong> with an empty body—saving bandwidth and serialization cost.</li>
+</ul>
+
+<h3>22. Compression (Gzip, Brotli &amp; Zstd)</h3>
+<p>Compressing text-based payloads (JSON, HTML, CSS, JS, SVG) typically shrinks wire size by <strong>70–85%</strong>. Use <strong>Gzip</strong> for dynamic API responses (very low CPU overhead), <strong>Brotli</strong> (levels 4–6 dynamic, 11 pre-compressed static) for 15–20% smaller web bundles, and <strong>Zstd</strong> for internal microservice/Kafka traffic. Never compress already-compressed binaries (JPEG, PNG, MP4, ZIP) and skip tiny payloads under ~1 KB.</p>
+
+<!-- ====================================================================== -->
+<!-- TOPICS 23-27: DB OPTIMIZATION, N+1, HIKARICP & PROFILING -->
+<!-- ====================================================================== -->
+<h2 id="db-jvm-performance"><span class="level-tag level-3">Topics 23–27</span> DB Query Optimization, N+1, Pool Tuning &amp; Profiling</h2>
+
+<h3>23. Database Query Optimization</h3>
+<ul>
+  <li>Always inspect slow queries with <code>EXPLAIN (ANALYZE, BUFFERS)</code>—look for unexpected <code>Seq Scan</code>, high row-estimate mismatches, and disk spills (<code>Sort Method: external merge</code>).</li>
+  <li>Use <strong>composite covering indexes</strong> (<code>INCLUDE</code> columns in PostgreSQL) ordered by equality columns first, then range/sort columns.</li>
+  <li>Replace deep <code>OFFSET 500000</code> pagination with <strong>keyset (cursor) pagination</strong> (<code>WHERE (created_at, id) &lt; (?, ?) ORDER BY created_at DESC, id DESC LIMIT 20</code>).</li>
+  <li>Avoid wrapping indexed columns in functions (<code>WHERE LOWER(email) = ?</code>) unless you create a matching functional index.</li>
+</ul>
+
+<h3>24. The N+1 Query Problem</h3>
+<p>In JPA/Hibernate, fetching 50 orders triggers <strong>1 query</strong> for the orders plus <strong>50 extra queries</strong> as your code lazily accesses <code>order.getItems()</code> inside a loop. Under load, 51 round-trips per API request cripples latency and exhausts the connection pool. <strong>Fixes:</strong> <code>JOIN FETCH</code> in JPQL (for single-collection loads), <code>@EntityGraph</code>, Hibernate <code>@BatchSize(size = 50)</code>, DTO projections (<code>SELECT new ...</code>), or GraphQL <strong>DataLoader</strong> batching.</p>
+
+<h3>25. Connection Pool Tuning (HikariCP)</h3>
+<p>Opening a new TCP + TLS + PostgreSQL backend process per request takes 20–50 ms. Pools reuse persistent connections—but <strong>bigger pools are often slower</strong> because excessive concurrent queries cause CPU context-switching and lock contention inside the database. Start with the classic PostgreSQL/HikariCP heuristic:</p>
+<p><code>connections = (core_count × 2) + effective_spindle_count</code></p>
+<p>For an 8-core SSD-backed DB, that is roughly <strong>16–20 active connections total</strong> across the entire fleet of app pods (if you run 10 pods, each pod gets only 2–4 connections—or sit <strong>PgBouncer</strong> in transaction pooling mode in front of PostgreSQL!). Always configure <code>maximum-pool-size</code>, <code>connection-timeout</code> (fail fast at 2–3 s), <code>max-lifetime</code> (shorter than DB/NAT idle timeout), and <code>leak-detection-threshold</code>.</p>
+
+<h3>26. Profiling &amp; Benchmarking</h3>
+<p><strong>Never guess where latency lives—measure first.</strong> Use <strong>JDK Flight Recorder (JFR)</strong> (under 1% overhead in production) and <strong>async-profiler</strong> to generate CPU and allocation <strong>flame graphs</strong>. A wide flat plateau in a flame graph shows the exact method burning CPU or allocating gigabytes of garbage. For micro-benchmarks, use <strong>JMH</strong> (to prevent JIT dead-code elimination); for macro latency, track <strong>p50, p95, and p99</strong> under realistic open-loop load (k6, Gatling).</p>
+
+<h3>27. End-to-End Performance Checklist</h3>
+<p>Before scaling out hardware, walk the budget from outside in: (1) Are static assets hashed and cached on a CDN with Brotli? (2) Are read-heavy endpoints using ETags or <code>Cache-Control</code>? (3) Does L1/L2 caching shield hot keys with stampede protection and jittered TTLs? (4) Are all SQL queries indexed and N+1-free? (5) Is HikariCP sized to the DB rather than pod count? (6) Do flame graphs show zero wasted serialization or lock contention?</p>
+
+<!-- ====================================================================== -->
+<!-- JAVA 17 / SPRING BOOT CODE EXAMPLE -->
+<!-- ====================================================================== -->
+<h2 id="spring-cache-code"><span class="level-tag level-3">Java 17 Lab</span> Stampede-Safe Cache-Aside with Null Caching &amp; TTL Jitter</h2>
+<p>This production-style Spring Boot service protects PostgreSQL against <strong>cache stampede</strong> (per-key single-flight lock), <strong>cache penetration</strong> (short-TTL null sentinel), and <strong>cache avalanche</strong> (random TTL jitter).</p>
+
+<div class="code-block" data-lang="java">
+<pre><code>@Service
+public class ProductCacheService {
+
+    private static final String NULL_SENTINEL = "__NULL__";
+    private final StringRedisTemplate redis;
+    private final ProductRepository repo;
+    private final ObjectMapper mapper;
+    private final ConcurrentHashMap&lt;String, Object&gt; keyLocks = new ConcurrentHashMap&lt;&gt;();
+
+    public ProductCacheService(StringRedisTemplate redis, ProductRepository repo, ObjectMapper mapper) {
+        this.redis = redis;
+        this.repo = repo;
+        this.mapper = mapper;
+    }
+
+    public Optional&lt;ProductDto&gt; getProduct(long productId) {
+        String key = "product:" + productId;
+        String cached = redis.opsForValue().get(key);
+        if (cached != null) {
+            return NULL_SENTINEL.equals(cached) ? Optional.empty() : Optional.of(deserialize(cached));
+        }
+
+        // Single-flight per-key mutex prevents cache stampede inside a pod
+        Object lock = keyLocks.computeIfAbsent(key, k -&gt; new Object());
+        try {
+            synchronized (lock) {
+                // Double-check cache after acquiring lock
+                String retry = redis.opsForValue().get(key);
+                if (retry != null) {
+                    return NULL_SENTINEL.equals(retry) ? Optional.empty() : Optional.of(deserialize(retry));
+                }
+
+                Optional&lt;ProductDto&gt; fromDb = repo.findDtoById(productId);
+                if (fromDb.isEmpty()) {
+                    // Cache penetration defense: short TTL for negative lookups
+                    redis.opsForValue().set(key, NULL_SENTINEL, Duration.ofSeconds(45));
+                    return Optional.empty();
+                }
+
+                // Cache avalanche defense: add 0..60s random jitter to 10-min base TTL
+                long jitterSeconds = ThreadLocalRandom.current().nextLong(0, 61);
+                redis.opsForValue().set(key, serialize(fromDb.get()), Duration.ofSeconds(600 + jitterSeconds));
+                return fromDb;
+            }
+        } finally {
+            keyLocks.remove(key, lock);
+        }
+    }
+
+    @Transactional
+    public void updatePrice(long productId, BigDecimal newPrice) {
+        repo.updatePrice(productId, newPrice);
+        // Prefer delete-on-write over set-on-write to avoid out-of-order stale overwrites
+        redis.delete("product:" + productId);
+    }
+
+    private String serialize(ProductDto dto) {
+        try { return mapper.writeValueAsString(dto); } catch (Exception e) { throw new UncheckedIOException(e); }
+    }
+
+    private ProductDto deserialize(String json) {
+        try { return mapper.readValue(json, ProductDto.class); } catch (Exception e) { throw new UncheckedIOException(e); }
+    }
+}</code></pre>
+</div>
+
+<!-- ====================================================================== -->
+<!-- INTERVIEW Q&As -->
+<!-- ====================================================================== -->
+<h2 id="caching-interviews"><span class="level-tag level-3">Interview Prep</span> Top 5 Caching &amp; Performance Q&amp;As</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <div class="accordion-header">1. Why is delete-on-write preferred over update-on-write in Cache-Aside?</div>
+    <div class="accordion-body">
+      <p>With <strong>update-on-write</strong>, two concurrent updates (A then B) can commit to PostgreSQL in order A → B, yet update Redis in reverse order B → A due to thread scheduling—leaving the older value A stuck in cache until TTL expiry. <strong>Delete-on-write</strong> removes the key so the next reader reloads the latest committed state from the database.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">2. How do you distinguish cache stampede, penetration, and avalanche in an interview?</div>
+    <div class="accordion-body">
+      <p><strong>Stampede</strong> affects <em>one hot key</em> expiring under heavy concurrency (fix: single-flight lock or refresh-ahead). <strong>Penetration</strong> involves <em>keys that don't exist</em> bypassing the cache completely (fix: Bloom filter + short-TTL null sentinel). <strong>Avalanche</strong> happens when <em>thousands of keys expire simultaneously or Redis goes down</em> (fix: TTL jitter, HA cluster, circuit breaker, L1 fallback).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">3. When would you put Caffeine (L1) in front of Redis (L2)?</div>
+    <div class="accordion-body">
+      <p>When a small subset of keys (e.g., top 1% celebrity profiles, feature flags, currency rates) receives massive read QPS causing Redis network saturation or hot-shard skew. Keep L1 small (bounded size), assign a short TTL (10–60 s), and broadcast invalidations over Redis Pub/Sub or Kafka.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">4. Why can increasing HikariCP max pool size from 20 to 200 make an API slower?</div>
+    <div class="accordion-body">
+      <p>Each active PostgreSQL connection consumes CPU, memory, and disk I/O contention. Running 200 simultaneous queries on an 8-core database thrashes CPU caches and context switches. Keeping the pool small (~16–32 active DB connections) and queuing briefly inside HikariCP or PgBouncer maximizes overall throughput and stabilizes tail latency.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <div class="accordion-header">5. Explain the difference between Cache-Control: no-cache and no-store.</div>
+    <div class="accordion-body">
+      <p><code>no-cache</code> permits the browser or CDN to store the response, but requires revalidating with the origin (e.g., via <code>ETag</code>/<code>If-None-Match</code>) before serving it—often yielding a fast <code>304 Not Modified</code>. <code>no-store</code> strictly forbids any cache from persisting the response to disk or memory (required for sensitive PII or financial payloads).</p>
+    </div>
+  </div>
+</div>
+
+<!-- ====================================================================== -->
+<!-- QUIZ -->
+<!-- ====================================================================== -->
+<h2 id="caching-quiz"><span class="level-tag level-1">Self-Check</span> Module 8 Quiz</h2>
+
+<div data-quiz-id="p8-caching-quiz">
+  <script type="application/json">
+  {
+    "title": "Caching & Performance at Scale Assessment",
+    "questions": [
+      {
+        "question": "Improving a cache's hit ratio from 95% to 99% reduces read traffic reaching the database by what factor?",
+        "options": [
+          "1.04x (only 4% fewer reads)",
+          "2x fewer reads",
+          "5x fewer reads (miss rate drops from 5% to 1%)",
+          "10x fewer reads"
+        ],
+        "correct": 2,
+        "explanation": "Database load is proportional to the miss rate (1 − hit rate). Moving from a 5% miss rate to a 1% miss rate cuts database queries by 5x."
+      },
+      {
+        "question": "Which caching strategy returns immediately after writing to the cache and flushes batched writes to the database asynchronously?",
+        "options": [
+          "Cache-Aside",
+          "Write-Through",
+          "Write-Behind (Write-Back)",
+          "Read-Through"
+        ],
+        "correct": 2,
+        "explanation": "Write-behind lowers write latency and coalesces updates via async batch flushes, at the trade-off of potential data loss if the cache fails before flushing."
+      },
+      {
+        "question": "An attacker sends 50,000 RPS requesting non-existent IDs like GET /orders/-12345, bypassing Redis and overloading PostgreSQL. What is this called and how do you stop it?",
+        "options": [
+          "Cache avalanche — enable compression",
+          "Cache penetration — use a Bloom filter and short-TTL null caching",
+          "Cache stampede — switch from LRU to FIFO",
+          "N+1 query problem — increase HikariCP pool size"
+        ],
+        "correct": 1,
+        "explanation": "Cache penetration occurs when lookups for missing keys miss the cache every time. A Bloom filter or negative (null) caching stops invalid keys before they hit PostgreSQL."
+      },
+      {
+        "question": "What HTTP status code does an origin return when a client sends a matching If-None-Match ETag header?",
+        "options": [
+          "200 OK with full payload",
+          "301 Moved Permanently",
+          "304 Not Modified with empty body",
+          "412 Precondition Failed"
+        ],
+        "correct": 2,
+        "explanation": "304 Not Modified tells the client or CDN that its cached representation is still valid, avoiding body serialization and transfer."
+      },
+      {
+        "question": "Which Hibernate/JPA technique directly eliminates the N+1 query problem when loading orders together with their line items?",
+        "options": [
+          "Adding a larger Redis TTL",
+          "Using JOIN FETCH or @EntityGraph in the repository query",
+          "Disabling HTTP compression",
+          "Setting Cache-Control: no-store"
+        ],
+        "correct": 1,
+        "explanation": "JOIN FETCH or @EntityGraph loads the parent entity and its associated collection in a single SQL query instead of 1 + N round-trips."
+      }
+    ]
+  }
+  </script>
+</div>

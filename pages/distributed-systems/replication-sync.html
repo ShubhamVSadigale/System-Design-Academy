@@ -1,0 +1,623 @@
+<!-- Chapter: Replication & Data Synchronization -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(6,182,212,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">⚡ Replication &amp; Data Synchronization — 3-Minute Revision Cheat Sheet</h2>
+    <ul>
+      <li><strong>Why Replicate?</strong> Lower <em>read latency</em> (geo-locality), higher <em>availability</em> (survive node/AZ loss), and higher <em>read throughput</em> (fan reads out across replicas).</li>
+      <li><strong>3 Topologies:</strong> <strong>Single-Leader</strong> (simple, no write conflicts, write bottleneck), <strong>Multi-Leader</strong> (multi-region local writes, <em>requires conflict resolution</em>), <strong>Leaderless</strong> (Dynamo-style, high availability via tunable quorums + read repair + anti-entropy).</li>
+      <li><strong>Sync vs Async vs Semi-Sync:</strong> <strong>Synchronous</strong> guarantees zero data loss (RPO = 0) but adds cross-node RTT and stalls writes on dead followers. <strong>Asynchronous</strong> maximizes throughput &amp; low latency but risks losing un-replicated writes on failover. <strong>Semi-Sync</strong> waits for <em>at least one</em> follower ACK before returning success — the production sweet spot.</li>
+      <li><strong>Replication Lag Anomalies:</strong> <em>Read-after-write</em> (route author's own reads to leader or track LSN/timestamp), <em>monotonic reads</em> (pin user to one replica), <em>consistent prefix reads</em> (preserve causal order).</li>
+      <li><strong>Failover &amp; Split-Brain:</strong> Automatic failover requires failure detection (heartbeats), leader election, and client rerouting. Prevent <strong>split-brain</strong> (two nodes both acting as leader) with <strong>fencing tokens / epoch numbers</strong> and majority quorum leases (STONITH).</li>
+      <li><strong>Conflict Resolution:</strong> Detect via <strong>version vectors / dotted version vectors</strong>. Resolve via <strong>LWW</strong> (Last-Write-Wins — risks silent data loss due to clock skew), <strong>app-level merge</strong> (e.g., union of shopping carts), or <strong>CRDTs</strong> (PN-Counters, OR-Sets, LWW-Element-Sets) that converge mathematically without coordination.</li>
+      <li><strong>Quorum Rule:</strong> For <em>N</em> replicas, write quorum <em>W</em>, read quorum <em>R</em>: <strong>W + R &gt; N</strong> guarantees overlap of at least one up-to-date node (but not strict linearizability alone!). <strong>Sloppy quorums</strong> write to healthy substitute nodes and replay via <strong>hinted handoff</strong> when home nodes return.</li>
+      <li><strong>Production Engines:</strong> <strong>MySQL</strong> (binlog + GTID + semi-sync), <strong>MongoDB</strong> (replica set Raft-like election + oplog + write/read concern), <strong>Redis</strong> (async PSYNC2 + Sentinel/Cluster), <strong>Cassandra</strong> (leaderless token ring + tunable CL + hinted handoff + Merkle anti-entropy).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <ul>
+    <li>Compare <strong>single-leader</strong>, <strong>multi-leader</strong>, and <strong>leaderless</strong> replication topologies and know when each belongs in production.</li>
+    <li>Trade off <strong>synchronous</strong>, <strong>asynchronous</strong>, and <strong>semi-synchronous</strong> replication across durability (RPO), latency, and availability.</li>
+    <li>Mitigate <strong>replication lag</strong> anomalies — especially <strong>read-after-write consistency</strong> — and design safe <strong>automatic failover</strong> that prevents <strong>split-brain</strong>.</li>
+    <li>Design conflict detection and resolution strategies (<strong>version vectors</strong>, <strong>LWW</strong>, <strong>application merges</strong>, and <strong>CRDTs</strong>).</li>
+    <li>Apply <strong>quorum math (W + R &gt; N)</strong>, <strong>sloppy quorums</strong>, <strong>hinted handoff</strong>, and <strong>read repair</strong> — and implement a Java 17 quorum coordinator.</li>
+    <li>Articulate exact replication internals for <strong>MySQL</strong>, <strong>MongoDB</strong>, <strong>Redis</strong>, and <strong>Cassandra</strong> in senior system design interviews.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">💡 Real-World Analogy: Newsroom Branch Offices</div>
+  <p>Imagine a global newspaper printing identical copies of today's edition in New York, London, and Tokyo. <strong>Replication</strong> keeps every branch stocked with the same breaking news so readers pick up a paper locally (low latency), if London's printing press burns down readers still get news (fault tolerance), and a million readers don't queue at one press (read throughput).</p>
+  <p>If only New York's editor-in-chief may approve edits, that's <strong>single-leader</strong>. If New York and Tokyo editors both publish headlines independently and reconcile conflicting edits later, that's <strong>multi-leader</strong>. If any three journalists can accept a story and readers check a majority of desks to find the latest draft, that's <strong>leaderless quorum replication</strong>.</p>
+</div>
+
+<h2 id="why-replicate"><span class="level-tag level-1">Level 1 – Fundamentals</span> What Is Replication &amp; Why Do We Replicate?</h2>
+
+<div class="deep-dive-only">
+  <p><strong>Replication</strong> is the practice of keeping identical copies of the same data on multiple independent machines (replicas) connected by a network. Whereas <a href="#/chapter/distributed-systems/partitioning-sharding-hashing">partitioning (sharding)</a> splits a dataset into <em>disjoint</em> pieces so each node stores only a fraction of the data, replication duplicates the <em>same</em> piece of data across multiple nodes.</p>
+
+  <p>Every distributed system replicates data for three fundamental engineering goals:</p>
+  <ol>
+    <li><strong>Geographic Latency Reduction:</strong> Moving data physically closer to users (e.g., serving European reads from <code>eu-central-1</code> instead of crossing the Atlantic to <code>us-east-1</code>) shaves 60–150 ms off every round trip.</li>
+    <li><strong>High Availability &amp; Fault Tolerance:</strong> Hardware fails continuously — disks wear out, power supplies die, racks lose switches, and entire availability zones go dark. With replicas in separate fault domains, the system stays online when a node fails.</li>
+    <li><strong>Read Throughput Scaling:</strong> A single database node eventually hits CPU, RAM, or IOPS saturation under read-heavy workloads (90%+ reads). Adding <strong>read replicas</strong> scales read QPS nearly linearly until write-shipping overhead becomes the bottleneck.</li>
+  </ol>
+
+  <p>The hard part of replication is <em>not</em> copying static data — it is handling <strong>changes over time</strong> across an unreliable network where messages arrive late, out of order, duplicated, or not at all. As we saw in <a href="#/chapter/distributed-systems/cap-pacelc-consistency">CAP, PACELC &amp; Consistency Models</a>, every replication design chooses a point on the trade-off surface between write latency, durability, availability, and consistency.</p>
+</div>
+
+<h2 id="topologies"><span class="level-tag level-2">Level 2 – Topologies</span> Single-Leader, Multi-Leader &amp; Leaderless Replication</h2>
+
+<div class="deep-dive-only">
+  <p>Virtually every replicated database in existence implements one of three architectural topologies, distinguished by <strong>which nodes are allowed to accept writes</strong>.</p>
+
+  <h3>1. Leader-Follower (Single-Leader) Replication</h3>
+  <p>In <strong>leader-follower</strong> (primary-replica or master-slave) replication, exactly one replica is designated the <strong>leader</strong>. Every write request goes to the leader, which writes the change to its local storage and appends the change to a <strong>replication log</strong> (WAL, binlog, or oplog). All other replicas act as <strong>followers</strong>: they pull or receive the log stream and apply changes in the exact same order. Reads may be served by the leader (strongest freshness) or by any follower (read scaling).</p>
+  <ul>
+    <li><strong>Strengths:</strong> Simple mental model, zero concurrent write-write conflicts (the leader serializes every write), easy to reason about transactions and constraints.</li>
+    <li><strong>Weaknesses:</strong> Write throughput and cross-region write latency are bound to a single leader node; leader failure triggers failover complexity.</li>
+    <li><strong>Best Fit:</strong> Relational OLTP (PostgreSQL, MySQL), strong consistency stores (etcd, Raft-based KV), and read-heavy web services.</li>
+  </ul>
+
+  <h3>2. Multi-Leader (Active-Active) Replication</h3>
+  <p>In <strong>multi-leader</strong> replication, <em>more than one</em> node accepts writes — typically one leader per geographic data center (e.g., <code>us-east</code>, <code>eu-west</code>, <code>ap-south</code>). Each leader handles local reads and writes with sub-10 ms latency and asynchronously forwards its write stream to the other leaders. Multi-leader is also used inside offline-first collaborative apps (each device acts as a local leader syncing changes when back online).</p>
+  <ul>
+    <li><strong>Strengths:</strong> Local-region write latency, resilience to single-region outages (traffic continues writing to surviving regions).</li>
+    <li><strong>Weaknesses:</strong> <strong>Concurrent write conflicts!</strong> Two users updating the same record in different regions both succeed locally before their updates cross the ocean. Auto-increment primary keys, unique constraints, and triggers become treacherous.</li>
+    <li><strong>Best Fit:</strong> Multi-region active-active SaaS, geo-distributed calendars/notes, edge/offline apps.</li>
+  </ul>
+
+  <h3>3. Leaderless (Dynamo-Style) Replication</h3>
+  <p><strong>Leaderless</strong> replication removes the leader role entirely. Any client (or any coordinator node it contacts) sends writes directly to multiple replicas in parallel, and reads from multiple replicas in parallel. A write is considered successful once <strong>W</strong> out of <strong>N</strong> replicas acknowledge it; a read queries <strong>R</strong> out of <strong>N</strong> replicas and uses version numbers/timestamps to pick the newest value. Stale replicas catch up via <strong>read repair</strong> and background <strong>anti-entropy</strong>.</p>
+  <ul>
+    <li><strong>Strengths:</strong> Zero single point of failure, zero failover downtime, tunable per-query consistency vs latency via <code>W</code> and <code>R</code>.</li>
+    <li><strong>Weaknesses:</strong> Client/coordinator complexity, eventual consistency anomalies, concurrent conflicts requiring resolution.</li>
+    <li><strong>Best Fit:</strong> High-write-availability global stores (Amazon DynamoDB lineage, Apache Cassandra, ScyllaDB, Riak).</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Dimension</th>
+        <th>Single-Leader</th>
+        <th>Multi-Leader</th>
+        <th>Leaderless</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Who accepts writes?</strong></td>
+        <td>Exactly 1 leader</td>
+        <td>1 leader per DC / peer</td>
+        <td>Any replica (via coordinator)</td>
+      </tr>
+      <tr>
+        <td><strong>Write conflicts</strong></td>
+        <td>None (serialized at leader)</td>
+        <td>Frequent across leaders</td>
+        <td>Possible on concurrent writes</td>
+      </tr>
+      <tr>
+        <td><strong>Multi-region write latency</strong></td>
+        <td>High (must route to leader)</td>
+        <td>Low (local DC write)</td>
+        <td>Low (if local quorum)</td>
+      </tr>
+      <tr>
+        <td><strong>Failover needed?</strong></td>
+        <td>Yes (elect new leader)</td>
+        <td>Only for downed region</td>
+        <td>No (route around dead node)</td>
+      </tr>
+      <tr>
+        <td><strong>Examples</strong></td>
+        <td>PostgreSQL, MySQL, Redis, MongoDB</td>
+        <td>CockroachDB multi-region patterns, CouchDB, YugabyteDB</td>
+        <td>Cassandra, ScyllaDB, Riak</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- Theme-aware Inline SVG: 3 Replication Topologies -->
+<div class="card" style="padding:16px; margin:20px 0;">
+  <svg viewBox="0 0 840 245" width="100%" role="img" aria-label="Comparison of Single-Leader, Multi-Leader, and Leaderless replication topologies">
+    <defs>
+      <marker id="rep-arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-cyan)"/>
+      </marker>
+      <marker id="rep-arrow-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-purple)"/>
+      </marker>
+      <marker id="rep-arrow-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent-emerald)"/>
+      </marker>
+    </defs>
+
+    <!-- Panel 1: Single-Leader -->
+    <rect x="10" y="10" width="260" height="225" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="140" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Single-Leader</text>
+    <rect x="95" y="48" width="90" height="28" rx="6" fill="none" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="140" y="66" text-anchor="middle" fill="var(--accent-cyan)" font-size="11" font-weight="600">Client (W)</text>
+    <line x1="140" y1="76" x2="140" y2="104" stroke="var(--accent-cyan)" stroke-width="2" marker-end="url(#rep-arrow-cyan)"/>
+    <circle cx="140" cy="128" r="24" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="2.5"/>
+    <text x="140" y="132" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Leader</text>
+    <line x1="122" y1="145" x2="72" y2="180" stroke="var(--accent-cyan)" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#rep-arrow-cyan)"/>
+    <line x1="158" y1="145" x2="208" y2="180" stroke="var(--accent-cyan)" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#rep-arrow-cyan)"/>
+    <circle cx="62" cy="198" r="20" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="62" y="202" text-anchor="middle" fill="var(--text-muted)" font-size="10">Follower</text>
+    <circle cx="218" cy="198" r="20" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="218" y="202" text-anchor="middle" fill="var(--text-muted)" font-size="10">Follower</text>
+    <text x="140" y="227" text-anchor="middle" fill="var(--text-muted)" font-size="10">No write conflicts • 1 write bottleneck</text>
+
+    <!-- Panel 2: Multi-Leader -->
+    <rect x="290" y="10" width="260" height="225" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="420" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Multi-Leader (Active-Active)</text>
+    <rect x="316" y="48" width="76" height="26" rx="6" fill="none" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="354" y="65" text-anchor="middle" fill="var(--accent-purple)" font-size="10" font-weight="600">US Client</text>
+    <rect x="448" y="48" width="76" height="26" rx="6" fill="none" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="486" y="65" text-anchor="middle" fill="var(--accent-purple)" font-size="10" font-weight="600">EU Client</text>
+    <line x1="354" y1="74" x2="354" y2="104" stroke="var(--accent-purple)" stroke-width="2" marker-end="url(#rep-arrow-purple)"/>
+    <line x1="486" y1="74" x2="486" y2="104" stroke="var(--accent-purple)" stroke-width="2" marker-end="url(#rep-arrow-purple)"/>
+    <circle cx="354" cy="128" r="24" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="2.5"/>
+    <text x="354" y="132" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Leader A</text>
+    <circle cx="486" cy="128" r="24" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="2.5"/>
+    <text x="486" y="132" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Leader B</text>
+    <line x1="380" y1="124" x2="460" y2="124" stroke="var(--accent-purple)" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#rep-arrow-purple)"/>
+    <line x1="460" y1="134" x2="380" y2="134" stroke="var(--accent-purple)" stroke-width="1.6" stroke-dasharray="4,3" marker-end="url(#rep-arrow-purple)"/>
+    <circle cx="354" cy="196" r="18" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="354" y="200" text-anchor="middle" fill="var(--text-muted)" font-size="9">Rep A1</text>
+    <circle cx="486" cy="196" r="18" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="486" y="200" text-anchor="middle" fill="var(--text-muted)" font-size="9">Rep B1</text>
+    <line x1="354" y1="152" x2="354" y2="176" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <line x1="486" y1="152" x2="486" y2="176" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="420" y="227" text-anchor="middle" fill="var(--text-muted)" font-size="10">Fast local writes • Needs conflict resolution</text>
+
+    <!-- Panel 3: Leaderless -->
+    <rect x="570" y="10" width="260" height="225" rx="10" fill="var(--bg-surface-2)" stroke="var(--border-strong)" stroke-width="1.5"/>
+    <text x="700" y="34" text-anchor="middle" fill="var(--text-primary)" font-size="13" font-weight="700">Leaderless (Dynamo-Style)</text>
+    <rect x="645" y="48" width="110" height="28" rx="6" fill="none" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="700" y="66" text-anchor="middle" fill="var(--accent-emerald)" font-size="11" font-weight="600">Client / Coord</text>
+    <line x1="670" y1="76" x2="626" y2="146" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#rep-arrow-emerald)"/>
+    <line x1="700" y1="76" x2="700" y2="146" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#rep-arrow-emerald)"/>
+    <line x1="730" y1="76" x2="774" y2="146" stroke="var(--accent-emerald)" stroke-width="1.8" marker-end="url(#rep-arrow-emerald)"/>
+    <circle cx="622" cy="170" r="22" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="622" y="174" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Node 1</text>
+    <circle cx="700" cy="170" r="22" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="2"/>
+    <text x="700" y="174" text-anchor="middle" fill="var(--text-primary)" font-size="10" font-weight="700">Node 2</text>
+    <circle cx="778" cy="170" r="22" fill="var(--bg-surface-2)" stroke="var(--accent-rose)" stroke-width="2" stroke-dasharray="3,2"/>
+    <text x="778" y="174" text-anchor="middle" fill="var(--accent-rose)" font-size="10" font-weight="700">Down</text>
+    <text x="700" y="210" text-anchor="middle" fill="var(--accent-emerald)" font-size="10" font-weight="600">W=2, R=2, N=3 → Quorum OK!</text>
+    <text x="700" y="227" text-anchor="middle" fill="var(--text-muted)" font-size="10">No failover needed • Read repair</text>
+  </svg>
+</div>
+
+<h2 id="sync-modes"><span class="level-tag level-2">Level 2 – Durability vs Latency</span> Synchronous, Asynchronous &amp; Semi-Synchronous Replication</h2>
+
+<div class="deep-dive-only">
+  <p>Once a leader commits a write locally, how long should it wait before returning <code>200 OK</code> to the client?</p>
+  <ul>
+    <li><strong>Synchronous Replication:</strong> The leader waits until <em>every</em> designated follower writes the log entry to disk and sends an ACK. Guarantees <strong>RPO = 0</strong> (zero data loss if the leader explodes) and immediately consistent follower reads — but if even <em>one</em> follower hangs or loses network, <strong>all writes block indefinitely</strong>.</li>
+    <li><strong>Asynchronous Replication:</strong> The leader acknowledges the client immediately after its local commit and ships log entries in the background. Maximum write throughput and minimum latency, but if the leader fails before shipping the tail of its log, <strong>acknowledged writes are permanently lost</strong> (non-zero RPO).</li>
+    <li><strong>Semi-Synchronous Replication:</strong> The pragmatic production compromise (used by PostgreSQL <code>synchronous_commit</code> with one standby, MySQL Semi-Sync, and Raft/Paxos quorums). The leader waits for <strong>at least one</strong> (or a majority) follower to acknowledge, while remaining followers replicate asynchronously. Even if the leader dies instantly, at least one up-to-date follower survives to take over with RPO = 0.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Mode</th>
+        <th>Write Latency</th>
+        <th>Data Loss Risk (RPO)</th>
+        <th>Availability on 1 Follower Down</th>
+        <th>Typical Use Case</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Synchronous (All)</strong></td>
+        <td>Slowest (max RTT across all)</td>
+        <td>Zero (RPO = 0)</td>
+        <td>Blocked ⚠️</td>
+        <td>Rarely used directly; only tiny strict pairs</td>
+      </tr>
+      <tr>
+        <td><strong>Semi-Synchronous</strong></td>
+        <td>Moderate (fastest 1+ follower RTT)</td>
+        <td>Zero if quorum/sync intact</td>
+        <td>Healthy ✅ (if backup followers exist)</td>
+        <td>Payments, ledgers, MySQL/Postgres HA</td>
+      </tr>
+      <tr>
+        <td><strong>Asynchronous</strong></td>
+        <td>Fastest (local disk only)</td>
+        <td>Seconds of tail writes lost</td>
+        <td>Healthy ✅</td>
+        <td>Caches, analytics, cross-region DR</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="lag-and-read-replicas"><span class="level-tag level-3">Level 3 – Practical</span> Replication Lag, Read Replicas &amp; Read-After-Write Consistency</h2>
+
+<div class="deep-dive-only">
+  <p>Under asynchronous replication, followers naturally trail the leader by anywhere from a few milliseconds to several minutes during batch jobs or network congestion. This delay is <strong>replication lag</strong>. Offloading queries to <strong>read replicas</strong> dramatically scales read QPS, but introduces three classic user-facing consistency glitches:</p>
+
+  <ol>
+    <li><strong>Read-After-Write (Read-Your-Own-Writes) Consistency:</strong> Alice updates her profile bio, hits Refresh, and sees her <em>old</em> bio because the GET hit a lagging follower. Users assume their save failed and retry repeatedly!
+      <ul>
+        <li><em>Fix A — Route author's mutable reads to leader:</em> Serve Alice's own profile from the leader, everyone else's from read replicas.</li>
+        <li><em>Fix B — Time-window routing:</em> After a write, route <em>that user's</em> reads to the leader for ~10–30 seconds (tracked via cookie/Redis), falling back to replicas once lag clears.</li>
+        <li><em>Fix C — Logical timestamp / LSN pin:</em> The client remembers the write's Log Sequence Number (e.g. <code>lsn=48291</code>) and sends it with subsequent reads; replicas that have not reached <code>48291</code> either wait briefly or proxy to the leader.</li>
+      </ul>
+    </li>
+    <li><strong>Monotonic Reads:</strong> Bob refreshes a feed twice: first hitting a fast replica (sees comment C), then hitting a slower replica (comment C vanishes — "time moves backward!"). <em>Fix:</em> Pin each user session deterministically (e.g., hash of <code>userId</code>) to the same replica unless it fails.</li>
+    <li><strong>Consistent Prefix Reads:</strong> If Alice asks a question and Bob answers, a lagging replica shard might deliver Bob's answer before Alice's question. <em>Fix:</em> Write causally linked events to the same shard/partition or propagate causal metadata (vector clocks).</li>
+  </ol>
+</div>
+
+<div data-widget="ds-repl-sim"></div>
+
+<h2 id="failover-split-brain"><span class="level-tag level-4">Level 4 – Reliability</span> Replication Failures, Automatic Failover &amp; Split-Brain</h2>
+
+<div class="deep-dive-only">
+  <p>In a single-leader system, losing a follower is trivial: traffic shifts to healthy followers, and the recovered node replays the missed log from its last applied offset. Losing the <strong>leader</strong> is far riskier and requires a disciplined <strong>failover</strong> workflow:</p>
+
+  <ol>
+    <li><strong>Failure Detection:</strong> Followers or an external coordinator (Sentinel, ZooKeeper, etcd) exchange periodic heartbeats. If the leader misses heartbeats beyond a timeout (e.g., 10–30 s), it is suspected dead. <em>Trade-off:</em> too short triggers false failovers during GC pauses; too long lengthens downtime.</li>
+    <li><strong>Electing a New Leader:</strong> Remaining nodes run a consensus vote (see <a href="#/chapter/distributed-systems/consensus-leader-election">Consensus &amp; Leader Election</a>) and pick the follower with the <strong>most up-to-date replication log offset</strong> to minimize data loss.</li>
+    <li><strong>Reconfiguring Routing &amp; Discarding Divergent Writes:</strong> Clients and proxies update DNS/service discovery to send writes to the new leader. When the old leader revives, any un-replicated writes it had accepted locally are discarded or quarantined to a conflict log (avoiding primary-key collisions with the new leader).</li>
+  </ol>
+
+  <div class="callout callout-warn">
+    <div class="callout-title">⚠️ The Split-Brain Problem &amp; How Fencing Prevents It</div>
+    <p><strong>Split-brain</strong> occurs when a network partition convinces followers the old leader is dead, so they elect a <em>new</em> leader — while the <em>old</em> leader is still alive, still reachable by half the app servers, and still accepting writes! Two leaders diverge silently and corrupt data irreparably.</p>
+    <p><strong>Production Defenses:</strong></p>
+    <ul>
+      <li><strong>Majority Quorum Leasing:</strong> A leader may only serve writes while holding a valid lease refreshed by a majority (<code>⌊N/2⌋ + 1</code>) of cluster nodes. A minority-partitioned old leader automatically steps down!</li>
+      <li><strong>Fencing Tokens (Epoch / Term Numbers):</strong> Every leader election increments a monotonically increasing epoch (e.g., <code>term = 42</code>). Storage layers and downstream services reject any write tagged with a stale epoch (<code>41 &lt; 42</code>).</li>
+      <li><strong>STONITH ("Shoot The Other Node In The Head"):</strong> Cloud orchestrators forcibly power off or revoke network ACLs of an unresponsive old leader before promoting the successor.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 id="conflicts-crdts"><span class="level-tag level-3">Level 3 – Conflicts</span> Conflict Detection, Resolution, LWW &amp; CRDTs</h2>
+
+<div class="deep-dive-only">
+  <p>Whenever two nodes accept writes concurrently (in multi-leader or leaderless systems), <strong>conflicts are inevitable</strong>. Handling them cleanly requires two separate steps: <strong>detection</strong> and <strong>resolution</strong>.</p>
+
+  <h3>Detecting Concurrency (Version Vectors)</h3>
+  <p>Wall-clock timestamps <em>cannot</em> reliably tell whether write A happened before write B, because server clocks drift (NTP skew can jump forward or backward). Instead, databases use logical causality — <strong>version vectors</strong> (or <em>dotted version vectors</em> in Riak) — tracking a counter per replica node, e.g. <code>{NodeA: 2, NodeB: 1}</code>. If vector <em>V1</em> is strictly less than or equal to <em>V2</em> on every element, <em>V2</em> safely overwrites <em>V1</em>. If neither dominates the other (e.g. <code>{A:2, B:1}</code> vs <code>{A:1, B:2}</code>), the writes are <strong>concurrent conflicts</strong> (siblings) that must be resolved!</p>
+
+  <h3>Conflict Resolution Strategies</h3>
+  <ul>
+    <li><strong>Last-Write-Wins (LWW):</strong> Attach a timestamp to every write and keep whichever write has the highest timestamp, discarding the rest. <em>Pros:</em> dead simple, deterministic convergence (used by Cassandra by default). <em>Cons:</em> <strong>silently drops concurrent writes!</strong> A server whose clock runs 50 ms fast will win every conflict and erase valid user edits.</li>
+    <li><strong>Application-Level Merge:</strong> Surface both conflicting siblings to the application on read and let domain logic merge them (e.g., Amazon Dynamo's shopping cart <em>unions</em> items from both carts — it is better to show a removed item than drop a newly added one).</li>
+    <li><strong>CRDTs (Conflict-Free Replicated Data Types):</strong> Specialized data structures whose merge operation is mathematically <em>commutative</em>, <em>associative</em>, and <em>idempotent</em> — meaning replicas can apply updates in <strong>any order</strong>, even duplicated or offline, and are guaranteed to converge to the exact same state with zero coordination!
+      <ul>
+        <li><strong>G-Counter / PN-Counter:</strong> Each node keeps its own increment/decrement slot; global value = sum of all positive slots minus negative slots (great for distributed likes/views).</li>
+        <li><strong>OR-Set (Observed-Remove Set):</strong> Tags every add with a unique dot ID so concurrent add + remove of the same item behaves intuitively (add-wins semantics).</li>
+        <li><strong>LWW-Element-Set / RGA:</strong> Ordered sequences powering collaborative rich-text editors (Google Docs, Figma, Yjs, Automerge).</li>
+      </ul>
+    </li>
+  </ul>
+</div>
+
+<h2 id="quorum-replication"><span class="level-tag level-4">Level 4 – Math &amp; Code</span> Quorum Replication, Sloppy Quorums &amp; Hinted Handoff</h2>
+
+<div class="deep-dive-only">
+  <p>In leaderless systems with replication factor <strong>N</strong>, every write contacts replicas until <strong>W</strong> acknowledge, and every read queries <strong>R</strong> replicas and returns the highest-version value. The classic Dynamo quorum condition is:</p>
+
+  <p style="font-size:1.05rem; font-weight:700; text-align:center; padding:10px; background:var(--bg-surface-2); border-radius:8px; border:1px solid var(--border-strong);">W + R &gt; N &nbsp;&nbsp; (e.g., N = 3, W = 2, R = 2)</p>
+
+  <p>By the Pigeonhole Principle, any write quorum of size <code>W</code> and any read quorum of size <code>R</code> <strong>must overlap in at least one node</strong> — guaranteeing the read sees the latest version <em>if</em> writes finish cleanly and nodes don't lose state. Common configurations for <code>N = 3</code>:</p>
+  <ul>
+    <li><strong>Balanced (<code>W=2, R=2</code>):</strong> Tolerates 1 dead node for both reads and writes with strong overlap.</li>
+    <li><strong>Fast Reads (<code>W=3, R=1</code>):</strong> Ultra-fast reads from a single replica, but writes fail if <em>any</em> replica is down.</li>
+    <li><strong>Fast Writes (<code>W=1, R=3</code>):</strong> High write availability (accept even when 2 nodes are down), slower reads requiring all 3 nodes.</li>
+  </ul>
+
+  <p><strong>Crucial Interview Caveat:</strong> <code>W + R &gt; N</code> does <em>not</em> by itself guarantee strict linearizability! Concurrent overlapping writes, edge cases with partial write failures (1 of 3 succeeded, client got error, rollback didn't happen), node replacements with wiped disks, and <strong>sloppy quorums</strong> can all still return stale values.</p>
+
+  <h3>Sloppy Quorums, Hinted Handoff &amp; Anti-Entropy</h3>
+  <ul>
+    <li><strong>Sloppy Quorum:</strong> During a network partition, if only 1 of a key's 3 "home" replicas is reachable and <code>W=2</code>, a <em>strict</em> quorum rejects the write. A <em>sloppy</em> quorum temporarily accepts the write on a healthy <em>substitute</em> node outside the home set to preserve write availability (prioritizing AP over CP).</li>
+    <li><strong>Hinted Handoff:</strong> The substitute node tags that write with a <em>hint</em> ("belongs to Node 3"). When Node 3 recovers, the substitute replays the hinted writes back home and deletes its local hint.</li>
+    <li><strong>Read Repair:</strong> When a coordinator reads from <code>R</code> replicas and detects Node 2 has version 4 while Node 1 has version 5, it immediately returns version 5 to the client <em>and</em> pushes version 5 to Node 2 asynchronously.</li>
+    <li><strong>Anti-Entropy (Merkle Trees):</strong> For rarely read "cold" keys, background jobs exchange compact cryptographic hash trees (Merkle trees) to pinpoint divergent key ranges in <code>O(log K)</code> network round trips and synchronize only mismatched keys.</li>
+  </ul>
+</div>
+
+<div data-widget="ds-quorum-sim"></div>
+
+<div class="code-block" data-lang="java">
+  <div class="code-header">
+    <div class="code-meta"><span class="code-lang">Java 17</span><span>QuorumCoordinator.java — Tunable W/R Quorum Writes, Reads &amp; Async Read Repair</span></div>
+    <button type="button" class="copy-code-btn">Copy</button>
+  </div>
+<pre><code>import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
+
+public class QuorumCoordinator {
+
+    public record VersionedValue(String value, long version, long timestampMs) {}
+
+    public interface ReplicaNode {
+        String id();
+        void put(String key, VersionedValue val);
+        VersionedValue get(String key);
+    }
+
+    private final List&lt;ReplicaNode&gt; replicas;
+    private final int writeQuorum;
+    private final int readQuorum;
+    private final ExecutorService pool = Executors.newFixedThreadPool(8);
+
+    public QuorumCoordinator(List&lt;ReplicaNode&gt; replicas, int writeQuorum, int readQuorum) {
+        if (writeQuorum + readQuorum &lt;= replicas.size()) {
+            throw new IllegalArgumentException(
+                "Quorum overlap violated: W + R must exceed N (" + replicas.size() + ")");
+        }
+        this.replicas = replicas;
+        this.writeQuorum = writeQuorum;
+        this.readQuorum = readQuorum;
+    }
+
+    public VersionedValue write(String key, String value, long newVersion) {
+        VersionedValue vv = new VersionedValue(value, newVersion, System.currentTimeMillis());
+        AtomicInteger acks = new AtomicInteger();
+        CompletableFuture&lt;Void&gt; quorumReached = new CompletableFuture&lt;&gt;();
+        List&lt;CompletableFuture&lt;Void&gt;&gt; tasks = new ArrayList&lt;&gt;();
+
+        for (ReplicaNode node : replicas) {
+            CompletableFuture&lt;Void&gt; f = CompletableFuture.runAsync(() -&gt; {
+                node.put(key, vv);
+                if (acks.incrementAndGet() &gt;= writeQuorum) {
+                    quorumReached.complete(null);
+                }
+            }, pool);
+            tasks.add(f);
+        }
+
+        // Fail fast if total achievable ACKs can never satisfy writeQuorum
+        CompletableFuture.allOf(tasks.toArray(new CompletableFuture[0]))
+            .whenComplete((ok, err) -&gt; {
+                if (acks.get() &lt; writeQuorum &amp;&amp; !quorumReached.isDone()) {
+                    quorumReached.completeExceptionally(
+                        new IllegalStateException("Write quorum failed: acks=" + acks.get()));
+                }
+            });
+
+        quorumReached.join();
+        return vv;
+    }
+
+    public VersionedValue read(String key) {
+        List&lt;ReplicaNode&gt; respondedNodes = new ArrayList&lt;&gt;();
+        List&lt;VersionedValue&gt; values = new ArrayList&lt;&gt;();
+
+        List&lt;CompletableFuture&lt;Void&gt;&gt; futures = replicas.stream()
+            .map(node -&gt; CompletableFuture.runAsync(() -&gt; {
+                VersionedValue v = node.get(key);
+                synchronized (values) {
+                    if (v != null) {
+                        respondedNodes.add(node);
+                        values.add(v);
+                    }
+                }
+            }, pool))
+            .toList();
+
+        // Wait until all replicas respond or fail (production adds timeout)
+        CompletableFuture.allOf(futures.toArray(new CompletableFuture[0]))
+            .exceptionally(ex -&gt; null)
+            .join();
+
+        if (values.size() &lt; readQuorum) {
+            throw new IllegalStateException(
+                "Read quorum failed: got=" + values.size() + ", need=" + readQuorum);
+        }
+
+        // Pick newest by version, tie-break with timestamp (LWW fallback)
+        VersionedValue winner = values.stream()
+            .max(Comparator.comparingLong(VersionedValue::version)
+                .thenComparingLong(VersionedValue::timestampMs))
+            .orElseThrow();
+
+        // Trigger async Read Repair on any stale replica that responded
+        for (int i = 0; i &lt; respondedNodes.size(); i++) {
+            ReplicaNode node = respondedNodes.get(i);
+            VersionedValue observed = values.get(i);
+            if (observed.version() &lt; winner.version()) {
+                CompletableFuture.runAsync(() -&gt; node.put(key, winner), pool);
+            }
+        }
+        return winner;
+    }
+}</code></pre>
+</div>
+
+<h2 id="real-world-engines"><span class="level-tag level-4">Level 4 – Internals</span> Replication in MySQL, MongoDB, Redis &amp; Cassandra</h2>
+
+<div class="deep-dive-only">
+  <p>Senior interviewers rarely stop at theory — they ask <em>how specific production databases actually replicate bytes</em>. Memorize the architecture of these four workhorses:</p>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Database</th>
+        <th>Topology &amp; Log</th>
+        <th>Default Mode &amp; HA</th>
+        <th>Key Tuning / Interview Detail</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>MySQL (InnoDB)</strong></td>
+        <td>Single-Leader; <strong>binlog</strong> (<code>ROW</code> format) + follower <em>relay log</em></td>
+        <td>Async by default; optional <strong>semi-sync</strong> plugin + <strong>GTID</strong></td>
+        <td>GTID eliminates fragile file/offset positioning during failover; Group Replication (Paxos) enables multi-primary HA.</td>
+      </tr>
+      <tr>
+        <td><strong>MongoDB</strong></td>
+        <td>Single-Leader Replica Set (usually 3 nodes); capped <strong>oplog</strong></td>
+        <td>Async oplog pull; automatic Raft-like leader election (&lt;12 s)</td>
+        <td>Tunable <code>writeConcern: "majority"</code> + <code>readConcern: "majority"</code> prevents dirty/rolled-back reads after failover.</td>
+      </tr>
+      <tr>
+        <td><strong>Redis</strong></td>
+        <td>Single-Leader; replication backlog buffer + <strong>PSYNC2</strong></td>
+        <td>Async by default; <strong>Redis Sentinel</strong> or Redis Cluster for failover</td>
+        <td><code>WAIT N timeout</code> blocks for N replica ACKs (not strict CP!). Brief disconnect resumes via partial resync instead of full RDB snapshot.</td>
+      </tr>
+      <tr>
+        <td><strong>Apache Cassandra</strong></td>
+        <td>Leaderless consistent-hash token ring (no primary!)</td>
+        <td>Tunable per-query Consistency Level (<code>ONE</code>, <code>QUORUM</code>, <code>LOCAL_QUORUM</code>, <code>ALL</code>)</td>
+        <td>Uses <strong>LWW</strong> timestamps, <strong>sloppy quorums</strong>, <strong>hinted handoff</strong>, <strong>read repair</strong>, and scheduled <code>nodetool repair</code> (Merkle trees).</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <p><strong>One subtle pitfall to mention in interviews:</strong> In <strong>MySQL</strong>, <code>STATEMENT</code>-based binlog replication can silently diverge on non-deterministic functions like <code>NOW()</code>, <code>UUID()</code>, or <code>LIMIT</code> without <code>ORDER BY</code> — which is why modern MySQL 8+ defaults to <code>binlog_format = ROW</code>. In <strong>Redis</strong>, remember that <code>replicaof</code> replication is <em>always asynchronous</em> at its core, so Redis distributed locks (Redlock) face subtle fencing issues during failover unless carefully designed (covered in <a href="#/chapter/distributed-systems/coordination-locking">Coordination &amp; Distributed Locking</a>).</p>
+</div>
+
+<h2 id="level-5-interview"><span class="level-tag level-5">Level 5 – Interview</span> Interview Q&amp;A</h2>
+
+<div class="accordion-list">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. A user updates their profile picture and refreshes the page, only to see the old picture. How do you fix this?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>This is a classic <strong>read-after-write consistency</strong> violation caused by <strong>replication lag</strong> on read replicas. Three proven fixes: (1) route reads for a user's <em>own</em> mutable data to the leader, (2) maintain a short time window (e.g., 10–30 s after a write) during which that user's reads route to the leader, or (3) return the write's LSN/commit timestamp to the client and ensure the serving replica has caught up to at least that LSN before responding.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Does W + R &gt; N guarantee strong (linearizable) consistency in a leaderless database?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>No!</strong> While <code>W + R &gt; N</code> guarantees at least one overlapping replica between a successful write quorum and a read quorum, strict linearizability can still be violated by: (1) <strong>sloppy quorums</strong> writing to substitute nodes outside the home set, (2) <strong>concurrent writes</strong> where clock skew causes LWW to drop a write, (3) <strong>failed partial writes</strong> leaving newer data on fewer than <code>W</code> nodes (visible to some reads and not others), and (4) a node losing data after rebooting before catching up.</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. Explain the split-brain problem during automatic failover and three defenses against it.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Split-brain happens when a network partition isolates the old leader from its followers: followers assume the leader is dead and elect a new leader, while clients on the old leader's side keep writing to the old leader — creating two divergent write histories. Defend with: (1) <strong>majority quorum leases</strong> (a leader steps down if it cannot renew its lease with a majority), (2) <strong>monotonic fencing tokens / epoch numbers</strong> rejected by storage when stale, and (3) <strong>STONITH</strong> (forcing the isolated old node to shut down).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. Why is Last-Write-Wins (LWW) dangerous in multi-leader or leaderless databases?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>LWW relies on physical wall-clock timestamps to decide which concurrent write wins, discarding all others. Because server clocks drift and NTP jumps unpredictably, a node whose clock is ahead can silently overwrite genuinely newer writes — causing <strong>silent data loss</strong> without raising any error. LWW is safe only when keys are immutable (write-once), or when losing an occasional concurrent update is explicitly acceptable (e.g., last-seen telemetry timestamp).</p>
+    </div>
+  </div>
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q5. Contrast MongoDB, MySQL, Redis, and Cassandra replication strategies.</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p><strong>MySQL</strong> uses single-leader <code>ROW</code> binlog shipping with GTIDs and optional semi-sync. <strong>MongoDB</strong> uses a replica set pulling a capped oplog with Raft-like automatic election and tunable <code>majority</code> write/read concern. <strong>Redis</strong> uses async single-leader PSYNC2 streams with Sentinel/Cluster failover. <strong>Cassandra</strong> is leaderless on a consistent-hash token ring with tunable per-query quorums (<code>LOCAL_QUORUM</code>), hinted handoff, read repair, and Merkle-tree anti-entropy.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="ds-replication-sync">
+  <script type="application/json">
+    {
+      "title": "Replication & Data Synchronization Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "In a leaderless database with N = 5 replicas and write quorum W = 3, what is the minimum read quorum R needed to ensure overlap with the latest write quorum?",
+          "options": ["R = 1", "R = 2", "R = 3", "R = 5"],
+          "answer": 2,
+          "explanation": "W + R must be strictly greater than N. With N = 5 and W = 3, 3 + R &gt; 5 requires R &gt;= 3."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which replication mode offers zero data loss on leader failure (RPO = 0) while still allowing the system to survive the outage of a lagging backup follower?",
+          "options": [
+            "Pure synchronous replication to ALL followers",
+            "Semi-synchronous replication (wait for 1+ follower ACK)",
+            "Pure asynchronous replication",
+            "Single-node un-replicated storage"
+          ],
+          "answer": 1,
+          "explanation": "Semi-synchronous replication commits once at least one (or a majority) follower confirms receipt, avoiding full cluster stalls when another follower goes down."
+        },
+        {
+          "type": "True / False",
+          "question": "Sloppy quorums and hinted handoff prioritize strong consistency (CP) over write availability (AP) during a network partition.",
+          "options": ["True", "False"],
+          "answer": 1,
+          "explanation": "False! Sloppy quorums accept writes on healthy substitute nodes to preserve write availability (AP) and replay them later via hinted handoff — temporarily sacrificing strict home-quorum overlap."
+        },
+        {
+          "type": "MCQ",
+          "question": "What mathematical property allows CRDTs (Conflict-Free Replicated Data Types) to converge without a central leader?",
+          "options": [
+            "Two-Phase Commit locking",
+            "Commutative, associative, and idempotent merge operations",
+            "Strict NTP clock synchronization within 1 ms",
+            "Single-threaded global binlog serialization"
+          ],
+          "answer": 1,
+          "explanation": "Because CRDT merges are commutative, associative, and idempotent, replicas can apply updates in any order — even duplicated — and always converge identically."
+        },
+        {
+          "type": "Architecture Decision",
+          "question": "What is the most reliable defense against an isolated, paused old leader corrupting storage after a new leader has already been elected?",
+          "options": [
+            "Longer DNS TTL caching",
+            "Monotonically increasing fencing tokens (epoch numbers) checked by storage",
+            "Doubling the heartbeat interval to 60 seconds",
+            "Disabling automated backups"
+          ],
+          "answer": 1,
+          "explanation": "Every new leader gets a higher epoch/term number. Storage rejects any late write carrying an obsolete fencing token from the deposed leader."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<h2 id="summary">Key Takeaways &amp; Next Steps</h2>
+
+<div class="card">
+  <ul>
+    <li>Pick <strong>single-leader</strong> for simple strong consistency, <strong>multi-leader</strong> for multi-region local writes (budget for conflicts), and <strong>leaderless</strong> for extreme write availability.</li>
+    <li>Use <strong>semi-sync</strong> when durability matters; design explicit <strong>read-after-write</strong> routing whenever serving reads from replicas.</li>
+    <li>Guard automatic failover against <strong>split-brain</strong> using majority leases and <strong>fencing tokens</strong>.</li>
+    <li>Use <strong>version vectors</strong> + <strong>app merges / CRDTs</strong> when silent data loss from LWW is unacceptable; remember <strong>W + R &gt; N</strong> does not guarantee strict linearizability on its own.</li>
+    <li><strong>Next Lesson:</strong> <a href="#/chapter/distributed-systems/partitioning-sharding-hashing">Partitioning, Sharding &amp; Consistent Hashing →</a></li>
+  </ul>
+</div>

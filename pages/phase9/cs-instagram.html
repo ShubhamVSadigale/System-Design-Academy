@@ -1,0 +1,566 @@
+<!-- Phase 9 Real-World System Design Case Studies — Case Study 3: Instagram -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Case Study 3: Instagram — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Core Problem:</strong> Serve billions of daily photo/video uploads and ultra-read-heavy personalized home feeds (&lt;250 ms p99) while handling extreme celebrity fan-out (users with 100M+ followers).</li>
+      <li><strong>Publicly Documented Facts:</strong> Instagram famously scaled early on <strong>Python/Django + PostgreSQL</strong> (sharded by logical shard ID inside PostgreSQL schemas), <strong>64-bit time-sortable IDs</strong> (41-bit timestamp + 13-bit shard ID + 10-bit sequence), <strong>Redis/Memcached</strong> caching, and massive CDN media delivery.</li>
+      <li><strong>Hybrid Feed Fan-Out:</strong> <strong>Fan-out-on-write (push)</strong> to Redis timeline lists for normal users (&lt;10k–100k followers) &rarr; instant O(1) reads. <strong>Fan-out-on-read (pull)</strong> for celebrities (millions of followers) merged dynamically at read time to prevent write amplification storms.</li>
+      <li><strong>Media Pipeline:</strong> Upload directly to object storage via pre-signed URLs &rarr; async transcoding workers produce multiple resolutions/formats (WebP/JPEG/H.264/HLS) &rarr; edge CDN serves immutable content-addressed blobs.</li>
+      <li><strong>Key Trade-Offs:</strong> Pure push wastes memory/IOPS on inactive accounts and celebrities; pure pull makes feed assembly slow for users following 1,000 accounts. Hybrid gets the best of both worlds.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — Case Study 3: Instagram</div>
+  <p>After mastering this Phase 9 case study, you will be able to:</p>
+  <ul>
+    <li>Design a <strong>hybrid push/pull news feed architecture</strong> solving the celebrity "hot-key / fan-out storm" problem.</li>
+    <li>Generate <strong>64-bit time-sortable unique IDs</strong> across thousands of logical database shards without a central bottleneck.</li>
+    <li>Build an <strong>asynchronous media processing &amp; CDN pipeline</strong> separating fast metadata writes from heavy image/video transcoding.</li>
+    <li>Distinguish <strong>publicly documented Instagram engineering history</strong> (Django/PostgreSQL sharding, custom 64-bit IDs) from illustrative Java 17 / cloud reference designs.</li>
+  </ul>
+</div>
+
+<div class="callout callout-warning">
+  <div class="callout-title">Honesty Note — Public Facts vs. Educational Reference Design</div>
+  <p><strong>Publicly documented:</strong> Instagram famously grew on Python/Django, sharded PostgreSQL using logical shards (schema-based), custom 64-bit time-sortable IDs (Snowflake-inspired inside Postgres PL/pgSQL), Memcached/Redis caching, and global CDNs for photo/video delivery. <strong>Educational reference design:</strong> Specific Kafka topics, Redis Sorted Set feed layouts, ML ranking stages, and the Java 17 hybrid feed assembler snippet below are <em>illustrative reference designs</em>—not proprietary Meta production internals.</p>
+</div>
+
+<div data-widget="p9-sim-instagram"></div>
+
+<h2 id="part-a"><span class="level-tag level-1">Part A</span> Problem Understanding</h2>
+
+<div class="deep-dive-only">
+  <p>Social media feeds are dramatically <strong>read-heavy (100:1 to 1,000:1 read:write)</strong> and plagued by extreme <strong>power-law skew</strong>: most users have 100–500 followers, while top celebrities have 100M–600M followers.</p>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>Post Creation:</strong> Upload photos/videos with caption, hashtags, and location tag; generate responsive thumbnails/video variants.</li>
+    <li><strong>Social Graph:</strong> Asymmetric follow/unfollow relationships (Alice can follow Bob without Bob following Alice).</li>
+    <li><strong>Home Feed:</strong> Cursor-paginated chronological or ranked feed combining recent posts from followed accounts.</li>
+    <li><strong>Engagement:</strong> Like/unlike posts and add paginated comments with accurate (eventually consistent) counters.</li>
+    <li><strong>Profile Grid:</strong> View a specific user's posts ordered newest-first.</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR)</h3>
+  <ul>
+    <li><strong>Scale:</strong> ~2B MAU, ~500M DAU, ~100M new photo/video posts/day, ~100B+ feed reads/day (or tens of billions of feed refreshes).</li>
+    <li><strong>Latency:</strong> Home feed fetch p99 &lt; 250 ms; like/follow write p99 &lt; 150 ms; media bytes served from edge CDN in &lt; 100 ms TTFB.</li>
+    <li><strong>Availability:</strong> 99.99% read availability (favor serving slightly stale cached feed over error screen).</li>
+    <li><strong>Durability:</strong> Zero loss of uploaded media or committed post metadata.</li>
+    <li><strong>Consistency:</strong> Eventual consistency for feed visibility, follower counts, and like counts (a few seconds lag is invisible to users).</li>
+  </ul>
+
+  <h3>Out of Scope</h3>
+  <ul>
+    <li>Direct Messages (see Case Study 1: WhatsApp).</li>
+    <li>Live video streaming (RTMP/WebRTC), Stories 24h expiry optimizations, and Shopping checkout.</li>
+    <li>Deep learning ranking feature store &amp; offline training pipelines (treated as a pluggable ranking service).</li>
+    <li>Ad auctioning and billing systems.</li>
+  </ul>
+
+  <h3>Clarifying Questions to Ask in an Interview</h3>
+  <ul>
+    <li><em>Q:</em> Is the feed purely chronological or ranked? <em>A:</em> Build a clean chronological candidate layer first (hybrid push/pull), then pass top ~200 candidates to an optional ranking stage.</li>
+    <li><em>Q:</em> How fast must a celebrity's post appear to all 100M followers? <em>A:</em> Within a few seconds via pull-on-read + edge caching—no need to write 100M rows eagerly.</li>
+    <li><em>Q:</em> Should media upload block the API request until all resolutions are transcoded? <em>A:</em> No; return <code>PROCESSING</code> immediately and notify/update async via Kafka workers.</li>
+  </ul>
+
+  <h3>Assumptions &amp; Constraints</h3>
+  <ul>
+    <li>Asymmetric follow graph with power-law celebrity distribution (~0.01% of accounts generate massive fan-out).</li>
+    <li>Object storage is virtually unlimited; bandwidth egress is dominated by CDN caching.</li>
+    <li>Posts are immutable media blobs once processed; captions/likes/comments mutate separately.</li>
+  </ul>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — Personalized Newspapers vs. Newsstand Headlines</div>
+    <p>For ordinary friends (<strong>fan-out-on-write</strong>), a courier drops a postcard directly into each friend's mailbox the instant a photo is posted—checking your mailbox is instantaneous. For global superstars with 100M fans (<strong>fan-out-on-read</strong>), printing 100M doorstop copies would jam every truck in the city. Instead, the superstar posts one poster on a central billboard, and when a fan opens their app, they glance at their mailbox and quickly mix in the billboard headlines from the stars they follow.</p>
+  </div>
+</div>
+
+<h2 id="part-b"><span class="level-tag level-1">Part B</span> Capacity Estimation</h2>
+
+<div class="deep-dive-only">
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Metric</th>
+          <th>Formula (Illustrative)</th>
+          <th>Result</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>New Posts / sec (Avg / Peak)</strong></td>
+          <td><code>100M posts / 86,400 s</code> &approx; 1,157/s (peak 3&times;)</td>
+          <td>~1.2k/s avg, ~3.5k/s peak</td>
+        </tr>
+        <tr>
+          <td><strong>Home Feed Reads / sec (Avg / Peak)</strong></td>
+          <td>Assume <code>500M DAU &times; 10 refreshes/day / 86,400 s</code></td>
+          <td>~58k/s avg, ~175k/s peak</td>
+        </tr>
+        <tr>
+          <td><strong>Read : Write Ratio</strong></td>
+          <td><code>58,000 / 1,157</code> (posts only)</td>
+          <td>~50:1 (higher w/ profile/media views)</td>
+        </tr>
+        <tr>
+          <td><strong>Media Storage / Day (incl. variants)</strong></td>
+          <td><code>100M &times; 2 MB avg</code> (photo/video + thumbs)</td>
+          <td>~200 TB/day</td>
+        </tr>
+        <tr>
+          <td><strong>Media Storage / Year</strong></td>
+          <td><code>200 TB/day &times; 365</code></td>
+          <td>~73 PB/year (object storage)</td>
+        </tr>
+        <tr>
+          <td><strong>Post Metadata / Year</strong></td>
+          <td><code>100M &times; 365 &times; 1 KB</code></td>
+          <td>~36.5 TB/year (sharded DB)</td>
+        </tr>
+        <tr>
+          <td><strong>Feed Cache RAM (Active DAU)</strong></td>
+          <td><code>500M DAU &times; 500 postIds &times; 8 B</code> (IDs only, no captions!)</td>
+          <td>~2 TB RAM (Redis Cluster w/ replicas ~6 TB)</td>
+        </tr>
+        <tr>
+          <td><strong>Celebrity Fan-Out Danger</strong></td>
+          <td>1 post by user w/ 100M followers if push-only</td>
+          <td>100M Redis writes from 1 click! (Must pull!)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Key Insight:</strong> Store <em>only 8-byte post IDs</em> inside Redis timeline lists (never hydrated post bodies or URLs). Hydrate the actual 20 visible posts from a Post Cache/DB in a batched multi-get (<code>MGET</code>) on read.</p>
+</div>
+
+<h2 id="part-c"><span class="level-tag level-2">Part C</span> API Design</h2>
+
+<div class="deep-dive-only">
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Method &amp; Path</th>
+          <th>Purpose &amp; Schema Summary</th>
+          <th>Auth / Pagination / Idempotency</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><code>POST /v1/media/upload-url</code></td>
+          <td>Returns pre-signed PUT URL + <code>mediaId</code> for client direct upload to object storage.</td>
+          <td>Bearer JWT; <code>Idempotency-Key</code></td>
+        </tr>
+        <tr>
+          <td><code>POST /v1/posts</code></td>
+          <td><code>{ mediaIds[], caption, location? }</code> &rarr; <code>202 Accepted { postId, status }</code></td>
+          <td>Bearer JWT; <code>Idempotency-Key</code></td>
+        </tr>
+        <tr>
+          <td><code>GET /v1/feed/home?cursor=&amp;limit=20</code></td>
+          <td>Returns hydrated posts + <code>nextCursor</code> (opaque base64 of last <code>postId</code>/score).</td>
+          <td>Bearer JWT; keyset cursor pagination</td>
+        </tr>
+        <tr>
+          <td><code>GET /v1/users/{userId}/posts?cursor=&amp;limit=24</code></td>
+          <td>Profile grid of user's published posts newest-first.</td>
+          <td>Bearer JWT; keyset cursor pagination</td>
+        </tr>
+        <tr>
+          <td><code>POST /v1/posts/{postId}/like</code></td>
+          <td>Toggles/sets like idempotently (<code>DELETE</code> unlikes).</td>
+          <td>Bearer JWT; naturally idempotent</td>
+        </tr>
+        <tr>
+          <td><code>POST /v1/users/{userId}/follow</code></td>
+          <td>Creates follow edge; invalidates/updates celebrity flag cache if threshold crossed.</td>
+          <td>Bearer JWT; naturally idempotent</td>
+        </tr>
+        <tr>
+          <td><code>POST /v1/posts/{postId}/comments</code></td>
+          <td>Adds comment; returns created <code>commentId</code>.</td>
+          <td>Bearer JWT; <code>Idempotency-Key</code></td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+  <p><strong>Why Keyset Cursor Pagination?</strong> Traditional <code>OFFSET 10000</code> slows dramatically as users scroll and duplicates/skips posts whenever new items arrive at the top. Because 64-bit IDs encode creation time, <code>WHERE post_id &lt; :cursor ORDER BY post_id DESC LIMIT 20</code> hits the primary index in O(log N) stably.</p>
+</div>
+
+<h2 id="part-d"><span class="level-tag level-2">Part D</span> Database Design</h2>
+
+<div class="deep-dive-only">
+  <h3>64-Bit Time-Sortable ID Layout (Publicly Documented Concept)</h3>
+  <p><code>[ 41 bits: ms since custom epoch (69 yrs) | 13 bits: logical shard ID (8,192 shards) | 10 bits: per-ms sequence (1,024/ms) ]</code>. Allows globally unique, roughly chronological sorting without a central sequence coordinator and embeds the shard ID right inside the primary key.</p>
+
+  <h3>Core Tables (Illustrative DDL)</h3>
+  <div class="code-block">
+<pre><code>-- 1. Posts (Sharded PostgreSQL, logical shard derived from author_id or post_id)
+CREATE TABLE posts (
+  post_id       BIGINT PRIMARY KEY,          -- 64-bit time-sortable ID
+  author_id     BIGINT NOT NULL,
+  media_urls    JSONB NOT NULL,              -- { "thumb": "...", "1080p": "...", "hls": "..." }
+  caption       TEXT,
+  status        VARCHAR(16) NOT NULL,        -- PROCESSING, PUBLISHED, DELETED
+  like_count    BIGINT NOT NULL DEFAULT 0,   -- eventually consistent denormalized counter
+  comment_count BIGINT NOT NULL DEFAULT 0,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX idx_posts_author_time ON posts (author_id, post_id DESC);
+
+-- 2. Social Graph (Sharded by follower_id AND/OR reverse index by followee_id)
+CREATE TABLE follows (
+  follower_id   BIGINT NOT NULL,
+  followee_id   BIGINT NOT NULL,
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (follower_id, followee_id)
+);
+CREATE INDEX idx_follows_followee ON follows (followee_id, follower_id);
+
+-- 3. Likes (composite PK prevents double-likes)
+CREATE TABLE post_likes (
+  post_id     BIGINT NOT NULL,
+  user_id     BIGINT NOT NULL,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (post_id, user_id)
+);
+
+-- 4. Timeline Cache (Redis Sorted Sets)
+-- Key: "feed:{userId}"     -> ZSET (member = postId, score = timestampMs), capped at 500
+-- Key: "celeb_out:{author}" -> ZSET (member = postId, score = timestampMs), capped at 200</code></pre>
+  </div>
+
+  <h3>Sharding &amp; Replication</h3>
+  <ul>
+    <li><strong>Logical Shards Inside Physical Nodes:</strong> Map thousands of logical shards (e.g., 4,096–8,192) onto dozens/hundreds of physical PostgreSQL primaries so rebalancing simply moves logical schemas rather than rewriting IDs.</li>
+    <li><strong>Read Replicas:</strong> Route profile grids and cache-miss hydrations to streaming read replicas with replication lag monitoring.</li>
+    <li><strong>Counter Sharding for Viral Posts:</strong> A celebrity post receiving 50k likes/sec would contend on a single PostgreSQL row lock. Buffer increments in Redis / Kafka and flush batched deltas asynchronously (or shard counter rows into N buckets summed periodically).</li>
+  </ul>
+</div>
+
+<h2 id="part-e"><span class="level-tag level-2">Part E</span> High-Level Architecture</h2>
+
+<div class="diagram-card">
+  <svg viewBox="0 0 920 400" width="100%" role="img" aria-label="Instagram Phase 9 Reference Architecture Diagram" style="display:block; margin:0 auto;">
+    <defs>
+      <marker id="p9ig-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--accent)"/>
+      </marker>
+      <marker id="p9ig-muted" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary)"/>
+      </marker>
+    </defs>
+
+    <rect x="0" y="0" width="920" height="400" rx="14" fill="var(--bg-card)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="24" y="28" fill="var(--text-primary)" font-size="15" font-weight="700">Instagram-Style Hybrid Feed &amp; Media Architecture (Educational Reference Design)</text>
+    <text x="24" y="46" fill="var(--text-secondary)" font-size="11">Push Fan-Out (Normal) + Pull Merge (Celebrities) + Direct Pre-Signed Media &amp; Async Transcoding + CDN</text>
+
+    <!-- Clients -->
+    <rect x="24" y="96" width="116" height="68" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="82" y="125" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Mobile / Web</text>
+    <text x="82" y="142" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Feed &amp; Upload</text>
+
+    <!-- CDN -->
+    <rect x="24" y="276" width="116" height="62" rx="10" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="82" y="303" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Global CDN</text>
+    <text x="82" y="320" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Edge Media Cache</text>
+
+    <!-- API GW -->
+    <rect x="174" y="88" width="104" height="148" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="226" y="156" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">API Gateway</text>
+    <text x="226" y="173" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Auth &bull; Rate Limit</text>
+    <text x="226" y="188" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Cursor Route</text>
+
+    <!-- Core Services -->
+    <rect x="314" y="76" width="160" height="68" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="394" y="104" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Post &amp; Graph Svc</text>
+    <text x="394" y="121" text-anchor="middle" fill="var(--text-secondary)" font-size="10">64-bit IDs &bull; Follows</text>
+
+    <rect x="314" y="166" width="160" height="72" rx="10" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.5"/>
+    <text x="394" y="196" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Feed Read Svc</text>
+    <text x="394" y="213" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Hybrid Merge + Rank</text>
+
+    <!-- Async & Fanout -->
+    <rect x="514" y="76" width="174" height="68" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="601" y="104" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Kafka + Fan-Out</text>
+    <text x="601" y="121" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Push (&lt;100k) / Skip Celeb</text>
+
+    <rect x="514" y="166" width="174" height="72" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="601" y="196" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Redis Feed Cache</text>
+    <text x="601" y="213" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Inbox + Celeb Outbox ZSET</text>
+
+    <!-- Stores -->
+    <rect x="724" y="76" width="172" height="72" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="810" y="104" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Sharded PostgreSQL</text>
+    <text x="810" y="121" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Posts, Follows, Likes</text>
+
+    <rect x="724" y="166" width="172" height="72" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="810" y="196" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Ranking Service</text>
+    <text x="810" y="213" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Optional ML Re-rank</text>
+
+    <!-- Media Pipeline -->
+    <rect x="314" y="276" width="276" height="62" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="452" y="303" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Object Storage (S3/GCS)</text>
+    <text x="452" y="320" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Origin Raw + Transcoded Variants</text>
+
+    <rect x="626" y="276" width="270" height="62" rx="10" fill="var(--bg-elevated)" stroke="var(--border)" stroke-width="1.5"/>
+    <text x="761" y="303" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Async Transcoding Workers</text>
+    <text x="761" y="320" text-anchor="middle" fill="var(--text-secondary)" font-size="10">WebP &bull; Thumbnails &bull; H.264 / HLS</text>
+
+    <!-- Arrows -->
+    <line x1="140" y1="130" x2="172" y2="130" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9ig-arrow)"/>
+    <line x1="82" y1="164" x2="82" y2="274" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9ig-arrow)"/>
+    <line x1="278" y1="112" x2="312" y2="112" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9ig-arrow)"/>
+    <line x1="278" y1="202" x2="312" y2="202" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9ig-arrow)"/>
+
+    <line x1="474" y1="110" x2="512" y2="110" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9ig-arrow)"/>
+    <line x1="601" y1="144" x2="601" y2="164" stroke="var(--accent)" stroke-width="1.8" marker-end="url(#p9ig-arrow)"/>
+    <line x1="474" y1="202" x2="512" y2="202" stroke="var(--accent)" stroke-width="2" marker-end="url(#p9ig-arrow)"/>
+    <line x1="688" y1="110" x2="722" y2="110" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#p9ig-muted)"/>
+    <line x1="688" y1="202" x2="722" y2="202" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#p9ig-muted)"/>
+
+    <line x1="140" y1="307" x2="312" y2="307" stroke="var(--text-secondary)" stroke-width="1.6" stroke-dasharray="5,4" marker-end="url(#p9ig-muted)"/>
+    <text x="226" y="299" text-anchor="middle" fill="var(--text-secondary)" font-size="10">CDN Miss Fetch</text>
+    <line x1="590" y1="307" x2="624" y2="307" stroke="var(--text-secondary)" stroke-width="1.6" marker-end="url(#p9ig-muted)"/>
+
+    <text x="460" y="376" text-anchor="middle" fill="var(--text-secondary)" font-size="11">Note: Media bytes never transit the Feed Read API — only CDN URLs inside hydrated post JSON.</text>
+  </svg>
+</div>
+
+<h2 id="part-f"><span class="level-tag level-3">Part F</span> Deep Technical Design</h2>
+
+<div class="deep-dive-only">
+  <h3>1. Hybrid Feed Assembly Workflow (Push + Pull Merge)</h3>
+  <ol>
+    <li><strong>On Post Publish:</strong> Save metadata to sharded PostgreSQL; emit <code>PostPublished</code> event to Kafka.</li>
+    <li><strong>Fan-Out Worker Decision:</strong> Check author follower count.
+      <ul>
+        <li>If <em>normal user</em> (&lt;100k followers): push <code>postId</code> to active followers' Redis inbox ZSETs (<code>feed:{followerId}</code>). Skip inactive users who haven't opened the app in 30 days.</li>
+        <li>If <em>celebrity</em> (&ge;100k followers): write once to <code>celeb_out:{authorId}</code> only.</li>
+      </ul>
+    </li>
+    <li><strong>On Home Feed Read:</strong> Fetch top candidate <code>postIds</code> from caller's <code>feed:{userId}</code>, fetch recent <code>postIds</code> from the few celebrities the caller follows (<code>celeb_out:{celebId}</code>), merge/dedup by <code>postId</code> (k-way merge), apply optional ranking, and batch-hydrate the top 20 posts from Post Cache/DB.</li>
+  </ol>
+
+  <h3>2. Java 17 Reference Implementation — Hybrid Feed Assembler</h3>
+  <div class="code-block">
+<pre><code>// Java 17 — Educational Reference Design: Hybrid Push/Pull Feed Assembler
+package com.academy.phase9.instagram;
+
+import java.util.*;
+
+public final class HybridFeedService {
+    private static final int CANDIDATE_POOL = 200;
+
+    private final TimelineCache cache;
+    private final GraphRepository graph;
+    private final PostHydrator hydrator;
+    private final FeedRanker ranker;
+
+    public HybridFeedService(TimelineCache cache, GraphRepository graph,
+                             PostHydrator hydrator, FeedRanker ranker) {
+        this.cache = cache;
+        this.graph = graph;
+        this.hydrator = hydrator;
+        this.ranker = ranker;
+    }
+
+    public FeedPage getHomeFeed(long userId, OptionalLong cursorPostId, int limit) {
+        // 1. O(log N) read from pre-computed push inbox (normal accounts)
+        List&lt;Long&gt; mergedIds = new ArrayList&lt;&gt;(
+            cache.readInbox(userId, cursorPostId, CANDIDATE_POOL)
+        );
+
+        // 2. Pull recent posts from followed celebrity accounts only (no push storm!)
+        List&lt;Long&gt; followedCelebs = graph.getFollowedCelebrities(userId);
+        if (!followedCelebs.isEmpty()) {
+            mergedIds.addAll(cache.readCelebrityOutboxes(followedCelebs, cursorPostId, 20));
+        }
+
+        // 3. Deduplicate, sort newest-first, and optionally ML-rank
+        List&lt;Long&gt; uniqueSorted = mergedIds.stream()
+            .distinct()
+            .sorted(Comparator.reverseOrder())
+            .limit(CANDIDATE_POOL)
+            .toList();
+
+        List&lt;Long&gt; ordered = ranker.rank(userId, uniqueSorted);
+        List&lt;Long&gt; pageIds = ordered.stream().limit(limit).toList();
+
+        // 4. Batched hydration from cache/DB (never N+1 queries)
+        List&lt;PostDto&gt; posts = hydrator.batchGet(pageIds);
+        OptionalLong nextCursor = pageIds.isEmpty()
+            ? OptionalLong.empty()
+            : OptionalLong.of(pageIds.get(pageIds.size() - 1));
+
+        return new FeedPage(posts, nextCursor);
+    }
+
+    public record PostDto(long postId, long authorId, String caption,
+                          Map&lt;String, String&gt; mediaUrls, long likeCount) {}
+    public record FeedPage(List&lt;PostDto&gt; items, OptionalLong nextCursor) {}
+}</code></pre>
+  </div>
+</div>
+
+<h2 id="part-g"><span class="level-tag level-3">Part G</span> Scalability</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Hot-Key Protection:</strong> Cache celebrity outboxes and viral post JSON bodies in multi-tier caches (in-process L1 Caffeine for 2–5 s + sharded Redis L2 + CDN edge).</li>
+    <li><strong>Inactive User Pruning:</strong> Do not fan out into Redis for accounts inactive &gt;30 days. When a dormant user returns, backfill their timeline dynamically from their followees' DB indexes on first load.</li>
+    <li><strong>Multi-Region CDN Shielding:</strong> Content-addressed immutable URLs allow 1-year <code>Cache-Control</code> headers; origin shield layer prevents cold regional POPs from hammering object storage.</li>
+    <li><strong>Async Media Transcoding Pool:</strong> Autoscale stateless FFmpeg/image workers on Kafka consumer lag so upload bursts never stall API response threads.</li>
+  </ul>
+</div>
+
+<h2 id="part-h"><span class="level-tag level-3">Part H</span> Reliability &amp; Failure Handling</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Graceful Degradation on Ranking Failure:</strong> If ML Ranking times out (&gt;80 ms budget), fall back cleanly to chronological order from the hybrid candidate pool.</li>
+    <li><strong>Cache Outage Fallback:</strong> If a Redis timeline shard is down, serve from a stale read-through snapshot or fall back to a rate-limited pull from sharded PostgreSQL read replicas.</li>
+    <li><strong>Idempotent Transcoding Retries:</strong> Transcoding workers overwrite deterministic object keys (<code>media/{id}/1080p.webp</code>), making retries and dead-letter replays safe.</li>
+    <li><strong>Thundering Herd on Viral Post:</strong> Use single-flight request coalescing (cache stampede locking) so 10k concurrent cache misses on a celebrity post trigger 1 DB query, not 10k.</li>
+  </ul>
+</div>
+
+<h2 id="part-i"><span class="level-tag level-3">Part I</span> Distributed Systems Challenges</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Power-Law Fan-Out Skew:</strong> A single celebrity post behaves like a DDoS attack on write paths. Hybrid push/pull isolates the blast radius cleanly.</li>
+    <li><strong>Follow/Unfollow Consistency:</strong> Unfollowing a user must stop their future posts immediately (and filter cached inbox items on read or remove lazily). Eventual consistency of 1–2 s is acceptable.</li>
+    <li><strong>Write Contention on Viral Counters:</strong> Single-row <code>UPDATE posts SET like_count = like_count + 1</code> bottlenecks under lock contention. Use buffered Redis atomic increments flushed in batches or sharded counter buckets.</li>
+    <li><strong>Dual-Write Sync (DB &rarr; Kafka):</strong> Use the <em>Transactional Outbox</em> pattern so committed posts are guaranteed to emit fan-out events without losing updates during pod crashes.</li>
+  </ul>
+</div>
+
+<h2 id="part-j"><span class="level-tag level-3">Part J</span> Security &amp; Observability</h2>
+
+<div class="deep-dive-only">
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Pillar</th>
+          <th>Controls &amp; Metrics</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>Media Validation &amp; Safety</strong></td>
+          <td>Validate magic bytes (not just file extension), strip sensitive EXIF GPS metadata, enforce size limits, and run async content moderation / CSAM hash checks before publishing.</td>
+        </tr>
+        <tr>
+          <td><strong>Private Account Enforcement</strong></td>
+          <td>Verify viewer relationship on cache hydration and use short-lived signed CDN URLs for private-account media so leaked URLs expire.</td>
+        </tr>
+        <tr>
+          <td><strong>Observability</strong></td>
+          <td>Feed p50/p95/p99 latency, cache hit ratio (L1/L2), fan-out lag (publish &rarr; inbox write), transcoding queue age, CDN origin offload ratio (&gt;95% target), and celebrity read amplification metrics.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+
+<h2 id="part-k"><span class="level-tag level-3">Part K</span> Architecture Trade-Offs</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Push vs. Pull vs. Hybrid:</strong> Push excels at read latency; pull excels at write efficiency for celebrities; hybrid minimizes worst-case latency across both dimensions at the cost of slightly higher merge logic complexity.</li>
+    <li><strong>Sharded PostgreSQL vs. NoSQL (Cassandra) for Posts:</strong> PostgreSQL gave Instagram strong relational tooling, mature logical sharding, and predictable transactions; Cassandra/DynamoDB scales writes horizontally more automatically if strict multi-row transactions aren't needed.</li>
+    <li><strong>Chronological vs. ML-Ranked Feed:</strong> Ranked feeds boost engagement and solve follow-overload but add feature-store latency and degrade transparency. Keep candidate generation decoupled from ranking.</li>
+    <li><strong>10&times; / 100&times; Scale Changes:</strong> At 10&times;, shard Redis timelines aggressively, add adaptive celebrity thresholds based on post velocity (not just static follower count), and deploy regional CDN shields. At 100&times;, move social graph into dedicated distributed graph stores (e.g., TAO-style caching) and specialized multi-stage retrieval pipelines.</li>
+    <li><strong>MVP Simplification:</strong> Single PostgreSQL DB, S3 pre-signed image upload, direct pull-on-read feed query (<code>WHERE author_id IN (...)</code>) with simple Memcached caching. Add Kafka, Redis ZSET fan-out, and video HLS transcoding as growth demands.</li>
+  </ul>
+</div>
+
+<h2 id="part-l"><span class="level-tag level-3">Part L</span> Interview Preparation (30 Q&amp;As + Quiz)</h2>
+
+<div class="accordion">
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q1. Why is Instagram considered a heavily read-skewed system?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Users browse and refresh feeds dozens of times for every single photo they upload (roughly 50:1 to 1,000:1 read:write ratio).</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q2. What is the difference between fan-out-on-write and fan-out-on-read?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Fan-out-on-write pushes each new post ID into followers' timeline caches on publish (fast reads); fan-out-on-read queries followed authors dynamically when loading the feed (cheap writes).</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q3. Why store only post IDs in Redis feed timelines instead of full post JSON?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>8-byte IDs cut RAM usage by 100&times; and avoid stale captions or like counts duplicated across millions of mailboxes. Hydrate bodies once on read.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q4. Why shouldn't photo/video bytes pass through the API server on upload?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Direct client upload via pre-signed URLs to object storage keeps API threads free and scales bandwidth elastically.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q5. Why use cursor pagination instead of <code>OFFSET</code>?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p><code>OFFSET</code> scans skipped rows slowly and shifts results whenever new posts arrive. Keyset cursors (<code>post_id &lt; lastId</code>) are O(log N) and stable.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q6. Why make video transcoding asynchronous?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Transcoding H.264/HLS variants takes seconds to minutes; returning <code>202 PROCESSING</code> immediately keeps uploads snappy and isolates failures.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q7. What is a CDN's role in Instagram's architecture?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>CDNs cache immutable images and video segments close to users globally, achieving &lt;100 ms load times and &gt;95% origin bandwidth offload.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q8. Why strip EXIF metadata from uploaded photos?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>EXIF tags can leak a user's exact home GPS coordinates and device details.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q9. Is strong consistency required for displaying a post's like count?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>No—eventual consistency (seconds of lag) is fine for counters, allowing massive write buffering and avoiding row lock contention.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Beginner] Q10. Why generate 64-bit custom IDs instead of auto-incrementing SQL keys?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Auto-increment IDs collide across shards. Custom 64-bit IDs are globally unique, time-sortable, and embed the logical shard ID without a central coordinator.</p></div></div>
+
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q11. How does the hybrid feed model solve the celebrity problem?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Normal accounts push to followers' Redis inboxes; celebrities (&ge;100k followers) write once to an outbox that is pulled and merged at read time.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q12. Why avoid pushing feed updates to inactive users?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>It wastes enormous Redis RAM and write IOPS on users who may never open the app; dormant users can backfill lazily on return.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q13. How do logical shards simplify PostgreSQL scaling?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Thousands of logical shards live across fewer physical servers. When capacity grows, move entire logical shards to new hosts without re-sharding keys.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q14. What prevents a viral celebrity post from causing a database row-lock meltdown on likes?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Buffer like increments in Redis/Kafka and flush batched deltas asynchronously, or split the counter across N sharded bucket rows.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q15. How do you handle private accounts with a CDN?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Enforce authorization before issuing short-lived signed CDN URLs/cookies so unauthenticated or unapproved users cannot access private blobs.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q16. What is the N+1 problem during feed hydration and how do you avoid it?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Querying each post and author individually for 20 items triggers 40+ round-trips. Always batch with <code>MGET</code> / <code>WHERE id IN (...)</code>.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q17. How do you guarantee a committed post always triggers fan-out even if Kafka fails temporarily?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Use the Transactional Outbox pattern: write the event to an outbox table in the same DB transaction, and relay it asynchronously to Kafka.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q18. What happens if the user deletes a post that was already pushed to 50k Redis inboxes?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Mark the post <code>DELETED</code> in DB/Post Cache; when Redis timeline IDs are hydrated on read, deleted posts are skipped cleanly without scrubbing 50k lists immediately.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q19. Why encode the timestamp in the top 41 bits of the 64-bit ID?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Placing the timestamp first makes lexicographical/numeric order match chronological creation order, keeping B-tree inserts sequential and cursor queries simple.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Intermediate] Q20. What should happen if the ML Feed Ranker exceeds its 80 ms timeout?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Trip the circuit breaker and serve the candidate pool in chronological order rather than failing the feed request.</p></div></div>
+
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q21. How do you prevent cache stampede when a hot celebrity post expires in Redis?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Use single-flight request coalescing, short L1 in-process caching, and jittered TTLs (or background probabilistic early refresh).</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q22. How would you make the celebrity fan-out threshold adaptive?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Combine follower count with active-follower ratio and recent engagement velocity—a 50k-follower news account posting 50&times;/day can switch to pull just like a celebrity.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q23. How do you scale the <code>follows</code> table when you need both "who I follow" and "who follows me"?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Store dual materialized projections (sharded once by <code>follower_id</code> for feed pulls and once by <code>followee_id</code> for fan-out) synced asynchronously via Kafka/outbox.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q24. How do you estimate Redis RAM for 500M active timelines?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p><code>500M &times; 500 IDs &times; 8 B = 2 TB</code> raw; with Redis Sorted Set overhead and RF=3 replicas, plan ~6–8 TB cluster RAM.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q25. Why is keyset cursor pagination tricky with an ML-ranked feed?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Scores shift over time. Snapshot the ranked page IDs in a short-lived session cursor cache (or track a bloom/seen set of already-served post IDs) to prevent duplicates on scroll.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q26. How does a multi-layer CDN Origin Shield protect S3/GCS?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Dozens of regional edge POPs funnel cache misses through a smaller shield tier first, collapsing concurrent misses into a single origin fetch.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q27. How do you ensure a user sees their own newly uploaded post immediately?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Read-your-writes consistency: optimistically insert into the client feed locally and synchronously write the author's own Redis inbox before returning from <code>POST /v1/posts</code>.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q28. What distinguishes Instagram's publicly known stack from our educational reference design?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Publicly documented: Python/Django, logical-sharded PostgreSQL, custom 64-bit IDs, Memcached/Redis, CDN. Reference design: Java 17 snippet, Kafka topics, and Redis ZSET hybrid layout.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q29. What happens during a Kafka consumer lag spike in fan-out?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>Posts remain safe in PostgreSQL/Kafka. Autoscale fan-out workers, temporarily lower the celebrity pull threshold to shed push load, and alert on publish-to-inbox delay.</p></div></div>
+  <div class="accordion-item"><button type="button" class="accordion-trigger"><span>[Advanced] Q30. What is the simplest MVP for an Instagram clone?</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button><div class="accordion-body"><p>One PostgreSQL database, S3 pre-signed image uploads, pull-on-read feed SQL query with Memcached for hot posts, and a single CDN in front of S3.</p></div></div>
+</div>
+
+<div data-quiz-id="p9-cs-instagram">
+  <script type="application/json">
+    {
+      "title": "Phase 9 Case Study 3: Instagram Mastery Quiz",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why does an Instagram-style feed use a hybrid push/pull model instead of pure fan-out-on-write?",
+          "options": ["Pure push cannot store 8-byte IDs", "Pure push causes massive write amplification storms when celebrities with 100M+ followers post", "Pull-on-read requires no caching", "Pure push disables HTTPS"],
+          "answer": 1,
+          "explanation": "Hybrid pushes for normal users (fast reads) and pulls/merges at read time for celebrities (protecting write throughput)."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is stored inside each user's Redis timeline Sorted Set in a scalable feed design?",
+          "options": ["Full raw JPEG/MP4 binaries", "Only compact 8-byte post IDs scored by timestamp, hydrated in batch on read", "Every follower's password hash", "Full comment threads for every post"],
+          "answer": 1,
+          "explanation": "Keeping timelines ID-only shrinks RAM by orders of magnitude and avoids duplicating mutable captions/like counts across millions of caches."
+        },
+        {
+          "type": "Scenario",
+          "question": "A user scrolls through their feed while new posts keep arriving at the top. Which pagination method prevents skipped or duplicate posts?",
+          "options": ["SQL OFFSET / LIMIT", "Keyset cursor pagination using time-sortable 64-bit post IDs", "Random page sampling", "Re-downloading the entire history"],
+          "answer": 1,
+          "explanation": "Cursor pagination anchored on monotonic IDs remains fast O(log N) and immune to new inserts shifting row offsets."
+        },
+        {
+          "type": "MCQ",
+          "question": "How do you prevent a database row-lock bottleneck when a viral post receives 50,000 likes per second?",
+          "options": ["Turn off likes for celebrity accounts", "Buffer increments in Redis/Kafka and flush batched deltas asynchronously (or use sharded counter buckets)", "Lock the entire posts table per like", "Store likes in client localStorage only"],
+          "answer": 1,
+          "explanation": "Since like counts tolerate eventual consistency, buffering/sharding eliminates single-row write contention."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/phase9/cs-uber" class="btn btn-outline">&larr; Previous: Case Study 2 — Uber</a>
+  <a href="#/chapter/phase9/cs-whatsapp" class="btn btn-primary">Restart: Case Study 1 — WhatsApp &rarr;</a>
+</div>

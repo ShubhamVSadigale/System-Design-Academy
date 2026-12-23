@@ -1,0 +1,411 @@
+<!-- Phase 8 Scalability & Microservices — Case Study: Food Delivery Platform (Reference Architecture) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(16,185,129,0.4); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">Food Delivery Platform — 3-Minute Interview Cheat Sheet</h2>
+    <ul>
+      <li><strong>Reference Framing:</strong> Production-grade educational reference architecture modeling a multi-sided marketplace (customers, restaurants, couriers) inspired by public engineering patterns—not any proprietary internal system.</li>
+      <li><strong>Core Bounded Contexts:</strong> <code>Catalog/Menu</code>, <code>Order (Saga Orchestrator)</code>, <code>Payment</code>, <code>Merchant Ops</code>, <code>Dispatch &amp; Courier Matching</code>, <code>Location &amp; ETA</code>, <code>Notification</code>.</li>
+      <li><strong>Order Saga Flow:</strong> <code>OrderCreated</code> → Payment Auth → Merchant Accept (timeout window) → Dispatch Courier → Pickup → Delivered. Compensations refund auth holds on merchant reject or timeout.</li>
+      <li><strong>Geo-Dispatch:</strong> Couriers stream GPS pings (every 3–5 s) to Redis Geo / H3 hex-cell index; Dispatch queries nearby cells in O(1) bucket lookups rather than scanning the entire city.</li>
+      <li><strong>Peak Traffic Reality:</strong> Lunch (12:00–13:30) and dinner (18:30–20:30) cause 5–8× traffic spikes; use pre-warmed autoscaling, menu caching in CDN/Redis, and async event buffering in Kafka.</li>
+      <li><strong>Key Trade-Off:</strong> Eventual consistency on live ETA and courier list (acceptable for 2–3 s staleness) vs strong consistency on order state transitions, payment authorization, and coupon redemption.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">Learning Objectives — What You Will Master</div>
+  <p>This chapter presents a <strong>production-grade educational reference architecture</strong> for a large-scale food delivery platform (3-sided marketplace: diners, restaurants, couriers). By the end, you will be able to:</p>
+  <ul>
+    <li>Decompose a multi-sided marketplace into clean <strong>DDD bounded contexts</strong> with strict database ownership.</li>
+    <li>Design a fault-tolerant <strong>Order Lifecycle Saga</strong> coordinating payments, restaurant acceptance, and courier dispatch.</li>
+    <li>Architect low-latency <strong>geospatial courier matching, live ETA tracking, and menu caching</strong> that survive dinner-rush spikes.</li>
+    <li>Reason about <strong>security, observability, failure degradation, cloud cost drivers, and trade-offs</strong> during system design interviews.</li>
+  </ul>
+</div>
+
+<h2 id="business-requirements"><span class="level-tag level-1">Level 1 – Beginner</span> Business Context, FR &amp; NFR</h2>
+
+<div class="deep-dive-only">
+  <p>A food delivery platform coordinates three real-world actors with very different latency and reliability needs: <strong>customers</strong> browsing menus and tracking meals, <strong>merchants</strong> accepting and preparing orders on kitchen tablets, and <strong>couriers</strong> accepting trips and streaming GPS coordinates.</p>
+
+  <div class="callout callout-analogy">
+    <div class="callout-title">Real-World Analogy — The Air-Traffic Control Tower</div>
+    <p>Think of the platform like an airport during evening rush hour. The <strong>Menu Service</strong> is the departure board (mostly read-only, heavily cached). The <strong>Order Saga</strong> is the flight plan coordinator making sure runway clearance (payment), gate readiness (kitchen), and tugboat availability (courier) line up in sequence. The <strong>Location Service</strong> is radar tracking planes in real time—briefly losing one ping is fine because the next sweep arrives seconds later, whereas accidentally charging a ticket twice is unacceptable.</p>
+  </div>
+
+  <h3>Functional Requirements (FR)</h3>
+  <ul>
+    <li><strong>Discovery &amp; Menu:</strong> Search nearby open restaurants by location, cuisine, rating, and estimated delivery time; inspect item availability and modifiers.</li>
+    <li><strong>Cart &amp; Checkout:</strong> Validate prices, taxes, delivery fees, and promo codes; submit an idempotent order with payment authorization.</li>
+    <li><strong>Order Lifecycle &amp; Dispatch:</strong> Route orders to merchant tablets with acceptance timers, match available couriers using proximity and load, and transition order states (<code>PLACED → ACCEPTED → PREPARING → PICKED_UP → DELIVERED</code>).</li>
+    <li><strong>Live Tracking &amp; Notifications:</strong> Stream courier location and updated ETA to the diner app; send push/SMS alerts on key milestones.</li>
+  </ul>
+
+  <h3>Non-Functional Requirements (NFR — Educational Scale Targets)</h3>
+  <ul>
+    <li><strong>Availability:</strong> 99.95% for checkout/order placement; 99.9% for discovery/menu browsing; graceful degradation for live map telemetry.</li>
+    <li><strong>Latency:</strong> Menu/search p95 &lt; 150 ms; Checkout API p95 &lt; 400 ms; GPS ingestion ack p95 &lt; 50 ms; Push milestone delivery &lt; 3 s.</li>
+    <li><strong>Throughput:</strong> ~2M daily orders (~250 orders/sec dinner peak, 5–8× baseline), ~100K active couriers pinging every 4 s (~25K writes/sec geo telemetry), ~15K menu reads/sec.</li>
+    <li><strong>Consistency:</strong> Strong consistency for payment auth holds, order state transitions, and single-use promos; eventual consistency (1–5 s) for search rankings, ratings, and courier map pins.</li>
+  </ul>
+</div>
+
+<h2 id="service-boundaries-architecture"><span class="level-tag level-2">Level 2 – Technical</span> Service Boundaries &amp; Reference Architecture</h2>
+
+<svg viewBox="0 0 860 360" width="100%" style="max-width:860px;display:block;margin:20px auto;" role="img" aria-label="Food delivery platform microservices reference architecture">
+  <defs>
+    <marker id="fd-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-secondary)"/>
+    </marker>
+  </defs>
+
+  <!-- Clients -->
+  <rect x="16" y="24" width="150" height="44" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="1.6"/>
+  <text x="91" y="44" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Customer App</text>
+  <text x="91" y="59" text-anchor="middle" fill="var(--text-secondary)" font-size="9">REST + SSE/WS ETA</text>
+
+  <rect x="16" y="96" width="150" height="44" rx="8" fill="var(--bg-elevated)" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="91" y="116" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Merchant Tablet</text>
+  <text x="91" y="131" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Accept / Prep Updates</text>
+
+  <rect x="16" y="168" width="150" height="44" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="91" y="188" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Courier App</text>
+  <text x="91" y="203" text-anchor="middle" fill="var(--text-secondary)" font-size="9">GPS Ping / 4s + Offers</text>
+
+  <!-- Edge / Gateway -->
+  <rect x="206" y="40" width="108" height="156" rx="10" fill="var(--bg-card)" stroke="var(--accent)" stroke-width="2"/>
+  <text x="260" y="92" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">API Gateway</text>
+  <text x="260" y="110" text-anchor="middle" fill="var(--text-secondary)" font-size="9">OAuth2 / JWT</text>
+  <text x="260" y="124" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Rate Limiting</text>
+  <text x="260" y="138" text-anchor="middle" fill="var(--text-secondary)" font-size="9">BFF Routing</text>
+
+  <!-- Core Services -->
+  <rect x="356" y="18" width="150" height="54" rx="8" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="431" y="39" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Catalog &amp; Search</text>
+  <text x="431" y="55" text-anchor="middle" fill="var(--text-secondary)" font-size="9">OpenSearch + Redis CDN</text>
+
+  <rect x="356" y="88" width="150" height="62" rx="8" fill="var(--bg-elevated)" stroke="var(--accent)" stroke-width="2"/>
+  <text x="431" y="110" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Order Service (Saga)</text>
+  <text x="431" y="126" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Postgres + Outbox</text>
+  <text x="431" y="140" text-anchor="middle" fill="var(--accent)" font-size="9">State Machine</text>
+
+  <rect x="356" y="166" width="150" height="54" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="431" y="187" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Location &amp; ETA</text>
+  <text x="431" y="203" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Redis Geo / H3 Index</text>
+
+  <!-- Downstream Services -->
+  <rect x="556" y="18" width="138" height="54" rx="8" fill="var(--bg-elevated)" stroke="#ef4444" stroke-width="1.6"/>
+  <text x="625" y="39" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Payment Service</text>
+  <text x="625" y="55" text-anchor="middle" fill="var(--text-secondary)" font-size="9">PCI Zone · Auth/Capture</text>
+
+  <rect x="556" y="88" width="138" height="54" rx="8" fill="var(--bg-elevated)" stroke="#f59e0b" stroke-width="1.6"/>
+  <text x="625" y="109" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Merchant Ops</text>
+  <text x="625" y="125" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Orders DB + Prep Timer</text>
+
+  <rect x="556" y="158" width="138" height="54" rx="8" fill="var(--bg-elevated)" stroke="#10b981" stroke-width="1.6"/>
+  <text x="625" y="179" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Dispatch Service</text>
+  <text x="625" y="195" text-anchor="middle" fill="var(--text-secondary)" font-size="9">Batching + Courier Lock</text>
+
+  <rect x="720" y="88" width="124" height="54" rx="8" fill="var(--bg-elevated)" stroke="var(--border-color)" stroke-width="1.5"/>
+  <text x="782" y="109" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Notification</text>
+  <text x="782" y="125" text-anchor="middle" fill="var(--text-secondary)" font-size="9">APNs / FCM / SMS</text>
+
+  <!-- Event Bus -->
+  <rect x="206" y="264" width="638" height="56" rx="10" fill="var(--accent)" fill-opacity="0.12" stroke="var(--accent)" stroke-width="1.8"/>
+  <text x="525" y="288" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Apache Kafka Event Backbone (Partitioned by city_id / order_id)</text>
+  <text x="525" y="306" text-anchor="middle" fill="var(--text-secondary)" font-size="10">order.lifecycle · merchant.events · dispatch.assignments · courier.gps.stream</text>
+
+  <!-- Arrows -->
+  <line x1="166" y1="46" x2="206" y2="78" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#fd-arr)"/>
+  <line x1="166" y1="118" x2="206" y2="118" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#fd-arr)"/>
+  <line x1="166" y1="190" x2="206" y2="158" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#fd-arr)"/>
+
+  <line x1="314" y1="74" x2="356" y2="46" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#fd-arr)"/>
+  <line x1="314" y1="118" x2="356" y2="118" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#fd-arr)"/>
+  <line x1="314" y1="164" x2="356" y2="192" stroke="var(--text-secondary)" stroke-width="1.5" marker-end="url(#fd-arr)"/>
+
+  <line x1="506" y1="104" x2="556" y2="48" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#fd-arr)"/>
+  <line x1="506" y1="118" x2="556" y2="118" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#fd-arr)"/>
+  <line x1="506" y1="190" x2="556" y2="186" stroke="var(--text-secondary)" stroke-width="1.4" marker-end="url(#fd-arr)"/>
+
+  <line x1="431" y1="150" x2="431" y2="264" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fd-arr)"/>
+  <line x1="625" y1="212" x2="625" y2="264" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fd-arr)"/>
+  <line x1="782" y1="264" x2="782" y2="142" stroke="var(--accent)" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#fd-arr)"/>
+  <text x="431" y="340" text-anchor="middle" fill="var(--text-secondary)" font-size="10">Transactional Outbox + Debezium CDC ensures DB commits and Kafka events never diverge</text>
+</svg>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Microservice</th>
+        <th>Primary Responsibility</th>
+        <th>Owned Database</th>
+        <th>API / Event Interface</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Catalog &amp; Menu</strong></td>
+        <td>Menus, modifiers, store hours, item sold-out flags</td>
+        <td>PostgreSQL (write) + OpenSearch (geo/search)</td>
+        <td><code>GET /v1/restaurants</code>, Kafka <code>menu.updated</code></td>
+      </tr>
+      <tr>
+        <td><strong>Order Service</strong></td>
+        <td>Order aggregate, Saga orchestration, state machine</td>
+        <td>PostgreSQL (partitioned by <code>created_month</code>) + Outbox</td>
+        <td><code>POST /v1/orders</code> (Idempotency-Key), <code>order.lifecycle</code></td>
+      </tr>
+      <tr>
+        <td><strong>Payment Service</strong></td>
+        <td>Auth hold, capture, partial refunds, PSP isolation</td>
+        <td>PostgreSQL (PCI-isolated schema/cluster)</td>
+        <td>gRPC <code>Authorize()</code> / <code>Void()</code>, <code>payment.events</code></td>
+      </tr>
+      <tr>
+        <td><strong>Merchant Ops</strong></td>
+        <td>Kitchen queue, acceptance timer, prep-time updates</td>
+        <td>PostgreSQL + Redis active queue</td>
+        <td><code>POST /v1/merchant/orders/{id}/accept</code>, WS tablet feed</td>
+      </tr>
+      <tr>
+        <td><strong>Dispatch Service</strong></td>
+        <td>Courier assignment, multi-order batching, offer TTL</td>
+        <td>PostgreSQL + Redis Lua lock (anti-double-assign)</td>
+        <td><code>POST /v1/dispatch/offers/{id}/respond</code></td>
+      </tr>
+      <tr>
+        <td><strong>Location &amp; ETA</strong></td>
+        <td>GPS ingest, H3 geo-bucketing, ML ETA inference</td>
+        <td>Redis Geo (hot) + ClickHouse/Cassandra (trip trail)</td>
+        <td>gRPC/UDP ingest, SSE <code>GET /v1/orders/{id}/track</code></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<h2 id="api-data-comm"><span class="level-tag level-2">Level 2 – Technical</span> API Design, Communication &amp; Caching</h2>
+
+<div class="deep-dive-only">
+  <h3>Representative API Contracts</h3>
+  <ul>
+    <li><code>POST /v1/orders</code> (header <code>Idempotency-Key: &lt;uuid&gt;</code>): Validates cart snapshot, checks server-side prices, persists <code>PENDING_AUTH</code> order + outbox event in one local DB transaction, returns <code>202 Accepted</code> with <code>orderId</code> and poll/SSE URL.</li>
+    <li><code>GET /v1/restaurants?lat=..&amp;lng=..&amp;radius_km=5&amp;cursor=..</code>: Cursor-paginated discovery response served from Redis/OpenSearch with CDN-cached menu thumbnails.</li>
+    <li><code>GET /v1/orders/{id}/track</code> (Server-Sent Events): Multiplexed updates pushed whenever order state changes or courier location moves &gt; 25 m.</li>
+  </ul>
+
+  <h3>Communication Strategy (Sync vs Async)</h3>
+  <p>Use <strong>synchronous gRPC</strong> only on the strict checkout critical path where immediate feedback is needed (e.g., <code>Cart → Menu</code> price check, <code>Order → Payment.Authorize</code>). Everything after payment authorization runs <strong>asynchronously over Kafka</strong> via the <a href="#/chapter/microservices/microservices-data-management">Transactional Outbox pattern</a>: notifying the merchant tablet, dispatching a courier, generating receipts, and sending push alerts. If the notification service lags, diners still place orders.</p>
+
+  <h3>Caching, Load Balancing &amp; Scaling</h3>
+  <ul>
+    <li><strong>Caching:</strong> Edge CDN caches restaurant images and static menu JSON (short TTL + explicit purge on item sold-out). Redis stores hot menu objects, active courier geo-hashes (TTL 30 s so offline riders auto-evict), and idempotency keys (24 h TTL).</li>
+    <li><strong>Load Balancing:</strong> L7 ingress/API Gateway routes by path and applies city-level rate limits. Sticky/consistent routing is <em>avoided</em> for stateless HTTP pods; SSE/WebSocket gateways use Envoy with graceful draining during deploys.</li>
+    <li><strong>Scaling Strategy:</strong> Partition Kafka topics and dispatch workers by <code>city_id</code> (geofenced sharding) so a dinner spike or stadium event in Mumbai or Chicago never stalls orders in Tokyo. Use scheduled Kubernetes HPA pre-warming 15 minutes before historical meal peaks.</li>
+  </ul>
+</div>
+
+<div class="code-block">
+  <div class="code-header">
+    <span>Java 17 / Spring Boot — OrderSagaService.java (Idempotent Order Placement + Outbox)</span>
+    <span class="lang-tag">java</span>
+  </div>
+  <pre><code>@Service
+public class OrderSagaService {
+    private final OrderRepository orderRepo;
+    private final OutboxRepository outboxRepo;
+    private final PaymentGrpcClient paymentClient;
+
+    public OrderSagaService(OrderRepository orderRepo,
+                            OutboxRepository outboxRepo,
+                            PaymentGrpcClient paymentClient) {
+        this.orderRepo = orderRepo;
+        this.outboxRepo = outboxRepo;
+        this.paymentClient = paymentClient;
+    }
+
+    @Transactional
+    public OrderResponse placeOrder(String idempotencyKey, PlaceOrderCommand cmd) {
+        return orderRepo.findByIdempotencyKey(idempotencyKey)
+                .map(OrderResponse::from)
+                .orElseGet(() -&gt; createAndAuthorize(idempotencyKey, cmd));
+    }
+
+    private OrderResponse createAndAuthorize(String key, PlaceOrderCommand cmd) {
+        OrderEntity order = OrderEntity.createPending(key, cmd.customerId(), cmd.merchantId(), cmd.total());
+        orderRepo.save(order);
+
+        AuthResult auth = paymentClient.authorizeWithTimeout(
+                order.getId().toString(), cmd.paymentToken(), cmd.total(), Duration.ofMillis(1200));
+
+        if (!auth.approved()) {
+            order.markFailed("PAYMENT_DECLINED");
+            outboxRepo.save(OutboxEvent.of("order.lifecycle", order.getId(), "OrderFailed"));
+            return OrderResponse.from(order);
+        }
+
+        order.markPlaced(auth.authId());
+        // Atomic commit: order state + outbox event for Merchant &amp; Dispatch consumers
+        outboxRepo.save(OutboxEvent.of("order.lifecycle", order.getId(), "OrderPlaced"));
+        return OrderResponse.from(order);
+    }
+
+    // Invoked by Saga consumer when merchant rejects or 3-minute acceptance timer expires
+    @Transactional
+    public void compensateMerchantReject(UUID orderId, String reason) {
+        OrderEntity order = orderRepo.findByIdForUpdate(orderId).orElseThrow();
+        if (!order.canTransitionToCancelled()) {
+            return; // Idempotent guard for duplicate Kafka deliveries
+        }
+        order.markCancelled(reason);
+        outboxRepo.save(OutboxEvent.of("payment.commands", orderId, "VoidAuthorization"));
+        outboxRepo.save(OutboxEvent.of("order.lifecycle", orderId, "OrderCancelled"));
+    }
+}</code></pre>
+</div>
+
+<h2 id="ops-security-cost"><span class="level-tag level-3">Level 3 – Advanced</span> Deployment, Security, Observability, Failures &amp; Cost</h2>
+
+<div class="deep-dive-only">
+  <ul>
+    <li><strong>Deployment &amp; Migrations:</strong> Containerized Spring Boot services deployed to Kubernetes with canary rollouts (5% → 25% → 100%) gated on checkout error rate and p95 latency. Database migrations strictly follow expand-and-contract so old and new pods coexist safely during lunch peak.</li>
+    <li><strong>Security:</strong> OAuth 2.0 / OIDC JWTs with distinct scopes (<code>role:customer</code>, <code>role:merchant</code>, <code>role:courier</code>); mTLS inside the service mesh; Payment Service isolated inside a PCI-scoped VPC subnet storing only PSP tokens—never raw PANs. Mask customer phone numbers via proxy calling.</li>
+    <li><strong>Observability:</strong> OpenTelemetry traces propagated from API Gateway through Kafka headers (<code>traceparent</code>) so engineers can inspect end-to-end <code>PlaceOrder → MerchantAccept → CourierAssign</code> timelines. Prometheus/Grafana dashboards track golden signals plus domain SLIs: <em>time-to-merchant-accept</em>, <em>unassigned-order backlog</em>, and <em>stuck-saga age</em>.</li>
+    <li><strong>Cost Considerations:</strong> Continuous GPS writes and Google Maps/routing matrix API calls are major hidden cost drivers. Batch GPS updates client-side (4 s moving / 20 s stationary), cache road-segment ETA predictions, and use H3 straight-line pre-filtering before invoking expensive routing-matrix calls.</li>
+  </ul>
+</div>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr>
+        <th>Failure Scenario</th>
+        <th>User Impact</th>
+        <th>Mitigation / Graceful Degradation</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td><strong>Merchant tablet offline / ignores order</strong></td>
+        <td>Order sits unaccepted</td>
+        <td>3-minute timer triggers SMS/automated voice call fallback; if still unanswered, Saga auto-cancels and voids auth hold.</td>
+      </tr>
+      <tr>
+        <td><strong>No courier available in zone</strong></td>
+        <td>Pickup delayed</td>
+        <td>Expand H3 search radius, trigger dynamic courier surge bonus, pause new low-priority promos in that zone (load shedding).</td>
+      </tr>
+      <tr>
+        <td><strong>Location / ETA service outage</strong></td>
+        <td>Live map dot freezes</td>
+        <td>Checkout continues unaffected; show static prep + historical distance-based ETA fallback banner.</td>
+      </tr>
+      <tr>
+        <td><strong>Duplicate Kafka event delivery</strong></td>
+        <td>Double refund or double dispatch</td>
+        <td>Idempotent consumer tables keyed by <code>event_id</code> + DB optimistic/row state-transition guards.</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="deep-dive-only">
+  <h3>Key Architectural Trade-Offs</h3>
+  <ul>
+    <li><strong>Saga Orchestration vs Choreography:</strong> Orchestrated by <code>Order Service</code> makes timeouts, cancellation compensations, and debugging explicit—at the cost of one central state machine service to scale carefully.</li>
+    <li><strong>H3 Spatial Index vs Exact Road Distance:</strong> H3 hex lookups are blazingly fast for filtering 10K couriers down to 20 candidates, after which exact road-routing ETA runs only on the top 20.</li>
+    <li><strong>Eventual Menu Consistency vs Hard Stock Locks:</strong> Menus are cached aggressively; rare race conditions where an item sells out mid-checkout are resolved via customer refund/substitution prompt rather than locking a menu DB globally.</li>
+  </ul>
+</div>
+
+<h2 id="interview-qas">Top Interview Follow-Ups &amp; Model Answers</h2>
+
+<div class="accordion">
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q1. How do you prevent two Dispatch workers from assigning the same courier simultaneously?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Use an atomic lease in Redis (<code>SET courier:lock:{id} {orderId} NX EX 20</code>) backed by a unique constraint / optimistic version check in the Dispatch Postgres table. Even if a network hiccup causes lock expiry, the DB state transition (<code>AVAILABLE → OFFERED</code>) guarantees at most one winning assignment.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q2. Why authorize the payment instead of immediately capturing it during checkout?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Restaurants can reject orders, run out of items, or fail to find a courier. An <strong>authorization hold</strong> reserves funds without settling them; voiding a hold is free and instant compared to issuing a settled refund (which costs interchange fees and takes 3–7 business days to appear on the diner's statement). Capture only upon order acceptance or delivery.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q3. How do you handle dinner-rush traffic spikes (6× normal load) without overpaying all day?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>Combine <strong>predictive scheduled scaling</strong> (pre-warming K8s pods and DB read replicas 15 minutes before lunch/dinner peaks) with reactive HPA based on CPU and Kafka consumer lag. Keep read-heavy menus in CDN/Redis so the relational write database only processes actual checkout transactions.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger">
+      <span>Q4. What happens if a diner taps "Place Order" twice on flaky cellular internet?</span>
+      <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <div class="accordion-body">
+      <p>The client generates a UUID <code>Idempotency-Key</code> per checkout attempt and sends it on retries. The Order Service checks a unique index on <code>idempotency_key</code> before creating a row or calling the Payment Service, returning the original order response instead of creating a duplicate order or double charge.</p>
+    </div>
+  </div>
+</div>
+
+<h2 id="knowledge-check">Knowledge Check Quiz</h2>
+
+<div data-quiz-id="p8-case-food-delivery">
+  <script type="application/json">
+    {
+      "title": "Food Delivery Platform Architecture Check",
+      "questions": [
+        {
+          "type": "MCQ",
+          "question": "Why should Dispatch filter couriers using an H3/Redis Geo index before calling a road-routing ETA API?",
+          "options": ["H3 replaces the need for databases", "Road-routing API calls are slow and expensive, so pre-filtering narrows 10,000 couriers down to the nearest 10–20 candidates", "Redis Geo guarantees zero network latency across continents", "Kafka cannot carry latitude/longitude fields"],
+          "answer": 1,
+          "explanation": "Two-stage matching keeps latency low and avoids paying external routing-matrix fees for thousands of obviously far-away couriers."
+        },
+        {
+          "type": "Scenario",
+          "question": "A restaurant fails to acknowledge an order within 3 minutes. What should the Order Saga do?",
+          "options": ["Delete the order row silently", "Charge the customer anyway", "Transition the order to CANCELLED and emit a VoidAuthorization command to release the payment hold", "Restart the entire Kubernetes cluster"],
+          "answer": 2,
+          "explanation": "Explicit Saga compensation releases the auth hold and informs the customer reliably."
+        },
+        {
+          "type": "MCQ",
+          "question": "What is the best sharding/partition key for Kafka topics and Dispatch workers in a multi-city food delivery platform?",
+          "options": ["customer_first_name", "city_id / geofence zone", "HTTP user agent", "Current timestamp in milliseconds"],
+          "answer": 1,
+          "explanation": "Partitioning by city_id isolates local meal spikes and keeps courier-to-order matching localized."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which consistency model fits live courier map pins shown to a waiting customer?",
+          "options": ["Linearizable two-phase commit", "Serializability across all regions", "Eventual consistency with a 2–5 second staleness tolerance", "Manual batch reconciliation at midnight"],
+          "answer": 2,
+          "explanation": "Brief staleness on GPS telemetry is harmless and avoids blocking critical checkout paths."
+        }
+      ]
+    }
+  </script>
+</div>
+
+<div class="chapter-nav">
+  <a href="#/chapter/microservices/case-youtube-platform" class="btn btn-outline">← Previous: Case Study — YouTube Video Platform</a>
+  <a href="#/chapter/microservices/case-payment-platform" class="btn btn-primary">Next: Case Study — Payment Processing Platform →</a>
+</div>

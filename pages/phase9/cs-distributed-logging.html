@@ -1,0 +1,437 @@
+<!-- Phase 9 · Case Study 14: Distributed Logging Platform (Parts A–L) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(245,158,11,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">📜 Distributed Logging Platform — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Never Block the App:</strong> Lightweight node agents (Fluent Bit / OTel Collector) tail structured JSON logs asynchronously with a local disk ring-buffer so log outages never crash production services.</li>
+      <li><strong>Kafka Shock Absorber:</strong> All ingested batches flow through Kafka (partitioned by <code>service_id</code> + hash) to absorb 10× incident storms before indexing.</li>
+      <li><strong>Cardinality Control:</strong> Index low-cardinality labels (<code>service</code>, <code>env</code>, <code>level</code>, <code>region</code>) — avoid indexing unbounded keys (<code>request_id</code>, <code>raw_url</code>) into inverted RAM indexes!</li>
+      <li><strong>Hot / Warm / Cold Tiering:</strong> 7 days hot (OpenSearch/ClickHouse NVMe for sub-second debugging) → 30 days warm → 1–7 years cold S3 Parquet (Athena/Trino for compliance).</li>
+      <li><strong>Cost Levers:</strong> Drop noisy INFO/DEBUG logs via adaptive tail sampling, enforce tenant ingestion quotas, and compress logs 8–10× in columnar Parquet.</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">🎯 Learning Objectives</div>
+  <p>By the end of this case study, you will be able to:</p>
+  <ul>
+    <li>Architect an end-to-end distributed logging pipeline handling terabytes per day with zero impact on application latency.</li>
+    <li>Calculate ingestion MB/s, Kafka buffer retention, hot-vs-cold storage savings, and agent disk ring-buffer sizing.</li>
+    <li>Prevent cluster OOMs caused by <strong>high-cardinality label explosions</strong> and incident log storms.</li>
+    <li>Implement structured batching, adaptive sampling, backpressure, and DLQ handling in Java 17.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">✈️ Real-World Analogy — Aircraft Flight Recorders &amp; Airport Archive</div>
+  <p>A plane never delays takeoff because the control tower's filing room is busy. It writes structured telemetry to an onboard recorder (<strong>local agent disk buffer</strong>), streams copies when bandwidth is ready (<strong>Kafka shock absorber</strong>), pins this week's incident logs on the investigator's desk (<strong>hot 7-day index</strong>), and ships older reels to a climate-controlled warehouse (<strong>S3 Parquet cold tier</strong>).</p>
+</div>
+
+<!-- PART A -->
+<h2 id="part-a">A. Problem Understanding</h2>
+<p>Build a centralized, multi-tenant <strong>Distributed Logging Platform</strong> (similar to Datadog Logs, Splunk, Grafana Loki, or ELK at scale) that collects structured logs from tens of thousands of microservices, supports near-real-time search &amp; tailing during outages, fires threshold/anomaly alerts, and retains compressed archives for security audits.</p>
+
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Functional Requirements (FR)</h3>
+    <ul>
+      <li><strong>Multi-Source Collection:</strong> Collect structured JSON logs from containers, VMs, and serverless functions via OTel/Fluent Bit.</li>
+      <li><strong>Real-Time Search &amp; Live Tail:</strong> Filter by time range, <code>service</code>, <code>level</code>, <code>trace_id</code>, and full-text message.</li>
+      <li><strong>Alerting Engine:</strong> Evaluate streaming rules (e.g., <code>ERROR rate &gt; 2% for 3m</code>) and fire PagerDuty/Slack alerts.</li>
+      <li><strong>Retention &amp; Compliance:</strong> Automated lifecycle tiering (hot → warm → cold archive) and rehydration for audits.</li>
+      <li><strong>Tenant Quotas:</strong> Rate-limit chatty services so one broken debug loop cannot bankrupt storage or starve peers.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Non-Functional Requirements (NFR)</h3>
+    <ul>
+      <li><strong>High Ingestion Throughput:</strong> 1M+ log events/sec sustained; 5M/s incident burst absorption.</li>
+      <li><strong>Zero App Impact:</strong> Agents cap CPU (&lt;2%) and RAM (&lt;128 MB) and never block app stdout/stderr.</li>
+      <li><strong>Freshness:</strong> Logs searchable within 5–15 seconds of emission.</li>
+      <li><strong>Query Latency:</strong> Last-1h error search p95 &lt; 2s; historical archive scan p95 &lt; 30s.</li>
+      <li><strong>Cost Optimization:</strong> 10× cheaper storage via columnar compression and adaptive retention tiers.</li>
+    </ul>
+  </div>
+</div>
+
+<p><strong>Scope &amp; Assumptions:</strong> Covers log collection agents, ingestion gateway, Kafka buffer, stream parsing/alerting, hot/cold storage, query API, and PII scrubbing. Distributed metric time-series storage and APM flame-graph collectors are adjacent OTel pipelines sharing correlation IDs (<code>trace_id</code>).</p>
+
+<!-- PART B -->
+<h2 id="part-b">B. Capacity Estimation</h2>
+<p>Target: <strong>10,000 service instances</strong> emitting an average of <strong>100 log lines/sec</strong> each, <strong>1 KB</strong> raw JSON per line, <strong>5× burst</strong> during outages:</p>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Metric</th><th>Formula</th><th>Estimate</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Sustained Log Events / sec</td><td><code>10,000 × 100</code></td><td>1,000,000 logs / s</td></tr>
+      <tr><td>Daily Event Count</td><td><code>1,000,000 × 86,400</code></td><td>86.4B logs / day</td></tr>
+      <tr><td>Raw Ingestion Rate</td><td><code>1,000,000 × 1 KB</code></td><td>~1 GB/s (8 Gbps) sustained</td></tr>
+      <tr><td>Peak Burst Rate (5× outage)</td><td><code>1 GB/s × 5</code></td><td>~5 GB/s (~40 Gbps) peak</td></tr>
+      <tr><td>Daily Raw Volume</td><td><code>86.4B × 1 KB</code></td><td>~86.4 TB / day raw</td></tr>
+      <tr><td>Kafka 24h Buffer (zstd 4:1, RF=3)</td><td><code>(86.4 TB / 4) × 3</code></td><td>~65 TB NVMe buffer</td></tr>
+      <tr><td>Hot Tier (7 days, compressed 2.5:1)</td><td><code>(86.4 TB × 7) / 2.5</code></td><td>~242 TB SSD (with RF=2 → ~484 TB)</td></tr>
+      <tr><td>Cold Tier S3 (365 days, Parquet 10:1)</td><td><code>(86.4 TB × 365) / 10</code></td><td>~3.15 PB object storage</td></tr>
+      <tr><td>Ingestor Nodes (~100 MB/s each)</td><td><code>ceil(5,000 MB/s / 100 MB/s)</code></td><td>50 stateless gateway pods</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<p><strong>Key Insight:</strong> Keeping 365 days raw in hot SSDs would cost millions/month. Tiering 7d hot + 358d Parquet S3 cuts storage cost by <strong>&gt;90%</strong> while preserving full compliance searchability.</p>
+
+<!-- PART C -->
+<h2 id="part-c">C. API Design</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Endpoint</th><th>Method</th><th>Purpose &amp; Notes</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>/v1/logs/ingest</code></td><td><code>POST</code> (gRPC/HTTP2)</td><td>Gzip/zstd batched JSON or Protobuf logs with <code>X-Tenant-ID</code>; returns <code>202 Accepted</code> or <code>429</code> with <code>Retry-After</code>.</td></tr>
+      <tr><td><code>/v1/logs/query</code></td><td><code>POST</code></td><td>Structured query over time window, label filters, and text predicates; auto-routes to hot index or cold S3 engine.</td></tr>
+      <tr><td><code>/v1/logs/tail</code></td><td><code>WSS</code></td><td>Live streaming log tail filtered by <code>service</code> / <code>level</code> via Kafka consumer fan-out.</td></tr>
+      <tr><td><code>/v1/alerts/rules</code></td><td><code>POST / GET</code></td><td>Create/list streaming alert rules (sliding window count/ratio + alert webhook).</td></tr>
+      <tr><td><code>/v1/rehydrate</code></td><td><code>POST</code></td><td>Async job restoring a specific day/service slice from cold S3 Parquet into warm query storage.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<div class="code-block">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">JSON</span><span>Canonical Structured Log Envelope</span></div></div>
+  <pre><code>{
+  "ts": "2026-12-23T17:38:04.192Z",
+  "tenant": "payments",
+  "service": "checkout-api",
+  "env": "prod",
+  "region": "us-east-1",
+  "level": "ERROR",
+  "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+  "msg": "PSP gateway timeout after 1500ms",
+  "attrs": { "provider": "stripe", "http_status": 504, "attempt": 2 }
+}</code></pre>
+</div>
+
+<!-- PART D -->
+<h2 id="part-d">D. Database &amp; Storage Design</h2>
+<p>We split metadata, hot debugging indexes, and cold analytical archives:</p>
+<ul>
+  <li><strong>PostgreSQL:</strong> Tenant quotas, API keys, alert rule definitions, and retention policies.</li>
+  <li><strong>Hot Index (ClickHouse or OpenSearch):</strong> Time-partitioned by day/hour (<code>toYYYYMMDD(ts)</code>), sorted by <code>(tenant, service, level, ts)</code>. Columnar compression + inverted/bloom-filter skip indexes on <code>trace_id</code> and <code>msg</code>.</li>
+  <li><strong>Cold Archive (S3 Parquet):</strong> Hive-style partitioned paths: <code>s3://logs-archive/tenant={t}/dt={YYYY-MM-DD}/service={s}/part-*.parquet</code> — enables partition pruning so compliance queries scan only the requested slice.</li>
+</ul>
+
+<div class="code-block">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">SQL</span><span>Hot Tier Log Table (ClickHouse-Style MergeTree)</span></div></div>
+  <pre><code>CREATE TABLE logs_hot (
+  ts          DateTime64(3, 'UTC'),
+  tenant      LowCardinality(String),
+  service     LowCardinality(String),
+  env         LowCardinality(String),
+  region      LowCardinality(String),
+  level       LowCardinality(String),
+  trace_id    String,
+  msg         String,
+  attrs_json  String,
+  INDEX idx_trace trace_id TYPE bloom_filter(0.01) GRANULARITY 4,
+  INDEX idx_msg   msg      TYPE tokenbf_v1(32768, 3, 0) GRANULARITY 4
+)
+ENGINE = MergeTree()
+PARTITION BY toYYYYMMDD(ts)
+ORDER BY (tenant, service, level, ts)
+TTL ts + INTERVAL 7 DAY DELETE;</code></pre>
+</div>
+
+<!-- PART E -->
+<h2 id="part-e">E. High-Level Design</h2>
+<p>Lightweight collectors batch, compress, and redact logs before shipping to stateless ingestion gateways. Kafka acts as a durable shock absorber feeding three independent consumers: a <strong>Hot Indexer</strong>, a <strong>Cold S3 Parquet Writer</strong>, and a <strong>Streaming Alert Engine</strong>.</p>
+
+<div class="diagram-container" style="background:var(--bg-surface-2); border:1px solid var(--border-default); border-radius:12px; padding:16px; overflow-x:auto; margin:18px 0;">
+  <svg viewBox="0 0 920 320" width="100%" role="img" aria-label="Distributed Logging Platform Architecture" style="max-width:920px; display:block; margin:0 auto; font-family:inherit;">
+    <defs>
+      <marker id="l-arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M0,0 L10,5 L0,10 z" fill="var(--accent-cyan)"/>
+      </marker>
+    </defs>
+    <!-- Nodes & Agents -->
+    <rect x="18" y="96" width="144" height="86" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="90" y="124" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">10k App Nodes</text>
+    <text x="90" y="143" text-anchor="middle" fill="var(--text-muted)" font-size="10">Fluent Bit / OTel Agent</text>
+    <text x="90" y="159" text-anchor="middle" fill="var(--text-muted)" font-size="9">Local Disk Ring Buffer</text>
+
+    <!-- Ingestion API -->
+    <rect x="204" y="96" width="146" height="86" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="1.8"/>
+    <text x="277" y="124" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Ingest Gateway</text>
+    <text x="277" y="143" text-anchor="middle" fill="var(--text-muted)" font-size="10">Auth · Quota · PII Scrub</text>
+    <text x="277" y="159" text-anchor="middle" fill="var(--text-muted)" font-size="9">Cardinality Guard</text>
+
+    <!-- Kafka Buffer -->
+    <rect x="394" y="88" width="142" height="102" rx="8" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-width="1.8"/>
+    <text x="465" y="120" text-anchor="middle" fill="var(--text-primary)" font-size="12" font-weight="700">Kafka Cluster</text>
+    <text x="465" y="140" text-anchor="middle" fill="var(--text-muted)" font-size="10">24h Shock Absorber</text>
+    <text x="465" y="156" text-anchor="middle" fill="var(--text-muted)" font-size="9">zstd · RF=3 · Partitioned</text>
+
+    <!-- 3 Consumers -->
+    <rect x="588" y="32" width="156" height="62" rx="8" fill="var(--bg-surface)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="666" y="59" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Stream Alert Engine</text>
+    <text x="666" y="76" text-anchor="middle" fill="var(--text-muted)" font-size="9">Flink Window Rules</text>
+
+    <rect x="588" y="110" width="156" height="62" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="666" y="137" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Hot Indexer (7d)</text>
+    <text x="666" y="154" text-anchor="middle" fill="var(--text-muted)" font-size="9">ClickHouse / OpenSearch</text>
+
+    <rect x="588" y="188" width="156" height="62" rx="8" fill="var(--bg-surface)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="666" y="215" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Cold Archiver (365d)</text>
+    <text x="666" y="232" text-anchor="middle" fill="var(--text-muted)" font-size="9">Compact → S3 Parquet</text>
+
+    <!-- Right targets -->
+    <rect x="780" y="32" width="124" height="62" rx="8" fill="var(--bg-surface)" stroke="var(--border-default)" stroke-width="1.4"/>
+    <text x="842" y="59" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="600">PagerDuty /</text>
+    <text x="842" y="75" text-anchor="middle" fill="var(--text-muted)" font-size="10">Slack / Webhook</text>
+
+    <rect x="780" y="110" width="124" height="140" rx="8" fill="var(--bg-surface)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="842" y="162" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Unified Query</text>
+    <text x="842" y="179" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">API &amp; UI</text>
+    <text x="842" y="198" text-anchor="middle" fill="var(--text-muted)" font-size="9">Hot + Cold Router</text>
+    <text x="842" y="212" text-anchor="middle" fill="var(--text-muted)" font-size="9">Live Tail WSS</text>
+
+    <!-- DLQ -->
+    <rect x="394" y="236" width="142" height="46" rx="8" fill="var(--bg-surface)" stroke="var(--accent-amber)" stroke-dasharray="4 3" stroke-width="1.4"/>
+    <text x="465" y="257" text-anchor="middle" fill="var(--text-primary)" font-size="11" font-weight="700">Malformed DLQ</text>
+    <text x="465" y="271" text-anchor="middle" fill="var(--text-muted)" font-size="9">Schema Violations</text>
+
+    <!-- Arrows -->
+    <line x1="162" y1="139" x2="202" y2="139" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#l-arr)"/>
+    <line x1="350" y1="139" x2="392" y2="139" stroke="var(--accent-cyan)" stroke-width="1.6" marker-end="url(#l-arr)"/>
+    <line x1="536" y1="115" x2="586" y2="63" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#l-arr)"/>
+    <line x1="536" y1="139" x2="586" y2="141" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#l-arr)"/>
+    <line x1="536" y1="165" x2="586" y2="219" stroke="var(--accent-cyan)" stroke-width="1.5" marker-end="url(#l-arr)"/>
+    <line x1="744" y1="63" x2="778" y2="63" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#l-arr)"/>
+    <line x1="744" y1="141" x2="778" y2="156" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#l-arr)"/>
+    <line x1="744" y1="219" x2="778" y2="204" stroke="var(--accent-cyan)" stroke-width="1.4" marker-end="url(#l-arr)"/>
+    <line x1="465" y1="190" x2="465" y2="234" stroke="var(--accent-amber)" stroke-width="1.3" stroke-dasharray="4 3" marker-end="url(#l-arr)"/>
+  </svg>
+</div>
+
+<!-- PART F -->
+<h2 id="part-f">F. Deep Technical Design</h2>
+
+<h3>Interactive Simulation — Distributed Logging Ingestion &amp; Retention</h3>
+<div data-widget="p9-sim-logging"></div>
+
+<h3>Core Workflows &amp; Failure Recovery</h3>
+<ol>
+  <li><strong>Backpressure Without App Crashes:</strong> Agents write to a bounded local disk ring buffer (e.g., 512 MB). If Kafka/ingest lags during an outage, agents retry with jitter; if the ring fills, drop <code>DEBUG</code>/<code>INFO</code> first while preserving <code>ERROR</code>/<code>FATAL</code>.</li>
+  <li><strong>PII Scrubbing &amp; Cardinality Guard:</strong> Gateways run compiled regex/tokenizers to mask credit cards, bearer tokens, and emails before Kafka write. Dynamic JSON keys exceeding a per-service limit (e.g., 200 keys) are flattened into <code>attrs_json</code> instead of creating new indexed columns.</li>
+  <li><strong>Unified Hot/Cold Query Routing:</strong> If <code>[start, end]</code> falls within the last 7 days, query ClickHouse/OpenSearch directly. If it spans older days, fan out to S3 Parquet via Trino/Presto and stitch results sorted by timestamp.</li>
+  <li><strong>Poison Log Isolation:</strong> Malformed JSON or oversized lines (&gt;64 KB) are truncated or routed to a <code>logs.dlq</code> topic so one buggy pod cannot stall consumer-group progress.</li>
+</ol>
+
+<div class="code-block">
+  <div class="code-header"><div class="code-meta"><span class="code-lang">Java 17</span><span>LogIngestionPipeline.java — Quota, Cardinality Guard &amp; Priority Shedding</span></div></div>
+  <pre><code>package academy.phase9.logging;
+
+import java.time.Instant;
+import java.util.*;
+
+public final class LogIngestionPipeline {
+
+    public enum Level { DEBUG, INFO, WARN, ERROR, FATAL }
+
+    public record LogEvent(
+            Instant ts, String tenant, String service, Level level,
+            String traceId, String message, Map&lt;String, String&gt; labels) {}
+
+    public interface QuotaGuard {
+        boolean allowBytes(String tenant, int approxBytes);
+    }
+
+    public interface LogSink {
+        void publishBatch(List&lt;LogEvent&gt; batch);
+        void sendToDlq(LogEvent event, String reason);
+    }
+
+    private static final int MAX_LABELS = 16;
+    private static final int MAX_MSG_BYTES = 16_384;
+    private static final Set&lt;String&gt; ALLOWED_KEYS = Set.of("env", "region", "pod", "version", "provider");
+
+    private final QuotaGuard quota;
+    private final LogSink sink;
+
+    public LogIngestionPipeline(QuotaGuard quota, LogSink sink) {
+        this.quota = quota;
+        this.sink = sink;
+    }
+
+    public void ingestBatch(List&lt;LogEvent&gt; events) {
+        List&lt;LogEvent&gt; accepted = new ArrayList&lt;&gt;(events.size());
+        for (LogEvent ev : events) {
+            if (ev.tenant() == null || ev.service() == null || ev.message() == null) {
+                sink.sendToDlq(ev, "MISSING_REQUIRED_FIELD");
+                continue;
+            }
+            int size = ev.message().length();
+            boolean overQuota = !quota.allowBytes(ev.tenant(), size);
+            // Shed low-severity noise first while preserving ERROR/FATAL during storms
+            if (overQuota &amp;&amp; ev.level().ordinal() &lt; Level.ERROR.ordinal()) {
+                continue;
+            }
+            String safeMsg = size &gt; MAX_MSG_BYTES
+                    ? ev.message().substring(0, MAX_MSG_BYTES) + "...[TRUNC]"
+                    : ev.message();
+            safeMsg = maskSecrets(safeMsg);
+
+            Map&lt;String, String&gt; boundedLabels = new LinkedHashMap&lt;&gt;();
+            for (Map.Entry&lt;String, String&gt; e : ev.labels().entrySet()) {
+                if (boundedLabels.size() &gt;= MAX_LABELS) break;
+                if (ALLOWED_KEYS.contains(e.getKey())) {
+                    boundedLabels.put(e.getKey(), e.getValue());
+                }
+            }
+            accepted.add(new LogEvent(ev.ts(), ev.tenant(), ev.service(), ev.level(),
+                    ev.traceId(), safeMsg, boundedLabels));
+        }
+        if (!accepted.isEmpty()) {
+            sink.publishBatch(accepted);
+        }
+    }
+
+    private String maskSecrets(String input) {
+        return input.replaceAll("Bearer\\s+[A-Za-z0-9._\\-]+", "Bearer [REDACTED]");
+    }
+}</code></pre>
+</div>
+
+<!-- PART G -->
+<h2 id="part-g">G. Scalability Strategy</h2>
+<ul>
+  <li><strong>Partition Key Balance:</strong> Avoid keying Kafka strictly by <code>service_name</code> (one huge gateway service creates a hot partition). Use <code>service_name + salt(0..N)</code> so heavy services spread evenly across brokers.</li>
+  <li><strong>Dynamic Auto-Scaling on Lag:</strong> Autoscale Hot Indexer and Parquet Archiver pods based on Kafka consumer lag; scale Ingest Gateways on CPU and network bytes/sec.</li>
+  <li><strong>Downsampling &amp; Adaptive Sampling:</strong> Under healthy steady state, sample 100% of <code>ERROR</code>/<code>WARN</code> and 10% of repetitive health-check <code>INFO</code> logs — slashing both network and disk cost without losing outage visibility.</li>
+</ul>
+
+<!-- PART H -->
+<h2 id="part-h">H. Reliability &amp; Fault Tolerance</h2>
+<ul>
+  <li><strong>Decoupled Pipelines:</strong> Hot indexers and S3 archivers consume Kafka independently. Even if the hot cluster is completely down for maintenance, Kafka retains 24h of logs and S3 archival continues uninterrupted.</li>
+  <li><strong>Multi-AZ Broker Placement:</strong> Kafka RF=3 across availability zones with rack-aware consumers cuts cross-AZ transfer costs and survives single-AZ failure.</li>
+  <li><strong>Disk-Pressure Protection:</strong> Automatically reject <code>DEBUG</code> logs at the gateway if Kafka buffer exceeds 80% disk utilization.</li>
+</ul>
+
+<!-- PART I -->
+<h2 id="part-i">I. Distributed Systems Challenges</h2>
+<ul>
+  <li><strong>Clock Skew Across Hosts:</strong> Servers drift! Capture both <code>event_ts</code> (emitter time) and <code>ingest_ts</code> (gateway time). Alert windows handle late-arriving logs via Flink watermarks (e.g., 30s allowed lateness).</li>
+  <li><strong>Duplicate Logs on Retry:</strong> Agent HTTP retries can double-send a batch. Assign deterministic <code>(agent_id, seq_no)</code> or log-event hashes for best-effort deduplication when exact counts matter.</li>
+  <li><strong>High-Cardinality Mapping Explosion:</strong> Unbounded field names explode inverted-index metadata and trigger OOM crashes. Strictly allowlist indexed labels and store arbitrary attributes as unindexed JSON/Map blobs.</li>
+</ul>
+
+<!-- PART J -->
+<h2 id="part-j">J. Security &amp; Observability</h2>
+<div class="grid-2">
+  <div class="card">
+    <h3 style="margin-top:0;">Security Controls</h3>
+    <ul>
+      <li><strong>RBAC &amp; Tenant Isolation:</strong> Enforce <code>tenant</code> filters server-side on every query and separate S3 prefixes with IAM policies.</li>
+      <li><strong>Immutable Audit Logs:</strong> Store security/access logs in S3 Object Lock (WORM) buckets to prevent tampering.</li>
+      <li><strong>Secret Redaction:</strong> Scrub JWTs, API keys, passwords, and PII at both edge agent and ingestion gateway.</li>
+    </ul>
+  </div>
+  <div class="card">
+    <h3 style="margin-top:0;">Observability (Meta-Monitoring)</h3>
+    <ul>
+      <li><strong>Watch the Watcher:</strong> Alert on dropped-event counts, agent buffer fill %, Kafka lag, ingestion p99 latency, and query error rate using a separate minimal metrics/alert channel.</li>
+      <li><strong>Cost Dashboards:</strong> Track GB/day ingested per team/service to spotlight runaway debug logging quickly.</li>
+    </ul>
+  </div>
+</div>
+
+<!-- PART K -->
+<h2 id="part-k">K. Trade-Offs &amp; Scale Evolution</h2>
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>Decision</th><th>Option A</th><th>Option B</th><th>Trade-Off</th></tr>
+    </thead>
+    <tbody>
+      <tr><td>Hot Store Engine</td><td>Full inverted text index (OpenSearch)</td><td>Columnar MergeTree (ClickHouse/Loki)</td><td>OpenSearch excels at arbitrary full-text; columnar saves 3–5× disk &amp; RAM for label/time filtering.</td></tr>
+      <tr><td>Outage Buffering</td><td>Fail fast at app</td><td>Agent disk buffer + Kafka</td><td>Small disk overhead per node, zero app crashes during log-pipeline incidents.</td></tr>
+      <tr><td>Retention</td><td>90d all hot SSD</td><td>7d hot + 365d S3 Parquet</td><td>Historical queries take seconds instead of ms, saving &gt;90% on storage spend.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<h3>Evolution: MVP → 10× → 100×</h3>
+<ul>
+  <li><strong>MVP (&lt;50 GB/day):</strong> Docker/K8s stdout + Fluent Bit forwarding directly to managed Loki or single-node OpenSearch with 14-day retention.</li>
+  <li><strong>10× (5 TB/day):</strong> Add Kafka buffer, tenant quotas, PII scrubbing, streaming error-rate alerts, and S3 cold archival with Parquet compaction.</li>
+  <li><strong>100× (86+ TB/day):</strong> Multi-region ingestion pools, ClickHouse/OpenSearch hot/warm tiering, adaptive priority log shedding, cardinality governance, and WORM compliance buckets.</li>
+</ul>
+
+<!-- PART L -->
+<h2 id="part-l">L. Interview Prep</h2>
+<p><strong>30-Second Closing Pitch:</strong> <em>"Production nodes never block on logging: Fluent Bit buffers locally on disk and ships compressed batches through a quota- and cardinality-guarded gateway into Kafka. Independent consumers drive real-time alerting, a 7-day compressed hot store for sub-second debugging, and 365-day S3 Parquet cold archives for cheap compliance queries."</em></p>
+
+<h3>Practice Q&amp;A</h3>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q1. Why is Kafka placed between the Ingestion Gateway and the Hot Indexer?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>Outages create massive 5×–10× log storms precisely when engineers need logs most. Kafka decouples ingestion from indexing, buffers spikes durably, allows independent fan-out to hot index, cold S3, and alerting, and protects the hot cluster from tipping over.</p></div>
+</div>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q2. What is a high-cardinality explosion in logging, and how do you prevent it?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>Indexing unbounded fields like <code>request_id</code>, <code>user_id</code>, or raw query strings as label/inverted-index keys bloats metadata memory until clusters OOM. Only index a bounded allowlist of low-cardinality labels and use bloom-filter skip indexes or unindexed JSON blobs for the rest.</p></div>
+</div>
+<div class="accordion-item">
+  <button type="button" class="accordion-trigger">
+    <span>Q3. How should a log agent behave when the central logging platform is completely down?</span>
+    <svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+  </button>
+  <div class="accordion-body"><p>Never block the application! Spill batches into a bounded local disk ring buffer with exponential backoff retries. If the disk buffer fills, drop lowest-severity logs (<code>DEBUG</code>/<code>INFO</code>) first while retaining <code>ERROR</code>/<code>FATAL</code> and emitting a self-metric.</p></div>
+</div>
+
+<div data-quiz-id="p9-cs-distributed-logging">
+  <script type="application/json">
+    {
+      "title": "Case Study 14 Quiz: Distributed Logging Platform",
+      "questions": [
+        {
+          "type": "Architecture Decision",
+          "question": "Why should apps log via local sidecar/DaemonSet agents with disk ring-buffers instead of synchronous HTTP calls to OpenSearch?",
+          "options": ["HTTP cannot carry JSON", "To ensure slow or unavailable logging infrastructure never adds latency or crashes production apps", "To bypass TLS", "Because disks are faster than RAM"],
+          "answer": 1,
+          "explanation": "Asynchronous local agents isolate application availability and latency from downstream logging outages."
+        },
+        {
+          "type": "MCQ",
+          "question": "Which field is SAFE to index as a low-cardinality label?",
+          "options": ["uuid request_id", "environment (dev/staging/prod)", "raw stacktrace string", "nanosecond timestamp"],
+          "answer": 1,
+          "explanation": "Low-cardinality fields have a small bounded set of values (e.g., dev/staging/prod), keeping memory indexes compact."
+        },
+        {
+          "type": "True / False",
+          "question": "When an incident causes a 5× log burst, shedding DEBUG/INFO logs before ERROR/FATAL helps preserve critical diagnostics.",
+          "options": ["True", "False"],
+          "answer": 0,
+          "explanation": "True! Priority-aware load shedding retains the highest-signal error logs while protecting pipeline stability."
+        },
+        {
+          "type": "Scenario",
+          "question": "Compliance mandates keeping 1 year of logs, but 99% of debugging queries hit the last 7 days. Best storage design?",
+          "options": ["Store all 365 days in hot SSD inverted indexes", "Keep 7 days in compressed hot store and compact 365 days into partitioned S3 Parquet", "Drop everything after 7 days", "Keep logs inside application memory"],
+          "answer": 1,
+          "explanation": "Hot/cold tiering gives sub-second debugging on recent data while cutting long-term storage cost by over 90%."
+        }
+      ]
+    }
+  </script>
+</div>

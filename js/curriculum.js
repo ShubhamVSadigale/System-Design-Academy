@@ -422,6 +422,29 @@ export const CURRICULUM = [
       { id: 'interview-preparation/java-implementation-labs', title: '10 Java 17 / Spring Boot Vertical-Slice Labs', file: 'pages/phase9/java-implementation-labs.html', status: 'ready', level: 'Hands-On Java 17', readTime: '45 min', summary: 'Focused Spring Boot slices for messaging, geo, feed, upload, orders, payments, tickets, Kafka, search & logs.' },
       { id: 'interview-preparation/question-bank-200', title: '200+ Question Bank, Exercises & Flashcards', file: 'pages/phase9/question-bank-200.html', status: 'ready', level: 'Interview Prep', readTime: '50 min', summary: '200+ Beginner/Intermediate/Advanced/Staff Q&As, case study exercises with hints & 15 flashcards.' }
     ]
+  },
+  {
+    id: 'interview-masterclass',
+    phase: 13,
+    buildPhase: 10,
+    title: 'Masterclass Studio (P10)',
+    fullTitle: 'Phase 10: Complete Interview Preparation & Masterclass',
+    description: 'Practical interview studio: 5-mode mock engine, HLD-50, LLD-40, Java/Backend 250+, 15 machine coding problems, company tracks, DSA, STAR, planner & readiness.',
+    chapters: [
+      { id: 'interview-masterclass/masterclass-overview', title: 'Interview Studio & Readiness Dashboard', file: 'pages/phase10/masterclass-overview.html', status: 'ready', level: 'Dashboard', readTime: '10 min', summary: 'Real-data Interview Readiness Dashboard, roadmap navigation & links to all 13 Phase 10 studio tools.' },
+      { id: 'interview-masterclass/swe-interviews', title: 'Module 1: Understanding SWE Interviews (15 Lessons)', file: 'pages/phase10/swe-interviews.html', status: 'ready', level: 'Foundation', readTime: '22 min', summary: 'Interview rounds, expectations from junior to staff, communication, handling unknowns & common mistakes.' },
+      { id: 'interview-masterclass/sd-interview-fundamentals', title: 'Module 2: SD Interview Fundamentals (20 Lessons)', file: 'pages/phase10/sd-interview-fundamentals.html', status: 'ready', level: 'Foundation', readTime: '26 min', summary: 'Flexible 45-min timing framework, FR/NFR, scoping, deep dives, bottlenecks, trade-offs & follow-ups.' },
+      { id: 'interview-masterclass/estimation-practice-50', title: 'Module 3: 50 Estimation Exercises & Calculator', file: 'pages/phase10/estimation-practice-50.html', status: 'ready', level: 'Practice', readTime: '35 min', summary: '15 estimation guides, 50 worked back-of-the-envelope exercises & interactive calculator.' },
+      { id: 'interview-masterclass/hld-question-bank-50', title: 'HLD Interview Bank (50 Complete Problems)', file: 'pages/phase10/hld-question-bank-50.html', status: 'ready', level: 'Beginner → Staff', readTime: '55 min', summary: '50 HLD problems across 4 tiers with FR/NFR, estimation, APIs, DB, deep dives, failures & trade-offs.' },
+      { id: 'interview-masterclass/lld-question-bank-40', title: 'LLD Interview Bank (40 Complete Problems)', file: 'pages/phase10/lld-question-bank-40.html', status: 'ready', level: 'Beginner → Advanced', readTime: '50 min', summary: '40 LLD problems with entities, SOLID, patterns, Java 17 sketches, concurrency, tests & follow-ups.' },
+      { id: 'interview-masterclass/java-backend-250', title: 'Java, Concurrency, Spring & DB Bank (250+ Q&As)', file: 'pages/phase10/java-backend-250.html', status: 'ready', level: 'Backend Prep', readTime: '60 min', summary: '250+ Java Core, Concurrency (Java 21+ Virtual Threads note), Spring Boot & Database interview Q&As.' },
+      { id: 'interview-masterclass/machine-coding-15', title: '15 Machine Coding Problems & Workspace', file: 'pages/phase10/machine-coding-15.html', status: 'ready', level: 'Hands-On', readTime: '45 min', summary: '15 timed machine coding specs, Java 17 patterns, test checklists & interactive coding workspace.' },
+      { id: 'interview-masterclass/mock-interview-engine', title: '5-Mode Mock Interview Engine & Rubric', file: 'pages/phase10/mock-interview-engine.html', status: 'ready', level: 'Interactive Studio', readTime: '30 min', summary: 'HLD, LLD, Java, Machine Coding & Full simulations with timer, hints, follow-ups & deterministic rubric.' },
+      { id: 'interview-masterclass/company-tracks', title: '15 Company-Style Preparation Tracks', file: 'pages/phase10/company-tracks.html', status: 'ready', level: 'Strategy', readTime: '22 min', summary: 'Publicly known interview formats for Google, Amazon, Meta, Uber, Netflix, Atlassian, Flipkart, Razorpay & more.' },
+      { id: 'interview-masterclass/dsa-revision', title: 'DSA & Coding Interview Revision (19 Topics)', file: 'pages/phase10/dsa-revision.html', status: 'ready', level: 'Coding Prep', readTime: '40 min', summary: 'Arrays to Bit Manipulation: patterns, Java 17 templates, complexities & Easy/Medium/Hard hints.' },
+      { id: 'interview-masterclass/behavioral-star', title: 'Behavioral & STAR Interview Studio', file: 'pages/phase10/behavioral-star.html', status: 'ready', level: 'Communication', readTime: '22 min', summary: '15 classic behavioral questions, STAR method guide & editable local story builder.' },
+      { id: 'interview-masterclass/planner-revision-challenges', title: 'Study Planner, Spaced Rep & 30 Challenges', file: 'pages/phase10/planner-revision-challenges.html', status: 'ready', level: 'Execution', readTime: '30 min', summary: '15–90 day study planner, spaced repetition center, architecture workspace & 30 timed drills.' }
+    ]
   }
 ];
 

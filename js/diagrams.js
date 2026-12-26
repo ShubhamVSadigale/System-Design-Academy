@@ -64,6 +64,7 @@ import {
 import { registerDistributedWidgets } from './phase7-distributed.js';
 import { registerPhase8Widgets } from './phase8-scalability.js';
 import { registerPhase9Widgets } from './phase9-cases.js';
+import { registerPhase10Widgets } from './phase10-masterclass.js';
 
 export function initDiagramsAndSimulations(root) {
   // Phase 1 widgets
@@ -146,6 +147,9 @@ export function initDiagramsAndSimulations(root) {
 
   // Phase 9 widgets (13 Case Study Simulators, Estimator, Builder & Interview Simulator)
   registerPhase9Widgets(root);
+
+  // Phase 10 widgets (10 Interview Studio, Mock Engine, Readiness, Planner & Spaced Rep Labs)
+  registerPhase10Widgets(root);
 }
 
 // --------------------------------------------------------------------------

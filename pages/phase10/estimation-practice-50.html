@@ -1,0 +1,845 @@
+<!-- Phase 10: Back-of-the-Envelope Estimation Practice (15 Concepts + 50 Worked Exercises) -->
+
+<div class="revision-only">
+  <div class="card" style="border-color:rgba(34,211,238,0.45); margin-bottom:20px;">
+    <h2 style="margin-top:0; border:none; padding:0;">&#9889; Back-of-the-Envelope Estimation — 3-Minute Cheat Sheet</h2>
+    <ul>
+      <li><strong>Time Anchors:</strong> <code>1 day = 86,400 s (&approx; 10&sup5; s)</code> &middot; <code>1 month &approx; 2.59 &times; 10&sup6; s</code> &middot; <code>1 year = 3.15 &times; 10&sup7; s</code>.</li>
+      <li><strong>Avg &rarr; Peak RPS:</strong> <code>Avg RPS = (DAU &times; req/day) / 86,400</code>. Multiply by <strong>3&times;–5&times;</strong> for daily peak, <strong>10&times;+</strong> for flash sales/live events.</li>
+      <li><strong>Storage &amp; DB Capacity:</strong> <code>Writes/day &times; bytes &times; 1.2 (index/meta) &times; 365 &times; yrs &times; 3 (replicas)</code>.</li>
+      <li><strong>Bandwidth:</strong> <code>RPS &times; Bytes &times; 8 bits / 10&sup6; = Mbps</code> (shortcut: <code>1 Gbps = 125 MB/s</code>, <code>1 PB/mo &approx; 3.09 Gbps avg</code>).</li>
+      <li><strong>Cache &amp; Connections:</strong> Cache hot <strong>20%</strong> daily working set (&times;1.5 overhead). Idle TLS WebSocket &approx; <strong>10–50 KB RAM</strong> per connection.</li>
+      <li><strong>Fleet &amp; Cost:</strong> <code>Nodes = ceil((Peak RPS / RPS_per_node) &times; 1.4 headroom)</code>. Compare S3 (~$0.023/GB-mo), egress (~$0.09/GB), CDN (~$0.01–$0.08/GB), Redis RAM (~$0.08–$0.14/GB-hr node-equiv).</li>
+    </ul>
+  </div>
+</div>
+
+<div class="callout callout-info">
+  <div class="callout-title">&#127919; Learning Objectives — Mastering Back-of-the-Envelope Math</div>
+  <p>By working through this Phase 10 practice bank, you will be able to:</p>
+  <ul>
+    <li>Apply all <strong>15 core estimation concepts</strong> (RPS, Peak RPS, DAU/MAU, R:W ratio, storage, bandwidth, memory, cache, DB capacity, servers, connections, video, image, messages, and cloud cost) accurately under interview pressure.</li>
+    <li>Work through <strong>50 complete, step-by-step estimation exercises</strong> with exact formulas and verified arithmetic across real-world architectures.</li>
+    <li>Translate napkin numbers directly into <strong>architecture triggers</strong>: Redis caching, database sharding, CDN offload, Kafka partitioning, and multi-AZ fleet sizing.</li>
+    <li>Test and verify custom scenarios interactively using the embedded <strong>Estimation Calculator</strong>.</li>
+  </ul>
+</div>
+
+<div class="callout callout-analogy">
+  <div class="callout-title">&#9878; Real-World Analogy — Architects vs. Accountants</div>
+  <p>An accountant tells you a building weighs exactly 42,137.4 tons. A systems architect only needs to know in 90 seconds whether the load is 10 tons, 1,000 tons, or 100,000 tons—because that single order of magnitude determines whether you pour a driveway, frame a warehouse, or sink bedrock pilings for a skyscraper. Clean rounding beats false precision every time.</p>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 1: INTERACTIVE ESTIMATION CALCULATOR WIDGET -->
+<!-- ====================================================================== -->
+<h2 id="interactive-calc"><span class="level-tag level-1">Interactive Tool</span> Live Back-of-the-Envelope Estimation Calculator</h2>
+<p>Plug in DAU, requests per user, read/write ratio, payload sizes, retention, and replication factor below to verify your mental math and spot scaling bottlenecks instantly.</p>
+
+<div data-widget="p10-estimation-calc"></div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 2: THEME-AWARE INLINE SVG REFERENCE CHART -->
+<!-- ====================================================================== -->
+<h2 id="reference-chart"><span class="level-tag level-1">Visual Reference</span> Powers of 10, Time Anchors &amp; Throughput Quick-Lookup</h2>
+
+<div class="diagram-container" style="overflow-x:auto; margin:20px 0;">
+  <svg viewBox="0 0 920 270" width="100%" role="img" aria-label="Back-of-the-envelope reference chart for storage units, time constants, network speeds, and RPS scaling tiers" style="display:block; min-width:720px; background:var(--bg-surface); border:1px solid var(--border-default); border-radius:12px;">
+    <!-- Header Band -->
+    <text x="28" y="34" fill="var(--text-primary)" font-size="14" font-weight="700">Phase 10 Back-of-the-Envelope Reference Chart (Decimal Shortcuts &amp; Design Thresholds)</text>
+    <line x1="28" y1="46" x2="892" y2="46" stroke="var(--border-default)" stroke-width="1"/>
+
+    <!-- Card 1: Storage Units -->
+    <rect x="28" y="62" width="205" height="148" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-cyan)" stroke-width="1.5"/>
+    <text x="44" y="86" fill="var(--accent-cyan)" font-size="11" font-weight="700">STORAGE UNITS (BASE 10)</text>
+    <text x="44" y="109" fill="var(--text-primary)" font-size="11.5">1 KB = 10³ B  (1 short text)</text>
+    <text x="44" y="130" fill="var(--text-primary)" font-size="11.5">1 MB = 10⁶ B  (1 photo)</text>
+    <text x="44" y="151" fill="var(--text-primary)" font-size="11.5">1 GB = 10⁹ B  (1000 photos)</text>
+    <text x="44" y="172" fill="var(--text-primary)" font-size="11.5">1 TB = 10¹² B (1M photos)</text>
+    <text x="44" y="193" fill="var(--text-primary)" font-size="11.5">1 PB = 10¹⁵ B (S3 / Data Lake)</text>
+
+    <!-- Card 2: Time Anchors -->
+    <rect x="249" y="62" width="205" height="148" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-purple)" stroke-width="1.5"/>
+    <text x="265" y="86" fill="var(--accent-purple)" font-size="11" font-weight="700">TIME CONSTANTS</text>
+    <text x="265" y="109" fill="var(--text-primary)" font-size="11.5">1 min  = 60 s</text>
+    <text x="265" y="130" fill="var(--text-primary)" font-size="11.5">1 hr   = 3,600 s</text>
+    <text x="265" y="151" fill="var(--text-primary)" font-size="11.5">1 day  = 86,400 s (&approx;10⁵ s)</text>
+    <text x="265" y="172" fill="var(--text-primary)" font-size="11.5">1 mo   &approx; 2.59 &times; 10⁶ s</text>
+    <text x="265" y="193" fill="var(--text-primary)" font-size="11.5">1 yr   = 3.15 &times; 10⁷ s</text>
+
+    <!-- Card 3: Network & Memory -->
+    <rect x="470" y="62" width="205" height="148" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-amber)" stroke-width="1.5"/>
+    <text x="486" y="86" fill="var(--accent-amber)" font-size="11" font-weight="700">NETWORK &amp; LATENCY</text>
+    <text x="486" y="109" fill="var(--text-primary)" font-size="11.5">1 Gbps = 125 MB/s</text>
+    <text x="486" y="130" fill="var(--text-primary)" font-size="11.5">10 Gbps = 1.25 GB/s</text>
+    <text x="486" y="151" fill="var(--text-primary)" font-size="11.5">RAM read: ~100 ns</text>
+    <text x="486" y="172" fill="var(--text-primary)" font-size="11.5">SSD read: ~100 &mu;s</text>
+    <text x="486" y="193" fill="var(--text-primary)" font-size="11.5">Same-region DC: ~1 ms</text>
+
+    <!-- Card 4: DAU -> RPS Quick Tiers -->
+    <rect x="691" y="62" width="201" height="148" rx="10" fill="var(--bg-surface-2)" stroke="var(--accent-emerald)" stroke-width="1.5"/>
+    <text x="707" y="86" fill="var(--accent-emerald)" font-size="11" font-weight="700">RPS TIERS (10 req/DAU)</text>
+    <text x="707" y="109" fill="var(--text-primary)" font-size="11.5">100K DAU &rarr; ~12 RPS</text>
+    <text x="707" y="130" fill="var(--text-primary)" font-size="11.5">1M DAU   &rarr; ~116 RPS</text>
+    <text x="707" y="151" fill="var(--text-primary)" font-size="11.5">10M DAU  &rarr; ~1,157 RPS</text>
+    <text x="707" y="172" fill="var(--text-primary)" font-size="11.5">100M DAU &rarr; ~11,574 RPS</text>
+    <text x="707" y="193" fill="var(--text-primary)" font-size="11.5">1B DAU   &rarr; ~115,741 RPS</text>
+
+    <!-- Bottom Architecture Trigger Bar -->
+    <rect x="28" y="224" width="864" height="32" rx="6" fill="var(--bg-surface-2)" stroke="var(--border-default)" stroke-width="1"/>
+    <text x="44" y="244" fill="var(--text-secondary)" font-size="11">Triggers:  &lt;1K RPS = Single LB + Primary DB   |   1K–10K RPS = Redis + Read Replicas   |   &gt;10K writes/s or &gt;5 TB = Shard   |   Heavy media = S3 + CDN</text>
+  </svg>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 3: CONCISE GUIDE TO ALL 15 ESTIMATION CONCEPTS -->
+<!-- ====================================================================== -->
+<h2 id="15-concepts"><span class="level-tag level-2">Core Framework</span> Concise Guide to All 15 Estimation Concepts</h2>
+
+<div class="table-wrap">
+  <table class="data-table">
+    <thead>
+      <tr><th>#</th><th>Concept</th><th>Core Formula / Rule of Thumb</th><th>Why It Matters</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><strong>1</strong></td><td><strong>RPS (Average)</strong></td><td><code>(DAU &times; actions/day) / 86,400</code></td><td>Baseline throughput per second across 24 hours.</td></tr>
+      <tr><td><strong>2</strong></td><td><strong>Peak RPS</strong></td><td><code>Avg RPS &times; Peak Multiplier (3&times;–5&times;)</code> (10&times;+ for flash events)</td><td>Prevents brownouts during traffic spikes and sets autoscaling ceiling.</td></tr>
+      <tr><td><strong>3</strong></td><td><strong>DAU / MAU</strong></td><td><code>Stickiness = DAU / MAU</code> (Social ~50–65%, SaaS ~20–35%, E-com ~10–20%)</td><td>Anchors realistic active load from total registered accounts.</td></tr>
+      <tr><td><strong>4</strong></td><td><strong>Read / Write Ratio</strong></td><td><code>Reads = Total &times; R/(R+W)</code> &middot; <code>Writes = Total &times; W/(R+W)</code></td><td>Read-heavy (&gt;10:1) &rarr; cache/replicas; write-heavy &rarr; LSM/queues/sharding.</td></tr>
+      <tr><td><strong>5</strong></td><td><strong>Storage</strong></td><td><code>Writes/day &times; Bytes &times; 365 &times; Years &times; 1.2 (meta) &times; Replicas</code></td><td>Sizes disks, object buckets, and retention lifecycle policies.</td></tr>
+      <tr><td><strong>6</strong></td><td><strong>Bandwidth</strong></td><td><code>RPS &times; Payload Bytes &times; 8 / 10&sup6; = Mbps</code></td><td>Prevents NIC saturation and flags runaway egress costs.</td></tr>
+      <tr><td><strong>7</strong></td><td><strong>Memory (RAM)</strong></td><td><code>Working Set + OS/Runtime overhead (1.3&times;–1.5&times;)</code></td><td>Drives instance types, in-memory indexes, and GC stability.</td></tr>
+      <tr><td><strong>8</strong></td><td><strong>Cache (80/20)</strong></td><td><code>Daily Read Data &times; 0.20 (hot set) &times; 1.5 (pointer overhead)</code></td><td>Sizes Redis/Memcached clusters to absorb ~80% of reads.</td></tr>
+      <tr><td><strong>9</strong></td><td><strong>DB Capacity</strong></td><td><code>Total Data / Practical Shard Size (1–4 TB)</code> or <code>Peak W / Node W</code></td><td>Determines single RDBMS vs replicas vs horizontal sharding.</td></tr>
+      <tr><td><strong>10</strong></td><td><strong>Servers (Compute)</strong></td><td><code>ceil((Peak RPS / Node RPS) &times; 1.4 headroom)</code></td><td>Ensures N+1 availability across multiple Availability Zones.</td></tr>
+      <tr><td><strong>11</strong></td><td><strong>Connections</strong></td><td><code>Concurrent Sockets &times; RAM/socket</code> (TLS/WS &approx; 20–50 KB each)</td><td>Identifies file-descriptor limits, pool exhaustion, and LB sizing.</td></tr>
+      <tr><td><strong>12</strong></td><td><strong>Video</strong></td><td><code>1 min 1080p &approx; 30–60 MB</code> (&times;3–5 ABR ladder); stream &approx; 5 Mbps</td><td>Triggers chunked upload, DAG transcoding, and CDN edge delivery.</td></tr>
+      <tr><td><strong>13</strong></td><td><strong>Image</strong></td><td><code>Thumbnail ~50 KB &middot; Medium ~200 KB &middot; Original 1–2 MB</code></td><td>Justifies Object Storage (S3), async resizing, and WebP/AVIF.</td></tr>
+      <tr><td><strong>14</strong></td><td><strong>Messages</strong></td><td><code>Text ~100–500 B + envelope/meta ~500 B–1 KB</code>; group fan-out &times;N</td><td>Shapes partition keys, inbox storage, and push delivery load.</td></tr>
+      <tr><td><strong>15</strong></td><td><strong>Cost (FinOps)</strong></td><td><code>Compute + Storage + Egress + Managed Cache/DB</code> (monthly $)</td><td>Proves architecture viability and justifies CDN or cold tiering.</td></tr>
+    </tbody>
+  </table>
+</div>
+
+<!-- ====================================================================== -->
+<!-- SECTION 4: 50 WORKED BACK-OF-THE-ENVELOPE ESTIMATION EXERCISES -->
+<!-- ====================================================================== -->
+<h2 id="exercises-group-1"><span class="level-tag level-1">Group 1 (E1–E10)</span> Traffic, RPS, Peak RPS, DAU/MAU &amp; Read/Write Ratio</h2>
+<div class="accordion-list">
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E1. URL Shortener (TinyURL) — Avg &amp; Peak RPS (100:1 Read/Write)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M new URLs/month, 100:1 read-to-write ratio, peak multiplier 3&times;.</p>
+      <p><strong>Formula:</strong> <code>Avg Write RPS = Writes/month / (30 &times; 86,400)</code></p>
+      <ul>
+        <li>Write seconds/month = <code>30 &times; 86,400 = 2,592,000 s</code> (&approx; 2.6M s).</li>
+        <li>Avg Write RPS = <code>100,000,000 / 2,592,000 &approx; 38.6 RPS</code> (&approx; <strong>40 write RPS</strong>).</li>
+        <li>Avg Read RPS = <code>38.6 &times; 100 = 3,860 RPS</code> (&approx; <strong>3,900 read RPS</strong>).</li>
+        <li>Peak Write RPS = <code>38.6 &times; 3 &approx; 116 RPS</code>; Peak Read RPS = <code>3,860 &times; 3 &approx; 11,580 RPS</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Writes are tiny (easily handled by 1 primary DB); reads hit ~11.6K peak RPS, so add a Redis cache and CDN/302 edge caching.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E2. Social Feed (X / Twitter) — DAU, Post Writes &amp; Timeline Reads</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 200M DAU, each user writes 0.5 posts/day and loads their home timeline 10 times/day, peak = 3&times;.</p>
+      <ul>
+        <li>Daily posts (writes) = <code>200M &times; 0.5 = 100M writes/day</code>.</li>
+        <li>Avg Write RPS = <code>100,000,000 / 86,400 = 1,157 RPS</code>; Peak Write RPS = <code>1,157 &times; 3 = 3,471 RPS</code>.</li>
+        <li>Daily timeline reads = <code>200M &times; 10 = 2,000,000,000 (2B) reads/day</code>.</li>
+        <li>Avg Read RPS = <code>2,000,000,000 / 86,400 = 23,148 RPS</code>; Peak Read RPS = <code>23,148 &times; 3 = 69,444 RPS</code> (&approx; <strong>70K RPS</strong>).</li>
+        <li>Effective Read:Write ratio = <code>2B : 100M = 20:1</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> 70K peak read RPS makes DB-only timeline generation impossible; pre-compute feeds in Redis via hybrid push/pull fan-out.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E3. Enterprise SaaS CRM — MAU to DAU Stickiness &amp; Business-Hours Peak</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 20M registered users, 40% MAU, 30% DAU/MAU stickiness, 40 API requests/DAU/day, 80% of traffic occurs inside an 8-hour workday (peak 2&times; inside that window).</p>
+      <ul>
+        <li>MAU = <code>20M &times; 0.40 = 8M</code>.</li>
+        <li>DAU = <code>8M &times; 0.30 = 2.4M</code>.</li>
+        <li>Total requests/day = <code>2.4M &times; 40 = 96M req/day</code>.</li>
+        <li>24-hr Avg RPS = <code>96M / 86,400 = 1,111 RPS</code>.</li>
+        <li>Workday Avg RPS = <code>(96M &times; 0.80) / (8 &times; 3,600) = 76.8M / 28,800 = 2,667 RPS</code>.</li>
+        <li>Peak RPS = <code>2,667 &times; 2 = 5,333 RPS</code> (effective <code>4.8&times;</code> the 24-hr average).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Always model business-hours concentration for B2B SaaS; scheduling batch jobs outside those 8 hours saves peak compute.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E4. Flash Sale Checkout — Extreme Burst Peak Multiplier</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 500,000 shoppers hit "Buy Now" within a 5-minute (300 s) flash sale drop; normal daily order volume is 1M orders/day.</p>
+      <ul>
+        <li>Normal Avg RPS = <code>1,000,000 / 86,400 = 11.6 RPS</code>.</li>
+        <li>Flash Sale Burst RPS = <code>500,000 / 300 = 1,667 RPS</code>.</li>
+        <li>If 50% of clicks arrive in the first 30 seconds: <code>250,000 / 30 = 8,333 RPS</code>.</li>
+        <li>Effective Peak Multiplier = <code>8,333 / 11.6 &approx; 718&times;</code> normal average.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Standard 3&times; peak sizing fails catastrophically on drops. Use a virtual waiting room, token bucket limiter, and Redis atomic inventory decrements.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E5. Ride-Hailing GPS Location Pings (Uber)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 2M active drivers online at peak; each sends a GPS update every 4 seconds; riders perform 100K searches/min.</p>
+      <ul>
+        <li>Driver Write RPS = <code>2,000,000 / 4 = 500,000 writes/s</code> (<strong>500K write RPS</strong>).</li>
+        <li>Rider Read RPS = <code>100,000 / 60 = 1,667 reads/s</code>.</li>
+        <li>Write:Read ratio = <code>500,000 : 1,667 &approx; 300:1</code> (heavily write-dominated!).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Ephemeral GPS pings belong in an in-memory geospatial store (H3/Redis/Geo-index) partitioned by city/cell, not in a transactional RDBMS.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E6. Breaking-News Push Notification Storm</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M subscribed mobile users; a single breaking-news event must be dispatched within 2 minutes (120 s); 30% open the app within 60 s after receiving it.</p>
+      <ul>
+        <li>Outbound Push RPS = <code>100,000,000 / 120 = 833,333 pushes/s</code> (&approx; <strong>833K/s</strong>).</li>
+        <li>Inbound Thundering Herd (app opens) = <code>30,000,000 / 60 = 500,000 req/s</code>.</li>
+        <li>With 5 API calls per app launch: <code>500,000 &times; 5 = 2,500,000 RPS (2.5M RPS)</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Stagger push batches (e.g., 10% cohorts over 10 min) and serve breaking-news payloads from CDN edge cache to survive the thundering herd.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E7. Global API Rate Limiter Throughput</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 50M DAU, 100 API requests/DAU/day, peak multiplier 4&times;, 5% of requests blocked at the edge.</p>
+      <ul>
+        <li>Total daily requests = <code>50M &times; 100 = 5,000,000,000 (5B) req/day</code>.</li>
+        <li>Avg RPS = <code>5B / 86,400 = 57,870 RPS</code>.</li>
+        <li>Peak RPS hitting limiter = <code>57,870 &times; 4 = 231,481 RPS</code> (&approx; <strong>231K checks/s</strong>).</li>
+        <li>Blocked at peak = <code>231,481 &times; 0.05 = 11,574 RPS</code> never reaching origin services.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Every single API call hits the limiter first; keep limiter checks under 1–2 ms using local in-memory counters synced asynchronously to regional Redis.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E8. Live Sports Scoreboard Polling Load</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 20M concurrent viewers during a championship final. Compare polling every 5 s vs WebSocket/SSE push.</p>
+      <ul>
+        <li>Short-polling RPS = <code>20,000,000 / 5 = 4,000,000 RPS (4M RPS)</code>.</li>
+        <li>If 99% of polls return "unchanged", wasted requests = <code>3.96M RPS</code>.</li>
+        <li>With SSE/WebSocket pushing 1 score update/min: <code>20M messages / 60 s = 333,333 msgs/s</code> only on change (12&times; fewer deliveries).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> For fan-out live scores, combine CDN cache (<code>s-maxage=2</code>) for simple clients with SSE/WebSocket push for high-engagement clients.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E9. Food Delivery Double-Peak Modeling (Lunch &amp; Dinner)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 10M orders/day across one timezone. 30% happen in a 2-hour lunch window, 50% in a 3-hour dinner window, 20% spread over remaining 19 hours. Each order triggers 15 browse/cart API calls.</p>
+      <ul>
+        <li>Lunch order RPS = <code>3M / (2 &times; 3,600) = 3M / 7,200 = 417 orders/s</code>.</li>
+        <li>Dinner order RPS = <code>5M / (3 &times; 3,600) = 5M / 10,800 = 463 orders/s</code> (higher peak!).</li>
+        <li>24-hr Avg order RPS = <code>10M / 86,400 = 116 orders/s</code> (dinner peak is <strong>4.0&times;</strong> avg).</li>
+        <li>Dinner API RPS (browse+cart) = <code>463 &times; 15 = 6,945 RPS</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Schedule predictive autoscaling 15 minutes before 11:30 AM and 6:00 PM local time to warm caches and worker pools.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E10. Search Autocomplete (Typeahead) Keystroke Amplification</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 500M daily searches; average query is 15 characters; client sends a typeahead request on every keystroke (no debounce) vs 200 ms debounce reducing requests by 60%.</p>
+      <ul>
+        <li>Daily typeahead reqs (no debounce) = <code>500M &times; 15 = 7.5B req/day</code>.</li>
+        <li>Avg RPS (no debounce) = <code>7.5B / 86,400 = 86,806 RPS</code>; 3&times; peak = <strong>260,418 RPS</strong>.</li>
+        <li>With 200 ms debounce (60% cut): <code>260,418 &times; 0.40 = 104,167 RPS</code> peak.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Client-side debouncing + local prefix caching immediately eliminates more than half of your edge and trie cluster cost.</p>
+    </div>
+  </div>
+
+</div>
+
+<h2 id="exercises-group-2"><span class="level-tag level-2">Group 2 (E11–E20)</span> Text, Structured DB Capacity &amp; Message Storage</h2>
+<div class="accordion-list">
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E11. URL Shortener — 5-Year Database Storage (with Replication)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M new URLs/month, 5-year retention, 500 B average row (short_key + long_url + user_id + timestamps), 1.2&times; index overhead, 3&times; replication.</p>
+      <ul>
+        <li>Total records = <code>100M &times; 12 &times; 5 = 6,000M = 6B rows</code>.</li>
+        <li>Raw data = <code>6B &times; 500 B = 3 &times; 10&sup1;&sup2; B = 3 TB</code>.</li>
+        <li>With index overhead = <code>3 TB &times; 1.2 = 3.6 TB</code>.</li>
+        <li>With 3&times; HA replication = <code>3.6 TB &times; 3 = 10.8 TB</code> total across replicas.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> 3.6 TB logical size fits comfortably in 2–4 Postgres shards or a single DynamoDB/Cassandra table with TTL expiration.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E12. Chat App (WhatsApp) — 5-Year Text Message Storage</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 500M DAU, 40 text messages sent/user/day, avg 200 B payload + 300 B metadata (sender, chat_id, msg_id, status, ts) = 500 B/row, 3&times; replication.</p>
+      <ul>
+        <li>Daily messages = <code>500M &times; 40 = 20B messages/day</code>.</li>
+        <li>Daily raw storage = <code>20B &times; 500 B = 10 &times; 10&sup1;&sup2; B = 10 TB/day</code>.</li>
+        <li>1-year raw storage = <code>10 TB &times; 365 = 3,650 TB = 3.65 PB/year</code>.</li>
+        <li>5-year raw storage = <code>3.65 PB &times; 5 = 18.25 PB</code>.</li>
+        <li>With 3&times; replication = <code>18.25 PB &times; 3 = 54.75 PB</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> WhatsApp deletes messages from central servers once delivered; retaining 5 years server-side requires sharded Cassandra/ScyllaDB + compression.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E13. Microblogging Posts (X / Twitter) — 3-Year Text Storage</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 500M new posts/day, avg 1 KB/post (text + JSON metadata + hashtags), 1.25&times; secondary index overhead, 3&times; replication.</p>
+      <ul>
+        <li>Daily raw = <code>500M &times; 1 KB = 500 GB/day</code>.</li>
+        <li>Daily with indexes = <code>500 GB &times; 1.25 = 625 GB/day</code>.</li>
+        <li>3-year logical = <code>625 GB &times; 365 &times; 3 = 684,375 GB &approx; 684 TB</code>.</li>
+        <li>With 3&times; replication = <code>684 TB &times; 3 = 2,053 TB &approx; 2.05 PB</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Text alone is ~0.68 PB over 3 years—manageable on sharded SSDs. Media attachments (photos/video) dominate storage by 100&times;.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E14. Payment Ledger — 7-Year Immutable Double-Entry Storage</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 50M payments/day. Double-entry creates <strong>2 ledger rows</strong> per payment (debit + credit). Each row = 400 B. Retain 7 years for financial compliance with 1.3&times; index overhead and 3&times; replication.</p>
+      <ul>
+        <li>Ledger rows/day = <code>50M &times; 2 = 100M rows/day</code>.</li>
+        <li>Daily logical = <code>100M &times; 400 B &times; 1.3 = 52 GB/day</code>.</li>
+        <li>7-year logical = <code>52 GB &times; 365 &times; 7 = 132,860 GB &approx; 133 TB</code>.</li>
+        <li>With 3&times; HA replication = <code>133 TB &times; 3 = 399 TB &approx; 0.40 PB</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Partition ledger tables by month and archive partitions older than 12 months to immutable object storage (S3 Object Lock).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E15. Distributed Log Ingestion (ELK / Datadog)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 20,000 microservices generating 100 log lines/sec each; avg 500 B/line; Zstd compression achieves 4:1 ratio; 30-day hot retention.</p>
+      <ul>
+        <li>Total log lines/s = <code>20,000 &times; 100 = 2,000,000 lines/s (2M/s)</code>.</li>
+        <li>Raw ingest rate = <code>2M &times; 500 B = 1,000 MB/s = 1 GB/s</code> (<strong>8 Gbps</strong>).</li>
+        <li>Daily raw volume = <code>1 GB/s &times; 86,400 s = 86.4 TB/day</code>.</li>
+        <li>Compressed daily (4:1) = <code>86.4 TB / 4 = 21.6 TB/day</code>.</li>
+        <li>30-day hot (with 2&times; replicas) = <code>21.6 TB &times; 30 &times; 2 = 1,296 TB &approx; 1.3 PB</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Compression + tiered retention (7 days hot NVMe, 30 days warm S3/Parquet) cuts log storage bills by 70–85%.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E16. E-Commerce Order &amp; Line-Item DB Capacity (5 Years)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 5M orders/day; 1 order header row (1 KB) + average 3 line-item rows (500 B each); 1.2&times; B-tree index overhead; 3&times; replication.</p>
+      <ul>
+        <li>Bytes per order = <code>1,000 + (3 &times; 500) = 2,500 B = 2.5 KB</code>.</li>
+        <li>Daily raw = <code>5M &times; 2.5 KB = 12.5 GB/day</code>.</li>
+        <li>Daily with indexes = <code>12.5 &times; 1.2 = 15 GB/day</code>.</li>
+        <li>5-year logical = <code>15 GB &times; 365 &times; 5 = 27,375 GB &approx; 27.4 TB</code>.</li>
+        <li>With 3&times; replication = <code>27.4 TB &times; 3 &approx; 82.1 TB</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Shard order tables by <code>user_id</code> or <code>order_id</code> once logical size crosses ~4 TB (roughly month 9 here).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E17. IoT Smart Meter Time-Series Storage (10M Devices)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 10M smart meters reporting every 60 seconds; each sample = 100 B raw (20 B after delta/TSDB compression); 2-year retention.</p>
+      <ul>
+        <li>Samples/day per meter = <code>86,400 / 60 = 1,440</code>.</li>
+        <li>Total writes/s = <code>10,000,000 / 60 = 166,667 writes/s</code>.</li>
+        <li>Total samples/day = <code>10M &times; 1,440 = 14.4B samples/day</code>.</li>
+        <li>Raw daily = <code>14.4B &times; 100 B = 1.44 TB/day</code>.</li>
+        <li>Compressed daily (20 B) = <code>14.4B &times; 20 B = 288 GB/day</code>.</li>
+        <li>2-year compressed (with 2&times; HA) = <code>288 GB &times; 730 &times; 2 = 420,480 GB &approx; 420 TB</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Dedicated TSDBs (ClickHouse, TimescaleDB, InfluxDB) achieve 5&times;–10&times; compression on monotonic timestamps and metrics.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E18. Email Service (Gmail-Scale) — 10-Year Storage + Attachments</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 200M DAU, 10 emails sent/user/day, avg body = 10 KB, 20% carry an avg 1 MB attachment.</p>
+      <ul>
+        <li>Daily emails = <code>200M &times; 10 = 2B emails/day</code>.</li>
+        <li>Text storage/day = <code>2B &times; 10 KB = 20 TB/day</code>.</li>
+        <li>Attachment storage/day = <code>(2B &times; 0.20) &times; 1 MB = 400M MB = 400 TB/day</code>.</li>
+        <li>Total daily = <code>420 TB/day</code> (attachments are <strong>95.2%</strong> of storage).</li>
+        <li>10-year raw = <code>420 TB &times; 365 &times; 10 = 1,533,000 TB = 1.53 EB</code> (Exabytes).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Store attachments content-addressed in Object Storage (SHA-256 deduplication across forwarded emails &amp; recipients saves huge PB).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E19. Workplace Chat (Slack / Teams) — Group Fan-Out Storage</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 50M DAU, 100 messages/user/day into channels (avg 15 members/channel). Compare storing once per channel vs fan-out-on-write inbox copies (400 B/row).</p>
+      <ul>
+        <li>Unique messages/day = <code>50M &times; 100 = 5B messages/day</code>.</li>
+        <li>Channel-store (1 copy) = <code>5B &times; 400 B = 2 TB/day</code> (730 TB/year).</li>
+        <li>Inbox fan-out (15 copies) = <code>2 TB &times; 15 = 30 TB/day</code> (10.95 PB/year).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Slack stores messages once per <code>channel_id</code> (and tracks per-user <code>last_read_ts</code> cursor) instead of duplicating rows per member.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E20. Compliance Audit Trail — Hot/Warm/Cold Tiered Storage</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 200M audit events/day, 1.5 KB JSON per event, 30 days hot SSD, 335 days warm S3, 6 years cold Glacier.</p>
+      <ul>
+        <li>Daily logical = <code>200M &times; 1.5 KB = 300 GB/day</code>.</li>
+        <li>Hot (30 days, 3&times; replicas) = <code>300 GB &times; 30 &times; 3 = 27 TB</code>.</li>
+        <li>Warm (335 days, 1&times; Parquet 3:1 compressed) = <code>(300 GB &times; 335) / 3 = 33.5 TB</code>.</li>
+        <li>Cold (6 yrs = 2,190 days, 3:1 compressed) = <code>(300 GB &times; 2,190) / 3 = 219 TB</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Only 27 TB needs expensive SSDs; 90%+ of the 7-year history lives cheaply in compressed columnar archives.</p>
+    </div>
+  </div>
+
+</div>
+
+<h2 id="exercises-group-3"><span class="level-tag level-2">Group 3 (E21–E30)</span> Image, Video &amp; Bandwidth Estimation</h2>
+<div class="accordion-list">
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E21. Photo-Sharing App (Instagram) — Daily &amp; 5-Year Image Storage</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 500M DAU, 10% upload 1 photo/day (50M photos/day). Each photo is stored in 3 sizes: Original (1.5 MB), Medium (300 KB), Thumbnail (50 KB).</p>
+      <ul>
+        <li>Bytes per photo (all variants) = <code>1.5 + 0.3 + 0.05 = 1.85 MB</code>.</li>
+        <li>Daily photo storage = <code>50M &times; 1.85 MB = 92.5 TB/day</code>.</li>
+        <li>1-year storage = <code>92.5 TB &times; 365 = 33,762.5 TB &approx; 33.8 PB/year</code>.</li>
+        <li>5-year storage = <code>33.8 PB &times; 5 = 169 PB</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Converting originals to WebP/AVIF (30–40% smaller) saves ~50–67 PB over 5 years—millions of dollars in S3 and CDN bills.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E22. Video Platform (YouTube) — Upload Storage + ABR Ladder</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 1M new videos/day, avg length 5 min. ABR ladder outputs: 1080p (5 Mbps), 720p (2.5 Mbps), 480p (1 Mbps), 360p (0.5 Mbps).</p>
+      <ul>
+        <li>Total ABR bitrate = <code>5 + 2.5 + 1 + 0.5 = 9 Mbps</code> = <code>1.125 MB/s</code>.</li>
+        <li>Per 5-min video (300 s) = <code>300 s &times; 1.125 MB/s = 337.5 MB</code>.</li>
+        <li>Daily transcoded storage = <code>1M &times; 337.5 MB = 337.5 TB/day</code>.</li>
+        <li>1-year storage = <code>337.5 TB &times; 365 = 123,187.5 TB &approx; 123 PB/year</code>.</li>
+        <li>Plus raw uploads (assume 100 MB avg): <code>+100 TB/day (36.5 PB/yr)</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Only transcode 4K/1440p lazily once a video crosses a view threshold; archive raw masters to Glacier Deep Archive.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E23. Video Streaming (Netflix) — Peak Egress Bandwidth</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 20M concurrent evening streams: 60% HD (5 Mbps), 25% 4K (15 Mbps), 15% SD (1.5 Mbps).</p>
+      <ul>
+        <li>Weighted avg bitrate = <code>(0.60 &times; 5) + (0.25 &times; 15) + (0.15 &times; 1.5) = 3.0 + 3.75 + 0.225 = 6.975 Mbps</code> (&approx; 7 Mbps).</li>
+        <li>Total Peak Egress = <code>20,000,000 &times; 6.975 Mbps = 139,500,000 Mbps = 139.5 Tbps</code>.</li>
+        <li>In GB/s: <code>139,500 Gbps / 8 = 17,437.5 GB/s &approx; 17.4 TB/s</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> No central cloud region can serve 140 Tbps economically. Netflix deploys ISP-embedded Open Connect CDN appliances at the edge.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E24. Cloud Storage (Google Drive) — Upload &amp; Sync Bandwidth</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M DAU, 20% upload 1 file/day averaging 5 MB; each file is downloaded/synced to 3 devices on average.</p>
+      <ul>
+        <li>Daily uploads = <code>20M files/day &times; 5 MB = 100 TB/day</code>.</li>
+        <li>Avg Upload BW = <code>(100 &times; 10&sup1;&sup2; B &times; 8) / 86,400 = 9.26 Gbps</code> (3&times; peak = <strong>27.8 Gbps</strong>).</li>
+        <li>Daily sync downloads = <code>100 TB &times; 3 = 300 TB/day</code>.</li>
+        <li>Avg Download BW = <code>9.26 &times; 3 = 27.8 Gbps</code> (3&times; peak = <strong>83.4 Gbps</strong>).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Block-level chunking (4 MB blocks) + delta sync prevents re-uploading entire 500 MB files after a 1-KB edit.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E25. Short-Form Video Feed (TikTok) — Egress &amp; Ingress</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 500M DAU watching 100 short clips/day (avg 15 s at 2 Mbps = 3.75 MB/clip). 2% upload 1 clip/day (avg 10 MB raw).</p>
+      <ul>
+        <li>Daily clips watched = <code>500M &times; 100 = 50B clips/day</code>.</li>
+        <li>Daily egress data = <code>50B &times; 3.75 MB = 187.5 PB/day</code>.</li>
+        <li>Avg Egress BW = <code>(187.5 &times; 10&sup1;&sup5; &times; 8) / 86,400 = 17.36 Tbps</code> (3&times; peak = <strong>52.1 Tbps</strong>).</li>
+        <li>Daily ingress = <code>(500M &times; 0.02) &times; 10 MB = 10M &times; 10 MB = 100 TB/day</code> (~9.26 Gbps avg).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Read egress dwarfs upload ingress by ~1,875&times;. Prefetch only the next 2–3 clips in the queue to avoid wasting mobile CDN bandwidth.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E26. E-Commerce Product Image CDN Egress</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M product page views/day; each page displays 8 images averaging 150 KB each (optimized WebP).</p>
+      <ul>
+        <li>Data per page = <code>8 &times; 150 KB = 1.2 MB</code>.</li>
+        <li>Daily egress = <code>100M &times; 1.2 MB = 120 TB/day</code>.</li>
+        <li>Monthly egress = <code>120 TB &times; 30 = 3,600 TB = 3.6 PB/month</code>.</li>
+        <li>Avg Egress BW = <code>(120 TB &times; 8) / 86,400 = 11.1 Gbps</code> (3&times; peak = <strong>33.3 Gbps</strong>).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Lazy-load below-the-fold images and use responsive <code>srcset</code> sizing so mobile users download 60 KB instead of 150 KB.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E27. Live Video Streaming (Twitch) — Ingest &amp; Relay Bandwidth</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100,000 concurrent streamers ingesting at 6 Mbps; average 25 viewers per streamer pulling at avg 4 Mbps.</p>
+      <ul>
+        <li>Ingest BW = <code>100,000 &times; 6 Mbps = 600,000 Mbps = 600 Gbps</code>.</li>
+        <li>Total concurrent viewers = <code>100,000 &times; 25 = 2.5M viewers</code>.</li>
+        <li>Egress BW = <code>2,500,000 &times; 4 Mbps = 10,000,000 Mbps = 10 Tbps</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Keep ingest RTMP/WHIP servers close to broadcasters; transcode once centrally per channel and fan out LL-HLS segments via CDN.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E28. Messaging App Media (Voice Notes + Photos)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 500M DAU; 10% send 2 photos/day (500 KB compressed) and 5% send 3 voice notes/day (30 s Opus @ 32 kbps = 120 KB each).</p>
+      <ul>
+        <li>Photo media/day = <code>50M &times; 2 &times; 500 KB = 50 TB/day</code>.</li>
+        <li>Voice notes/day = <code>25M &times; 3 &times; 120 KB = 9 TB/day</code>.</li>
+        <li>Total media/day = <code>59 TB/day</code> (compared to 10 TB/day for 20B text messages).</li>
+        <li>1-year media (30-day server TTL) = <code>59 TB &times; 30 = 1.77 PB</code> hot object storage.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Ephemeral TTL (delete blobs after 30 days once recipients download) caps media storage at a constant 1.8 PB instead of growing linearly forever.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E29. Music / Podcast Streaming (Spotify-Scale)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M catalog tracks, avg 3.5 min each, encoded at 160 kbps (Ogg Vorbis) &amp; 320 kbps; 200M DAU stream 2 hours/day at 160 kbps.</p>
+      <ul>
+        <li>Size per track (160 kbps) = <code>(210 s &times; 160,000 bits) / 8 = 4.2 MB</code>; at 320 kbps = <code>8.4 MB</code> (total 12.6 MB/track).</li>
+        <li>Total catalog storage = <code>100M &times; 12.6 MB = 1.26 PB</code>.</li>
+        <li>2-hr daily stream/user = <code>7,200 s &times; 20 KB/s = 144 MB/user/day</code>.</li>
+        <li>Daily egress = <code>200M &times; 144 MB = 28.8 PB/day</code> (avg BW = <strong>2.67 Tbps</strong>).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Catalog storage (1.26 PB) is tiny compared to daily streaming egress (28.8 PB/day). Aggressive client caching of repeated songs cuts CDN spend dramatically.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E30. Thumbnail Generation Pipeline (Write Amplification)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 1,000 image uploads/sec at peak; each upload generates 4 thumbnails (64px, 256px, 512px, 1024px) totaling 600 KB output from a 2 MB original.</p>
+      <ul>
+        <li>Peak S3 PUT RPS = <code>1,000 &times; (1 + 4) = 5,000 PUTs/s</code>.</li>
+        <li>Peak Ingest BW (clients &rarr; app) = <code>1,000 &times; 2 MB &times; 8 = 16 Gbps</code>.</li>
+        <li>Worker internal read (2 MB) + write (0.6 MB) = <code>2.6 MB/img &times; 1,000 &times; 8 = 20.8 Gbps</code> internal VPC BW.</li>
+        <li>Daily total written = <code>~500 TB</code> at sustained peak (or ~75 TB if avg is 15% of peak).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Use S3 presigned URLs so 2 MB raw uploads bypass your application servers entirely, saving 16 Gbps of proxy load.</p>
+    </div>
+  </div>
+
+</div>
+
+<h2 id="exercises-group-4"><span class="level-tag level-2">Group 4 (E31–E40)</span> Memory, Cache, DB Working Set &amp; Connections</h2>
+<div class="accordion-list">
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E31. URL Shortener Redis Hot Cache (Pareto 80/20 Rule)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 3,860 read RPS = <code>333.5M reads/day</code>. Cache the 20% hot working set (~67M URLs/day). Each entry = 500 B + 1.5&times; Redis pointer/hash overhead.</p>
+      <ul>
+        <li>Hot entries = <code>333.5M &times; 0.20 &approx; 66.7M entries</code>.</li>
+        <li>Raw memory = <code>66.7M &times; 500 B = 33.35 GB</code>.</li>
+        <li>With 1.5&times; Redis overhead = <code>33.35 GB &times; 1.5 = 50.0 GB RAM</code>.</li>
+        <li>With 1 replica (HA) = <code>100 GB RAM</code> (fits in 2 &times; 64 GB Redis nodes or 4 &times; 32 GB shards).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> A modest 50 GB primary cache absorbs ~80% of all redirects, shielding the database from almost all traffic.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E32. Social Feed Timeline Cache (Redis Sorted Sets)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 200M DAU; pre-compute home timelines containing the latest 500 post IDs per active user. Each entry = 8 B <code>post_id</code> + 8 B timestamp score + ~64 B Sorted Set overhead = 80 B/entry.</p>
+      <ul>
+        <li>RAM per user = <code>500 &times; 80 B = 40 KB</code>.</li>
+        <li>Total RAM (200M users) = <code>200M &times; 40 KB = 8 TB RAM</code>.</li>
+        <li>If caching only the 20% active-in-last-hour users: <code>8 TB &times; 0.20 = 1.6 TB RAM</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Store only <em>IDs</em> (not full post JSON) in timeline lists; hydrate post bodies separately from a shared Post cache to cut RAM by 20&times;.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E33. Distributed Session Store RAM (100M Active Sessions)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M active sessions in Redis (TTL 24 h); avg session payload = 1 KB JSON + 50% Redis overhead = 1.5 KB.</p>
+      <ul>
+        <li>Primary RAM = <code>100M &times; 1.5 KB = 150 GB</code>.</li>
+        <li>With 2&times; (primary + replica) = <code>300 GB RAM</code>.</li>
+        <li>Alternative (stateless JWT): <code>0 GB</code> server RAM, +500 B header bandwidth per request.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Stateful Redis sessions are easy to revoke instantly; JWTs save 300 GB of RAM but require a small revocation denylist for immediate logout.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E34. E-Commerce Product Catalog &amp; Inventory Cache</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M total SKUs; each product detail JSON = 4 KB; hot 5% of catalog generates 85% of traffic.</p>
+      <ul>
+        <li>Full catalog RAM = <code>100M &times; 4 KB = 400 GB</code>.</li>
+        <li>Hot 5% working set = <code>5M &times; 4 KB = 20 GB</code>.</li>
+        <li>With 1.5&times; overhead &amp; 20% headroom = <code>20 GB &times; 1.5 &times; 1.2 = 36 GB RAM</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Separate hot volatile fields (<code>stock_count</code>, <code>price</code>) with short TTL/atomic updates from static descriptions (long TTL / CDN).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E35. Database RAM vs Disk Working Set (B-Tree Indexes)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 2B-row Postgres table (2 TB total data on disk). 3 B-tree indexes total 400 GB. Active working set = 25% of indexes + 10% of heap pages.</p>
+      <ul>
+        <li>Hot index RAM = <code>400 GB &times; 0.25 = 100 GB</code>.</li>
+        <li>Hot table heap RAM = <code>2,000 GB &times; 0.10 = 200 GB</code>.</li>
+        <li>Target DB RAM (with 25% OS/connection reserve) = <code>(100 + 200) / 0.75 = 400 GB RAM</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> When hot B-tree index pages fall out of RAM, p99 latency jumps 100&times; from ~0.1 ms to ~10 ms due to disk seeks.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E36. WebSocket Concurrent Connections &amp; RAM Budget</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 50M concurrent online chat users holding persistent TLS WebSockets; each connection consumes ~32 KB RAM (kernel socket buffers + TLS state + app user struct).</p>
+      <ul>
+        <li>Total cluster RAM = <code>50M &times; 32 KB = 1,600 GB = 1.6 TB RAM</code>.</li>
+        <li>At 500,000 connections/node (16 GB RAM for sockets + 8 GB OS/app = 24 GB):</li>
+        <li>Nodes needed = <code>50,000,000 / 500,000 = 100 nodes</code> (+30% headroom = <strong>130 nodes</strong>).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Persistent connections are memory- and file-descriptor-bound, not CPU-bound. Tune <code>fs.file-max</code>, <code>ulimit -n</code>, and ephemeral ports.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E37. Database Connection Pool Sizing (PgBouncer)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 400 microservice pods, each configured with HikariCP <code>maxPoolSize = 20</code>, talking to 1 Postgres primary (64 vCPU, max_connections = 1,000).</p>
+      <ul>
+        <li>Worst-case open connections = <code>400 &times; 20 = 8,000 connections</code>.</li>
+        <li>Result: <strong>Connection storm &amp; crash</strong> (exceeds 1,000 by 8&times;).</li>
+        <li>Optimal Postgres active pool formula: <code>(2 &times; cores) + effective_spindle_count &approx; 128–256</code>.</li>
+        <li>With PgBouncer in transaction mode: 8,000 client conns multiplex onto <strong>200 server conns</strong>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Never scale pods directly against Postgres connections; always place a transaction pooler in front of high-concurrency SQL databases.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E38. API Gateway Ephemeral Port &amp; File Descriptor Limit</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> An API gateway terminates 20,000 RPS from clients and proxies upstream with avg 200 ms latency (no keep-alive reuse).</p>
+      <ul>
+        <li>Active concurrent upstream sockets (Little's Law) = <code>L = &lambda; &times; W = 20,000 &times; 0.2 = 4,000</code>.</li>
+        <li>In TCP <code>TIME_WAIT</code> (60 s) without keep-alive: <code>20,000 &times; 60 = 1,200,000 ports</code>.</li>
+        <li>Available ephemeral ports per IP (~28,232 default): <strong>instant port exhaustion</strong>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Enable HTTP keep-alive connection pools between gateway and upstreams so 20,000 RPS reuses only ~4,000 persistent sockets.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E39. Search Engine Inverted Index Memory Footprint</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M documents; avg 500 words/doc; ~200 unique terms/doc. Posting list entry = 8 B compressed (docID delta + TF + positions).</p>
+      <ul>
+        <li>Total posting entries = <code>100M &times; 200 = 20B postings</code>.</li>
+        <li>Index size = <code>20B &times; 8 B = 160 GB</code> (plus ~10 GB term dictionary).</li>
+        <li>Total index = <strong>170 GB</strong> (fits in memory across 6 &times; 32 GB search nodes with replication = 12 nodes).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Sharding by <code>doc_id</code> splits the 170 GB index cleanly; coordinator nodes scatter-gather top-K BM25 results across shards.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E40. Geospatial Driver Index RAM (Uber H3 Grid)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 4M active drivers worldwide. Each entry stores <code>driver_id</code> (8 B), <code>lat/lng</code> (16 B), <code>h3_cell</code> (8 B), <code>status/heading/ts</code> (16 B), overhead (52 B) = 100 B/driver.</p>
+      <ul>
+        <li>Raw driver state = <code>4M &times; 100 B = 400 MB</code>.</li>
+        <li>With hash/spatial index overhead (2.5&times;) = <code>400 MB &times; 2.5 = 1.0 GB RAM</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> The entire global active driver index fits in <strong>1 GB of RAM</strong>! Shard by city/region strictly for write throughput (500K GPS updates/s) and fault isolation, never for memory size.</p>
+    </div>
+  </div>
+
+</div>
+
+<h2 id="exercises-group-5"><span class="level-tag level-3">Group 5 (E41–E50)</span> Servers, Fleet Sizing, Cloud Cost &amp; Full-System FinOps</h2>
+<div class="accordion-list">
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E41. Stateless Web Server Fleet Sizing (Multi-AZ Headroom)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> Peak traffic = 60,000 RPS; each 8-vCPU app server sustains 1,500 RPS at 70% CPU utilization; require 1.5&times; N+1 headroom (3 AZs, survive 1 AZ loss).</p>
+      <ul>
+        <li>Base nodes needed = <code>60,000 / 1,500 = 40 servers</code>.</li>
+        <li>With 1.5&times; AZ-loss headroom = <code>40 &times; 1.5 = 60 servers</code> (20 servers per AZ across 3 AZs).</li>
+        <li>If 1 AZ fails, remaining 40 servers carry 60,000 RPS at 70% target CPU.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Always express fleet sizing as <code>N per AZ</code> across 3 AZs so single-zone outages never push surviving nodes to 100% CPU.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E42. Video Transcoding Worker Fleet Sizing</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 50,000 video minutes uploaded/day. Transcoding 1 min of video into 4 ABR renditions takes 4 CPU-minutes. Target 90% completion within 10 min of upload (assume 3&times; peak upload rate).</p>
+      <ul>
+        <li>Daily CPU-minutes needed = <code>50,000 &times; 4 = 200,000 CPU-min/day</code>.</li>
+        <li>CPU cores at 24-hr avg = <code>200,000 / (24 &times; 60) = 200,000 / 1,440 = 139 cores</code>.</li>
+        <li>At 3&times; peak = <code>139 &times; 3 = 417 cores</code>.</li>
+        <li>Using 16-vCPU spot instances: <code>ceil(417 / 16) = 27 workers</code> (+20% headroom = <strong>33 instances</strong>).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Async transcoding is ideal for <strong>Spot/Preemptible instances</strong> (60–80% cheaper) because interrupted chunks simply retry from S3.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E43. Database Read Replica &amp; Shard Count Sizing</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 12 TB total logical DB (5 years), peak writes = 18,000 RPS, peak reads = 120,000 RPS. Each DB node safely handles 2 TB disk, 3,000 write RPS, or 10,000 read RPS.</p>
+      <ul>
+        <li>Shards by storage = <code>ceil(12 TB / 2 TB) = 6 shards</code>.</li>
+        <li>Shards by write RPS = <code>ceil(18,000 / 3,000) = 6 shards</code>.</li>
+        <li>Total read nodes needed = <code>ceil(120,000 / 10,000) = 12 nodes</code>.</li>
+        <li>Layout: <strong>6 shards &times; (1 primary + 2 read replicas) = 18 nodes</strong> (gives 12 read replicas = 120K read RPS headroom + HA).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Always compute shard count by the <em>maximum</em> of storage bound, write bound, and IOPS bound.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E44. Kafka Cluster Broker &amp; Partition Count Sizing</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> Peak event ingest = 400 MB/s; replication factor = 3; 7-day retention; each broker handles 100 MB/s write + 2 TB usable NVMe.</p>
+      <ul>
+        <li>Total broker write throughput (with RF=3) = <code>400 MB/s &times; 3 = 1,200 MB/s</code>.</li>
+        <li>Brokers by throughput = <code>ceil(1,200 / 100) = 12 brokers</code>.</li>
+        <li>7-day storage (RF=3) = <code>400 MB/s &times; 86,400 &times; 7 &times; 3 &approx; 726 TB</code> (34.6 TB/day raw &times; 7 days = 242 TB logical).</li>
+        <li>Brokers by disk (at 2 TB/broker) = <code>363 brokers</code>! Better: use 20 TB dense storage brokers &rarr; <code>ceil(725 / 20) = 37 brokers</code> (or tiered storage to S3!).</li>
+        <li>Topic partitions (at 20 MB/s per partition): <code>ceil(400 / 20) = 20–40 partitions</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Kafka tiered storage (offload segments &gt;24 h to S3) shrinks that 37-broker disk cluster down to ~15 brokers.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E45. Monthly Cloud Egress Cost vs CDN Offload Savings</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 1 PB/month (= 1,000,000 GB) egress to users. Direct cloud egress = $0.09/GB. CDN delivery = $0.02/GB (90% cache hit rate, 10% origin fill at $0.06/GB).</p>
+      <ul>
+        <li>Direct cloud cost = <code>1,000,000 &times; $0.09 = $90,000/month</code>.</li>
+        <li>CDN delivery = <code>1,000,000 &times; $0.02 = $20,000/month</code>.</li>
+        <li>Origin fill (10%) = <code>100,000 &times; $0.06 = $6,000/month</code>.</li>
+        <li>Total with CDN = <code>$26,000/month</code> (saves <strong>$64,000/month</strong> = <strong>71% reduction</strong>).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Even ignoring latency gains, a CDN almost always pays for itself several times over by cutting origin egress bills.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E46. S3 Lifecycle Tiering Cost (Standard vs Glacier)</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 5 PB stored data. Option A: all S3 Standard ($0.023/GB-mo). Option B: 10% hot Standard ($0.023), 30% Infrequent Access ($0.0125), 60% Glacier Deep Archive ($0.00099).</p>
+      <ul>
+        <li>Option A = <code>5,000,000 GB &times; $0.023 = $115,000/month</code> ($1.38M/yr).</li>
+        <li>Option B = <code>(0.5M &times; 0.023) + (1.5M &times; 0.0125) + (3M &times; 0.00099)</code></li>
+        <li>= <code>$11,500 + $18,750 + $2,970 = $33,220/month</code> ($399K/yr).</li>
+        <li>Annual savings = <strong>$981,000/year (~71% savings)</strong>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Automated S3 lifecycle rules are one of the highest-ROI FinOps levers in cloud architecture.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E47. Managed Redis Cluster Monthly Cost Estimate</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 200 GB hot cache, 2&times; (primary + replica = 400 GB total RAM). Managed 64 GB node (<code>r6g.2xlarge</code> equiv) costs ~$0.70/hr (~$511/month).</p>
+      <ul>
+        <li>Nodes needed = <code>ceil(400 GB / 64 GB) = 7 nodes</code> (round to 8 nodes for 4 shards &times; 2).</li>
+        <li>Monthly cost = <code>8 &times; $511 = $4,088/month</code>.</li>
+        <li>With 1-year Reserved Instance (30% discount): <code>$4,088 &times; 0.70 = $2,862/month</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Compare that ~$3K/mo Redis bill against scaling SQL read replicas to absorb the same traffic (often $15K–$30K/mo).</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E48. Kubernetes Multi-AZ Compute Fleet Cost</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 60 stateless compute nodes (<code>c6i.2xlarge</code>, 8 vCPU / 16 GB RAM) running 24/7 at $0.34/hr on-demand vs 50% Reserved + 50% Spot (60% off Spot, 35% off RI).</p>
+      <ul>
+        <li>Hours/month = <code>730 hrs</code>; On-demand per node = <code>730 &times; $0.34 = $248.20/mo</code>.</li>
+        <li>All On-Demand = <code>60 &times; $248.20 = $14,892/month</code>.</li>
+        <li>Blended (30 RI @ $161.33 + 30 Spot @ $99.28) = <code>$4,840 + $2,978 = $7,818/month</code> (<strong>47.5% savings</strong>).</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Keep baseline capacity on Reserved/Savings Plans and burst capacity on Spot/autoscaled nodes.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E49. Unit Economics — Cost per 1,000,000 API Requests</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> A service handles 10,000 avg RPS. Monthly infra bill: Compute $15K, DB $18K, Redis $4K, CDN/Egress $13K (total = $50,000/month).</p>
+      <ul>
+        <li>Monthly requests = <code>10,000 &times; 2,592,000 = 25.92B requests</code> = <code>25,920 million requests</code>.</li>
+        <li>Cost per 1M requests = <code>$50,000 / 25,920 = $1.93 per 1M requests</code>.</li>
+        <li>If each user generates 1,000 requests/mo: <code>$0.0019 / user / month</code>.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Tracking unit cost ($/1M req or $/DAU) catches inefficient queries, chatty microservices, and runaway logging before they kill margins.</p>
+    </div>
+  </div>
+
+  <div class="accordion-item">
+    <button type="button" class="accordion-trigger"><span>E50. Full-System Capstone — 100M DAU Social Video App</span><svg class="accordion-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></button>
+    <div class="accordion-body">
+      <p><strong>Given:</strong> 100M DAU; avg user watches 30 videos/day (20 s @ 2 Mbps = 5 MB) and performs 10 feed/like/comment API calls/day; 1% upload 1 video/day (20 MB transcoded total across ABR ladder).</p>
+      <ul>
+        <li><strong>API RPS:</strong> <code>(100M &times; 10) / 86,400 = 11,574 avg</code>; 3&times; peak = <strong>~35K RPS</strong>.</li>
+        <li><strong>Video Uploads:</strong> <code>1M videos/day = 11.6 uploads/s avg</code> (35/s peak).</li>
+        <li><strong>5-Yr Video Storage:</strong> <code>1M &times; 20 MB = 20 TB/day &times; 365 &times; 5 = 36.5 PB</code>.</li>
+        <li><strong>Metadata Storage (5 yr, 3&times;):</strong> <code>1M &times; 2 KB &times; 1,825 &times; 3 = 11 TB</code> (fits easily in sharded DB).</li>
+        <li><strong>Egress Bandwidth:</strong> <code>(100M &times; 30) &times; 5 MB = 15 PB/day</code> &rarr; <code>(15 PB &times; 8) / 86,400 = 1.39 Tbps avg</code> (3&times; peak = <strong>4.17 Tbps</strong>).</li>
+        <li><strong>Redis Hot Cache:</strong> 20% of 100M daily feed views metadata (~100 GB RAM primary, 200 GB w/ replica).</li>
+        <li><strong>App Fleet:</strong> <code>ceil((35,000 / 1,500) &times; 1.5) = 35 servers</code> across 3 AZs.</li>
+      </ul>
+      <p><strong>Design Takeaway:</strong> Notice the dominant bottleneck immediately: <strong>4.17 Tbps video egress</strong> and <strong>36.5 PB object storage</strong> drive 95%+ of architecture complexity and cloud cost—not the 35 app servers or 11 TB database.</p>
+    </div>
+  </div>
+
+</div>

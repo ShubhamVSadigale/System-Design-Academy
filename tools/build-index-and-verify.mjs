@@ -18,7 +18,8 @@ const diagramsSrc = fs.readFileSync(path.join(ROOT, 'js/diagrams.js'), 'utf8')
   + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase6-hld.js'), 'utf8')
   + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase7-distributed.js'), 'utf8')
   + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase8-scalability.js'), 'utf8')
-  + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase9-cases.js'), 'utf8');
+  + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase9-cases.js'), 'utf8')
+  + '\n' + fs.readFileSync(path.join(ROOT, 'js/phase10-masterclass.js'), 'utf8');
 const allIds = new Set(getAllChapters().map((c) => c.id));
 const ready = getReadyChapters();
 
@@ -151,7 +152,18 @@ for (const ch of ready) {
     'interview-preparation/architecture-builder',
     'interview-preparation/interview-simulator',
     'interview-preparation/java-implementation-labs',
-    'interview-preparation/question-bank-200'
+    'interview-preparation/question-bank-200',
+    'interview-masterclass/masterclass-overview',
+    'interview-masterclass/estimation-practice-50',
+    'interview-masterclass/hld-question-bank-50',
+    'interview-masterclass/lld-question-bank-40',
+    'interview-masterclass/java-backend-250',
+    'interview-masterclass/machine-coding-15',
+    'interview-masterclass/mock-interview-engine',
+    'interview-masterclass/company-tracks',
+    'interview-masterclass/dsa-revision',
+    'interview-masterclass/behavioral-star',
+    'interview-masterclass/planner-revision-challenges'
   ]).has(ch.id);
 
   if (wordCount < 450) issues.push(`LOW WORD COUNT (${wordCount}) in ${ch.id}`);

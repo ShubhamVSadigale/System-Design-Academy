@@ -38,6 +38,7 @@ import {
 import { getDistributedSimEntries } from './phase7-distributed.js';
 import { getPhase8SimEntries } from './phase8-scalability.js';
 import { getPhase9SimEntries } from './phase9-cases.js';
+import { getPhase10SimEntries } from './phase10-masterclass.js';
 
 // ==========================================================================
 // Phase Grouping Helper (Derived 100% Dynamically from CURRICULUM)
@@ -98,6 +99,12 @@ const PHASE_META = [
     title: 'Real-World Case Studies & Interviews',
     description: '25-step methodology, estimation workshop, 15 full Parts A–L case studies, Architecture Builder, Interview Simulator, 10 Java 17 labs & 200+ Q&A bank.',
     moduleIds: ['interview-preparation']
+  },
+  {
+    phaseNum: 10,
+    title: 'Interview Masterclass Studio',
+    description: '5-mode mock interview engine, HLD-50, LLD-40, Java/Backend 250+, 15 machine coding problems, company tracks, DSA, STAR, study planner & readiness dashboard.',
+    moduleIds: ['interview-masterclass']
   }
 ];
 
@@ -643,7 +650,7 @@ export function renderSimulationsHub(container, navigate) {
       <div class="chapter-header">
         <div class="chapter-meta-row">
           <span class="pill pill-cyan">${icon('cpu', 12)} Interactive Visual Mode</span>
-          <span class="pill pill-emerald">131 Interactive Labs &amp; Animations Live</span>
+          <span class="pill pill-emerald">141 Interactive Labs &amp; Animations Live</span>
         </div>
         <h1 class="chapter-title">Visual Simulations Lab</h1>
         <p class="chapter-lead">Experiment directly with load balancing, Phase 2 OOP/SOLID animations, Phase 3 LLD &amp; UML simulators, all 21 GoF Design Pattern animations, Phase 5 SQL &amp; DB internals labs, and Phase 6 HLD Architecture Playground &amp; Capacity Estimator.</p>
@@ -774,6 +781,17 @@ export function renderSimulationsHub(container, navigate) {
         </div>
         <div id="hubP9SimStage"></div>
       </section>
+
+      <section class="card" style="margin-top:26px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+          <div>
+            <h2 style="margin:0; font-size:1.2rem;">Phase 10 Interview Masterclass Studio (10 Interactive Tools)</h2>
+            <p style="margin:4px 0 0; font-size:0.84rem; color:var(--text-muted);">Readiness Dashboard, Estimation Calc, 5-Mode Mock Engine, Coding Workspace, STAR Builder, Study Planner, Spaced Repetition, Architecture Workspace, Track Picker &amp; Challenge Timer.</p>
+          </div>
+          <select id="p10SimPicker" class="sim-select" style="width:auto; min-width:300px;"></select>
+        </div>
+        <div id="hubP10SimStage"></div>
+      </section>
     </div>
   `;
 
@@ -887,6 +905,18 @@ export function renderSimulationsHub(container, navigate) {
     picker9.addEventListener('change', (e) => {
       const item = p9Entries[Number(e.target.value)];
       if (item) item.fn(stage9);
+    });
+  }
+
+  const p10Entries = getPhase10SimEntries();
+  const stage10 = container.querySelector('#hubP10SimStage');
+  const picker10 = container.querySelector('#p10SimPicker');
+  if (picker10 && stage10 && p10Entries.length) {
+    picker10.innerHTML = p10Entries.map((e, i) => `<option value="${i}">${e.title}</option>`).join('');
+    p10Entries[0].fn(stage10);
+    picker10.addEventListener('change', (e) => {
+      const item = p10Entries[Number(e.target.value)];
+      if (item) item.fn(stage10);
     });
   }
 

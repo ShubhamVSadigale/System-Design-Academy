@@ -32,7 +32,7 @@ export function renderSidebar(currentRoute, navigate) {
     </button>
     <button type="button" class="sidebar-nav-item ${currentRoute === 'simulations' ? 'active' : ''}" data-route="simulations">
       ${icon('cpu', 16)} <span>Simulations Lab</span>
-      <span class="nav-badge ready">131 Live</span>
+      <span class="nav-badge ready">141 Live</span>
     </button>
 
     <div class="sidebar-section-label">Curriculum (${CURRICULUM.length} Modules)</div>
